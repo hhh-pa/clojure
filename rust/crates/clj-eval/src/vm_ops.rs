@@ -559,6 +559,16 @@ const NARY: &[RowN] = &[
     ),
 ];
 
+/// The [`NARY`] names alone, for [`is_value_op`]: asking whether an
+/// op specializes must not root the shape instantiations (liveness
+/// runs inside every binary, while only the interpreter compiles
+/// through the tables — #277). Kept in step with [`NARY`] (pinned
+/// by `specialized_op_names_cover_every_specialized_op`).
+const NARY_NAMES: &[&str] = &[
+    "+", "-", "*", "+'", "-'", "*'", "min", "max", "bit-and", "bit-or", "bit-xor", "<", "<=", ">",
+    ">=", "==",
+];
+
 type Ctor3<T> = fn(Site, Operand, Operand, Operand) -> Code<T>;
 type Ctor2<T> = fn(Site, Operand, Operand) -> Code<T>;
 type Ctor1<T> = fn(Site, Operand) -> Code<T>;
@@ -697,6 +707,9 @@ const TERNARY: &[Row3] = &[
     ("aset", shape3::<Aset>),
 ];
 
+/// The [`TERNARY`] names alone (see [`NARY_NAMES`]).
+const TERNARY_NAMES: &[&str] = &["assoc!", "nth", "get", "aset"];
+
 /// The two-argument ops by core name: the value code, and the
 /// test code for the predicates.
 const BINARY: &[Row2] = &[
@@ -754,6 +767,45 @@ const BINARY: &[Row2] = &[
         shape2::<ReMatches, AsValue>,
         Some(shape2::<ReMatches, AsTest>),
     ),
+];
+
+/// The [`BINARY`] names alone (see [`NARY_NAMES`]).
+const BINARY_NAMES: &[&str] = &[
+    "+",
+    "-",
+    "*",
+    "+'",
+    "-'",
+    "*'",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "==",
+    "=",
+    "not=",
+    "quot",
+    "rem",
+    "mod",
+    "bit-and",
+    "bit-or",
+    "bit-xor",
+    "bit-shift-left",
+    "bit-shift-right",
+    "unsigned-bit-shift-right",
+    "min",
+    "max",
+    "nth",
+    "get",
+    "dissoc",
+    "contains?",
+    "conj!",
+    "aget",
+    "unchecked-add",
+    "unchecked-subtract",
+    "unchecked-multiply",
+    "compare",
+    "re-matches",
 ];
 
 /// The one-argument ops by core name (see [`BINARY`]).
@@ -822,6 +874,42 @@ const UNARY: &[Row1] = &[
     ("deref", shape1::<DerefCell, AsValue>, None),
     ("char", shape1::<CharOf, AsValue>, None),
     ("second", shape1::<Second, AsValue>, None),
+];
+
+/// The [`UNARY`] names alone (see [`NARY_NAMES`]).
+const UNARY_NAMES: &[&str] = &[
+    "inc",
+    "-",
+    "dec",
+    "inc'",
+    "-'",
+    "dec'",
+    "zero?",
+    "pos?",
+    "neg?",
+    "even?",
+    "odd?",
+    "not",
+    "nil?",
+    "some?",
+    "string?",
+    "parse-long",
+    "count",
+    "peek",
+    "pop!",
+    "bit-not",
+    "first",
+    "seq",
+    "empty?",
+    "int",
+    "long",
+    "double",
+    "unchecked-inc",
+    "unchecked-dec",
+    "unchecked-negate",
+    "deref",
+    "char",
+    "second",
 ];
 
 /// The analyzed native's `clojure.core` name (its display).
@@ -940,9 +1028,22 @@ pub(crate) fn test_ctor(call: &DirectCall) -> Option<Ctor<bool>> {
     }
 }
 
+/// Whether a core op of `argc` arguments has specialized value code:
+/// [`value_ctor`] without building it, so liveness can ask without
+/// linking the shape instantiations (see [`NARY_NAMES`]).
+pub(crate) fn is_value_op(name: &str, argc: usize) -> bool {
+    match argc {
+        1 => UNARY_NAMES.contains(&name),
+        2 => BINARY_NAMES.contains(&name),
+        3 => TERNARY_NAMES.contains(&name) || NARY_NAMES.contains(&name),
+        4.. => NARY_NAMES.contains(&name),
+        _ => false,
+    }
+}
+
 /// Whether `call` compiles to specialized code (see [`value_ctor`]).
 pub(crate) fn in_place(call: &DirectCall) -> bool {
-    value_ctor(call).is_some()
+    core_name(call).is_some_and(|name| is_value_op(name, call.args.len()))
 }
 
 /// `pop!` for effect only: the mutation, no transient clone.
@@ -1263,6 +1364,16 @@ const UPDATES: &[UpdRow] = &[
     ("rest", 1, upd::<Rest>),
 ];
 
+/// The [`UPDATES`] name/arity pairs alone, for [`is_update_op`]
+/// (see [`NARY_NAMES`]).
+const UPDATES_SHAPES: &[(&str, usize)] = &[
+    ("assoc", 3),
+    ("conj", 2),
+    ("pop", 1),
+    ("next", 1),
+    ("rest", 1),
+];
+
 /// An update op's code constructor (see [`upd`]).
 pub(crate) type UpdCtor = fn(Site, Coll, Vec<Operand>) -> Exec;
 
@@ -1284,8 +1395,23 @@ pub(crate) fn update_ctor(call: &DirectCall) -> Option<UpdCtor> {
 }
 
 /// Whether `call` compiles as an update op (see [`update_ctor`]).
+/// Whether a core op of `argc` arguments has update code:
+/// [`update_ctor`] without building it (see [`NARY_NAMES`]).
+pub(crate) fn is_update_op(name: &str, argc: usize) -> bool {
+    if UPDATES_SHAPES.contains(&(name, argc)) {
+        return true;
+    }
+    match name {
+        "assoc" if argc >= 5 && argc % 2 == 1 => true,
+        "assoc-in" if argc == 3 => true,
+        "update" | "update-in" if argc >= 3 => true,
+        "transient" | "persistent!" if argc == 1 => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn update_order(call: &DirectCall) -> bool {
-    update_ctor(call).is_some()
+    core_name(call).is_some_and(|name| is_update_op(name, call.args.len()))
 }
 
 /// An update op's code over its compiled operands (the collection
@@ -3202,6 +3328,77 @@ mod apply_tests {
         assert_eq!(a3, TERNARY.iter().map(|r| r.0).collect::<Vec<_>>());
         let an: Vec<&str> = APPLYN.iter().map(|r| r.0).collect();
         assert_eq!(an, NARY.iter().map(|r| r.0).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn specialized_op_names_cover_every_specialized_op() {
+        use super::{
+            BINARY, BINARY_NAMES, NARY, NARY_NAMES, TERNARY, TERNARY_NAMES, UNARY, UNARY_NAMES,
+            UPDATES, UPDATES_SHAPES, is_update_op, is_value_op,
+        };
+        assert_eq!(
+            UNARY_NAMES,
+            UNARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            BINARY_NAMES,
+            BINARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            TERNARY_NAMES,
+            TERNARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            NARY_NAMES,
+            NARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            UPDATES_SHAPES,
+            UPDATES
+                .iter()
+                .map(|r| (r.0, r.1))
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        // The predicates answer what the ctors would build.
+        for (table, argc) in [
+            (UNARY_NAMES, 1),
+            (BINARY_NAMES, 2),
+            (TERNARY_NAMES, 3),
+            (NARY_NAMES, 4),
+        ] {
+            for name in table {
+                assert!(is_value_op(name, argc), "{name}/{argc}");
+            }
+        }
+        assert!(is_value_op("+", 3));
+        assert!(!is_value_op("map", 1));
+        assert!(!is_value_op("map", 2));
+        assert!(!is_value_op("map", 3));
+        assert!(!is_value_op("map", 4));
+        assert!(!is_value_op("+", 0));
+        assert!(!is_value_op("nth", 1));
+        for (name, argc) in UPDATES_SHAPES {
+            assert!(is_update_op(name, *argc), "{name}/{argc}");
+        }
+        for (name, argc, want) in [
+            ("assoc", 5, true),
+            ("assoc", 7, true),
+            ("assoc", 6, false),
+            ("assoc", 4, false),
+            ("assoc-in", 3, true),
+            ("assoc-in", 2, false),
+            ("update", 3, true),
+            ("update", 2, false),
+            ("update-in", 4, true),
+            ("transient", 1, true),
+            ("transient", 2, false),
+            ("persistent!", 1, true),
+            ("conj", 3, false),
+            ("map", 2, false),
+        ] {
+            assert_eq!(is_update_op(name, argc), want, "{name}/{argc}");
+        }
     }
 
     #[test]
