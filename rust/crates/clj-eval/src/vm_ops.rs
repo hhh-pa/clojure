@@ -1326,6 +1326,65 @@ pub(crate) fn get_in_literal(
     })
 }
 
+/// Move a pair collection out of its slot: a computed form ran
+/// first (its value is `m`), a last-use register moves, anything
+/// else evaluates.
+#[inline]
+fn pair_take_coll(
+    coll: &Coll,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    m: Value,
+) -> Result<Value, Signal> {
+    match coll {
+        Coll::Take(r) => Ok(std::mem::replace(&mut f.regs[*r], Value::Nil)),
+        Coll::Read(o) => o.eval(ev, f),
+        Coll::Exec(_) => Ok(m),
+    }
+}
+
+/// A redefined pair site: the path vector is built from pre-take
+/// reads and the call goes through the var.
+#[inline]
+fn pair_invalid(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    c: &Site,
+    coll: &Coll,
+    keys: (&Operand, &Operand),
+    m: Value,
+    v: Value,
+) -> Result<Value, Signal> {
+    let rk = keys.0.read(f, None).clone();
+    let ck = keys.1.read(f, None).clone();
+    let path = Value::Vector(clj_value::Vector::from_vec(vec![rk, ck]));
+    let m = pair_take_coll(coll, ev, f, m)?;
+    native(ev, c, smallvec![m, path, v])
+}
+
+/// The pair update once the site is valid and the indexes are out:
+/// an in-place matrix cell hit, else the general keyed path over
+/// re-read values (the compiler keeps aliasing keys on the general
+/// literal path, so the take nilled no key register).
+#[inline]
+fn pair_update(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    row: &Operand,
+    col: &Operand,
+    mut m: Value,
+    mut v: Value,
+    idx: Option<(usize, usize)>,
+) -> Result<Value, Signal> {
+    if let Some((r, c)) = idx {
+        if crate::vm_intrinsics::assoc_matrix_cell_idx(&mut m, r, c, &mut v) {
+            return Ok(m);
+        }
+    }
+    let ks = [row.read(f, None).clone(), col.read(f, None).clone()];
+    crate::coll::assoc_in_keys(ev, m, &ks, v).map_err(|e| ev.throw(e))
+}
+
 /// `(assoc-in coll [k1 k2] v)` with local or literal keys (#277):
 /// like [`get_in_pair`], the keys read in place instead of running
 /// key closures per call, while a last-use collection register
@@ -1342,44 +1401,24 @@ pub(crate) fn assoc_in_pair(
     let c = Site::new(call);
     let coll = Coll::from(coll);
     Box::new(move |ev, f| {
-        let mut m = match &coll {
+        let m = match &coll {
             Coll::Exec(e) => e(ev, f)?,
             _ => Value::Nil,
         };
         // The value before the move: it may read the collection's
         // register. The keys are pure local/literal reads, so
         // running them after is unobservable.
-        let mut v = val(ev, f)?;
-        // Only indexes cross the take: the compiler keeps aliasing
-        // keys on the general literal path, so the take (if any)
-        // nils no key register and values re-read intact below.
+        let v = val(ev, f)?;
+        // Only indexes cross the take: values re-read intact below.
         if !ev.site_direct_valid(c.sid, &c.call) {
-            let rk = row.read(f, None).clone();
-            let ck = col.read(f, None).clone();
-            let path = Value::Vector(clj_value::Vector::from_vec(vec![rk, ck]));
-            match &coll {
-                Coll::Take(r) => m = std::mem::replace(&mut f.regs[*r], Value::Nil),
-                Coll::Read(o) => m = o.eval(ev, f)?,
-                Coll::Exec(_) => {}
-            }
-            return native(ev, &c, smallvec![m, path, v]);
+            return pair_invalid(ev, f, &c, &coll, (&row, &col), m, v);
         }
         let rk = row.read(f, None);
         let ck = col.read(f, None);
         let idx = crate::vm_intrinsics::index(rk)
             .and_then(|r| crate::vm_intrinsics::index(ck).map(|c| (r, c)));
-        match &coll {
-            Coll::Take(r) => m = std::mem::replace(&mut f.regs[*r], Value::Nil),
-            Coll::Read(o) => m = o.eval(ev, f)?,
-            Coll::Exec(_) => {}
-        }
-        if let Some((r, c)) = idx {
-            if crate::vm_intrinsics::assoc_matrix_cell_idx(&mut m, r, c, &mut v) {
-                return Ok(m);
-            }
-        }
-        let ks = [row.read(f, None).clone(), col.read(f, None).clone()];
-        crate::coll::assoc_in_keys(ev, m, &ks, v).map_err(|e| ev.throw(e))
+        let m = pair_take_coll(&coll, ev, f, m)?;
+        pair_update(ev, f, &row, &col, m, v, idx)
     })
 }
 
