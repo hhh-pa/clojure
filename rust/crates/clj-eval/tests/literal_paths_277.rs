@@ -192,6 +192,45 @@ fn matrix_path_preserves_present_nil_and_fallback_types() {
 }
 
 #[test]
+fn assoc_pair_path_updates_matrices_in_place_277() {
+    let mut eval = boot();
+    // Last-use coll in a loop, local int keys, computed val.
+    assert_eq!(
+        outcome(
+            &mut eval,
+            r#"(let [m [[1.0 2.0] [3.0 4.0]]]
+                (reduce (fn [m k] (assoc-in m [k 1] (+ (get-in m [k 0]) 10.0))) m (range 2)))"#,
+        ),
+        "[[1.0 11.0] [3.0 13.0]]"
+    );
+    // The value may read the collection's register: no move, still correct.
+    assert_eq!(
+        outcome(
+            &mut eval,
+            r#"(let [m [[1.0 2.0]]] (assoc-in m [0 1] (count m)))"#
+        ),
+        "[[1.0 1]]"
+    );
+    // A shared coll stays persistent (the original is untouched).
+    assert_eq!(
+        outcome(
+            &mut eval,
+            r#"(let [m [[1.0 2.0]] x (assoc-in m [0 0] 9.0)] [m x])"#,
+        ),
+        "[[[1.0 2.0]] [[9.0 2.0]]]"
+    );
+    // Evaluation order: a computed coll runs before the value.
+    assert_eq!(
+        outcome(
+            &mut eval,
+            r#"(let [log (atom []) m [[1 2]]]
+                [(assoc-in (do (swap! log conj :c) m) [0 0] (do (swap! log conj :v) 9)) @log])"#,
+        ),
+        "[[[9 2]] [:c :v]]"
+    );
+}
+
+#[test]
 fn reusable_matrix_path_preserves_lookup_and_redefinition() {
     let mut eval = boot();
     eval.eval_source("(defn read-cell [m i j] [(get-in m [i j]) (count m)])")

@@ -1319,6 +1319,45 @@ pub(crate) fn get_in_literal(
     })
 }
 
+/// `(assoc-in coll [k1 k2] v)` with local or literal keys (#277):
+/// like [`get_in_pair`], the keys read in place instead of running
+/// key closures per call, while a last-use collection register
+/// still moves out for the in-place matrix update. A computed
+/// collection runs first, as in [`assoc_in_literal`]; a redefined
+/// `assoc-in` gets its path vector and is called through the var.
+pub(crate) fn assoc_in_pair(
+    call: Arc<DirectCall>,
+    coll: Operand,
+    row: Operand,
+    col: Operand,
+    val: Exec,
+) -> Exec {
+    let c = Site::new(call);
+    let coll = Coll::from(coll);
+    Box::new(move |ev, f| {
+        let mut m = match &coll {
+            Coll::Exec(e) => e(ev, f)?,
+            _ => Value::Nil,
+        };
+        // The value before the move: it may read the collection's
+        // register. The keys are pure local/literal reads, so
+        // running them after is unobservable.
+        let v = val(ev, f)?;
+        let rk = row.read(f, None).clone();
+        let ck = col.read(f, None).clone();
+        match &coll {
+            Coll::Take(r) => m = std::mem::replace(&mut f.regs[*r], Value::Nil),
+            Coll::Read(o) => m = o.eval(ev, f)?,
+            Coll::Exec(_) => {}
+        }
+        if !ev.site_direct_valid(c.sid, &c.call) {
+            let path = Value::Vector(clj_value::Vector::from_vec(vec![rk, ck]));
+            return native(ev, &c, smallvec![m, path, v]);
+        }
+        crate::coll::assoc_in_keys(ev, m, &[rk, ck], v).map_err(|e| ev.throw(e))
+    })
+}
+
 /// `(assoc-in coll [k ...] v)` over a vector-literal path (#277): like
 /// the update ops (a last-use collection register moves out, so unique
 /// nests update in place), with the keys as operands, so no path vector
