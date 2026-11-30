@@ -20,13 +20,13 @@
 //! target's head, whose live set comes from a fixed point; every
 //! form the analysis does not model precisely, including `try`,
 //! escapes to the tree evaluator, and `:or` defaults, reads every
-//! visible local. An anonymous fn still reads every visible local
-//! here, but the compiler can move its actual captures if nothing
-//! that runs after closure creation reads them.
+//! visible local. An anonymous fn reads only its free vars (see
+//! [`Walk::fn_free`]), and the compiler can move its actual captures
+//! if nothing that runs after closure creation reads them.
 
 use std::collections::{HashMap, HashSet};
 
-use crate::expr::{DirectCall, Expr, Pattern, pattern_count};
+use crate::expr::{DirectCall, Expr, FunExpr, Pattern, pattern_count};
 
 /// Last-use reads and the locals live after closure creation, keyed
 /// by expression address. The analyzed tree outlives compilation.
@@ -84,6 +84,14 @@ impl Live {
             self.0.pop();
         }
         self
+    }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(i, w)| {
+            (0..64)
+                .filter(move |b| w & (1 << b) != 0)
+                .map(move |b| i * 64 + b)
+        })
     }
 }
 
@@ -151,6 +159,43 @@ impl Walk {
         for i in start.max(self.base)..start + count {
             live.remove(i - self.base);
         }
+    }
+
+    /// A `fn`'s free locals, relative to this walk's base: union over
+    /// arities of what each body reads outside its own params and
+    /// binds. Params sit past this walk's visibles (as in
+    /// [`crate::vm::Compiler::compile_fun`]) and filter out, along
+    /// with inner binds (killed by the shared walk); nested `fn`s
+    /// recurse, so their free vars capture through this one.
+    /// Recording stays off (every read accumulates, so `recur`
+    /// needs no target set), and unmodelled forms keep the shared
+    /// walk's conservative all-visible set.
+    fn fn_free(&self, fun: &FunExpr) -> Vec<usize> {
+        let mut free = Live::default();
+        for arity in fun.arities.iter() {
+            let total: usize = arity
+                .fixed
+                .iter()
+                .chain(arity.rest.iter())
+                .map(pattern_count)
+                .sum();
+            let mut w = Walk {
+                base: self.base,
+                visible: self.visible + total,
+                recur_after: Live::default(),
+                record: false,
+                last: LastUses::default(),
+            };
+            let mut live = Live::default();
+            w.seq(&arity.body, &mut live);
+            let cutoff = self.visible.saturating_sub(self.base);
+            for r in live.iter() {
+                if r < cutoff {
+                    free.insert(r);
+                }
+            }
+        }
+        free.iter().collect()
     }
 
     /// Forms in order (walked last to first).
@@ -243,13 +288,15 @@ impl Walk {
                 live.union(&failing);
                 self.walk(test, live);
             }
-            Expr::Fn(_) => {
+            Expr::Fn(fun) => {
                 if self.record {
                     self.last
                         .after_closure
                         .insert(e as *const Expr, live.clone());
                 }
-                self.read_all(live);
+                for r in self.fn_free(fun) {
+                    live.insert(r);
+                }
             }
             _ => self.read_all(live),
         }
