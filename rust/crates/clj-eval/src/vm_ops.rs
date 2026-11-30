@@ -235,6 +235,13 @@ fn native1(ev: &mut Evaluator, c: &Site, a: &Value) -> Result<Value, Signal> {
     native(ev, c, smallvec![a.clone()])
 }
 
+/// [`native1`] over an owned temporary: moving (not cloning) keeps
+/// sole lazy seqs sole, so consumers like `count` still walk them
+/// without realizing cells (#277).
+fn native1_owned(ev: &mut Evaluator, c: &Site, a: Value) -> Result<Value, Signal> {
+    native(ev, c, smallvec![a])
+}
+
 /// Both operands in place.
 fn ss<A: Src, B: Src, O: Op2, T: Out>(c: Site, a: A, b: B) -> Code<T::T> {
     Box::new(move |ev, f| {
@@ -312,7 +319,7 @@ fn x1<O: Op1, T: Out>(c: Site, a: Exec) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native1(ev, &c, &va).map(T::of)
+        native1_owned(ev, &c, va).map(T::of)
     })
 }
 

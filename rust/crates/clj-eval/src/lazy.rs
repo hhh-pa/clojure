@@ -457,19 +457,20 @@ fn take_seq_state(state: &Mutex<SeqState>) -> SeqState {
 
 /// The chain-ward link of an unforced concat: `cur` when it is a
 /// cell (left nests like `(reduce concat ...)` and `mapcat`
-/// tails), else the sole remaining rest input when it is a
-/// sole-owned cell (right nests). Sibling cells unwind through
-/// their own `Drop`, and `outer` through `ConcatFrame::Drop`.
+/// tails), else the first pending rest input (right nests park it
+/// behind strict head items — `(concat [x] acc)` keeps `[x-item,
+/// next]`). Sibling cells unwind through their own `Drop`, strict
+/// siblings drop shallowly, and `outer` through
+/// `ConcatFrame::Drop`.
 fn drop_concat_link(cur: Value, rest: &mut ConcatTail, idx: usize) -> Option<Value> {
     if as_pending(&cur).is_some() {
         return Some(cur);
     }
-    if idx + 1 == rest.len() {
-        if let Some(slot) = Arc::get_mut(&mut rest.values).and_then(|v| v.get_mut(idx)) {
-            if as_pending(slot).is_some() {
-                return Some(std::mem::replace(slot, Value::Nil));
-            }
-        }
+    if let Some(slot) = Arc::get_mut(&mut rest.values)
+        .and_then(|v| v.get_mut(idx..))
+        .and_then(|tail| tail.iter_mut().find(|v| as_pending(v).is_some()))
+    {
+        return Some(std::mem::replace(slot, Value::Nil));
     }
     None
 }
@@ -1942,7 +1943,8 @@ pub(crate) fn walk_sole_map(
 
 /// A sole unforced lazy seq's parts ([`walk_sole_map`]): `map`,
 /// `mapcat` (including multi-binding/`:when` `for`), `filter`,
-/// `remove`, `take`, `drop`, `take-while`, `drop-while`, and `concat` (#271).
+/// `remove`, `take`, `drop`, `take-while`, `drop-while`, `concat`,
+/// and `keep` (#277).
 enum SoleMap {
     One(Value, Value),
     Item(Value),
@@ -1952,6 +1954,11 @@ enum SoleMap {
         f: Value,
         input: Value,
         invert: bool,
+    },
+    Keep {
+        f: Value,
+        input: Value,
+        skip: Option<Value>,
     },
     Take {
         n: Value,
@@ -1999,6 +2006,7 @@ fn walk_parts(
             Ok(go_on)
         }
         SoleMap::Filter { f, input, invert } => walk_filter(eval, &f, input, invert, visit),
+        SoleMap::Keep { f, input, skip } => walk_keep(eval, &f, input, skip.as_ref(), visit),
         SoleMap::Take { n, input } => walk_take(eval, &n, input, visit),
         SoleMap::Drop { n, input } => walk_drop(eval, &n, input, visit),
         SoleMap::TakeWhile { f, input } => walk_take_while(eval, &f, input, visit),
@@ -2158,6 +2166,11 @@ fn sole_thunk_parts(thunk: &Thunk) -> Option<SoleMap> {
             f: f.clone(),
             input: input.clone(),
             invert: false,
+        }),
+        Thunk::Keep { f, input, skip } => Some(SoleMap::Keep {
+            f: f.clone(),
+            input: input.clone(),
+            skip: skip.clone(),
         }),
         Thunk::Remove { f, input } => Some(SoleMap::Filter {
             f: f.clone(),
@@ -2474,6 +2487,146 @@ fn walk_filter_units(
         for item in one.iter().chain(chunk.iter().flat_map(|c| c.iter())) {
             if test_filter_item(eval, f, prep.as_ref(), item)? != invert {
                 kept.push(item.clone());
+            }
+        }
+        if !visit_all(eval, kept.drain(..), visit)? {
+            return Ok(false);
+        }
+    }
+}
+
+fn walk_keep(
+    eval: &mut Evaluator,
+    f: &Value,
+    input: Value,
+    skip: Option<&Value>,
+    visit: &mut dyn FnMut(&mut Evaluator, Value) -> Result<bool, Signal>,
+) -> Result<bool, Signal> {
+    if let Value::Vector(v) = &input {
+        return walk_keep_vector(eval, f, v, skip, visit);
+    }
+    if let Some((start, step, n)) = crate::seqs::long_range(&input) {
+        return walk_keep_range(eval, f, start, step, n, skip, visit);
+    }
+    walk_keep_units(eval, f, input, skip, visit)
+}
+
+/// Call `f` on one item, like [`step_keep`]: a prepared call over a
+/// clone, else a general call over the borrow.
+fn call_keep_item(
+    eval: &mut Evaluator,
+    f: &Value,
+    prep: Option<&crate::vm::Prepared>,
+    item: &Value,
+) -> Result<Value, Signal> {
+    match prep {
+        Some(p) => p.call1(eval, crate::vm::clone_value(item)),
+        None => eval.call(f, std::slice::from_ref(item)),
+    }
+}
+
+/// Whether a `keep` result drops: nil results without a skip
+/// sentinel, else pointer-identical sentinel extensions only.
+fn keep_dropped(kept_item: &Value, skip: Option<&Value>) -> bool {
+    match skip {
+        None => matches!(kept_item, Value::Nil),
+        Some(s) => matches!(
+            (kept_item, s),
+            (Value::Extension(a), Value::Extension(b)) if std::sync::Arc::ptr_eq(a, b)
+        ),
+    }
+}
+
+fn walk_keep_vector(
+    eval: &mut Evaluator,
+    f: &Value,
+    v: &Vector,
+    skip: Option<&Value>,
+    visit: &mut dyn FnMut(&mut Evaluator, Value) -> Result<bool, Signal>,
+) -> Result<bool, Signal> {
+    if v.is_empty() {
+        return Ok(true);
+    }
+    crate::core::check_ifn(eval, f)?;
+    let prep = crate::vm::Prepared::of(f, 1);
+    let mut kept: SmallVec<[Value; CHUNK_SIZE]> = SmallVec::new();
+    let mut iter = v.iter();
+    loop {
+        kept.clear();
+        let mut saw = false;
+        for item in iter.by_ref().take(CHUNK_SIZE) {
+            saw = true;
+            let kept_item = call_keep_item(eval, f, prep.as_ref(), &item)?;
+            if !keep_dropped(&kept_item, skip) {
+                kept.push(kept_item);
+            }
+        }
+        if !saw {
+            return Ok(true);
+        }
+        if !visit_all(eval, kept.drain(..), visit)? {
+            return Ok(false);
+        }
+    }
+}
+
+fn walk_keep_range(
+    eval: &mut Evaluator,
+    f: &Value,
+    start: i64,
+    step: i64,
+    n: i64,
+    skip: Option<&Value>,
+    visit: &mut dyn FnMut(&mut Evaluator, Value) -> Result<bool, Signal>,
+) -> Result<bool, Signal> {
+    crate::core::check_ifn(eval, f)?;
+    let prep = crate::vm::Prepared::of(f, 1);
+    let mut kept: SmallVec<[Value; CHUNK_SIZE]> = SmallVec::new();
+    let mut k = 0i64;
+    while k < n {
+        kept.clear();
+        let end = (k + CHUNK_SIZE as i64).min(n);
+        while k < end {
+            let item = Value::Int(start + k * step);
+            let kept_item = call_keep_item(eval, f, prep.as_ref(), &item)?;
+            if !keep_dropped(&kept_item, skip) {
+                kept.push(kept_item);
+            }
+            k += 1;
+        }
+        if !visit_all(eval, kept.drain(..), visit)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn walk_keep_units(
+    eval: &mut Evaluator,
+    f: &Value,
+    mut cur: Value,
+    skip: Option<&Value>,
+    visit: &mut dyn FnMut(&mut Evaluator, Value) -> Result<bool, Signal>,
+) -> Result<bool, Signal> {
+    let prep = crate::vm::Prepared::of(f, 1);
+    let mut checked = false;
+    let mut kept: SmallVec<[Value; CHUNK_SIZE]> = SmallVec::new();
+    loop {
+        let (one, chunk, tail) = match step_unit(eval, &cur)? {
+            StepUnit::Empty => return Ok(true),
+            StepUnit::One { head, tail } => (Some(head), None, tail),
+            StepUnit::Chunk { items, tail } => (None, Some(items), tail),
+        };
+        if !checked {
+            crate::core::check_ifn(eval, f)?;
+            checked = true;
+        }
+        cur = tail;
+        kept.clear();
+        for item in one.iter().chain(chunk.iter().flat_map(|c| c.iter())) {
+            let kept_item = call_keep_item(eval, f, prep.as_ref(), item)?;
+            if !keep_dropped(&kept_item, skip) {
+                kept.push(kept_item);
             }
         }
         if !visit_all(eval, kept.drain(..), visit)? {

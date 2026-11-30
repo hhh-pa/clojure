@@ -455,6 +455,99 @@ fn keep_rows() {
 }
 
 #[test]
+fn keep_walk_streams_without_cells_277() {
+    let mut eval = boot();
+    // Vector, range, and lazy inputs, counted and realized.
+    assert_eq!(
+        run_last(&mut eval, "(count (keep #(when (odd? %) %) (range 100)))"),
+        "50"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(vec (keep #(when (odd? %) %) [1 2 3 4]))"),
+        "[1 3]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(count (keep #(when (odd? %) %) (map inc (range 100))))"
+        ),
+        "50"
+    );
+    // `for` keeps nil bodies (the skip sentinel is pointer identity).
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(vec (for [x [1 2 3] :when true] (when (odd? x) x)))"
+        ),
+        "[1 nil 3]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(count (mapcat (fn [i] (keep #(when (odd? %) %) (range i))) (range 10)))"
+        ),
+        "20"
+    );
+    // Early stop and empty inputs.
+    assert_eq!(
+        run_last(&mut eval, "(take 2 (keep #(when (odd? %) %) (range 100)))"),
+        "(1 3)"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(first (keep #(when (odd? %) %) (range 100)))"),
+        "1"
+    );
+    assert_eq!(run_last(&mut eval, "(count (keep odd? []))"), "0");
+    // Early stops inside a walking consumer (`reduced`), over each
+    // input kind.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(reduce (fn [a x] (if (> x 2) (reduced a) (conj a x))) [] (keep #(when (odd? %) %) [1 2 3 4 5]))"
+        ),
+        "[1]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(reduce (fn [a x] (if (> x 2) (reduced a) (conj a x))) [] (keep #(when (odd? %) %) (range 100)))"
+        ),
+        "[1]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(reduce (fn [a x] (if (> x 2) (reduced a) (conj a x))) [] (keep #(when (odd? %) %) (map inc (range 100))))"
+        ),
+        "[1]"
+    );
+    // An empty range, a list input (one-unit steps), and a keyword
+    // fn (a general call, not a prepared one).
+    assert_eq!(run_last(&mut eval, "(count (keep odd? (range 0)))"), "0");
+    assert_eq!(
+        run_last(&mut eval, "(count (keep #(when (odd? %) %) '(1 2 3 4)))"),
+        "2"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(vec (keep :a [{:a 1} {:b 2} {:a 3}]))"),
+        "[1 3]"
+    );
+    // A non-function fails when forced, like the stepping path.
+    assert_eq!(
+        uncaught(&mut eval, "(count (keep nil [1]))"),
+        "java.lang.NullPointerException | Cannot invoke nil as a function"
+    );
+    // Calls and visits interleave chunk by chunk, as when forced.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [log (atom [])] (reduce (fn [a x] (swap! log conj [:v x]) (conj a x)) [] (keep (fn [x] (swap! log conj [:c x]) (when (odd? x) x)) (range 6))) @log)"
+        ),
+        "[[:c 0] [:c 1] [:c 2] [:c 3] [:c 4] [:c 5] [:v 1] [:v 3] [:v 5]]"
+    );
+}
+
+#[test]
 fn distinct_dedupe_rows() {
     let mut eval = boot();
     assert_eq!(run_last(&mut eval, "(distinct [1 1 2 1 3])"), "(1 2 3)");

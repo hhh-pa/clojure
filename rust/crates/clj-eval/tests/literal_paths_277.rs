@@ -173,6 +173,15 @@ fn literal_path_ops_follow_a_redefined_var_277() {
         ),
         "[:assoc [:a :b] 7]"
     );
+    // A three-key path stays on the general literal path (never the
+    // pair fast path), so it covers that fallback too.
+    assert_eq!(
+        outcome(
+            &mut eval,
+            "(with-redefs [assoc-in (fn [c p v] [:assoc p v])] (a2 m 0 1 9))"
+        ),
+        "[:assoc [:v 0 1] 9]"
+    );
 }
 
 #[test]
