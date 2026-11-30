@@ -886,8 +886,8 @@ fn compile_scalar_body(
         .filter(|_| !host.lost)
 }
 
-/// A vector key whose elements can all be computed without running
-/// user code or modifying state. Each read still validates its sites.
+/// An integer or integer vector key that can be computed without
+/// effectful calls. Each read still validates its sites.
 pub(crate) struct SortProjection<'a> {
     code: &'a VmCode,
     fields: Vec<crate::vm_scalar::ScalarFunction>,
@@ -897,12 +897,14 @@ impl<'a> SortProjection<'a> {
     pub(crate) fn compile(ev: &Evaluator, key: &'a Value) -> Option<Self> {
         let (code, arity) = fixed_target(key, 1)?;
         let plan = arity.scalar.as_ref()?;
-        let [Expr::VecLit(fields, None)] = code.fun.source[plan.arity].body.as_slice() else {
+        let [body] = code.fun.source[plan.arity].body.as_slice() else {
             return None;
         };
-        if !(2..=4).contains(&fields.len()) {
-            return None;
-        }
+        let fields = match body {
+            Expr::VecLit(fields, None) if (2..=4).contains(&fields.len()) => fields.as_slice(),
+            Expr::VecLit(..) => return None,
+            scalar => std::slice::from_ref(scalar),
+        };
         let fields = fields
             .iter()
             .map(|field| compile_scalar_body(ev, &code.fun, 1, std::slice::from_ref(field)))
@@ -910,17 +912,19 @@ impl<'a> SortProjection<'a> {
         Some(Self { code, fields })
     }
 
-    pub(crate) fn key(&self, ev: &mut Evaluator, item: &Value) -> Option<[i64; 4]> {
-        let Value::Int(item) = item else {
-            return None;
-        };
-        let mut regs = [Value::Int(*item)];
+    pub(crate) fn is_scalar(&self) -> bool {
+        self.fields.len() == 1
+    }
+
+    pub(crate) fn key<const N: usize>(&self, ev: &mut Evaluator, item: &Value) -> Option<[i64; N]> {
+        debug_assert!(self.fields.len() <= N);
+        let mut regs = [item.clone()];
         let frame = Frame {
             regs: &mut regs,
             up: &self.code.captured,
             rec: self.code.recursive_bindings(),
         };
-        let mut result = [0; 4];
+        let mut result = [0; N];
         for (out, field) in result.iter_mut().zip(&self.fields) {
             let Value::Int(value) = crate::vm_scalar::run_scalar_value(ev, &frame, field)? else {
                 return None;

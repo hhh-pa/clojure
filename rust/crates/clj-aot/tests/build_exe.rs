@@ -516,6 +516,61 @@ fn native_deque_members_preserve_other_receivers_and_errors() {
 }
 
 #[test]
+fn native_reversed_double_fold_keeps_order_and_generic_reducers() {
+    let source = "\
+(defn polynomial [factor xs]
+  (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs)))
+(let [xs [1.0 2.0 3.0] factor 2.0 calls (atom [])]
+  (println [(polynomial factor xs)
+            (polynomial -2 xs) (polynomial 2 [1 2 3])
+            (polynomial 2 '(1.0 2.0 3.0)) (polynomial nil [])
+            (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs))
+            (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse (identity xs)))
+            (let [ys []]
+              (letfn [(scale [] 2)]
+                (reduce (fn [acc item] (+ (* acc scale) item)) 0.0 (reverse ys))))
+            (reduce (fn [acc item] (+ acc item)) 0.0 xs)
+            (reduce (fn [acc item] (- acc item)) 0.0 (reverse xs))
+            (reduce (fn [acc item] (+ acc item)) 0.0 (reverse xs))
+            (reduce (fn [acc item] (swap! calls conj item) (+ acc item)) 0.0 (reverse xs))
+            @calls
+            (reduce (fn ([acc item] (+ acc item)) ([acc] acc)) 0.0 (reverse xs))
+            (reduce (fn [acc item & _] (+ acc item)) 0.0 (reverse xs))]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("reversed-double-fold", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[17.0 9.0 17.0 17.0 0.0 17.0 17.0 0.0 6.0 -6.0 6.0 6.0 [3.0 2.0 1.0] 6.0 6.0]\n",
+            "",
+            0
+        )
+    );
+
+    let source = "\
+(defn polynomial [factor xs]
+  (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs)))
+(println (with-redefs [reverse identity] (polynomial 2 [1.0 2.0 3.0])))
+";
+    let (stdout, stderr, code, _) =
+        build_mode_and_run("reversed-double-fold-redefined", source, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("11.0\n", "", 0));
+
+    let source = "\
+(require 'clojure.java.io)
+(defn polynomial [factor xs]
+  (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs)))
+(println (polynomial 2 [1.0 2.0 3.0]))
+";
+    let (stdout, stderr, code, _) = build_mode_and_run("reversed-double-fold-full", source, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("17.0\n", "", 0));
+}
+
+#[test]
 fn native_reduce_inlines_a_destructured_accumulator() {
     let source = "\
 (defn fold-items [items start]

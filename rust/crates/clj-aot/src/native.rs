@@ -3947,6 +3947,72 @@ impl<'ctx> Lowerer<'ctx> {
         self.lower_direct_with(f, call, None, dest)
     }
 
+    fn try_lower_reverse_scale_add(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        call: &clj_eval::expr::DirectCall,
+        dest: PointerValue<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        if !self.lite {
+            return Ok(false);
+        }
+        let Some((initial, factor, source)) = reverse_scale_add_call(&call.args, f.env.len())
+        else {
+            return Ok(false);
+        };
+        let Expr::Local(index) = source else {
+            return Ok(false);
+        };
+        let factor = self.slot_of(f, factor).filter(|slot| *slot != dest);
+        let coll = self.slot_of(f, *index).filter(|slot| *slot != dest);
+        let (Some(factor), Some(coll)) = (factor, coll) else {
+            return Ok(false);
+        };
+        let hit = self
+            .call(
+                "rt_n_reverse_scale_add",
+                Some(self.i8t),
+                &[
+                    dest.into(),
+                    self.ctx.f64_type().const_float(initial).into(),
+                    factor.into(),
+                    coll.into(),
+                ],
+            )
+            .expect("fold hit");
+        let ok = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                hit,
+                self.i8t.const_zero(),
+                "reverse_scale_add_hit",
+            )
+            .expect("cmp");
+        let fast = self
+            .ctx
+            .append_basic_block(f.func, "reverse_scale_add_fast");
+        let slow = self
+            .ctx
+            .append_basic_block(f.func, "reverse_scale_add_slow");
+        let done = self
+            .ctx
+            .append_basic_block(f.func, "reverse_scale_add_done");
+        self.builder
+            .build_conditional_branch(ok, fast, slow)
+            .expect("br");
+        self.builder.position_at_end(fast);
+        if is_move(f, source) {
+            self.drop_and_nil_slots(f.func, &[coll]);
+        }
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(slow);
+        self.lower_direct_with(f, call, None, dest)?;
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        Ok(true)
+    }
+
     /// A specialized `assoc` or `conj`: their variadic chains, and the
     /// indexed vector step.
     fn try_lower_update_call(
@@ -4311,7 +4377,7 @@ impl<'ctx> Lowerer<'ctx> {
             "first" => self.try_lower_first_mapped(f, call, dest),
             "into" => self.try_lower_into_mapcat(f, call, dest),
             "vec" => self.try_lower_sort_vec(f, call, dest),
-            "reduce" => self.try_lower_dot_product(f, call, dest),
+            "reduce" => self.try_lower_numeric_fold(f, call, dest),
             "print" | "println" => self.try_lower_print_join(f, call, dest),
             "mapv" => self.try_lower_mapv_global_parse(f, call, dest),
             "nth" => self.try_lower_nested_nth(f, call, dest),
@@ -4686,12 +4752,15 @@ impl<'ctx> Lowerer<'ctx> {
         Ok(true)
     }
 
-    fn try_lower_dot_product(
+    fn try_lower_numeric_fold(
         &mut self,
         f: &mut FnCtx<'ctx>,
         call: &clj_eval::expr::DirectCall,
         dest: PointerValue<'ctx>,
     ) -> Result<bool, Unsupported> {
+        if self.try_lower_reverse_scale_add(f, call, dest)? {
+            return Ok(true);
+        }
         let Some((plus, init, m, star, c1, c2)) = dot_product_call(call) else {
             return Ok(false);
         };
@@ -8963,6 +9032,41 @@ fn range_plan_call(e: &Expr) -> Option<&clj_eval::expr::DirectCall> {
         && c.var.sym.name() == "range"
         && matches!(c.args.len(), 1..=3))
     .then_some(c)
+}
+
+fn reverse_scale_add_call(args: &[Expr], base: usize) -> Option<(f64, usize, &Expr)> {
+    let [
+        Expr::Fn(fun),
+        Expr::Literal(Value::Double(initial)),
+        reversed,
+    ] = args
+    else {
+        return None;
+    };
+    let Some(("reverse", [source])) = core_call(reversed) else {
+        return None;
+    };
+    let [arity] = fun.arities.as_ref() else {
+        return None;
+    };
+    if arity.rest.is_some()
+        || !matches!(
+            arity.fixed.as_slice(),
+            [Pattern::Symbol(_), Pattern::Symbol(_)]
+        )
+    {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Some(("+", [product, Expr::Local(item)])) = core_call(body) else {
+        return None;
+    };
+    let Some(("*", [Expr::Local(acc), Expr::Local(factor)])) = core_call(product) else {
+        return None;
+    };
+    (*acc == base && *item == base + 1 && *factor < base).then_some((*initial, *factor, source))
 }
 
 /// A fused-loop collection that came from a [`range_plan_call`]: the

@@ -430,6 +430,20 @@ pub extern "C" fn rt_n_dot(out: &mut Value, init: &Value, c1: &Value, c2: &Value
     1
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_reverse_scale_add(
+    out: &mut Value,
+    initial: f64,
+    factor: &Value,
+    coll: &Value,
+) -> u8 {
+    let Some(value) = native_abi::try_reverse_scale_add(initial, factor, coll) else {
+        return 0;
+    };
+    *out = value;
+    1
+}
+
 /// Streaming fast path for `(println|print (clojure.string/join sep coll))`:
 /// sets `*hit = 1` when streamed directly to `*out*`, `0` when fallback is needed;
 /// returns `0` on `Ok` and `1` on runtime error.
@@ -1569,6 +1583,7 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_unreduce,
         rt_n_mapv_parse_num,
         rt_n_dot,
+        rt_n_reverse_scale_add,
         rt_n_print_join,
         rt_n_select_chars,
         rt_n_join_mapped_str,

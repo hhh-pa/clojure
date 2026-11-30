@@ -1280,7 +1280,7 @@ pub(crate) fn run_reverse_fold(
 ) -> Option<Value> {
     let scale = usize::from(plan.scale?);
     let sc = &plan.scalar;
-    let Value::Double(mut result) = *acc else {
+    let Value::Double(initial) = *acc else {
         return None;
     };
     let snap = ev.direct_snapshot();
@@ -1290,10 +1290,15 @@ pub(crate) fn run_reverse_fold(
     let mut slots: SmallVec<[Sv; 16]> = SmallVec::from_slice(&sc.init);
     load_scalar_inputs(ev, frame, sc, &mut slots)?;
     let factor = slots[scale].f64_of()?;
-    for &item in items.iter().rev() {
-        result = result * factor + item;
-    }
+    let result = reverse_scale_add(initial, factor, items);
     (ev.direct_snapshot() == snap).then_some(Value::Double(result))
+}
+
+pub(crate) fn reverse_scale_add(initial: f64, factor: f64, items: &[f64]) -> f64 {
+    items
+        .iter()
+        .rev()
+        .fold(initial, |acc, &item| acc * factor + item)
 }
 
 /// The straight-line double fold `(+ (* acc factor) item)` in its

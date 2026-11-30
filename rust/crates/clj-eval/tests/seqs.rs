@@ -101,6 +101,24 @@ fn vec_concat_preserves_order_and_mixed_numeric_types() {
 }
 
 #[test]
+fn sort_by_caches_integer_keys_read_from_vectors() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [rows (mapv (fn [i] [(- (rem i 5)) i]) (range 96))
+                     project (fn [row] (nth row 0))
+                     ordered (sort-by project rows)]
+                 [(= ordered (sort-by project (fn [a b] (compare a b)) rows))
+                  (mapv second (take 4 ordered))
+                  (with-redefs [nth (fn [row _] (second row))]
+                    (= (sort-by project rows) rows))])"#
+        ),
+        "[true [4 9 14 19] true]"
+    );
+}
+
+#[test]
 fn sort_by_can_cache_pure_integer_vector_keys() {
     let mut eval = boot();
     assert_eq!(

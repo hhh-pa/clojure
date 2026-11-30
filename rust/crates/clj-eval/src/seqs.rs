@@ -1080,7 +1080,7 @@ fn sort_by_checked(
     Ok(())
 }
 
-/// A stable sort of 64-byte items through an index permutation:
+/// A stable sort of boxed values through an index permutation:
 /// comparisons and the sort's moves traffic in `usize`s, then
 /// each item moves once when the permutation is applied. Small
 /// inputs sort in place. The comparator must be total (the
@@ -1435,18 +1435,29 @@ pub(crate) fn native_sort_by_owned(
     Ok(sorted_seq(items))
 }
 
-/// A stable sort with integer vector keys. Every key must project
-/// successfully before the first item moves. A miss leaves the
-/// original ordering for the comparator-driven path.
+/// A stable sort with integer or integer vector keys. Every key
+/// must project successfully before the first item moves.
 fn sort_integer_keys(eval: &mut Evaluator, key: &Value, items: &mut [Value]) -> Option<()> {
     if items.len() < 64 {
         return None;
     }
-    let snapshot = eval.direct_snapshot();
     let projection = crate::vm::SortProjection::compile(eval, key)?;
+    if projection.is_scalar() {
+        sort_projected::<1>(eval, &projection, items)
+    } else {
+        sort_projected::<4>(eval, &projection, items)
+    }
+}
+
+fn sort_projected<const N: usize>(
+    eval: &mut Evaluator,
+    projection: &crate::vm::SortProjection<'_>,
+    items: &mut [Value],
+) -> Option<()> {
+    let snapshot = eval.direct_snapshot();
     let keys = items
         .iter()
-        .map(|item| projection.key(eval, item))
+        .map(|item| projection.key::<N>(eval, item))
         .collect::<Option<Vec<_>>>()?;
     (eval.direct_snapshot() == snapshot).then(|| {
         let mut order: Vec<usize> = (0..items.len()).collect();

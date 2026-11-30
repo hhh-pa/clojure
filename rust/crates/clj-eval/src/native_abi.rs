@@ -2018,6 +2018,22 @@ pub fn try_dot_product(init: &Value, c1: &Value, c2: &Value) -> Option<Value> {
     }
 }
 
+/// Fold a packed double vector in reverse order with one numeric scale.
+pub fn try_reverse_scale_add(initial: f64, factor: &Value, coll: &Value) -> Option<Value> {
+    let factor = match factor {
+        Value::Int(n) => *n as f64,
+        Value::Double(n) => *n,
+        _ => return None,
+    };
+    let Value::Vector(vector) = coll else {
+        return None;
+    };
+    let items = vector.as_flat_doubles()?;
+    Some(Value::Double(crate::vm_scalar::reverse_scale_add(
+        initial, factor, items,
+    )))
+}
+
 /// Streaming fast path for `(println|print (clojure.string/join sep coll))`.
 pub fn try_print_join(
     eval: &mut Evaluator,

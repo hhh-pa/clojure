@@ -50,6 +50,36 @@ fn deque_member_probe_preserves_the_fallback_result_slot() {
 }
 
 #[test]
+fn reversed_scale_add_preserves_order_and_accepts_only_packed_doubles() {
+    let coefficients = Value::Vector(clj_value::Vector::from_flat_doubles(vec![1.0, 2.0, 3.0]));
+    let integers = Value::Vector(clj_value::Vector::from_ints(vec![1, 2, 3]));
+    let mut out = Value::Nil;
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Nil, &coefficients),
+        0
+    );
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Int(2), &Value::Nil),
+        0
+    );
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Int(2), &integers),
+        0
+    );
+    assert_eq!(out, Value::Nil);
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Int(2), &coefficients),
+        1
+    );
+    assert_eq!(out, Value::Double(17.0));
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Double(-2.0), &coefficients),
+        1
+    );
+    assert_eq!(out, Value::Double(9.0));
+}
+
+#[test]
 fn scalar_boxes_render() {
     assert_eq!(render(rt_nil()), "nil");
     assert_eq!(render(rt_bool(0)), "false");
