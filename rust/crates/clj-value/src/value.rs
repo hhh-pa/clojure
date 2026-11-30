@@ -1728,7 +1728,9 @@ impl Vector {
     }
 
     /// Update an existing cell of a uniquely held vector of vectors.
-    /// Shared rows and storage changes take the normal assoc path.
+    /// A shared row is copied out from under the outer (which still
+    /// updates in place) instead of path-copying the matrix; anything
+    /// the in-place update cannot cover takes the normal assoc path.
     #[inline]
     pub fn assoc_nested_unique(&mut self, row: usize, column: usize, value: &mut Value) -> bool {
         let Some(data) = Arc::get_mut(&mut self.0) else {
@@ -1742,7 +1744,15 @@ impl Vector {
             return false;
         };
         if !row.assoc_unique(column, value) {
-            return false;
+            // Shared row under a uniquely held outer (#277): copy it
+            // out and update the copy in place. The retry runs the
+            // same covered shapes, so anything it cannot cover either
+            // (out of range, an incompatible row) still reports false
+            // for the normal assoc path.
+            row.data_mut();
+            if !row.assoc_unique(column, value) {
+                return false;
+            }
         }
         row.data_mut().id = next_vector_id();
         data.id = next_vector_id();
@@ -6896,7 +6906,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_assoc_updates_only_unshared_rows() {
+    fn nested_assoc_copies_shared_rows() {
         let row = Vector::from_flat_doubles(vec![1.0, 2.0]);
         let row_id = row.id();
         let mut matrix = Vector::from_vec(vec![Value::Vector(row)]);
@@ -6910,10 +6920,20 @@ mod tests {
             Value::Vector(Vector::from_flat_doubles(vec![1.0, 3.0]))
         );
 
+        // The extracted row pins the matrix's row: the update copies
+        // just it into place, leaving the pin behind.
         let mut new = Value::Double(4.0);
-        assert!(!matrix.assoc_nested_unique(0, 1, &mut new));
+        assert!(matrix.assoc_nested_unique(0, 1, &mut new));
         assert_eq!(new, Value::Double(4.0));
-        assert_eq!(matrix.get(0), Some(row));
+        assert_eq!(
+            matrix.get(0),
+            Some(Value::Vector(Vector::from_flat_doubles(vec![1.0, 4.0])))
+        );
+        assert_eq!(
+            row,
+            Value::Vector(Vector::from_flat_doubles(vec![1.0, 3.0]))
+        );
+        assert!(!matrix.assoc_nested_unique(0, 99, &mut new));
         assert!(!matrix.assoc_nested_unique(1, 0, &mut new));
         assert!(!matrix.clone().assoc_nested_unique(0, 0, &mut new));
         assert!(!Vector::from_flat_doubles(vec![1.0]).assoc_nested_unique(0, 0, &mut new));
