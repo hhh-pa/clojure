@@ -1349,19 +1349,37 @@ pub(crate) fn assoc_in_pair(
         // The value before the move: it may read the collection's
         // register. The keys are pure local/literal reads, so
         // running them after is unobservable.
-        let v = val(ev, f)?;
-        let rk = row.read(f, None).clone();
-        let ck = col.read(f, None).clone();
+        let mut v = val(ev, f)?;
+        // Only indexes cross the take: the compiler keeps aliasing
+        // keys on the general literal path, so the take (if any)
+        // nils no key register and values re-read intact below.
+        if !ev.site_direct_valid(c.sid, &c.call) {
+            let rk = row.read(f, None).clone();
+            let ck = col.read(f, None).clone();
+            let path = Value::Vector(clj_value::Vector::from_vec(vec![rk, ck]));
+            match &coll {
+                Coll::Take(r) => m = std::mem::replace(&mut f.regs[*r], Value::Nil),
+                Coll::Read(o) => m = o.eval(ev, f)?,
+                Coll::Exec(_) => {}
+            }
+            return native(ev, &c, smallvec![m, path, v]);
+        }
+        let rk = row.read(f, None);
+        let ck = col.read(f, None);
+        let idx = crate::vm_intrinsics::index(rk)
+            .and_then(|r| crate::vm_intrinsics::index(ck).map(|c| (r, c)));
         match &coll {
             Coll::Take(r) => m = std::mem::replace(&mut f.regs[*r], Value::Nil),
             Coll::Read(o) => m = o.eval(ev, f)?,
             Coll::Exec(_) => {}
         }
-        if !ev.site_direct_valid(c.sid, &c.call) {
-            let path = Value::Vector(clj_value::Vector::from_vec(vec![rk, ck]));
-            return native(ev, &c, smallvec![m, path, v]);
+        if let Some((r, c)) = idx {
+            if crate::vm_intrinsics::assoc_matrix_cell_idx(&mut m, r, c, &mut v) {
+                return Ok(m);
+            }
         }
-        crate::coll::assoc_in_keys(ev, m, &[rk, ck], v).map_err(|e| ev.throw(e))
+        let ks = [row.read(f, None).clone(), col.read(f, None).clone()];
+        crate::coll::assoc_in_keys(ev, m, &ks, v).map_err(|e| ev.throw(e))
     })
 }
 

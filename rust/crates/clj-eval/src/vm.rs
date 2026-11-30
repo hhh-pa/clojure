@@ -2292,13 +2292,26 @@ impl Compiler {
                 .iter()
                 .all(|expr| matches!(expr, Expr::Literal(_) | Expr::Local(_)))
             {
-                return Some(crate::vm_ops::assoc_in_pair(
-                    site_of(call),
-                    self.operand(coll, true),
-                    self.operand(row, false),
-                    self.operand(col, false),
-                    self.compile(val),
-                ));
+                // A key naming the collection's own local stays on
+                // the general literal path (which secures key values
+                // before the take): the pair re-reads them after it.
+                // Distinct live locals never share a slot, so only
+                // the same local can alias.
+                let keys_alias = match coll {
+                    Expr::Local(c) => [row, col]
+                        .iter()
+                        .any(|k| matches!(k, Expr::Local(k) if k == c)),
+                    _ => false,
+                };
+                if !keys_alias {
+                    return Some(crate::vm_ops::assoc_in_pair(
+                        site_of(call),
+                        self.operand(coll, true),
+                        self.operand(row, false),
+                        self.operand(col, false),
+                        self.compile(val),
+                    ));
+                }
             }
         }
         let coll = self.operand(coll, true);

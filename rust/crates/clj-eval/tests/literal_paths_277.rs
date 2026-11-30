@@ -237,6 +237,47 @@ fn assoc_pair_path_updates_matrices_in_place_277() {
         ),
         "[[[9 2]] [:c :v]]"
     );
+    // A key naming the collection's own local stays on the general
+    // literal path (the pair re-reads keys after the take): the slow
+    // path still sees the keyed values, not nils.
+    assert_eq!(
+        outcome(&mut eval, r#"(let [r 5] (assoc-in r [r 0] 9))"#),
+        "java.lang.ClassCastException: class java.lang.Long cannot be cast to class clojure.lang.Associative (java.lang.Long is in module java.base of loader 'bootstrap'; clojure.lang.Associative is in unnamed module of loader 'app')"
+    );
+    assert_eq!(
+        outcome(&mut eval, r#"(let [m [[1 2]]] (assoc-in m [m 0] 9))"#),
+        "java.lang.IllegalArgumentException: Key must be integer"
+    );
+    assert_eq!(
+        outcome(
+            &mut eval,
+            r#"(with-redefs [assoc-in (fn [c p v] [:assoc p v])]
+                (let [m [[1 2]]] (assoc-in m [m 0] 9)))"#,
+        ),
+        "[:assoc [[[1 2]] 0] 9]"
+    );
+    // A redefined pair still acquires every collection shape for the
+    // fallback call: a borrowed register and a computed collection.
+    // (Defined outside the redefinition so the pair compiles while
+    // the site is valid, then runs invalid.)
+    eval.eval_source("(defn pr-read [m] [(assoc-in m [0 0] 9) m])")
+        .unwrap();
+    assert_eq!(
+        outcome(
+            &mut eval,
+            r#"(with-redefs [assoc-in (fn [c p v] [:assoc p v])] (pr-read [[1 2]]))"#,
+        ),
+        "[[:assoc [0 0] 9] [[1 2]]]"
+    );
+    eval.eval_source("(defn pr-exec [m] (assoc-in (identity m) [0 0] 9))")
+        .unwrap();
+    assert_eq!(
+        outcome(
+            &mut eval,
+            r#"(with-redefs [assoc-in (fn [c p v] [:assoc p v])] (pr-exec [[1 2]]))"#,
+        ),
+        "[:assoc [0 0] 9]"
+    );
 }
 
 #[test]

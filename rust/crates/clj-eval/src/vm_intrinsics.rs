@@ -51,7 +51,21 @@ pub(crate) fn assoc_matrix_cell(
     column: &Value,
     value: &mut Value,
 ) -> bool {
-    let (Value::Vector(matrix), Some(row), Some(column)) = (coll, index(row), index(column)) else {
+    let (Some(row), Some(column)) = (index(row), index(column)) else {
+        return false;
+    };
+    assoc_matrix_cell_idx(coll, row, column, value)
+}
+
+/// [`assoc_matrix_cell`] over already-validated indexes, so callers
+/// holding borrows skip cloning key values for the hit path.
+pub(crate) fn assoc_matrix_cell_idx(
+    coll: &mut Value,
+    row: usize,
+    column: usize,
+    value: &mut Value,
+) -> bool {
+    let Value::Vector(matrix) = coll else {
         return false;
     };
     matrix.assoc_nested_unique(row, column, value)
