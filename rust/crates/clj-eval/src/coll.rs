@@ -3127,7 +3127,7 @@ fn cmp_int_vecs(a: &Value, b: &Value) -> Option<Ordering> {
 
 /// Position of `k` in sorted `keys`: the found index, or the
 /// insertion point that keeps the order.
-enum SortPos {
+pub(crate) enum SortPos {
     Found(usize),
     Insert(usize),
 }
@@ -3227,6 +3227,43 @@ fn sorted_without_set(eval: &mut Evaluator, s: Set, v: &Value) -> Result<Set, Na
         SortPos::Found(i) => s.without_sorted_at(i),
         SortPos::Insert(_) => s,
     })
+}
+
+/// The fused `(conj (disj s k) v)`'s removal position: a total
+/// equality hit against the minimum skips the `k` search, anything
+/// else searches exactly like `disj` (same compares, same errors).
+pub(crate) fn conj_disj_kpos(
+    eval: &mut Evaluator,
+    s: &Set,
+    k: &Value,
+) -> Result<SortPos, NativeError> {
+    if let Some(first) = s.sorted_member(0) {
+        let hit = matches!((k, first), (Value::Int(a), Value::Int(b)) if a == b)
+            || cmp_int_vecs(k, first).is_some_and(|o| o == Ordering::Equal);
+        if hit {
+            return Ok(SortPos::Found(0));
+        }
+    }
+    set_position(eval, s, k)
+}
+
+/// The fused `(conj (disj s k) v)` over an owned sorted set given
+/// `k`'s position: a missing `k` inserts `v`, a present `v`
+/// removes `k` only, else one shuffle removes and inserts.
+pub(crate) fn sorted_conj_disj_at(
+    eval: &mut Evaluator,
+    s: Set,
+    kpos: SortPos,
+    v: Value,
+) -> Result<Set, NativeError> {
+    let SortPos::Found(r) = kpos else {
+        return sorted_conj_set(eval, s, v);
+    };
+    match set_position(eval, &s, &v)? {
+        SortPos::Found(i) if i != r => Ok(s.without_sorted_at(r)),
+        SortPos::Found(_) => Ok(s.replace_sorted_at(r, r, v)),
+        SortPos::Insert(i) => Ok(s.replace_sorted_at(r, i - usize::from(i > r), v)),
+    }
 }
 
 fn sorted_contains_set(eval: &mut Evaluator, s: &Set, v: &Value) -> Result<bool, NativeError> {

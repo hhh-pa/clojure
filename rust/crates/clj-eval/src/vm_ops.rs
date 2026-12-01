@@ -1931,6 +1931,46 @@ pub(crate) fn assoc_conj_in_cell(cell: &clj_value::Transient, i: usize, xv: &mut
     ok
 }
 
+/// The fused `(conj (disj h k) v)` over a sorted set (see
+/// `Compiler::try_conj_disj`): one guard for both vars, then one
+/// removal plus one insertion. Anything else (invalid sites, a
+/// non-sorted `h`) runs the generic code; a moved `h` is restored
+/// first so the generic re-reads it.
+pub(crate) fn conj_disj_code(
+    sites: [Site; 2],
+    h: Operand,
+    k: PureSrc,
+    v: PureSrc,
+    restore: Option<usize>,
+    generic: Exec,
+) -> Exec {
+    let conj_span = sites[0].call.span;
+    let disj_span = sites[1].call.span;
+    Box::new(move |ev, f| {
+        if !sites.iter().all(|s| s.valid(ev)) {
+            return generic(ev, f);
+        }
+        let h = h.eval(ev, f)?;
+        let k = k.value(f);
+        let v = v.value(f);
+        match h {
+            Value::Set(s) if s.is_sorted() => {
+                let kpos = crate::coll::conj_disj_kpos(ev, &s, &k)
+                    .map_err(|e| ev.with_native_span(disj_span, |ev| ev.throw(e)))?;
+                crate::coll::sorted_conj_disj_at(ev, s, kpos, v)
+                    .map(Value::Set)
+                    .map_err(|e| ev.with_native_span(conj_span, |ev| ev.throw(e)))
+            }
+            other => {
+                if let Some(r) = restore {
+                    f.regs[r] = other;
+                }
+                generic(ev, f)
+            }
+        }
+    })
+}
+
 #[inline]
 fn assoc_conj_hit(t: &Value, k: &Value, x: &PureSrc, f: &Frame<'_>) -> bool {
     let (Value::Transient(cell), Value::Int(n)) = (t, k) else {

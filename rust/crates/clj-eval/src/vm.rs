@@ -2161,7 +2161,32 @@ impl Compiler {
         if let Some(code) = self.try_nth_peek(call) {
             return code;
         }
+        if let Some(code) = self.try_conj_disj(call) {
+            return code;
+        }
         self.compile_direct_plain(call)
+    }
+
+    /// Fuse `(conj (disj h k) v)` over sorted sets into one
+    /// removal plus one insertion (see
+    /// [`crate::vm_ops::conj_disj_code`]): `h` a local or literal
+    /// (moved when last-used), `k` and `v` pure. Anything else
+    /// compiles the ordinary direct call.
+    fn try_conj_disj(&mut self, call: &DirectCall) -> Option<Exec> {
+        let (disj, h, k, v) = conj_disj_shape(call)?;
+        self.in_place(h)?;
+        let hp = self.operand(h, true);
+        let restore = match &hp {
+            Operand::Loc(Loc::Reg(r), true) => Some(*r),
+            _ => None,
+        };
+        let k = self.pure_src(k)?;
+        let v = self.pure_src(v)?;
+        let sites = [call, disj].map(|c| crate::vm_ops::Site::new(site_of(c)));
+        let generic = self.compile_direct_plain(call);
+        Some(crate::vm_ops::conj_disj_code(
+            sites, hp, k, v, restore, generic,
+        ))
     }
 
     /// Fuse the reads of `(nth coll (peek stack))` when both operands
@@ -3477,6 +3502,21 @@ fn assoc_conj_shape(call: &DirectCall) -> Option<AssocConj<'_>> {
         _ => false,
     };
     (same_t && same_k).then_some((t, k, &conj.args[1], conj, nth))
+}
+
+/// `(conj (disj h k) v)`'s parts: the inner `disj` call and the
+/// set, key, and value forms (`None` for any other shape).
+fn conj_disj_shape(call: &DirectCall) -> Option<(&DirectCall, &Expr, &Expr, &Expr)> {
+    let ([inner, v], Some("conj")) = (&call.args[..], crate::vm_ops::core_name(call)) else {
+        return None;
+    };
+    let Expr::DirectNative(disj) = inner else {
+        return None;
+    };
+    let ([h, k], Some("disj")) = (&disj.args[..], crate::vm_ops::core_name(disj)) else {
+        return None;
+    };
+    Some((disj, h, k, v))
 }
 
 /// A direct call's site record (the analyzed call minus its

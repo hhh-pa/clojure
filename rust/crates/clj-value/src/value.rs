@@ -3244,16 +3244,31 @@ impl Set {
                 all.insert(pos, v);
                 data.storage = SetStorage::large_from_vec(all);
             }
+            SetStorage::Large(ls) => ls.insert_sorted_at(pos, v),
+        }
+        data.id = next_set_id();
+        self
+    }
+
+    /// Remove sorted position `r` and insert `v` at post-removal `p`
+    /// (the fused `(conj (disj s k) v)`): small sets shuffle once in
+    /// place (a pure overwrite when `p == r`); large sets remove
+    /// then insert.
+    #[must_use]
+    pub fn replace_sorted_at(mut self, r: usize, p: usize, v: Value) -> Self {
+        let data = Arc::make_mut(&mut self.0);
+        match &mut data.storage {
+            SetStorage::Small(items) => {
+                if p <= r {
+                    items[p..=r].rotate_right(1);
+                } else {
+                    items[r..=p].rotate_left(1);
+                }
+                items[p] = v;
+            }
             SetStorage::Large(ls) => {
-                let start = ls.head;
-                let mut members = Vec::with_capacity(ls.members.len() - start + 1);
-                members.extend(ls.members.iter_from(start).take(pos).cloned());
-                members.push(Some(v.clone()));
-                members.extend(ls.members.iter_from(start + pos).cloned());
-                ls.members = Arc::new(SetSlots::from_vec(members));
-                ls.inner.insert_mut(v, 0);
-                ls.holes = 0;
-                ls.head = 0;
+                ls.remove_sorted_at(r);
+                ls.insert_sorted_at(p, v);
             }
         }
         data.id = next_set_id();
@@ -3475,6 +3490,18 @@ impl LargeSet {
         if self.holes * 2 > members.len() {
             self.compact(false);
         }
+    }
+
+    fn insert_sorted_at(&mut self, pos: usize, v: Value) {
+        let start = self.head;
+        let mut members = Vec::with_capacity(self.members.len() - start + 1);
+        members.extend(self.members.iter_from(start).take(pos).cloned());
+        members.push(Some(v.clone()));
+        members.extend(self.members.iter_from(start + pos).cloned());
+        self.members = Arc::new(SetSlots::from_vec(members));
+        self.inner.insert_mut(v, 0);
+        self.holes = 0;
+        self.head = 0;
     }
 
     fn remove_sorted_at(&mut self, pos: usize) {
