@@ -8135,7 +8135,10 @@ mod tests {
     fn bulk_static_parser_only_matches_the_unary_forwarder() {
         let mut eval = crate::boot();
         let inputs = Value::Vector(clj_value::Vector::from_vec(vec![Value::Str("1".into())]));
-        eval.eval_source("(defn other-static [_ _ x] x)").unwrap();
+        // Rest args keep the forwarder an ordinary `Invoke` (an
+        // inlineable callee would inline the call away before the
+        // shape check below runs).
+        eval.eval_source("(defn other-static [_ _ x & _] x)").unwrap();
         for source in [
             r#"(fn ([x] (Long/parseLong x)) ([x y] y))"#,
             r#"(fn [[x]] (Long/parseLong x))"#,
