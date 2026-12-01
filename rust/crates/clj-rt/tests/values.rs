@@ -50,6 +50,15 @@ fn deque_member_probe_preserves_the_fallback_result_slot() {
 }
 
 #[test]
+fn cached_sort_by_is_mapped_for_the_native_jit_277() {
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_cached_sort_by")
+    );
+}
+
+#[test]
 fn reversed_scale_add_preserves_order_and_accepts_only_packed_doubles() {
     let coefficients = Value::Vector(clj_value::Vector::from_flat_doubles(vec![1.0, 2.0, 3.0]));
     let integers = Value::Vector(clj_value::Vector::from_ints(vec![1, 2, 3]));

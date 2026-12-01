@@ -2224,3 +2224,38 @@ fn native_emit_ir_reads_key_pairs_inline_277() {
     assert!(body.contains("get_in2_general"), "{body}");
     assert!(body.contains("@rt_n_vec_lit"), "{body}");
 }
+
+#[test]
+fn native_emit_ir_sorts_pure_keys_cached_277() {
+    let ir = tmp("sort-cached.ll");
+    clj_aot::build_str(
+        "(defn spure [rows] (sort-by (fn [r] [(nth r 0) (nth r 1)]) rows))\n\
+         (defn seffect [rows calls] (sort-by (fn [r] (do (swap! calls inc) [(nth r 0)])) rows))\n\
+         (println (spure [[2 1] [1 2]]) (seffect [[2 1] [1 2]] (atom 0)))\n",
+        "f.clj",
+        &tmp("nope-sort-cached"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    let pure_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_spure("))
+        .expect("spure fn");
+    assert!(pure_body.contains("@rt_n_cached_sort_by"), "{pure_body}");
+    assert!(pure_body.contains("sort_cached_slow"), "{pure_body}");
+    let effect_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_seffect("))
+        .expect("seffect fn");
+    assert!(
+        !effect_body.contains("@rt_n_cached_sort_by"),
+        "{effect_body}"
+    );
+}

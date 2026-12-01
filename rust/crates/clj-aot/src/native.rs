@@ -5667,6 +5667,9 @@ impl<'ctx> Lowerer<'ctx> {
                 .then(|| clj_bc::bc_ns_op_symbol(ns, name, n))
                 .flatten()
         });
+        if self.try_lower_cached_sort(f, call, k, core_name.as_deref(), bc_sym, fast, dest)? {
+            return Ok(());
+        }
         if bc_sym.is_none() && fast.is_none() && is_direct_moving(f, call, core_name.as_deref()) {
             return self.lower_direct_moving(f, call, k, core_name.as_deref(), dest);
         }
@@ -5879,6 +5882,38 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.position_at_end(general);
     }
 
+    /// A `(sort-by keyfn coll)` call with a literal pure keyfn through
+    /// [`lower_cached_sort_by`](Self::lower_cached_sort_by) (`true`),
+    /// else `false` to keep the general call lowering (#277). Runs
+    /// before the moving-call path (a fn literal is a temporary, so
+    /// that path would claim the call first). Needs no bitcode (the
+    /// helper is a plain runtime call), so unlike the pair fronts it
+    /// also fires for out-of-line builds and the JIT.
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_cached_sort(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        call: &clj_eval::expr::DirectCall,
+        k: u64,
+        core_name: Option<&str>,
+        bc_sym: Option<&'static str>,
+        fast: Option<clj_eval::ext::FastArith>,
+        dest: PointerValue<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        if bc_sym.is_some() || fast.is_some() {
+            return Ok(false);
+        }
+        let (Some("sort-by"), [fexpr @ Expr::Fn(fun), coll]) = (core_name, call.args.as_slice())
+        else {
+            return Ok(false);
+        };
+        if !sort_keyfn_pure(fun) {
+            return Ok(false);
+        }
+        self.lower_cached_sort_by(f, k, fexpr, coll, dest)?;
+        Ok(true)
+    }
+
     /// A `(get-in m [k1 k2])` literal-pair call through
     /// [`lower_get_in2`](Self::lower_get_in2) (`true`), else `false` to
     /// keep the general call lowering (#277).
@@ -5902,6 +5937,66 @@ impl<'ctx> Lowerer<'ctx> {
         }
         self.lower_get_in2(f, k, m, k1, k2, dest)?;
         Ok(true)
+    }
+
+    /// A `(sort-by keyfn coll)` call over cached keys (#277): the
+    /// closure is built once, then `rt_n_cached_sort_by` projects one
+    /// key per item and index-sorts (status 0). Status 2 (small inputs
+    /// or a rebound comparator) falls back to the general call over
+    /// the same slots; any other status raises.
+    fn lower_cached_sort_by(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        k: u64,
+        fexpr: &Expr,
+        coll: &Expr,
+        dest: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let func = f.func;
+        let keyslot = self.slot(f);
+        self.lower(f, fexpr, keyslot)?;
+        let (crefs, ctemps, cmoved) = self.arg_refs(f, [coll].into_iter(), dest)?;
+        let slow = self.ctx.append_basic_block(func, "sort_cached_slow");
+        let slow_done = self.ctx.append_basic_block(func, "sort_cached_done");
+        let done = self.ctx.append_basic_block(func, "native_done");
+        self.drop_v(func, dest);
+        let st = self
+            .call(
+                "rt_n_cached_sort_by",
+                Some(self.i32t),
+                &[dest.into(), keyslot.into(), crefs[0].into()],
+            )
+            .expect("st");
+        let is_ok = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, st, self.i32t.const_zero(), "cached_ok")
+            .expect("cmp");
+        let check = self.ctx.append_basic_block(func, "sort_cached_check");
+        self.builder
+            .build_conditional_branch(is_ok, done, check)
+            .expect("br");
+        self.builder.position_at_end(check);
+        let is_fallback = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st,
+                self.i32t.const_int(2, false),
+                "cached_fb",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_fallback, slow, f.fail)
+            .expect("br");
+        let slow_refs = vec![keyslot, crefs[0]];
+        self.emit_direct_slow(f, &slow_refs, k, 2, Some("sort-by"), dest, slow, slow_done);
+        self.builder.position_at_end(slow_done);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        self.free_slots(f, &[keyslot]);
+        self.free_slots(f, &ctemps);
+        self.drop_and_nil_slots(func, &cmoved);
+        Ok(())
     }
 
     /// `(get-in m [k1 k2])` with a literal key pair (#277): the keys stay
@@ -9209,6 +9304,17 @@ fn reverse_scale_add_call(args: &[Expr], base: usize) -> Option<(f64, usize, &Ex
 struct RangeSrc<'a, 'ctx> {
     call: &'a clj_eval::expr::DirectCall,
     args: Vec<PointerValue<'ctx>>,
+}
+
+/// Whether a sort-by keyfn literal is safe to call once per item
+/// instead of per comparison: a single-symbol-param arity whose body
+/// is observably pure (#277; mirrors the interpreter fallback, which
+/// finds the same arity through `fixed_target`).
+fn sort_keyfn_pure(fun: &FunExpr) -> bool {
+    fun.arities
+        .iter()
+        .find(|a| matches!(a.fixed.as_slice(), [Pattern::Symbol(_)]) && a.rest.is_none())
+        .is_some_and(|a| clj_eval::seqs::is_pure_sort_key(&a.body))
 }
 
 fn is_direct_moving(

@@ -519,6 +519,25 @@ pub extern "C" fn rt_n_invoke(out: &mut Value, f: &Value, args: &CSlice<Value>) 
     )
 }
 
+/// `(sort-by keyfn coll)` over cached keys (the caller checked the
+/// keyfn is pure): 0 with the sorted seq in `out`, 2 to take the
+/// general path instead (`out` untouched, nothing pending), else 1
+/// with the keyfn or comparator throw pending (#277).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cached_sort_by(out: &mut Value, keyfn: &Value, coll: &Value) -> i32 {
+    const FALLBACK: i32 = 2;
+    with_active(|eval| {
+        match clj_eval::seqs::cached_sort_by_owned(eval, keyfn.clone(), coll.clone()) {
+            None => FALLBACK,
+            Some(step) => {
+                let (status, v) = settle(step.map_err(|e| native_abi::native_throw(eval, e)));
+                *out = v;
+                status
+            }
+        }
+    })
+}
+
 /// Dispatch a known deque member, returning 0 without effects on a miss.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_try_deque(out: &mut Value, member: u8, target: &Value, arg: &Value) -> u8 {
@@ -1599,6 +1618,7 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_fast_vars,
         rt_n_varref,
         rt_n_invoke,
+        rt_n_cached_sort_by,
         rt_n_try_deque,
         rt_n_enter_closure,
         rt_n_native_mv,

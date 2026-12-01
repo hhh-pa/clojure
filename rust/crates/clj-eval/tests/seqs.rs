@@ -150,6 +150,89 @@ fn sort_by_can_cache_pure_integer_vector_keys() {
 }
 
 #[test]
+fn sort_by_caches_pure_keys_without_scalar_shape_277() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [xs (vec (range 100 0 -1))
+                   values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101)))
+                   labels (vec (map (fn [i] (str "k" (rem i 7))) (range 101)))
+                   keyfn (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1) i i i])
+                   slow (fn [f c] (sort-by f (fn [a b] (compare a b)) c))
+                   fast (vec (sort-by keyfn xs))
+                   calls (atom 0)
+                   effectful (fn [i] [(do (swap! calls inc) (rem i 7)) (quot i 11) i i i])
+                   boxed (vec (sort-by effectful xs))
+                   strs (vec (sort-by (fn [i] [(nth labels i) i]) xs))
+                   redefd (with-redefs [compare (fn [a b] 0)] (vec (sort-by keyfn xs)))
+                   redefnth (with-redefs [nth (fn [_ _] 0)] (vec (sort-by keyfn xs)))
+                   boom (fn [i] [(nth (nth values i) (quot 1 0)) i])
+                   err_cached (try (sort-by boom xs) (catch ArithmeticException _ :div0))
+                   err_slow (try (slow boom xs) (catch ArithmeticException _ :div0))
+                   maps (vec (map (fn [i] {:i i}) (range 100 0 -1)))
+                   calls2 (atom 0)
+                   destr (fn [{x :x :or {x (do (swap! calls2 inc) -1)}}] [x])
+                   dboxed (vec (sort-by destr maps))
+                   calls3 (atom 0)
+                   multi (fn [i] (swap! calls3 inc) [i])
+                   mboxed (vec (sort-by multi xs))
+                   km (vec (map (fn [i] {:k (rem i 7) :i i}) (range 100 0 -1)))
+                   ksorted (vec (sort-by :k km))
+                   kslow (vec (slow :k km))
+                   lazyboom (map (fn [i] (if (= i 50) (/ 1 0) i)) (range 100))
+                   err_lazy (try (sort-by keyfn lazyboom) (catch ArithmeticException _ :div0))
+                   err_lazy_slow (try (slow keyfn lazyboom) (catch ArithmeticException _ :div0))
+                   mixed (vec (mapcat (fn [i] [i (str "k" i)]) (range 50)))
+                   err_mixed (try (sort-by (fn [x] x) mixed) (catch ClassCastException _ :cce))
+                   err_mixed_slow (try (slow (fn [x] x) mixed) (catch ClassCastException _ :cce))
+                   mm {:base 3}
+                   mega (fn [i] [(+ (* (quot i 3) (rem i 5)) (mod i 7) (- 0 i))
+                                 (min (max (inc i) (dec 100)) 1000)
+                                 (long (int (double i)))
+                                 (/ (+ i 2) 2)
+                                 (nth values (rem i 100))
+                                 (get mm :base)])
+                   mega_sorted (vec (sort-by mega xs))
+                   mega_slow (vec (slow mega xs))]
+               [(= fast (vec (slow keyfn xs)))
+                (= strs (vec (slow (fn [i] [(nth labels i) i]) xs)))
+                (> @calls 100)
+                (= fast boxed)
+                (= (vec (sort-by keyfn (take 10 xs))) (vec (slow keyfn (take 10 xs))))
+                (= redefd xs)
+                (= redefnth (vec (range 1 101)))
+                (= err_cached err_slow :div0)
+                (> @calls2 100)
+                (= dboxed maps)
+                (> @calls3 100)
+                (= mboxed (vec (slow multi xs)))
+                (= ksorted kslow)
+                (= err_lazy err_lazy_slow :div0)
+                (= err_mixed err_mixed_slow :cce)
+                (= mega_sorted mega_slow)])"#,
+        ),
+        "[true true true true true true true true true true true true true true true true]"
+    );
+}
+
+#[test]
+fn cached_sort_by_refuses_a_rebound_compare_277() {
+    let mut eval = boot();
+    eval.eval_source("(alter-var-root #'clojure.core/compare (fn [_] (fn [a b] 0)))")
+        .unwrap();
+    let keyfn = eval.eval_source("(fn [i] [i])").unwrap().pop().unwrap();
+    let coll = eval
+        .eval_source("(vec (range 100 0 -1))")
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        clj_eval::seqs::cached_sort_by_owned(&mut eval, keyfn, coll).is_none()
+    );
+}
+
+#[test]
 fn apply_extrema_stream_realized_numeric_inputs() {
     let mut eval = boot();
     assert_eq!(

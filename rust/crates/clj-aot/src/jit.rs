@@ -343,4 +343,44 @@ mod tests {
         .expect("full boot core_ref fallback errors cleanly");
         assert_eq!(full_fallback_err, 1);
     }
+
+    #[test]
+    fn native_jit_sorts_pure_keys_cached_small_and_throwing_277() {
+        let big = super::run_native_str(
+            "(let [xs (vec (range 100 0 -1)) \
+                   values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101))) \
+                   s (sort-by (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1) i i i]) xs)] \
+               (if (= (take 3 s) [7 14 21]) (print :ok) (quot 1 0)))",
+            "f.clj",
+            &[],
+        )
+        .expect("native cached sort runs");
+        assert_eq!(big, 0);
+        let small = super::run_native_str(
+            "(let [xs (vec (range 100 0 -1)) \
+                   values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101))) \
+                   s (sort-by (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1) i i i]) (take 10 xs))] \
+               (if (= (take 3 s) [91 98 92]) (print :ok) (quot 1 0)))",
+            "f.clj",
+            &[],
+        )
+        .expect("native small sort falls back");
+        assert_eq!(small, 0);
+        let boom = super::run_native_str(
+            "(let [xs (vec (range 100 0 -1)) \
+                   values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101)))] \
+               (sort-by (fn [i] [(nth (nth values i) (quot 1 0)) i]) xs))",
+            "f.clj",
+            &[],
+        )
+        .expect("native throwing sort runs");
+        assert_eq!(boom, 1);
+        let lazyboom = super::run_native_str(
+            "(sort-by (fn [i] [i]) (map (fn [i] (if (= i 50) (/ 1 0) i)) (range 100)))",
+            "f.clj",
+            &[],
+        )
+        .expect("native lazy-throw sort runs");
+        assert_eq!(lazyboom, 1);
+    }
 }

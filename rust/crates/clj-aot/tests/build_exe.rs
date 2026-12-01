@@ -1120,6 +1120,22 @@ fn native_owned_arguments_follow_destructured_parameters() {
 }
 
 #[test]
+fn native_cached_sort_matches_general_sort_277() {
+    let source = "(let [xs (vec (range 100 0 -1))
+                    values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101)))
+                    keyfn (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1) i i i])
+                    slow (fn [f c] (sort-by f (fn [a b] (compare a b)) c))]
+                (println (= (sort-by keyfn xs) (slow keyfn xs))
+                         (= (sort-by keyfn (take 10 xs)) (slow keyfn (take 10 xs)))
+                         (take 3 (sort-by keyfn xs))))";
+    let (stdout, stderr, code, _) = build_mode_and_run("cached-sort", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("true true (7 14 21)\n", "", 0)
+    );
+}
+
+#[test]
 fn native_key_pair_reads_hit_and_miss_277() {
     let source = "(let [m [[1 2] [3 4]]]
                     (println (get-in m [0 1]) (get-in m [1 0]) (get-in m [2 0])

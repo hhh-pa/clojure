@@ -1417,8 +1417,8 @@ pub(crate) fn native_sort_by_owned(
     // call, three per comparison).
     let key = crate::vm::Prepared::of(&keyfn, 1);
     let default_compare = is_core_fn(&comp, "clojure.core/compare");
-    if default_compare && sort_integer_keys(eval, &keyfn, &mut items).is_some() {
-        return Ok(sorted_seq(items));
+    if let Some(done) = try_fast_sort_by(eval, &keyfn, &mut items, default_compare) {
+        return done;
     }
     let cmp = crate::vm::Prepared::of(&comp, 2);
     sort_by_checked(&mut items, |a, b| {
@@ -1502,6 +1502,144 @@ fn sort_cmp(
 /// something else).
 fn is_core_fn(f: &Value, display: &str) -> bool {
     crate::ext::as_native(f).is_some_and(|n| &*n.display == display)
+}
+
+/// Whether a sort-by keyfn body is observably pure (locals, literals,
+/// metadata-free vector literals, and non-calling core fns only), so
+/// calling it once per item instead of per comparison cannot change
+/// the sort (#277). Deliberately narrow: anything else (closures
+/// over effectful calls, control flow, interop) keeps the general
+/// path. Shared by the interpreter fallback and AOT lowering.
+pub fn is_pure_sort_key(body: &[crate::expr::Expr]) -> bool {
+    let [one] = body else {
+        return false;
+    };
+    pure_sort_expr(one)
+}
+
+/// Out of line (like `clone_item` in `clj-bc`): fully inlined, its
+/// regions dissolve into callers and llvm-cov records nothing.
+#[inline(never)]
+fn pure_sort_expr(e: &crate::expr::Expr) -> bool {
+    use crate::expr::Expr;
+    match e {
+        Expr::Local(_) | Expr::Literal(_) => true,
+        Expr::VecLit(items, None) => items.iter().all(pure_sort_expr),
+        // Reads and arithmetic with no user code, rebinding, or IO
+        // surface (deliberately narrow).
+        Expr::DirectNative(call) => {
+            call.var.sym.namespace() == Some("clojure.core")
+                && matches!(
+                    call.var.sym.name(),
+                    "nth"
+                        | "get"
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "quot"
+                        | "rem"
+                        | "mod"
+                        | "inc"
+                        | "dec"
+                        | "min"
+                        | "max"
+                        | "long"
+                        | "int"
+                        | "double"
+                )
+                && call.args.iter().all(pure_sort_expr)
+        }
+        _ => false,
+    }
+}
+
+/// The fast paths of [`native_sort_by_owned`]: scalar projection
+/// first, then cached keys for pure but unprojectable keyfns
+/// (`None`: sort generally).
+fn try_fast_sort_by(
+    eval: &mut Evaluator,
+    keyfn: &Value,
+    items: &mut Vec<Value>,
+    default_compare: bool,
+) -> Option<Result<Value, NativeError>> {
+    if default_compare && sort_integer_keys(eval, keyfn, items).is_some() {
+        return Some(Ok(sorted_seq(std::mem::take(items))));
+    }
+    if !default_compare || items.len() < 64 || !pure_keyfn(keyfn) {
+        return None;
+    }
+    let coll = Value::Vector(Vector::from_vec(items.clone()));
+    cached_sort_by_owned(eval, keyfn.clone(), coll)
+}
+
+fn pure_keyfn(keyfn: &Value) -> bool {
+    let Some((code, _)) = crate::vm::fixed_target(keyfn, 1) else {
+        return false;
+    };
+    // Symbol params only: a destructuring bind runs outside the body
+    // and is not purity-checked (an `:or` default could call out).
+    code.fun
+        .source
+        .iter()
+        .find(|a| {
+            matches!(a.fixed.as_slice(), [crate::expr::Pattern::Symbol(_)]) && a.rest.is_none()
+        })
+        .is_some_and(|a| is_pure_sort_key(&a.body))
+}
+
+/// `(sort-by keyfn coll)` over cached keys: one keyfn call per item,
+/// then a stable index sort by the default comparator (#277). `None`
+/// (small inputs or a rebound `compare`) takes the general path;
+/// `Some(Err)` is a user error from the keyfn, the collection, or
+/// the comparator. The caller guarantees a pure keyfn.
+pub fn cached_sort_by_owned(
+    eval: &mut Evaluator,
+    keyfn: Value,
+    coll: Value,
+) -> Option<Result<Value, NativeError>> {
+    let comp = deref_core(eval, "compare");
+    if !is_core_fn(&comp, "clojure.core/compare") {
+        return None;
+    }
+    let items = match crate::lazy::collect_all(eval, coll) {
+        Ok(items) => items,
+        Err(e) => return Some(Err(signal_to_native(e))),
+    };
+    if items.len() < 64 {
+        return None;
+    }
+    let key = crate::vm::Prepared::of(&keyfn, 1);
+    // No snapshot check: a pure keyfn cannot rebind mid-sort (the
+    // allowlist has no rebinding surface and evaluation is
+    // single-threaded), and the comparator root was just validated.
+    let mut keys = Vec::with_capacity(items.len());
+    for item in &items {
+        match sort_key(eval, key.as_ref(), &keyfn, item) {
+            Ok(k) => keys.push(k),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let mut err: Option<NativeError> = None;
+    order.sort_by(|&a, &b| {
+        if err.is_some() {
+            return Ordering::Equal;
+        }
+        match jvm_compare(&keys[a], &keys[b]) {
+            Ok(o) => o,
+            Err(e) => {
+                err = Some(e);
+                Ordering::Equal
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Some(Err(e));
+    }
+    let mut items = items;
+    permute(&mut items, &mut order);
+    Some(Ok(sorted_seq(items)))
 }
 
 fn native_dorun(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
