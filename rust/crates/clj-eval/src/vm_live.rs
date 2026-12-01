@@ -104,6 +104,8 @@ pub(crate) fn last_uses(body: &[Expr], base: usize, visible: usize) -> LastUses 
         recur_after: Live::default(),
         record: true,
         last: LastUses::default(),
+        free_memo: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+        collecting: false,
     };
     let mut live = Live::default();
     w.seq(body, &mut live);
@@ -120,11 +122,17 @@ pub(crate) fn may_read(expr: &Expr, base: usize, visible: usize, local: usize) -
         recur_after: Live::default(),
         record: false,
         last: LastUses::default(),
+        free_memo: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+        collecting: false,
     };
     let mut live = Live::default();
     w.walk(expr, &mut live);
     local >= base && live.contains(local - base)
 }
+
+/// [`Walk::fn_free`] results by (`fn` node, visible count), shared
+/// with every sub-walk (single-threaded analysis).
+type FreeMemo = std::rc::Rc<std::cell::RefCell<HashMap<(*const Expr, usize), Vec<usize>>>>;
 
 struct Walk {
     base: usize,
@@ -134,6 +142,14 @@ struct Walk {
     recur_after: Live,
     record: bool,
     last: LastUses,
+    /// Memoized free vars: loop fixpoints revisit `fn`s, and
+    /// recomputing per visit re-walks bodies exponentially through
+    /// nesting.
+    free_memo: FreeMemo,
+    /// Collecting free vars (not recording last uses): loops walk
+    /// once like `let` instead of fixpointing, since every read
+    /// accumulates into the union either way.
+    collecting: bool,
 }
 
 impl Walk {
@@ -170,7 +186,10 @@ impl Walk {
     /// Recording stays off (every read accumulates, so `recur`
     /// needs no target set), and unmodelled forms keep the shared
     /// walk's conservative all-visible set.
-    fn fn_free(&self, fun: &FunExpr) -> Vec<usize> {
+    fn fn_free(&mut self, e: *const Expr, fun: &FunExpr) -> Vec<usize> {
+        if let Some(hit) = self.free_memo.borrow().get(&(e, self.visible)).cloned() {
+            return hit;
+        }
         let mut free = Live::default();
         for arity in fun.arities.iter() {
             let total: usize = arity
@@ -185,6 +204,8 @@ impl Walk {
                 recur_after: Live::default(),
                 record: false,
                 last: LastUses::default(),
+                free_memo: std::rc::Rc::clone(&self.free_memo),
+                collecting: true,
             };
             let mut live = Live::default();
             w.seq(&arity.body, &mut live);
@@ -195,7 +216,11 @@ impl Walk {
                 }
             }
         }
-        free.iter().collect()
+        let out: Vec<usize> = free.iter().collect();
+        self.free_memo
+            .borrow_mut()
+            .insert((e, self.visible), out.clone());
+        out
     }
 
     /// Forms in order (walked last to first).
@@ -235,7 +260,7 @@ impl Walk {
     fn walk_form(&mut self, e: &Expr, live: &mut Live) {
         match e {
             Expr::Let { bindings, body } => self.bindings(bindings, body, live, false),
-            Expr::Loop { bindings, body } => self.bindings(bindings, body, live, true),
+            Expr::Loop { bindings, body } => self.bindings(bindings, body, live, !self.collecting),
             Expr::Recur(args) => {
                 *live = self.recur_after.clone();
                 self.seq(args, live);
@@ -294,7 +319,7 @@ impl Walk {
                         .after_closure
                         .insert(e as *const Expr, live.clone());
                 }
-                for r in self.fn_free(fun) {
+                for r in self.fn_free(e as *const Expr, fun) {
                     live.insert(r);
                 }
             }

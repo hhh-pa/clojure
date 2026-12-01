@@ -1713,4 +1713,11 @@ fn closures_capture_enclosing_locals_277() {
     eval.eval_source("(defn cap-rest [x & ys] (map #(+ x %) ys))")
         .unwrap();
     assert_eq!(run_last(&mut eval, "(cap-rest 10 1 2)"), "(11 12)");
+    // A loop inside the closure: loop-carried and captured values
+    // both behave.
+    eval.eval_source(
+        "(defn cap-loop [x] (map (fn [y] (loop [i 0 a x] (if (>= i y) a (recur (inc i) (+ a i))))) [1 2]))",
+    )
+    .unwrap();
+    assert_eq!(run_last(&mut eval, "(cap-loop 100)"), "(100 101)");
 }
