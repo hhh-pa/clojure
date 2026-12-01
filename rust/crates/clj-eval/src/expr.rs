@@ -26,7 +26,7 @@ use clj_value::{
 use crate::core::cce_message;
 use crate::error::{CompileError, NativeError, Signal, Verb, jvm_class_of, span_of};
 use crate::eval::Evaluator;
-use crate::ext::{FastArith, NativeFn, NativeTarget, OwnedTarget};
+use crate::ext::{Closure, FastArith, NativeFn, NativeTarget, OwnedTarget};
 
 /// A `catch` clause: resolved class name, local slot, body.
 #[derive(Clone, Debug)]
@@ -337,6 +337,17 @@ pub enum Expr {
     /// `binding`, and `with-redefs` behave exactly as before.
     /// Boxed so the `Expr` footprint stays flat.
     DirectNative(Box<DirectCall>),
+    /// An inlined closure call (#277): the head analyzed to a
+    /// global whose root is a small single-arity VM closure, so
+    /// analysis copied its body with the locals shifted into the
+    /// caller's frame. Evaluation validates like a direct call
+    /// and runs the body over the args (no callee frame, no
+    /// operand round trip); any validation miss takes the
+    /// ordinary `Invoke` road, so redefs, `binding`, and
+    /// `with-redefs` behave exactly as before. Run-tier only:
+    /// AOT planning analyzes with inlining off and keeps its own
+    /// static inliner. Boxed so the `Expr` footprint stays flat.
+    InlineCall(Box<InlineCall>),
 }
 
 /// A direct-threaded native call site (see
@@ -367,6 +378,307 @@ impl std::fmt::Debug for DirectCall {
             .field("span", &self.span)
             .finish_non_exhaustive()
     }
+}
+
+/// An inlined closure call site (see [`Expr::InlineCall`]).
+#[derive(Clone)]
+pub struct InlineCall {
+    /// The head var (the id validates, the sym re-resolves on the
+    /// slow road).
+    pub var: Var,
+    /// The analyzed closure (the identity witness for `Arc::ptr_eq`).
+    pub expect: Arc<dyn ExtensionValue>,
+    /// The call's argument forms and site.
+    pub args: Vec<Expr>,
+    /// The callee body with every local shifted into the caller's
+    /// frame (the params land where the site binds the args).
+    pub body: Vec<Expr>,
+    pub span: Span,
+}
+
+impl std::fmt::Debug for InlineCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InlineCall")
+            .field("var", &self.var)
+            .field("args", &self.args)
+            .field("body", &self.body)
+            .field("span", &self.span)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The nodes one inline site copies at most (bounds analyze-time
+/// growth on call chains: a link whose body is already big stays a
+/// call).
+const INLINE_NODES: usize = 64;
+
+/// The scalar ops an inlined body holds at most (a call's arg
+/// count, one per branch/throw/assert): bodies at or past this
+/// keep their hot-call scalar future instead of inlining —
+/// echoing `run_scalar_call`'s 8-instruction floor, which skips
+/// tiny programs anyway.
+const INLINE_OPS: usize = 8;
+
+/// A call through `var` to the analyzed `expect` root, inlined when
+/// it is a single-arity VM closure with symbol params, no captured
+/// values, and a body the shift below covers within [`INLINE_OPS`]
+/// scalar ops (`None` keeps the ordinary `Invoke`). `fresh` is the
+/// caller's next free local: the body lands there, so every
+/// consumer replays it like the site's own `let`.
+fn inline_call(
+    var: &Var,
+    expect: &Arc<dyn ExtensionValue>,
+    args: &[Expr],
+    span: Span,
+    fresh: usize,
+) -> Option<InlineCall> {
+    let closure = expect.as_any().downcast_ref::<Closure>()?;
+    let code = closure.vm.as_ref()?;
+    (closure.conveyed.is_none() && code.captured.is_empty()).then_some(())?;
+    let [arity] = &code.fun.source[..] else {
+        return None;
+    };
+    (arity.rest.is_none() && arity.fixed.len() == args.len()).then_some(())?;
+    arity
+        .fixed
+        .iter()
+        .all(|p| matches!(p, Pattern::Symbol(_)))
+        .then_some(())?;
+    let mut budget = INLINE_NODES;
+    let mut ops = 0;
+    let body = shift_inline(&arity.body, code.fun.base, fresh, &mut budget, &mut ops)?;
+    Some(InlineCall {
+        var: var.clone(),
+        expect: Arc::clone(expect),
+        args: args.to_vec(),
+        body,
+        span,
+    })
+}
+
+/// The callee `body` with locals shifted into the caller's frame
+/// (`base` is the callee's first param, `fresh` the caller's next
+/// free local): only straight-line lets, data, and guarded calls
+/// shift — anything else (`fn`, `loop`, `recur`, `try`, open
+/// invokes, below-`base` captures, over-budget or over-[`INLINE_OPS`]
+/// bodies) stays a call.
+fn shift_inline(
+    body: &[Expr],
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Vec<Expr>> {
+    body.iter()
+        .map(|e| shift_one(e, base, fresh, budget, ops))
+        .collect()
+}
+
+/// Count `n` scalar ops toward [`INLINE_OPS`] (`None` once the
+/// body is big enough to keep its scalar future).
+fn work(ops: &mut usize, n: usize) -> Option<()> {
+    *ops += n;
+    (*ops < INLINE_OPS).then_some(())
+}
+
+/// [`shift_inline`] for one node (split for the complexity budget).
+fn shift_one(
+    e: &Expr,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    *budget = budget.checked_sub(1)?;
+    let at = |i: usize| i.checked_sub(base).map(|r| fresh + r);
+    match e {
+        Expr::Literal(_)
+        | Expr::Quote(_)
+        | Expr::VarRef(_)
+        | Expr::Global(_)
+        | Expr::NewThrowable { .. } => Some(e.clone()),
+        Expr::Local(i) => at(*i).map(Expr::Local),
+        Expr::If { test, then, els } => {
+            work(ops, 1)?;
+            shift_if(test, then, els, base, fresh, budget, ops)
+        }
+        Expr::Do(body) => shift_inline(body, base, fresh, budget, ops).map(Expr::Do),
+        Expr::Throw(inner) => {
+            work(ops, 1)?;
+            shift_one(inner, base, fresh, budget, ops).map(|v| Expr::Throw(v.into()))
+        }
+        Expr::Assert {
+            test,
+            message,
+            form,
+        } => {
+            work(ops, 1)?;
+            shift_assert(test, message, form, base, fresh, budget, ops)
+        }
+        _ => shift_data(e, base, fresh, budget, ops),
+    }
+}
+
+/// [`shift_one`]'s data literals and `let` (split for the
+/// complexity budget). Empty literals never shift: each is one
+/// cached value per form, so copying the form would fork its
+/// `identical?` identity across call sites.
+fn shift_data(
+    e: &Expr,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    match e {
+        Expr::VecLit(items, meta) if !items.is_empty() => {
+            shift_inline(items, base, fresh, budget, ops).map(|v| Expr::VecLit(v, meta.clone()))
+        }
+        Expr::SetLit(items, meta) if !items.is_empty() => {
+            shift_inline(items, base, fresh, budget, ops).map(|v| Expr::SetLit(v, meta.clone()))
+        }
+        Expr::MapLit(pairs, meta) if !pairs.is_empty() => {
+            shift_pairs(pairs, meta, base, fresh, budget, ops)
+        }
+        Expr::Let { bindings, body }
+            if bindings
+                .iter()
+                .all(|(p, _)| matches!(p, Pattern::Symbol(_))) =>
+        {
+            shift_let(bindings, body, base, fresh, budget, ops)
+        }
+        _ => shift_call(e, base, fresh, budget, ops),
+    }
+}
+
+/// [`shift_one`]'s guarded calls (split for the complexity
+/// budget).
+fn shift_call(
+    e: &Expr,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    match e {
+        Expr::DirectNative(call) => {
+            work(ops, call.args.len().max(1))?;
+            shift_direct(call, base, fresh, budget, ops)
+        }
+        Expr::InlineCall(inner) => shift_inlined(inner, base, fresh, budget, ops),
+        _ => None,
+    }
+}
+
+/// [`shift_one`]'s `if` (split for the complexity budget).
+fn shift_if(
+    test: &Expr,
+    then: &Expr,
+    els: &Expr,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    let test = shift_one(test, base, fresh, budget, ops)?;
+    let then = shift_one(then, base, fresh, budget, ops)?;
+    let els = shift_one(els, base, fresh, budget, ops)?;
+    Some(Expr::If {
+        test: test.into(),
+        then: then.into(),
+        els: els.into(),
+    })
+}
+
+/// [`shift_one`]'s `assert` (split for the complexity budget).
+fn shift_assert(
+    test: &Expr,
+    message: &Option<Box<Expr>>,
+    form: &str,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    let test = shift_one(test, base, fresh, budget, ops)?;
+    let message = match message.as_deref() {
+        None => None,
+        Some(m) => Some(shift_one(m, base, fresh, budget, ops)?.into()),
+    };
+    Some(Expr::Assert {
+        test: test.into(),
+        message,
+        form: form.to_owned(),
+    })
+}
+
+/// [`shift_one`]'s map literal (split for the complexity budget).
+fn shift_pairs(
+    pairs: &[(Expr, Expr)],
+    meta: &Option<Map>,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    let pairs = pairs
+        .iter()
+        .map(|(k, v)| {
+            let k = shift_one(k, base, fresh, budget, ops)?;
+            let v = shift_one(v, base, fresh, budget, ops)?;
+            Some((k, v))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Expr::MapLit(pairs, meta.clone()))
+}
+
+/// [`shift_one`]'s symbol `let` (split for the complexity budget).
+fn shift_let(
+    bindings: &[(Pattern, Expr)],
+    body: &[Expr],
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    let bindings = bindings
+        .iter()
+        .map(|(p, init)| shift_one(init, base, fresh, budget, ops).map(|v| (p.clone(), v)))
+        .collect::<Option<Vec<_>>>()?;
+    let body = shift_inline(body, base, fresh, budget, ops)?;
+    Some(Expr::Let { bindings, body })
+}
+
+/// [`shift_one`]'s direct call (split for the complexity budget).
+fn shift_direct(
+    call: &DirectCall,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    let args = shift_inline(&call.args, base, fresh, budget, ops)?;
+    let mut out = (*call).clone();
+    out.args = args;
+    Some(Expr::DirectNative(Box::new(out)))
+}
+
+/// [`shift_one`]'s already-inlined call (split for the complexity
+/// budget): the nested site's frame is the callee's own, so the
+/// same shift carries it along.
+fn shift_inlined(
+    inner: &InlineCall,
+    base: usize,
+    fresh: usize,
+    budget: &mut usize,
+    ops: &mut usize,
+) -> Option<Expr> {
+    let args = shift_inline(&inner.args, base, fresh, budget, ops)?;
+    let body = shift_inline(&inner.body, base, fresh, budget, ops)?;
+    let mut out = (*inner).clone();
+    out.args = args;
+    out.body = body;
+    Some(Expr::InlineCall(Box::new(out)))
 }
 
 /// JVM classes used by analyzer causes.
@@ -721,6 +1033,10 @@ pub struct Analyzer<'a> {
     /// wrapper fn (every form not headed by a `def…` symbol):
     /// its fns name under `{ns}/eval{N}`, a `def`'s under `{ns}`.
     pub(crate) top_wrapped: bool,
+    /// Whether calls to small closures inline ([`Expr::InlineCall`]):
+    /// on for the run tier, off for AOT planning (which keeps its
+    /// own static inliner).
+    pub(crate) inline_calls: bool,
     /// A `def`/`let` binding name waiting for the init form: a fn
     /// form (or a macro's expansion) takes it, like the JVM's
     /// `analyze(context, form, name)`.
@@ -755,6 +1071,7 @@ impl<'a> Analyzer<'a> {
             limit,
             fn_base: None,
             top_wrapped: true,
+            inline_calls: true,
             hint: None,
             fn_hint: None,
         }
@@ -1189,9 +1506,10 @@ impl<'a> Analyzer<'a> {
     }
 
     /// A direct-threaded call when the head is a global whose
-    /// current root is a native fn, else the ordinary `Invoke`
-    /// (split from [`analyze_list`](Self::analyze_list) for the
-    /// complexity budget — the call adds no branch there).
+    /// current root is a native fn, an inlined call when it is a
+    /// small VM closure, else the ordinary `Invoke` (split from
+    /// [`analyze_list`](Self::analyze_list) for the complexity
+    /// budget — the call adds no branch there).
     fn direct_or_invoke(&mut self, head: Expr, args: Vec<Expr>, span: Span) -> Expr {
         let Expr::Global(var) = &head else {
             return Expr::Invoke {
@@ -1208,22 +1526,27 @@ impl<'a> Analyzer<'a> {
                 span,
             };
         };
-        let Some(native) = expect.as_any().downcast_ref::<NativeFn>() else {
-            return Expr::Invoke {
-                head: Box::new(head),
+        if let Some(native) = expect.as_any().downcast_ref::<NativeFn>() {
+            return Expr::DirectNative(Box::new(DirectCall {
+                var: var.clone(),
+                expect: Arc::clone(&expect),
+                func: native.func.clone(),
+                owned: native.owned.clone(),
+                fast: native.fast,
                 args,
                 span,
-            };
-        };
-        Expr::DirectNative(Box::new(DirectCall {
-            var: var.clone(),
-            expect: Arc::clone(&expect),
-            func: native.func.clone(),
-            owned: native.owned.clone(),
-            fast: native.fast,
+            }));
+        }
+        if self.inline_calls {
+            if let Some(inlined) = inline_call(var, &expect, &args, span, self.locals.len()) {
+                return Expr::InlineCall(Box::new(inlined));
+            }
+        }
+        Expr::Invoke {
+            head: Box::new(head),
             args,
             span,
-        }))
+        }
     }
 
     /// [`try_head_intercept`](Self::try_head_intercept) with a

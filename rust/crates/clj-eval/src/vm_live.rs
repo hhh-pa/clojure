@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::expr::{DirectCall, Expr, FunExpr, Pattern, pattern_count};
+use crate::expr::{DirectCall, Expr, FunExpr, InlineCall, Pattern, pattern_count};
 
 /// Last-use reads and the locals live after closure creation, keyed
 /// by expression address. The analyzed tree outlives compilation.
@@ -251,6 +251,7 @@ impl Walk {
                 self.walk(head, live);
             }
             Expr::DirectNative(call) => self.direct(call, live),
+            Expr::InlineCall(inlined) => self.inlined(inlined, live),
             _ => self.walk_form(e, live),
         }
     }
@@ -340,6 +341,18 @@ impl Walk {
     /// locals in place after (so those reads come last, and never
     /// move); every other direct call evaluates its operands in
     /// order.
+    /// An inlined call: the body walks with the args bound (like
+    /// a symbol `let`), then the args walk.
+    fn inlined(&mut self, inlined: &InlineCall, live: &mut Live) {
+        let v0 = self.visible;
+        let n = inlined.args.len();
+        self.visible = v0 + n;
+        self.seq(&inlined.body, live);
+        self.kill(v0, n, live);
+        self.visible = v0;
+        self.seq(&inlined.args, live);
+    }
+
     fn direct(&mut self, call: &DirectCall, live: &mut Live) {
         if crate::vm_ops::update_order(call) {
             return self.update(call, live);

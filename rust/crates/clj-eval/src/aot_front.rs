@@ -195,7 +195,7 @@ fn eta_templates(eval: &mut Evaluator, front: &mut FrontEnd) {
         );
         let mut forms = eval.live_forms(&text);
         let form = eval.next_live_form(&mut forms).ok().flatten();
-        let fun = form.and_then(|form| eval.analyze(&form).ok());
+        let fun = form.and_then(|form| eval.analyze_no_inline(&form).ok());
         if let Some(call) = fun.as_ref().and_then(|f| eta_call(f, n)) {
             front.eta.insert((name, n), call);
         }
@@ -418,7 +418,9 @@ fn unit(
         return Ok(());
     }
     eval.registry.bump_eval_seq();
-    let expr = eval.analyze(&expanded).map_err(|e| eval.compile_err(e))?;
+    let expr = eval
+        .analyze_no_inline(&expanded)
+        .map_err(|e| eval.compile_err(e))?;
     let env_effect = is_env_effect(&expr);
     if env_effect {
         let code = crate::vm::compile_top(&expr);

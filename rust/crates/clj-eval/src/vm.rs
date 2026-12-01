@@ -37,7 +37,9 @@ use smallvec::SmallVec;
 use crate::env::{Env, SharedRegistry};
 use crate::error::{NativeError, Signal};
 use crate::eval::Evaluator;
-use crate::expr::{Arity, CaseTest, Catch, DirectCall, Expr, FunExpr, Pattern, pattern_count};
+use crate::expr::{
+    Arity, CaseTest, Catch, DirectCall, Expr, FunExpr, InlineCall, Pattern, pattern_count,
+};
 use crate::ext::{Closure, FastArith};
 use clj_reader::Span;
 
@@ -1070,6 +1072,7 @@ impl Compiler {
     /// complexity budget).
     fn compile_binding_form(&mut self, expr: &Expr) -> Exec {
         match expr {
+            Expr::InlineCall(inlined) => self.compile_inline(inlined),
             Expr::Let { bindings, body } => self.compile_let(bindings, body),
             Expr::Loop { bindings, body } => self.compile_loop(bindings, body),
             Expr::Recur(args) => self.compile_recur(args),
@@ -1312,6 +1315,33 @@ impl Compiler {
 
     /// `let`: a symbol's init writes its register directly (no
     /// step closure); destructuring binds through its step.
+    /// An inlined closure call: the args bind to fresh registers
+    /// like the site's own `let`, then the shifted body runs there —
+    /// while the var still holds the analyzed closure, else the
+    /// ordinary `Invoke` road.
+    fn compile_inline(&mut self, inlined: &InlineCall) -> Exec {
+        let mark = self.mark();
+        let inits: Vec<Exec> = inlined.args.iter().map(|a| self.compile(a)).collect();
+        let regs: Vec<usize> = (0..inlined.args.len()).map(|_| self.push_local()).collect();
+        let body = self.compile_body(&inlined.body);
+        self.reset(mark);
+        let site = next_site();
+        let var = inlined.var.clone();
+        let expect = Arc::clone(&inlined.expect);
+        let head = Expr::Global(inlined.var.clone());
+        let fallback = self.compile_general_invoke(&head, &inlined.args, inlined.span);
+        Box::new(move |ev, f| {
+            if !ev.site_root_valid(site, &var, &expect) {
+                return fallback(ev, f);
+            }
+            for (r, init) in regs.iter().zip(&inits) {
+                let v = init(ev, f)?;
+                set_reg(&mut f.regs[*r], v);
+            }
+            body(ev, f)
+        })
+    }
+
     fn compile_let(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Exec {
         let mark = self.mark();
         let mut steps: Vec<LetStep> = Vec::with_capacity(bindings.len());
@@ -3495,7 +3525,7 @@ mod tests {
             (defn score [xs i factor]
               (let [x (nth xs i) y (nth xs (inc i)) z (* x factor)]
                 (if (< x y) (+ z (* y y) (inc i)) (- z y))))
-            (dotimes [_ 128] (score [1 2 6] 0 2))
+            (dotimes [_ 128] (let [f score] (f [1 2 6] 0 2)))
             score";
         let forms = eval.eval_source(src).unwrap();
         let (code, arity) = super::fixed_target(forms.last().unwrap(), 3).expect("fixed closure");

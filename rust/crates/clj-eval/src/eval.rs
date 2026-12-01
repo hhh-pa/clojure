@@ -27,7 +27,8 @@ use crate::coll::native_nth;
 use crate::env::{Bindings, Env, FxHashMap, SharedRegistry};
 use crate::error::{CompileError, NativeError, Signal, jvm_class_of, span_of};
 use crate::expr::{
-    Analyzer, CaseTest, Catch, DirectCall, Expr, MapPattern, NsClause, Pattern, pattern_names,
+    Analyzer, CaseTest, Catch, DirectCall, Expr, InlineCall, MapPattern, NsClause, Pattern,
+    pattern_names,
 };
 use crate::ext::{
     Closure, DisplayName, FastArith, NativeFn, NativeTarget, NsHandle, OwnedTarget, as_closure,
@@ -736,9 +737,22 @@ impl Evaluator {
     /// Analyze one form against the current namespace (tests use
     /// this for contract errors without evaluating).
     pub fn analyze(&mut self, form: &Value) -> Result<Expr, CompileError> {
+        self.analyze_with(form, true)
+    }
+
+    /// Analyze one form without inlining calls: AOT planning keeps
+    /// ordinary `Invoke`s for its own static callee inliner (which
+    /// resolves and budgets from source, and never sees an
+    /// analyzer-shifted body).
+    pub(crate) fn analyze_no_inline(&mut self, form: &Value) -> Result<Expr, CompileError> {
+        self.analyze_with(form, false)
+    }
+
+    fn analyze_with(&mut self, form: &Value, inline_calls: bool) -> Result<Expr, CompileError> {
         let source = Arc::clone(&self.source);
         let seq = self.registry.eval_seq();
         let mut analyzer = Analyzer::new(&source, self, seq);
+        analyzer.inline_calls = inline_calls;
         // `Compiler.eval` wraps every form but `def…`-headed ones
         // in an `eval{N}` fn, which names the fns inside it.
         analyzer.top_wrapped = !is_def_headed(form);
@@ -1619,6 +1633,7 @@ impl Evaluator {
             Expr::Recur(args) => self.eval_recur_expr(args, env),
             Expr::Invoke { head, args, span } => self.eval_invoke_expr(head, args, *span, env),
             Expr::DirectNative(call) => self.eval_direct_native(call, env),
+            Expr::InlineCall(inlined) => self.eval_inline(inlined, env),
             other => self.eval_non_hot(other, env),
         }
     }
@@ -2880,25 +2895,54 @@ impl Evaluator {
     /// the validated fast road calls the snapshot entries, any
     /// validation miss takes the ordinary `Invoke` road.
     fn eval_direct_native(&mut self, call: &DirectCall, env: &Env) -> Result<Value, Signal> {
-        if self.direct_valid(call) {
+        if self.direct_valid(&call.var, &call.expect) {
             self.invoke_direct(call, env)
         } else {
             self.invoke_direct_slow(call, env)
         }
     }
 
+    /// An inlined closure call (see [`Expr::InlineCall`]): the
+    /// validated fast road binds the args and runs the shifted
+    /// body, any validation miss takes the ordinary `Invoke` road.
+    fn eval_inline(&mut self, inlined: &InlineCall, env: &Env) -> Result<Value, Signal> {
+        if !self.direct_valid(&inlined.var, &inlined.expect) {
+            return self.invoke_inline_slow(inlined, env);
+        }
+        let mut values = Vec::with_capacity(inlined.args.len());
+        for arg in &inlined.args {
+            values.push(self.eval(arg, env)?);
+        }
+        self.eval_body(&inlined.body, &env.extend(values))
+    }
+
+    /// The slow road: re-resolve the head and invoke generally
+    /// (the `Invoke` arm over a `Global` head, step for step).
+    fn invoke_inline_slow(&mut self, inlined: &InlineCall, env: &Env) -> Result<Value, Signal> {
+        let callee = self.deref_var_cached(inlined.var.id, &inlined.var.sym);
+        let mut values: SmallVec<[Value; 4]> = SmallVec::new();
+        for arg in &inlined.args {
+            values.push(self.eval(arg, env)?);
+        }
+        self.invoke_args(&callee, values, inlined.span)
+    }
+
     /// Direct-call validation: no thread binding shadows the var,
     /// the lineage epoch still matches (no root write since the
-    /// cache generation), and the cached root is still the
-    /// analyzed native by identity.
-    pub(crate) fn direct_valid(&self, call: &DirectCall) -> bool {
-        if self.bindings.get(call.var.id).is_some() {
+    /// cache generation), and the cached root is still the analyzed
+    /// one by identity (a native's entries, an inlined closure).
+    pub(crate) fn direct_valid(
+        &self,
+        var: &Var,
+        expect: &Arc<dyn clj_value::ExtensionValue>,
+    ) -> bool {
+        if self.bindings.get(var.id).is_some() {
             return false;
         }
         if self.registry.epoch() != self.root_epoch {
             return false;
         }
-        matches!(self.root_cache.get(&call.var.id), Some(Value::Extension(e)) if Arc::ptr_eq(e, &call.expect))
+        matches!(self.root_cache.get(&var.id), Some(Value::Extension(e)) if Arc::ptr_eq(e, expect))
     }
 
     /// The slow road: re-resolve the head and invoke generally

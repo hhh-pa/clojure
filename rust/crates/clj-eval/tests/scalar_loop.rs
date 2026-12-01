@@ -818,11 +818,15 @@ fn inlined_calls_match_the_jvm() {
     }
 }
 
-/// An inlined call skips the call-depth check a real call makes, so
-/// a loop with inlined calls runs on scalars only while every call
-/// it stands for fits: one frame short of the limit, the boxed road
-/// makes the call and overflows, exactly where a loop making the
-/// real call does.
+/// A scalar-inlined call skips the call-depth check a real call
+/// makes, so a loop with inlined calls runs on scalars only while
+/// every call it stands for fits: one frame short of the limit,
+/// the boxed road makes the call and overflows, exactly where a
+/// loop making the real call does. An analyzer-inlined call (`d-g`
+/// below: no captures, so the call is already straight-line code
+/// before the scalar tier sees it) takes no frame at all — like
+/// the JVM's JIT inlining it — and runs where a call-less loop
+/// runs.
 #[test]
 fn inlined_calls_keep_the_call_depth_limit() {
     const SO: &str = "THROW java.lang.StackOverflowError: ";
@@ -844,8 +848,11 @@ fn inlined_calls_keep_the_call_depth_limit() {
     for run in ["d-run", "d-real"] {
         let at = |n: i32| format!("(d-deep {run} {n})");
         assert_eq!(show(&mut eval, &at(deepest - 1)), "6", "{run}");
-        assert_eq!(show(&mut eval, &at(deepest)), SO, "{run}");
     }
+    // The scalar-inlined call still reserves its frame; the
+    // analyzer-inlined one runs on like a call-less loop.
+    assert_eq!(show(&mut eval, &format!("(d-deep d-real {deepest})")), SO);
+    assert_eq!(show(&mut eval, &format!("(d-deep d-run {deepest})")), "6");
 }
 
 /// Lazy compile (the default): a loop runs boxed until it has
@@ -913,4 +920,45 @@ fn lazy_tier_matches_the_jvm() {
         let mut eval = boot();
         assert_eq!(show(&mut eval, form), *want, "lazy VM: {form}");
     }
+}
+
+/// #277 analyzer-inlined calls inside scalar loops: the shifted
+/// body compiles like the loop's own `let` (validated by a root
+/// site), and past the per-loop inlining budget the loop keeps
+/// its boxed road with identical results.
+#[test]
+fn analyzer_inlined_calls_run_on_scalars() {
+    let mut eval = eager();
+    eval.eval_source("(defn sc-add [x y] (+ x y))").unwrap();
+    assert_eq!(
+        show(
+            &mut eval,
+            "(loop [i 0 a 0] (if (< i 100) (recur (inc i) (sc-add a i)) a))"
+        ),
+        "4950"
+    );
+    // A redef before the next analysis inlines the new body.
+    eval.eval_source("(defn sc-add [x y] 1)").unwrap();
+    assert_eq!(
+        show(
+            &mut eval,
+            "(loop [i 0 a 0] (if (< i 100) (recur (inc i) (sc-add a i)) a))"
+        ),
+        "1"
+    );
+}
+
+#[test]
+fn analyzer_inlined_calls_beyond_budget_stay_boxed() {
+    let mut eval = eager();
+    let mut defs = String::new();
+    let mut calls = String::new();
+    for n in 0..17 {
+        use std::fmt::Write;
+        write!(defs, "(defn sc-b{n} [x] (inc x)) ").unwrap();
+        write!(calls, "(sc-b{n} i) ").unwrap();
+    }
+    eval.eval_source(&defs).unwrap();
+    let form = format!("(loop [i 0 a 0] (if (< i 10) (recur (inc i) (+ a {calls})) a))");
+    assert_eq!(show(&mut eval, &form), "935");
 }

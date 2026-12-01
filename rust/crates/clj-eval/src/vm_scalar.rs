@@ -42,7 +42,7 @@ use clj_value::{ExtensionValue, Transient, TransientKind, TransientVector, Value
 use smallvec::SmallVec;
 
 use crate::eval::Evaluator;
-use crate::expr::{Arity, DirectCall, Expr, Pattern, VecPattern};
+use crate::expr::{Arity, DirectCall, Expr, InlineCall, Pattern, VecPattern};
 use crate::vm::{Frame, Loc};
 use crate::vm_ops::{IntCtor, IntOp1, IntOp2, IntTest1, IntTest2, IntTestCtor, Site};
 
@@ -2584,6 +2584,7 @@ impl<'h> Builder<'h> {
             Expr::Local(idx) => self.local(*idx),
             Expr::Global(var) => IExpr::Global(var.clone()),
             Expr::DirectNative(call) => self.call(call),
+            Expr::InlineCall(inlined) => self.inline_call(inlined),
             Expr::Invoke { head, args, .. } => self.invoke_expr(head, args),
             Expr::If { test, then, els } => self.if_expr(test, then, els),
             Expr::Let { bindings, body } => self.let_expr(bindings, body),
@@ -2897,6 +2898,35 @@ impl<'h> Builder<'h> {
     /// nesting and per-loop budgets.
     fn may_inline(&self, var: &Var) -> bool {
         self.stack.len() < MAX_INLINE && self.inlined < MAX_INLINED && !self.stack.contains(&var.id)
+    }
+
+    /// An analyzer-inlined call: the body already sits in the
+    /// caller's frame, so it compiles like the site's own `let`
+    /// (within the inlining budget), validated by a root site.
+    fn inline_call(&mut self, inlined: &InlineCall) -> IExpr {
+        if self.inlined >= MAX_INLINED {
+            return IExpr::Deopt;
+        }
+        self.inlined += 1;
+        let mark = self.lex.len();
+        let mut binds = Vec::with_capacity(inlined.args.len());
+        for a in &inlined.args {
+            let e = self.expr(a);
+            let s = self.slot();
+            self.lex.push(Lex::Slot(s));
+            binds.push((s, e));
+        }
+        let out = IExpr::Ctl(Box::new(Ctl::Let(
+            binds.into(),
+            self.seq_expr(&inlined.body),
+        )));
+        self.lex.truncate(mark);
+        self.roots.push(RootSite {
+            sid: crate::vm::next_site(),
+            var: inlined.var.clone(),
+            expect: Arc::clone(&inlined.expect),
+        });
+        out
     }
 
     /// A direct core call in value position.
