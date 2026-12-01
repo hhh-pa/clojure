@@ -33,11 +33,20 @@ use regex::{Captures, Match, Regex};
 use crate::error::NativeError;
 
 /// Whether a (crate-syntax) pattern can match the empty string, i.e.
-/// whether its `find` order can differ from the crate's iterators. An
-/// unparsable source answers `true` (the stepping order is always
-/// right, only slower).
+/// whether its `find` order can differ from the crate's iterators.
+///
+/// A non-empty source with none of the fourteen metacharacters
+/// matches exactly its literal (length >= 1), so it cannot match
+/// empty; every other source (empty, or any metacharacter that
+/// might enable an empty match) takes the stepping order, which is
+/// always right, only slower. Syntactic on purpose: asking the
+/// parser linked `regex-syntax`'s tables into every regex user
+/// (~500KB resident, #273 aot-rsrs).
 pub(crate) fn matches_empty(crate_source: &str) -> bool {
-    regex_syntax::parse(crate_source).map_or(true, |hir| hir.properties().minimum_len() == Some(0))
+    crate_source.is_empty()
+        || crate_source
+            .bytes()
+            .any(|b| b".*+?^$()[]{}|\\".contains(&b))
 }
 
 /// Where the JDK's next `find` starts after a match over
