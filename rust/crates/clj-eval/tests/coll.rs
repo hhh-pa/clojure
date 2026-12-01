@@ -2919,3 +2919,28 @@ fn fast_str_char_at_memo_and_index() {
         "java.lang.StringIndexOutOfBoundsException | Index 10 out of bounds for length 3"
     );
 }
+
+#[test]
+fn sorted_int_vector_keys_match_vector_order_277() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [s (apply sorted-set [[3 1] [1 2] [1 2 3] [2] [1 0]])
+                     m (apply sorted-map (mapcat identity [[[3 1] :a] [[1 2] :b]]))
+                     g (apply sorted-set [[1 "a"] [0 "z"] [1 "b"]])
+                     h (apply sorted-set [[2 "a"] [1 0]])
+                     t (conj (sorted-set 2) 1)]
+                 [(seq s)
+                  (seq (disj s [1 2]))
+                  (seq (conj s [-1 9]))
+                  (seq m)
+                  (get m [3 1])
+                  (seq g)
+                  (seq h)
+                  (seq t)
+                  (last (seq (conj s [9 "z"])))])"#,
+        ),
+        "[([2] [1 0] [1 2] [3 1] [1 2 3]) ([2] [1 0] [3 1] [1 2 3]) ([2] [-1 9] [1 0] [1 2] [3 1] [1 2 3]) ([[1 2] :b] [[3 1] :a]) :a ([0 \"z\"] [1 \"a\"] [1 \"b\"]) ([1 0] [2 \"a\"]) (1 2) [1 2 3]]",
+    );
+}

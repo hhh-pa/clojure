@@ -3099,12 +3099,30 @@ fn compare_sort_keys(
     b: &Value,
 ) -> Result<Ordering, NativeError> {
     match spec {
-        SortSpec::Natural => jvm_compare(a, b),
+        SortSpec::Natural => {
+            if let Some(o) = cmp_int_vecs(a, b) {
+                return Ok(o);
+            }
+            jvm_compare(a, b)
+        }
         SortSpec::Custom(f) => {
             let r = call_checked(eval, f, &[a.clone(), b.clone()])?;
             afunction_order(r, || call_checked(eval, f, &[b.clone(), a.clone()]))
         }
     }
+}
+
+/// Order of two flat long vectors, `None` unless both qualify
+/// (#277): sorted sets and maps of key vectors (heap entries, index
+/// rows) compare through here per binary-search step. Mirrors the
+/// general vector compare exactly (length first, then
+/// lexicographic over the packed slices).
+fn cmp_int_vecs(a: &Value, b: &Value) -> Option<Ordering> {
+    let (Value::Vector(x), Value::Vector(y)) = (a, b) else {
+        return None;
+    };
+    let (xs, ys) = (x.as_flat_ints()?, y.as_flat_ints()?);
+    Some(xs.len().cmp(&ys.len()).then_with(|| xs.cmp(ys)))
 }
 
 /// Position of `k` in sorted `keys`: the found index, or the
