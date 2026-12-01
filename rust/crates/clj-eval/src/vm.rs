@@ -1255,6 +1255,13 @@ impl Compiler {
     }
 
     fn compile_if(&mut self, test: &Expr, then: &Expr, els: &Expr) -> Exec {
+        if let Some(code) = self.try_cond_dispatch(test, then, els) {
+            return code;
+        }
+        self.compile_if_plain(test, then, els)
+    }
+
+    fn compile_if_plain(&mut self, test: &Expr, then: &Expr, els: &Expr) -> Exec {
         let test = self.compile_test(test);
         let then = self.compile(then);
         let els = self.compile(els);
@@ -1265,6 +1272,37 @@ impl Compiler {
                 els(ev, f)
             }
         })
+    }
+
+    /// Fuse a chain of `(= local "lit")` tests over one local (a
+    /// `cond` dispatch) into one guarded read plus ordered literal
+    /// compares (see [`crate::vm_ops::cond_dispatch_code`]). The
+    /// first non-matching test (or a non-`if` tail) compiles
+    /// generically as the rest.
+    fn try_cond_dispatch(&mut self, test: &Expr, then: &Expr, els: &Expr) -> Option<Exec> {
+        let (first, idx, source, _) = cond_dispatch_head(test)?;
+        let local = self.in_place(source)?;
+        let site = crate::vm_ops::Site::new(site_of(first));
+        let mut arms: Vec<(Arc<str>, Exec)> = Vec::new();
+        let mut cur = (test, then, els);
+        let rest = loop {
+            let (t, th, el) = cur;
+            let Some((_, i, _, lit)) = cond_dispatch_head(t) else {
+                break self.compile_if(t, th, el);
+            };
+            if i != idx {
+                break self.compile_if(t, th, el);
+            }
+            arms.push((Arc::clone(lit), self.compile(th)));
+            match el {
+                Expr::If { test, then, els } => cur = (test, then, els),
+                _ => break self.compile(el),
+            }
+        };
+        let generic = self.compile_if_plain(test, then, els);
+        Some(crate::vm_ops::cond_dispatch_code(
+            site, local, arms, rest, generic,
+        ))
     }
 
     /// A branch test: comparisons and predicates compute the truth
@@ -2037,6 +2075,9 @@ impl Compiler {
         if let Some(exec) = self.try_deque_member(head, args, span) {
             return exec;
         }
+        if let Some(exec) = self.try_static_pow(head, args, span) {
+            return exec;
+        }
         self.compile_general_invoke(head, args, span)
     }
 
@@ -2187,6 +2228,36 @@ impl Compiler {
         Some(crate::vm_ops::conj_disj_code(
             sites, hp, k, v, restore, generic,
         ))
+    }
+
+    /// Run `(Math/pow x y)` over doubles without the static
+    /// dispatch: the same `powf` the general call runs. Anything
+    /// else (a rebound `__static*`, non-doubles) re-resolves and
+    /// runs the ordinary call, which keeps coercions and errors.
+    fn try_static_pow(&mut self, head: &Expr, args: &[Expr], span: Span) -> Option<Exec> {
+        let (var, fqn, member, x, y) = static_pow_shape(head, args)?;
+        let x = self.operand(x, true);
+        let y = self.operand(y, true);
+        let site = next_site();
+        let var = var.clone();
+        let fallback = self.compile_general_invoke(head, args, span);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(site, |ev| is_native_static(ev, &var)) {
+                return fallback(ev, f);
+            }
+            let a = x.eval(ev, f)?;
+            let b = y.eval(ev, f)?;
+            if let (Value::Double(x), Value::Double(y)) = (&a, &b) {
+                return Ok(Value::Double(x.powf(*y)));
+            }
+            let callee = ev.deref_var_cached(var.id, &var.sym);
+            let mut values: SmallVec<[Value; 4]> = SmallVec::new();
+            values.push(fqn.clone());
+            values.push(member.clone());
+            values.push(a);
+            values.push(b);
+            ev.invoke_args(&callee, values, span)
+        }))
     }
 
     /// Fuse the reads of `(nth coll (peek stack))` when both operands
@@ -3519,6 +3590,68 @@ fn conj_disj_shape(call: &DirectCall) -> Option<(&DirectCall, &Expr, &Expr, &Exp
     Some((disj, h, k, v))
 }
 
+/// A `(Math/pow x y)` static call's parts (`None` for any
+/// other shape): the head var, the class and member consts, and
+/// the value operands.
+fn static_pow_shape<'e>(
+    head: &'e Expr,
+    args: &'e [Expr],
+) -> Option<(&'e Var, Value, Value, &'e Expr, &'e Expr)> {
+    let Expr::Global(var) = head else {
+        return None;
+    };
+    if var.sym.namespace() != Some("clojure.core") || var.sym.name() != "__static*" {
+        return None;
+    }
+    let [fqn, member, x, y] = args else {
+        return None;
+    };
+    let (Some(fqn), Some(member)) = (str_const(fqn), str_const(member)) else {
+        return None;
+    };
+    (&fqn[..] == "java.lang.Math" && &member[..] == "pow").then_some((
+        var,
+        Value::Str(fqn),
+        Value::Str(member),
+        x,
+        y,
+    ))
+}
+
+/// A string constant's text (quoted or literal).
+fn str_const(e: &Expr) -> Option<Arc<str>> {
+    if let Expr::Quote(Value::Str(s)) | Expr::Literal(Value::Str(s)) = e {
+        Some(Arc::clone(s))
+    } else {
+        None
+    }
+}
+
+fn is_native_static(eval: &mut Evaluator, var: &Var) -> bool {
+    let root = eval.deref_var_cached(var.id, &var.sym);
+    crate::ext::as_native(&root).is_some_and(|native| {
+        matches!(native.func, crate::ext::NativeTarget::Ptr(f)
+            if std::ptr::fn_addr_eq(f, crate::classemu::native_static as crate::ns::NativeFnPtr))
+    })
+}
+
+/// A `(= local "lit")` test's parts in either order (`None`
+/// for any other shape): the call, the local's index, the local
+/// form, and the literal string.
+fn cond_dispatch_head(test: &Expr) -> Option<(&DirectCall, usize, &Expr, &Arc<str>)> {
+    let Expr::DirectNative(call) = test else {
+        return None;
+    };
+    let ([a, b], Some("=")) = (&call.args[..], crate::vm_ops::core_name(call)) else {
+        return None;
+    };
+    match (a, b) {
+        (Expr::Local(i), Expr::Literal(Value::Str(s))) => Some((call, *i, a, s)),
+        (Expr::Literal(Value::Str(s)), Expr::Local(i)) => Some((call, *i, b, s)),
+        _ => None,
+    }
+}
+
 /// A direct call's site record (the analyzed call minus its
 /// argument forms, which compile to operands).
 fn site_of(call: &DirectCall) -> Arc<DirectCall> {
@@ -3556,6 +3689,68 @@ mod tests {
             sym: clj_value::Symbol::new(Some("clojure.core"), "__meth*"),
         });
         assert!(super::deque_method_shape(&head, &[Expr::Local(0), Expr::Local(1)]).is_none());
+    }
+
+    #[test]
+    fn static_pow_shape_leaves_computed_names_to_general_invocation() {
+        use super::{Expr, Var};
+
+        let head = Expr::Global(Var {
+            id: 0,
+            sym: clj_value::Symbol::new(Some("clojure.core"), "__static*"),
+        });
+        let pow = clj_value::Value::Str("pow".into());
+        // Computed names (not string consts) never match.
+        assert!(
+            super::static_pow_shape(
+                &head,
+                &[
+                    Expr::Local(0),
+                    Expr::Quote(pow.clone()),
+                    Expr::Local(1),
+                    Expr::Local(2)
+                ]
+            )
+            .is_none()
+        );
+        assert!(
+            super::static_pow_shape(
+                &head,
+                &[
+                    Expr::Quote(pow.clone()),
+                    Expr::Local(0),
+                    Expr::Local(1),
+                    Expr::Local(2)
+                ]
+            )
+            .is_none()
+        );
+        // Other classes, members, and arities never match.
+        let math = clj_value::Value::Str("java.lang.Math".into());
+        assert!(
+            super::static_pow_shape(
+                &head,
+                &[
+                    Expr::Quote(math.clone()),
+                    Expr::Quote(pow.clone()),
+                    Expr::Local(0)
+                ]
+            )
+            .is_none()
+        );
+        assert!(
+            super::static_pow_shape(
+                &head,
+                &[
+                    Expr::Quote(math),
+                    Expr::Quote(pow),
+                    Expr::Local(0),
+                    Expr::Local(1),
+                    Expr::Local(2)
+                ]
+            )
+            .is_none()
+        );
     }
 
     #[test]

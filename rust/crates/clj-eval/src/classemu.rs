@@ -3330,7 +3330,7 @@ pub(crate) fn try_mapv_static_parse(
 /// (#205); anything else is the oracle's missing-method error
 /// (oracle `static-miss-args` text, at runtime per the
 /// table-gated narrowing).
-fn native_static(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+pub(crate) fn native_static(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     if args.len() < 2 {
         return Err(NativeError::arity("clojure.core/__static*", args.len()));
     }

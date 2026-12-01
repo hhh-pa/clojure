@@ -5552,6 +5552,42 @@ fn math_log_exp_pow_201() {
 }
 
 #[test]
+fn static_pow_fast_path_277() {
+    // `(Math/pow x y)` over doubles skips the static dispatch;
+    // everything else runs the ordinary call (coercions, errors,
+    // redefinition all intact).
+    let mut eval = boot();
+    assert_eq!(run(&mut eval, "(Math/pow 2.0 3.0)"), "8.0");
+    assert_eq!(run(&mut eval, "(Math/pow 9.0 0.5)"), "3.0");
+    assert_eq!(run(&mut eval, "(Math/pow 2.0 -1.0)"), "0.5");
+    assert_eq!(run(&mut eval, "(let [x 2.0 y 3.0] (Math/pow x y))"), "8.0");
+    assert_eq!(run(&mut eval, "(Math/pow 2 3)"), "8.0");
+    assert_eq!(run(&mut eval, "(Math/pow 2 3.0)"), "8.0");
+    assert_eq!(
+        uncaught(&mut eval, "(Math/pow nil 1.0)"),
+        "java.lang.NullPointerException | Cannot invoke \"java.lang.Math.pow(double)\" because the argument is null"
+    );
+    assert_eq!(
+        uncaught(&mut eval, "(Math/pow \"a\" 1.0)"),
+        cce_bootstrap("java.lang.String", "java.lang.Double")
+    );
+    assert_eq!(
+        uncaught(
+            &mut eval,
+            "(clojure.core/__static* \"java.lang.Math\" \"pow\")"
+        ),
+        "java.lang.IllegalArgumentException | No matching method pow found taking 0 args for class java.lang.Math"
+    );
+    assert_eq!(
+        run(
+            &mut eval,
+            "(with-redefs [clojure.core/__static* (fn [& _] :evil)] (Math/pow 2.0 3.0))"
+        ),
+        ":evil"
+    );
+}
+
+#[test]
 fn character_is_letter_or_digit_201() {
     // `Character/isLetterOrDigit` 1-arg: `Char` and `Int`
     // (code point) spellings.

@@ -1971,6 +1971,33 @@ pub(crate) fn conj_disj_code(
     })
 }
 
+/// A fused `(= local "lit")` chain over one local (see
+/// `Compiler::try_cond_dispatch`): one guard and one read, then
+/// the literals in order; a non-string matches nothing. Anything
+/// else runs the generic code.
+pub(crate) fn cond_dispatch_code(
+    site: Site,
+    local: InPlace,
+    arms: Vec<(Arc<str>, Exec)>,
+    els: Exec,
+    generic: Exec,
+) -> Exec {
+    Box::new(move |ev, f| {
+        if !site.valid(ev) {
+            return generic(ev, f);
+        }
+        let Value::Str(s) = local.get(f) else {
+            return els(ev, f);
+        };
+        for (lit, body) in &arms {
+            if s.as_bytes() == lit.as_bytes() {
+                return body(ev, f);
+            }
+        }
+        els(ev, f)
+    })
+}
+
 #[inline]
 fn assoc_conj_hit(t: &Value, k: &Value, x: &PureSrc, f: &Frame<'_>) -> bool {
     let (Value::Transient(cell), Value::Int(n)) = (t, k) else {

@@ -565,3 +565,63 @@ fn inlined_calls_in_or_defaults_run_on_tree_eval() {
     run_last(&mut eval, "(defn op [x] 42)");
     assert_eq!(run_last(&mut eval, "(use-or {})"), "42");
 }
+
+// #277 fused string-dispatch conds: a chain of `(= local "lit")`
+// tests over one local compiles to one guarded read plus ordered
+// literal compares, with the sequential semantics (order,
+// fallthrough, redefinition) pinned row by row.
+
+#[test]
+fn cond_dispatch_fuses_string_conds() {
+    let mut eval = boot();
+    run_last(
+        &mut eval,
+        "(defn pick [s] (cond (= s \"a\") 1 (= s \"b\") 2 (= s \"c\") 3 :else 9))",
+    );
+    assert_eq!(
+        run_last(&mut eval, "(mapv pick [\"a\" \"b\" \"c\" \"z\" \"\"])"),
+        "[1 2 3 9 9]"
+    );
+    // Reversed operand order and non-string locals (match nothing).
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [s \"b\"] (cond (= \"a\" s) 1 (= \"b\" s) 2 :else 9))"
+        ),
+        "2"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [x 1] (cond (= x \"a\") 1 (= x \"b\") 2 :else 9))"
+        ),
+        "9"
+    );
+    // A single arm and a non-matching tail stay correct.
+    assert_eq!(
+        run_last(&mut eval, "(let [s \"a\"] (if (= s \"a\") 1 0))"),
+        "1"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [s \"b\" t 1] (cond (= s \"a\") 1 (= t 1) 2 :else 9))"
+        ),
+        "2"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [s \"a\" t \"b\"] (cond (= s \"a\") 1 (= t \"b\") 2 :else 9))"
+        ),
+        "1"
+    );
+    // A rebound `=` takes the slow road.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(with-redefs [= (fn [& _] false)] (let [s \"a\"] (cond (= s \"a\") 1 :else 9)))"
+        ),
+        "9"
+    );
+}
