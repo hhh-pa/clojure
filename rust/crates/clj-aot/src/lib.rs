@@ -481,6 +481,21 @@ mod tests {
     }
 
     #[test]
+    fn get_in2_falls_back_without_bitcode_277() {
+        let src = "(defn g [m a b] (get-in m [a b]))\n(println (g [[1 2] [3 4]] 0 1))\n";
+        let ctx = Context::create();
+        let (out_mod, _) =
+            native_module_with_helpers(&ctx, src, "t.clj", None).expect("out-of-line");
+        let out_ir = out_mod.print_to_string().to_string();
+        assert!(!out_ir.contains("@rt_bc_get_in2_flat"), "{out_ir}");
+        let body = out_ir
+            .split("\ndefine ")
+            .find(|d| d.contains("user_g("))
+            .expect("g fn");
+        assert!(body.contains("@rt_n_vec_lit"), "{body}");
+    }
+
+    #[test]
     fn helper_report_and_fallback_path() {
         assert_eq!(
             helper_report(true, "23.1.1", 23),

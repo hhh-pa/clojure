@@ -747,6 +747,33 @@ fn clone_item<O: OutSlot>(out: &mut O, item: &Value) -> bool {
     clone_fast(out, item)
 }
 
+/// `(get-in m [i j])` over two flat vector levels, the front compiled
+/// code calls before the general read (#277): longs and doubles are
+/// written in place, generic items cloned; `false` (non-vector levels,
+/// non-long keys, indices out of range) leaves `out` untouched. The
+/// 1-tuple keeps the inlined read's construction attributed to the
+/// match header (llvm-cov DA:0 otherwise).
+#[inline(always)]
+pub(crate) fn get_in2_flat<O: OutSlot>(out: &mut O, m: &Value, k1: &Value, k2: &Value) -> bool {
+    let (Value::Vector(outer), Value::Int(i), Value::Int(j)) = (m, k1, k2) else {
+        return false;
+    };
+    let (Ok(i), Ok(j)) = (usize::try_from(*i), usize::try_from(*j)) else {
+        return false;
+    };
+    let row = if let Some(ValueRef::Ref(Value::Vector(row))) = outer.flat_val_ref(i) {
+        row
+    } else {
+        return false;
+    };
+    match (row.flat_val_ref(j),) {
+        (Some(ValueRef::Int(n)),) => write_val(out, Value::Int(n)),
+        (Some(ValueRef::Double(d)),) => write_val(out, Value::Double(d)),
+        (Some(ValueRef::Ref(item)),) => clone_item(out, item),
+        _ => false,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn nth_subvec<O: OutSlot>(

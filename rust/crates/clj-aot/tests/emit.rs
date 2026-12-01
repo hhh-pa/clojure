@@ -2197,3 +2197,30 @@ fn runtime_declarations_carry_their_abi_attributes_271() {
     let sin = decl("rt_n_math_sin");
     assert!(group(&sin).contains("memory(none)"), "{}", group(&sin));
 }
+
+#[test]
+fn native_emit_ir_reads_key_pairs_inline_277() {
+    let ir = tmp("get-in2.ll");
+    clj_aot::build_str(
+        "(defn g [m a b] (get-in m [a b]))\n\
+         (println (g [[1 2] [3 4]] 0 1) (get-in [7 8] [1]))\n",
+        "f.clj",
+        &tmp("nope-get-in2"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    let body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_g("))
+        .expect("g fn");
+    assert!(body.contains("@rt_bc_get_in2_flat"), "{body}");
+    assert!(body.contains("get_in2_general"), "{body}");
+    assert!(body.contains("@rt_n_vec_lit"), "{body}");
+}

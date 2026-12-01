@@ -1118,3 +1118,16 @@ fn native_owned_arguments_follow_destructured_parameters() {
         ("[4 6] [1 2] [4]\n[4 6]\n", "", 0)
     );
 }
+
+#[test]
+fn native_key_pair_reads_hit_and_miss_277() {
+    let source = "(let [m [[1 2] [3 4]]]
+                    (println (get-in m [0 1]) (get-in m [1 0]) (get-in m [2 0])
+                             (get-in m [0 2]) (get-in nil [0 0])
+                             (get-in {:a {:b 7}} [:a :b])))";
+    let (stdout, stderr, code, _) = build_mode_and_run("key-pair-reads", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2 3 nil nil nil 7\n", "", 0)
+    );
+}

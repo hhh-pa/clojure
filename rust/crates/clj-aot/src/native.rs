@@ -5670,6 +5670,9 @@ impl<'ctx> Lowerer<'ctx> {
         if bc_sym.is_none() && fast.is_none() && is_direct_moving(f, call, core_name.as_deref()) {
             return self.lower_direct_moving(f, call, k, core_name.as_deref(), dest);
         }
+        if self.try_lower_get_in2_call(f, call, k, core_name.as_deref(), dest)? {
+            return Ok(());
+        }
         let (refs, temps, moved, borrowed) =
             self.direct_arg_refs(f, core_name.as_deref(), &call.args, dest)?;
         let slow = self.ctx.append_basic_block(f.func, "native_slow");
@@ -5684,17 +5687,50 @@ impl<'ctx> Lowerer<'ctx> {
             slow,
             done,
         );
-        // The owned `count` slow path takes its arg: never a read chain's
-        // pointer into another collection's storage.
-        let owned_count = core_name.as_deref() == Some("count") && n == 1 && !borrowed;
-        if owned_count && (temps.len() + moved.len() == 1) {
-            self.emit_owned_slow1(f, refs[0], k, dest, slow, done);
-        } else {
-            self.emit_direct_slow(f, &refs, k, n, core_name.as_deref(), dest, slow, done);
-        }
+        self.emit_direct_with_slow(
+            f,
+            core_name.as_deref(),
+            n,
+            borrowed,
+            &refs,
+            &temps,
+            &moved,
+            k,
+            dest,
+            slow,
+            done,
+        );
         self.free_slots(f, &temps);
         self.drop_and_nil_slots(f.func, &moved);
         Ok(())
+    }
+
+    /// The slow path of [`lower_direct_with`](Self::lower_direct_with):
+    /// the owned `count` path takes its single argument, anything else
+    /// the direct slow path over the borrowed arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_direct_with_slow(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        core_name: Option<&str>,
+        n: usize,
+        borrowed: bool,
+        refs: &[PointerValue<'ctx>],
+        temps: &[PointerValue<'ctx>],
+        moved: &[PointerValue<'ctx>],
+        k: u64,
+        dest: PointerValue<'ctx>,
+        slow: BasicBlock<'ctx>,
+        done: BasicBlock<'ctx>,
+    ) {
+        // The owned `count` slow path takes its arg: never a read chain's
+        // pointer into another collection's storage.
+        let owned_count = core_name == Some("count") && n == 1 && !borrowed;
+        if owned_count && (temps.len() + moved.len() == 1) {
+            self.emit_owned_slow1(f, refs[0], k, dest, slow, done);
+        } else {
+            self.emit_direct_slow(f, refs, k, n, core_name, dest, slow, done);
+        }
     }
 
     fn emit_owned_slow1(
@@ -5841,6 +5877,104 @@ impl<'ctx> Lowerer<'ctx> {
             .build_conditional_branch(hit, done, general)
             .expect("br");
         self.builder.position_at_end(general);
+    }
+
+    /// A `(get-in m [k1 k2])` literal-pair call through
+    /// [`lower_get_in2`](Self::lower_get_in2) (`true`), else `false` to
+    /// keep the general call lowering (#277).
+    fn try_lower_get_in2_call(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        call: &clj_eval::expr::DirectCall,
+        k: u64,
+        core_name: Option<&str>,
+        dest: PointerValue<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        let (Some("get-in"), [m, Expr::VecLit(ks, None)]) = (core_name, call.args.as_slice())
+        else {
+            return Ok(false);
+        };
+        let [k1, k2] = ks.as_slice() else {
+            return Ok(false);
+        };
+        if !self.use_bitcode {
+            return Ok(false);
+        }
+        self.lower_get_in2(f, k, m, k1, k2, dest)?;
+        Ok(true)
+    }
+
+    /// `(get-in m [k1 k2])` with a literal key pair (#277): the keys stay
+    /// borrowed (no key vector is built) while a flat vector of flat
+    /// vectors answers through `rt_bc_get_in2_flat`; anything else falls
+    /// to the general read over a key vector built from the borrowed keys.
+    fn lower_get_in2(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        k: u64,
+        m: &Expr,
+        k1: &Expr,
+        k2: &Expr,
+        dest: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let parts = [m, k1, k2];
+        let (refs, temps, moved) = self.arg_refs(f, parts.into_iter(), dest)?;
+        let func = f.func;
+        let flat = self.ctx.append_basic_block(func, "get_in2_flat");
+        let general = self.ctx.append_basic_block(func, "get_in2_general");
+        let slow = self.ctx.append_basic_block(func, "native_slow");
+        let slow_done = self.ctx.append_basic_block(func, "get_in2_slow_done");
+        let done = self.ctx.append_basic_block(func, "native_done");
+        self.drop_v(func, dest);
+        let is_vec = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                self.tag(refs[0]),
+                self.i8t.const_int(TAG_VECTOR, false),
+                "is_vec",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_vec, flat, general)
+            .expect("br");
+        self.builder.position_at_end(flat);
+        let ok = self
+            .call(
+                "rt_bc_get_in2_flat",
+                Some(self.i8t),
+                &[dest.into(), refs[0].into(), refs[1].into(), refs[2].into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "flat")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(hit, done, general)
+            .expect("br");
+        self.builder.position_at_end(general);
+        let keyslot = self.slot(f);
+        let (arr, elems) = self.slot_array(f, 2);
+        self.clone_v(func, elems[0], refs[1]);
+        self.clone_v(func, elems[1], refs[2]);
+        let aref = self.slots_ref(f, arr, 2);
+        let mk = self.meta_const(None)?;
+        self.call(
+            "rt_n_vec_lit",
+            None,
+            &[keyslot.into(), aref.into(), self.u64c(mk)],
+        );
+        self.builder.build_unconditional_branch(slow).expect("br");
+        let key_refs = vec![refs[0], keyslot];
+        self.emit_direct_slow(f, &key_refs, k, 2, Some("get-in"), dest, slow, slow_done);
+        self.builder.position_at_end(slow_done);
+        self.free_slots(f, &[keyslot]);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        self.free_slots(f, &temps);
+        self.drop_and_nil_slots(func, &moved);
+        Ok(())
     }
 
     /// The slow path of a direct-native call: the VM's inline op over the
