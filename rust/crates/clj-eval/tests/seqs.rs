@@ -227,9 +227,8 @@ fn cached_sort_by_refuses_a_rebound_compare_277() {
         .unwrap()
         .pop()
         .unwrap();
-    assert!(
-        clj_eval::seqs::cached_sort_by_owned(&mut eval, keyfn, coll).is_none()
-    );
+    let refused = clj_eval::seqs::cached_sort_by_owned(&mut eval, keyfn, coll);
+    assert!(refused.is_none());
 }
 
 #[test]
