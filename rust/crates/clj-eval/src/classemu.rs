@@ -8138,7 +8138,8 @@ mod tests {
         // Rest args keep the forwarder an ordinary `Invoke` (an
         // inlineable callee would inline the call away before the
         // shape check below runs).
-        eval.eval_source("(defn other-static [_ _ x & _] x)").unwrap();
+        eval.eval_source("(defn other-static [_ _ x & _] x)")
+            .unwrap();
         for source in [
             r#"(fn ([x] (Long/parseLong x)) ([x y] y))"#,
             r#"(fn [[x]] (Long/parseLong x))"#,
