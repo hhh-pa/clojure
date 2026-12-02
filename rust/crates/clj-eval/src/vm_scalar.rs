@@ -151,27 +151,27 @@ pub type MathBinarySpec = (&'static str, &'static str, fn(f64, f64) -> f64);
 /// (single source of truth shared by VM scalar execution and AOT lowering).
 pub const MATH_UNARY: &[MathUnarySpec] = &[
     ("exp", "rt_n_math_exp", f64::exp),
-    ("log", "rt_n_math_log", f64::ln),
-    ("log10", "rt_n_math_log10", f64::log10),
-    ("ceil", "rt_n_math_ceil", f64::ceil),
-    ("floor", "rt_n_math_floor", f64::floor),
-    ("sin", "rt_n_math_sin", f64::sin),
-    ("cos", "rt_n_math_cos", f64::cos),
-    ("tan", "rt_n_math_tan", f64::tan),
-    ("asin", "rt_n_math_asin", f64::asin),
-    ("acos", "rt_n_math_acos", f64::acos),
-    ("atan", "rt_n_math_atan", f64::atan),
-    ("sinh", "rt_n_math_sinh", f64::sinh),
-    ("cosh", "rt_n_math_cosh", f64::cosh),
-    ("tanh", "rt_n_math_tanh", f64::tanh),
-    ("cbrt", "rt_n_math_cbrt", f64::cbrt),
+    ("log", "rt_n_math_log", libm::log),
+    ("log10", "rt_n_math_log10", libm::log10),
+    ("ceil", "rt_n_math_ceil", libm::ceil),
+    ("floor", "rt_n_math_floor", libm::floor),
+    ("sin", "rt_n_math_sin", libm::sin),
+    ("cos", "rt_n_math_cos", libm::cos),
+    ("tan", "rt_n_math_tan", libm::tan),
+    ("asin", "rt_n_math_asin", libm::asin),
+    ("acos", "rt_n_math_acos", libm::acos),
+    ("atan", "rt_n_math_atan", libm::atan),
+    ("sinh", "rt_n_math_sinh", libm::sinh),
+    ("cosh", "rt_n_math_cosh", libm::cosh),
+    ("tanh", "rt_n_math_tanh", libm::tanh),
+    ("cbrt", "rt_n_math_cbrt", libm::cbrt),
 ];
 
 /// Binary `java.lang.Math` functions lowered as direct `(f64, f64) -> f64` shims.
 pub const MATH_BINARY: &[MathBinarySpec] = &[
-    ("pow", "rt_n_math_pow", f64::powf),
-    ("atan2", "rt_n_math_atan2", f64::atan2),
-    ("hypot", "rt_n_math_hypot", f64::hypot),
+    ("pow", "rt_n_math_pow", libm::pow),
+    ("atan2", "rt_n_math_atan2", libm::atan2),
+    ("hypot", "rt_n_math_hypot", libm::hypot),
 ];
 
 /// A unary math operation over scalars (`abs`, `sqrt`, or a [`MATH_UNARY`] index).

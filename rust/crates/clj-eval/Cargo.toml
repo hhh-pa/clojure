@@ -14,6 +14,12 @@ num-rational = "0.4"
 num-traits = "0.2"
 rand = "0.9"
 regex = "1"
+# Pure-Rust math instead of glibc libm (#273 aot-rsrs): every
+# `std::f64` transcendental links glibc members embedding ~13-20KB
+# coefficient tables each (eight copies of `cij` alone); `libm`'s
+# tables are smaller and merge to one copy (`exp` and the RNG
+# gaussian's `ln` stay `std`: oracles pin them bitwise).
+libm = "0.2"
 # Stack-inline call-arg buffers (already in the lockfile via rpds:
 # zero new crates compiled).
 smallvec = "1"

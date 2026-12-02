@@ -4437,7 +4437,7 @@ fn static_math_ceil(args: &[Value]) -> Result<Value, NativeError> {
 
 fn static_math_log(args: &[Value]) -> Result<Value, NativeError> {
     match args.len() {
-        1 => Ok(Value::Double(math_double_arg(&args[0], "log")?.ln())),
+        1 => Ok(Value::Double(libm::log(math_double_arg(&args[0], "log")?))),
         n => Err(crate::types::no_method("log", n, "java.lang.Math")),
     }
 }
@@ -4451,9 +4451,10 @@ fn static_math_exp(args: &[Value]) -> Result<Value, NativeError> {
 
 fn static_math_pow(args: &[Value]) -> Result<Value, NativeError> {
     match args.len() {
-        2 => Ok(Value::Double(
-            math_double_arg(&args[0], "pow")?.powf(math_double_arg(&args[1], "pow")?),
-        )),
+        2 => Ok(Value::Double(libm::pow(
+            math_double_arg(&args[0], "pow")?,
+            math_double_arg(&args[1], "pow")?,
+        ))),
         n => Err(crate::types::no_method("pow", n, "java.lang.Math")),
     }
 }
@@ -4494,18 +4495,20 @@ static_math_unary!(static_math_log10, "log10", log10);
 /// `math_double_arg`).
 fn static_math_atan2(args: &[Value]) -> Result<Value, NativeError> {
     match args.len() {
-        2 => Ok(Value::Double(
-            math_double_arg(&args[0], "atan2")?.atan2(math_double_arg(&args[1], "atan2")?),
-        )),
+        2 => Ok(Value::Double(libm::atan2(
+            math_double_arg(&args[0], "atan2")?,
+            math_double_arg(&args[1], "atan2")?,
+        ))),
         n => Err(crate::types::no_method("atan2", n, "java.lang.Math")),
     }
 }
 
 fn static_math_hypot(args: &[Value]) -> Result<Value, NativeError> {
     match args.len() {
-        2 => Ok(Value::Double(
-            math_double_arg(&args[0], "hypot")?.hypot(math_double_arg(&args[1], "hypot")?),
-        )),
+        2 => Ok(Value::Double(libm::hypot(
+            math_double_arg(&args[0], "hypot")?,
+            math_double_arg(&args[1], "hypot")?,
+        ))),
         n => Err(crate::types::no_method("hypot", n, "java.lang.Math")),
     }
 }

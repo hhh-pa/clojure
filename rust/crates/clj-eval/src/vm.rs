@@ -2273,7 +2273,7 @@ impl Compiler {
             let a = x.eval(ev, f)?;
             let b = y.eval(ev, f)?;
             if let (Value::Double(x), Value::Double(y)) = (&a, &b) {
-                return Ok(Value::Double(x.powf(*y)));
+                return Ok(Value::Double(libm::pow(*x, *y)));
             }
             let callee = ev.deref_var_cached(var.id, &var.sym);
             let mut values: SmallVec<[Value; 4]> = SmallVec::new();
