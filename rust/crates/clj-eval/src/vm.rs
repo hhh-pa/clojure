@@ -3654,9 +3654,11 @@ fn str_const(e: &Expr) -> Option<Arc<str>> {
 
 fn is_native_static(eval: &mut Evaluator, var: &Var) -> bool {
     let root = eval.deref_var_cached(var.id, &var.sym);
+    let Some(want) = eval.static_fp else {
+        return false;
+    };
     crate::ext::as_native(&root).is_some_and(|native| {
-        matches!(native.func, crate::ext::NativeTarget::Ptr(f)
-            if std::ptr::fn_addr_eq(f, crate::classemu::native_static as crate::ns::NativeFnPtr))
+        matches!(native.func, crate::ext::NativeTarget::Ptr(f) if std::ptr::fn_addr_eq(f, want))
     })
 }
 
@@ -3776,6 +3778,18 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn is_native_static_uninstalled_is_false() {
+        use super::Var;
+
+        let mut eval = crate::eval::Evaluator::new_bare("user");
+        let var = Var {
+            id: 0,
+            sym: clj_value::Symbol::new(Some("clojure.core"), "__static*"),
+        };
+        assert!(!super::is_native_static(&mut eval, &var));
     }
 
     #[test]

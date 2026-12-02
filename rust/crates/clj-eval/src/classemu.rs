@@ -3317,7 +3317,8 @@ pub(crate) fn try_mapv_static_parse(
     let crate::ext::NativeTarget::Ptr(func) = crate::ext::as_native(&root)?.func else {
         return None;
     };
-    if !std::ptr::fn_addr_eq(func, native_static as crate::ns::NativeFnPtr) {
+    let want = eval.static_fp?;
+    if !std::ptr::fn_addr_eq(func, want) {
         return None;
     }
     let result = crate::native_abi::try_mapv_parse_num(coll, mode)?;

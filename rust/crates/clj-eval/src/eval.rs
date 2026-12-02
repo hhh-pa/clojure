@@ -322,6 +322,13 @@ pub struct Evaluator {
     /// reference, so a replaced canonical skips read-side
     /// validation (`None` before boot installs the root).
     pub(crate) canonical_default_readers: Option<(Value, Value)>,
+    /// The boot `clojure.core/__static*` native's fn pointer
+    /// (`None` = not installed): identity checks compare the live
+    /// root's pointer against this snapshot instead of naming
+    /// `native_static`, whose address would root its whole class
+    /// dispatch (every Math/regex/libm leaf) in every AOT binary
+    /// (#273 aot-rsrs).
+    pub(crate) static_fp: Option<crate::ns::NativeFnPtr>,
     /// Var-root cache (see [`deref_var_cached`](Self::deref_var_cached)):
     /// var id → root snapshot. Valid only while `root_epoch` equals
     /// the lineage [`epoch`](SharedRegistry::epoch) — every root
@@ -460,6 +467,7 @@ impl Evaluator {
             data_reader_scan_path: None,
             loaded_data_reader_files: HashSet::new(),
             canonical_default_readers: None,
+            static_fp: None,
             root_cache: FxHashMap::default(),
             vm_sites: Vec::new(),
             vm_direct: Vec::new(),
@@ -523,6 +531,8 @@ impl Evaluator {
             // The pristine natives are registry-global values, so
             // the baseline crosses with the fork.
             canonical_default_readers: self.canonical_default_readers.clone(),
+            // Same process, same addresses: the snapshot crosses too.
+            static_fp: self.static_fp,
             // A fork starts with an empty root cache at the current
             // lineage epoch (sibling writes end its generation like
             // any other evaluator's).
@@ -1221,6 +1231,7 @@ impl Evaluator {
         let home: Arc<str> = Arc::from(ns);
         let mut roots = Vec::with_capacity(rows.len());
         for (name, f, owned) in rows {
+            self.note_static_fp(ns, name, f);
             let native = make_native_ptr_value(self.next_id(), ns, name, f, owned);
             let sym = Symbol::from_shared(Some(Arc::clone(&home)), Arc::from(name));
             roots.push((sym, native));
@@ -1246,6 +1257,14 @@ impl Evaluator {
         )
     }
 
+    /// Snapshot `__static*`'s fn pointer at install (see
+    /// [`static_fp`](Self::static_fp)).
+    fn note_static_fp(&mut self, ns: &str, name: &str, f: crate::ns::NativeFnPtr) {
+        if ns == "clojure.core" && name == "__static*" {
+            self.static_fp = Some(f);
+        }
+    }
+
     /// Install one native root (shared by the `Arc` and
     /// fn-pointer entries).
     fn install_native_inner(
@@ -1256,6 +1275,9 @@ impl Evaluator {
         fast: FastArith,
         owned: Option<OwnedTarget>,
     ) -> Value {
+        if let NativeTarget::Ptr(f) = &func {
+            self.note_static_fp(ns, name, *f);
+        }
         let id = self.next_id();
         let home = match self.install_home.take() {
             Some(home) if *home == *ns => home,
