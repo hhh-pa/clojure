@@ -2909,6 +2909,7 @@ impl<'h> Builder<'h> {
         }
         self.inlined += 1;
         let mark = self.lex.len();
+        let fresh = self.body_base + mark;
         let mut binds = Vec::with_capacity(inlined.args.len());
         for a in &inlined.args {
             let e = self.expr(a);
@@ -2916,10 +2917,9 @@ impl<'h> Builder<'h> {
             self.lex.push(Lex::Slot(s));
             binds.push((s, e));
         }
-        let out = IExpr::Ctl(Box::new(Ctl::Let(
-            binds.into(),
-            self.seq_expr(&inlined.body),
-        )));
+        let shifted =
+            crate::expr::shift_inline_body(&inlined.body, inlined.base, fresh).expect("validated");
+        let out = IExpr::Ctl(Box::new(Ctl::Let(binds.into(), self.seq_expr(&shifted))));
         self.lex.truncate(mark);
         self.roots.push(RootSite {
             sid: crate::vm::next_site(),

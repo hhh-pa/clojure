@@ -801,6 +801,26 @@ const JVM_CALL_ROWS: &[(&str, &str, &str)] = &[
         r#"(loop [i 0 a 0] (if (< i 10) (recur (inc i) (+ a (lz-in i))) a))"#,
         r#"4"#,
     ),
+    (
+        r#"(defn sib+ [a b] (unchecked-add a b))"#,
+        r#"(loop [i 0 s 0] (if (= i 4) s (let [a (sib+ i 1) b (sib+ i 2)] (recur (inc i) (+ s a b)))))"#,
+        r#"24"#,
+    ),
+    (
+        r#"(defn sib+ [a b] (unchecked-add a b))"#,
+        r#"(loop [i 0 s 0] (if (= i 4) s (recur (inc i) (+ s (sib+ (sib+ i 1) (sib+ i 2))))))"#,
+        r#"24"#,
+    ),
+    (
+        r#"(defn st4 [a i j v] (aset ^doubles (nth a i) j (double v)))"#,
+        r#"(let [m (vec [(double-array [0.0])])] (st4 m 0 0 (loop [j 0 s 0.0] (if (>= j 2) s (recur (inc j) (+ s 1.0))))) (aget ^doubles (nth m 0) 0))"#,
+        r#"2.0"#,
+    ),
+    (
+        r#"(let [k 100] (defn nst [x] (+ x 1)))"#,
+        r#"(nst 5)"#,
+        r#"6"#,
+    ),
 ];
 
 #[test]

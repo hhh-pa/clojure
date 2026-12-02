@@ -525,6 +525,36 @@ fn inlined_calls_match_plain_calls() {
 }
 
 #[test]
+fn inlined_sibling_sites_keep_disjoint_frames() {
+    let mut eval = boot();
+    run_last(&mut eval, "(defn ad2 [a b] (unchecked-add a b))");
+    // Sequential sibling sites must not share arg registers (#277:
+    // the second site clobbered the first site's bound values).
+    assert_eq!(
+        run_last(&mut eval, "(let [x 10 a (ad2 x 1) b (ad2 x 2)] (ad2 a b))"),
+        "23"
+    );
+    // Nested sites bind inside out.
+    assert_eq!(
+        run_last(&mut eval, "((fn [x] (ad2 (ad2 x 1) (ad2 x 2))) 10)"),
+        "23"
+    );
+    // A loop argument evaluates fully before any arg binds (it
+    // reuses freed registers while running).
+    run_last(
+        &mut eval,
+        "(defn st4 [a i j v] (aset ^doubles (nth a i) j (double v)))",
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [m (vec [(double-array [0.0])])] (st4 m 0 0 (loop [j 0 s 0.0] (if (>= j 2) s (recur (inc j) (+ s 1.0))))) (aget ^doubles (nth m 0) 0))",
+        ),
+        "2.0"
+    );
+}
+
+#[test]
 fn inlined_calls_observe_redefinition() {
     let mut eval = boot();
     run_last(

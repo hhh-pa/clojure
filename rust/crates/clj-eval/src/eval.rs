@@ -2913,7 +2913,10 @@ impl Evaluator {
         for arg in &inlined.args {
             values.push(self.eval(arg, env)?);
         }
-        self.eval_body(&inlined.body, &env.extend(values))
+        // Fresh env over the callee's own numbering (padded to its
+        // base): the raw body never sees caller slots.
+        let site = Env::new().extend(vec![Value::Nil; inlined.base]);
+        self.eval_body(&inlined.body, &site.extend(values))
     }
 
     /// The slow road: re-resolve the head and invoke generally

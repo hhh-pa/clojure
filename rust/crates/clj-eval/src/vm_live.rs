@@ -341,15 +341,11 @@ impl Walk {
     /// locals in place after (so those reads come last, and never
     /// move); every other direct call evaluates its operands in
     /// order.
-    /// An inlined call: the body walks with the args bound (like
-    /// a symbol `let`), then the args walk.
+    /// An inlined call: only the args walk. The body runs in its
+    /// own scope with its own analysis; its raw callee indices mean
+    /// nothing here, and walking them would spuriously pin caller
+    /// locals live (killing moves).
     fn inlined(&mut self, inlined: &InlineCall, live: &mut Live) {
-        let v0 = self.visible;
-        let n = inlined.args.len();
-        self.visible = v0 + n;
-        self.seq(&inlined.body, live);
-        self.kill(v0, n, live);
-        self.visible = v0;
         self.seq(&inlined.args, live);
     }
 

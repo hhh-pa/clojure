@@ -390,9 +390,13 @@ pub struct InlineCall {
     pub expect: Arc<dyn ExtensionValue>,
     /// The call's argument forms and site.
     pub args: Vec<Expr>,
-    /// The callee body with every local shifted into the caller's
-    /// frame (the params land where the site binds the args).
+    /// The callee body's raw exprs (callee indices): each consumer
+    /// shifts these into its own frame at its own next free slot
+    /// (pre-shifting at analyze time used the analyzer's numbering,
+    /// which diverges from every consumer's).
     pub body: Vec<Expr>,
+    /// The callee's first param index (params are `base..base+args`).
+    pub base: usize,
     pub span: Span,
 }
 
@@ -422,15 +426,14 @@ const INLINE_OPS: usize = 8;
 /// A call through `var` to the analyzed `expect` root, inlined when
 /// it is a single-arity VM closure with symbol params, no captured
 /// values, and a body the shift below covers within [`INLINE_OPS`]
-/// scalar ops (`None` keeps the ordinary `Invoke`). `fresh` is the
-/// caller's next free local: the body lands there, so every
-/// consumer replays it like the site's own `let`.
+/// scalar ops (`None` keeps the ordinary `Invoke`). The shift here
+/// only validates (dummy frame 0, discarded): each consumer shifts
+/// the raw body into its own frame, whose numbering only it knows.
 fn inline_call(
     var: &Var,
     expect: &Arc<dyn ExtensionValue>,
     args: &[Expr],
     span: Span,
-    fresh: usize,
 ) -> Option<InlineCall> {
     let closure = expect.as_any().downcast_ref::<Closure>()?;
     let code = closure.vm.as_ref()?;
@@ -446,14 +449,24 @@ fn inline_call(
         .then_some(())?;
     let mut budget = INLINE_NODES;
     let mut ops = 0;
-    let body = shift_inline(&arity.body, code.fun.base, fresh, &mut budget, &mut ops)?;
+    shift_inline(&arity.body, code.fun.base, 0, &mut budget, &mut ops)?;
     Some(InlineCall {
         var: var.clone(),
         expect: Arc::clone(expect),
         args: args.to_vec(),
-        body,
+        body: arity.body.to_vec(),
+        base: code.fun.base,
         span,
     })
+}
+
+/// Shift a validated inlined body into a consumer frame (`base` is
+/// the callee's first param, `fresh` the consumer's next free
+/// slot): `None` only for shapes the analyzer already rejected.
+pub(crate) fn shift_inline_body(body: &[Expr], base: usize, fresh: usize) -> Option<Vec<Expr>> {
+    let mut budget = INLINE_NODES;
+    let mut ops = 0;
+    shift_inline(body, base, fresh, &mut budget, &mut ops)
 }
 
 /// The callee `body` with locals shifted into the caller's frame
@@ -664,8 +677,10 @@ fn shift_direct(
 }
 
 /// [`shift_one`]'s already-inlined call (split for the complexity
-/// budget): the nested site's frame is the callee's own, so the
-/// same shift carries it along.
+/// budget): the nested site's args live in the callee's frame and
+/// shift along, but its body stays raw (its own base): the consumer
+/// shifts it when it compiles the nested site, into a disjoint
+/// frame.
 fn shift_inlined(
     inner: &InlineCall,
     base: usize,
@@ -674,10 +689,9 @@ fn shift_inlined(
     ops: &mut usize,
 ) -> Option<Expr> {
     let args = shift_inline(&inner.args, base, fresh, budget, ops)?;
-    let body = shift_inline(&inner.body, base, fresh, budget, ops)?;
+    shift_inline(&inner.body, inner.base, fresh, budget, ops)?;
     let mut out = (*inner).clone();
     out.args = args;
-    out.body = body;
     Some(Expr::InlineCall(Box::new(out)))
 }
 
@@ -1538,7 +1552,7 @@ impl<'a> Analyzer<'a> {
             }));
         }
         if self.inline_calls {
-            if let Some(inlined) = inline_call(var, &expect, &args, span, self.locals.len()) {
+            if let Some(inlined) = inline_call(var, &expect, &args, span) {
                 return Expr::InlineCall(Box::new(inlined));
             }
         }

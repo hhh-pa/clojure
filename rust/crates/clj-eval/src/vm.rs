@@ -1358,10 +1358,35 @@ impl Compiler {
     /// while the var still holds the analyzed closure, else the
     /// ordinary `Invoke` road.
     fn compile_inline(&mut self, inlined: &InlineCall) -> Exec {
+        // Arg regs are reserved up front, below everything the args
+        // compile: later args (loops resetting freed registers)
+        // allocate strictly above, so binding each arg right after
+        // evaluating it can never clobber an earlier one.
         let mark = self.mark();
+        let regs: Vec<usize> = (0..inlined.args.len()).map(|_| self.alloc()).collect();
         let inits: Vec<Exec> = inlined.args.iter().map(|a| self.compile(a)).collect();
-        let regs: Vec<usize> = (0..inlined.args.len()).map(|_| self.push_local()).collect();
+        let (next, nregs) = {
+            let s = self.scope();
+            (s.next, s.nregs)
+        };
+        self.scopes.push(Scope {
+            base: inlined.base,
+            locals: regs.clone(),
+            next,
+            nregs,
+            captures: Vec::new(),
+            rec: Vec::new(),
+            recur: Arc::from([]),
+            last: crate::vm_live::last_uses(
+                &inlined.body,
+                inlined.base,
+                inlined.base + inlined.args.len(),
+            ),
+        });
         let body = self.compile_body(&inlined.body);
+        let site_scope = self.scopes.pop().expect("site scope");
+        let s = self.scope();
+        s.nregs = s.nregs.max(site_scope.nregs);
         self.reset(mark);
         let site = next_site();
         let var = inlined.var.clone();
