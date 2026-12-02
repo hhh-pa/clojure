@@ -1523,6 +1523,17 @@ pub extern "C" fn rt_n_parse_double(out: &mut Value, v: &Value) -> u8 {
 }
 
 macro_rules! def_math_unary {
+    ($($fn_name:ident => $libm_fn:ident),* $(,)?) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $fn_name(x: f64) -> f64 {
+                libm::$libm_fn(x)
+            }
+        )*
+    };
+}
+
+macro_rules! def_math_unary_std {
     ($($fn_name:ident => $method:ident),* $(,)?) => {
         $(
             #[unsafe(no_mangle)]
@@ -1534,22 +1545,27 @@ macro_rules! def_math_unary {
 }
 
 macro_rules! def_math_binary {
-    ($($fn_name:ident => $method:ident),* $(,)?) => {
+    ($($fn_name:ident => $libm_fn:ident),* $(,)?) => {
         $(
             #[unsafe(no_mangle)]
             pub extern "C" fn $fn_name(x: f64, y: f64) -> f64 {
-                x.$method(y)
+                libm::$libm_fn(x, y)
             }
         )*
     };
 }
 
-def_math_unary! {
+// `exp` stays `std` (like the interpreter: oracles pin it bitwise
+// and `libm` differs by 1 ulp); `ceil`/`floor` are exact either way.
+def_math_unary_std! {
     rt_n_math_exp => exp,
-    rt_n_math_log => ln,
-    rt_n_math_log10 => log10,
     rt_n_math_ceil => ceil,
     rt_n_math_floor => floor,
+}
+
+def_math_unary! {
+    rt_n_math_log => log,
+    rt_n_math_log10 => log10,
     rt_n_math_sin => sin,
     rt_n_math_cos => cos,
     rt_n_math_tan => tan,
@@ -1563,7 +1579,7 @@ def_math_unary! {
 }
 
 def_math_binary! {
-    rt_n_math_pow => powf,
+    rt_n_math_pow => pow,
     rt_n_math_atan2 => atan2,
     rt_n_math_hypot => hypot,
 }

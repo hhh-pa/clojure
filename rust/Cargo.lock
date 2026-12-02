@@ -233,6 +233,7 @@ version = "1.13.0-alpha11"
 dependencies = [
  "clj-eval",
  "clj-value",
+ "libm",
 ]
 
 [[package]]

@@ -4470,7 +4470,9 @@ macro_rules! static_math_unary {
     ($name:ident, $member:literal, $method:ident) => {
         fn $name(args: &[Value]) -> Result<Value, NativeError> {
             match args.len() {
-                1 => Ok(Value::Double(math_double_arg(&args[0], $member)?.$method())),
+                1 => Ok(Value::Double(libm::$method(math_double_arg(
+                    &args[0], $member,
+                )?))),
                 n => Err(crate::types::no_method($member, n, "java.lang.Math")),
             }
         }
@@ -4525,9 +4527,32 @@ fn static_math_round(args: &[Value]) -> Result<Value, NativeError> {
     }
 }
 
-static_math_unary!(static_math_rint, "rint", round_ties_even);
-static_math_unary!(static_math_to_radians, "toRadians", to_radians);
-static_math_unary!(static_math_to_degrees, "toDegrees", to_degrees);
+fn static_math_rint(args: &[Value]) -> Result<Value, NativeError> {
+    match args.len() {
+        1 => Ok(Value::Double(
+            math_double_arg(&args[0], "rint")?.round_ties_even(),
+        )),
+        n => Err(crate::types::no_method("rint", n, "java.lang.Math")),
+    }
+}
+
+fn static_math_to_radians(args: &[Value]) -> Result<Value, NativeError> {
+    match args.len() {
+        1 => Ok(Value::Double(
+            math_double_arg(&args[0], "toRadians")?.to_radians(),
+        )),
+        n => Err(crate::types::no_method("toRadians", n, "java.lang.Math")),
+    }
+}
+
+fn static_math_to_degrees(args: &[Value]) -> Result<Value, NativeError> {
+    match args.len() {
+        1 => Ok(Value::Double(
+            math_double_arg(&args[0], "toDegrees")?.to_degrees(),
+        )),
+        n => Err(crate::types::no_method("toDegrees", n, "java.lang.Math")),
+    }
+}
 
 /// `Math/floorDiv` (2-arg, the `(long,long)` overload): division
 /// rounded toward negative infinity. Computed in `i128` and
