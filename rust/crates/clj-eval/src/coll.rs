@@ -2188,6 +2188,37 @@ pub(crate) fn native_vec_owned(
     Ok(Value::Vector(vec))
 }
 
+/// `(vec (concat ...))` without the lazy seq (see
+/// `Compiler::try_vec_concat`): vectors splice item by item,
+/// nils vanish like the concat stepper skips them, and every
+/// other part walks through the same collector `vec` uses (same
+/// order, same seq errors, same packed storage).
+pub(crate) fn vec_concat_owned(
+    eval: &mut Evaluator,
+    parts: SmallVec<[Value; 4]>,
+) -> Result<Value, NativeError> {
+    let mut tv = TransientVector::new();
+    for part in parts {
+        match part {
+            Value::Vector(v) => {
+                for item in v.iter() {
+                    tv.conj(item).expect("fresh transient accepts conj");
+                }
+            }
+            Value::Nil => {}
+            other => {
+                let walked = collect_packed(eval, other).map_err(signal_to_native)?;
+                for item in walked.iter() {
+                    tv.conj(item).expect("fresh transient accepts conj");
+                }
+            }
+        }
+    }
+    Ok(Value::Vector(
+        tv.persistent().expect("fresh transient is valid at freeze"),
+    ))
+}
+
 fn native_merge(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     if args.is_empty() {
         return Ok(Value::Nil);

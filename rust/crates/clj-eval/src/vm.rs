@@ -2248,7 +2248,40 @@ impl Compiler {
         if let Some(code) = self.try_conj_disj(call) {
             return code;
         }
+        if let Some(code) = self.try_vec_concat(call) {
+            return code;
+        }
         self.compile_direct_plain(call)
+    }
+
+    /// Fuse `(vec (concat ...))` into one parts-appending pass
+    /// (see [`crate::coll::vec_concat_owned`]): no lazy seq
+    /// between the concat and its realization. Anything else
+    /// (a rebound `vec`/`concat`) runs the ordinary direct call.
+    fn try_vec_concat(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([arg], Some("vec")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+            return None;
+        };
+        let Expr::DirectNative(inner) = arg else {
+            return None;
+        };
+        if crate::vm_ops::core_name(inner) != Some("concat") {
+            return None;
+        }
+        let sites = [call, inner].map(|c| crate::vm_ops::Site::new(site_of(c)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let parts: Vec<Operand> = inner.args.iter().map(|a| self.operand(a, true)).collect();
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let mut values: SmallVec<[Value; 4]> = SmallVec::new();
+            eval_operands(ev, f, &parts, &mut values)?;
+            ev.with_native_span(span, |ev| {
+                crate::coll::vec_concat_owned(ev, values).map_err(|e| ev.throw(e))
+            })
+        }))
     }
 
     /// Fuse `(conj (disj h k) v)` over sorted sets into one
@@ -3808,6 +3841,29 @@ mod tests {
             sym: clj_value::Symbol::new(Some("clojure.core"), "__static*"),
         };
         assert!(!super::is_native_static(&mut eval, &var));
+    }
+
+    #[test]
+    fn vec_concat_fuses_parts_and_falls_back_on_redefinition() {
+        // `(vec (concat ...))` splices without the lazy seq;
+        // rebound `vec`/`concat` run the ordinary direct call.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (vec (concat [1 2] [3])) [1 2 3])",
+            "(= (vec (concat nil [1] nil [2 3] nil)) [1 2 3])",
+            "(= (vec (concat)) [])",
+            "(= (vec (concat [1] (list 2 3) (range 3 5))) [1 2 3 3 4])",
+            "(= (vec (concat \"ab\" [1])) [\\a \\b 1])",
+            "(= (try (vec (concat [1] 2)) (catch IllegalArgumentException _ :err)) :err)",
+            "(= (with-redefs [concat (fn [& _] [:rebound])] (vec (concat [1]))) [:rebound])",
+            "(= (with-redefs [vec (fn [_] :v)] (vec (concat [1 2]))) :v)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
     }
 
     #[test]
