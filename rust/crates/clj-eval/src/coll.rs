@@ -2189,7 +2189,7 @@ pub(crate) fn native_vec_owned(
 }
 
 /// `(vec (concat ...))` without the lazy seq (see
-/// `Compiler::try_vec_concat`): vectors splice item by item,
+/// `Compiler::try_vec_concat`): owned vectors splice by move,
 /// nils vanish like the concat stepper skips them, and every
 /// other part walks through the same collector `vec` uses (same
 /// order, same seq errors, same packed storage).
@@ -2201,14 +2201,14 @@ pub(crate) fn vec_concat_owned(
     for part in parts {
         match part {
             Value::Vector(v) => {
-                for item in v.iter() {
+                for item in v.into_vec() {
                     tv.conj(item).expect("fresh transient accepts conj");
                 }
             }
             Value::Nil => {}
             other => {
                 let walked = collect_packed(eval, other).map_err(signal_to_native)?;
-                for item in walked.iter() {
+                for item in walked.into_vec() {
                     tv.conj(item).expect("fresh transient accepts conj");
                 }
             }
