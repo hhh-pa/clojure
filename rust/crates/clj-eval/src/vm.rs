@@ -1278,14 +1278,19 @@ impl Compiler {
     /// `cond` dispatch) into one guarded read plus ordered literal
     /// compares (see [`crate::vm_ops::cond_dispatch_code`]). The
     /// first non-matching test (or a non-`if` tail) compiles
-    /// generically as the rest.
+    /// generically as the rest. The generic fallback re-chains the
+    /// already-compiled tests, bodies and rest (shared, not
+    /// recompiled): recompiling the chain would re-enter
+    /// `compile_if` on every suffix and fuse each one again,
+    /// a quadratic compile blowup on long dispatches.
     fn try_cond_dispatch(&mut self, test: &Expr, then: &Expr, els: &Expr) -> Option<Exec> {
         let (first, idx, source, _) = cond_dispatch_head(test)?;
         let local = self.in_place(source)?;
         let site = crate::vm_ops::Site::new(site_of(first));
-        let mut arms: Vec<(Arc<str>, Exec)> = Vec::new();
+        let mut arms: Vec<(Arc<str>, Arc<Exec>)> = Vec::new();
+        let mut tests: Vec<Test> = Vec::new();
         let mut cur = (test, then, els);
-        let rest = loop {
+        let rest = Arc::new(loop {
             let (t, th, el) = cur;
             let Some((_, i, _, lit)) = cond_dispatch_head(t) else {
                 break self.compile_if(t, th, el);
@@ -1293,15 +1298,28 @@ impl Compiler {
             if i != idx {
                 break self.compile_if(t, th, el);
             }
-            arms.push((Arc::clone(lit), self.compile(th)));
+            tests.push(self.compile_test(t));
+            arms.push((Arc::clone(lit), Arc::new(self.compile(th))));
             match el {
                 Expr::If { test, then, els } => cur = (test, then, els),
                 _ => break self.compile(el),
             }
-        };
-        let generic = self.compile_if_plain(test, then, els);
+        });
+        let mut acc = Arc::clone(&rest);
+        for ((_, body), test) in arms.iter().zip(tests).rev() {
+            let then = Arc::clone(body);
+            let tail = acc;
+            let node: Exec = Box::new(move |ev, f| {
+                if test(ev, f)? {
+                    then(ev, f)
+                } else {
+                    tail(ev, f)
+                }
+            });
+            acc = Arc::new(node);
+        }
         Some(crate::vm_ops::cond_dispatch_code(
-            site, local, arms, rest, generic,
+            site, local, arms, rest, acc,
         ))
     }
 
@@ -3790,6 +3808,32 @@ mod tests {
             sym: clj_value::Symbol::new(Some("clojure.core"), "__static*"),
         };
         assert!(!super::is_native_static(&mut eval, &var));
+    }
+
+    #[test]
+    fn cond_dispatch_falls_back_to_shared_generic_when_eq_rebound() {
+        // A string dispatch fuses; rebinding `=` invalidates the
+        // fused site, so the shared generic chain runs instead and
+        // observes the rebound `=` on both its branches.
+        let mut eval = crate::boot();
+        let defn = "
+            (defn pick [op]
+              (cond
+                (= op \"aa\") :first
+                (= op \"bb\") :second
+                :else :other))";
+        eval.eval_source(defn).unwrap();
+        for src in [
+            "(= [(pick \"aa\") (pick \"bb\") (pick \"zz\")] [:first :second :other])",
+            "(= (with-redefs [= (fn [& _] true)] [(pick \"aa\") (pick \"zz\")]) [:first :first])",
+            "(= (with-redefs [= (fn [& _] false)] [(pick \"aa\") (pick \"bb\")]) [:other :other])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
     }
 
     #[test]

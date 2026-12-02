@@ -1974,13 +1974,14 @@ pub(crate) fn conj_disj_code(
 /// A fused `(= local "lit")` chain over one local (see
 /// `Compiler::try_cond_dispatch`): one guard and one read, then
 /// the literals in order; a non-string matches nothing. Anything
-/// else runs the generic code.
+/// else runs the generic code. Bodies and tails are shared (not
+/// recompiled) between the fused arms and the generic fallback.
 pub(crate) fn cond_dispatch_code(
     site: Site,
     local: InPlace,
-    arms: Vec<(Arc<str>, Exec)>,
-    els: Exec,
-    generic: Exec,
+    arms: Vec<(Arc<str>, Arc<Exec>)>,
+    els: Arc<Exec>,
+    generic: Arc<Exec>,
 ) -> Exec {
     Box::new(move |ev, f| {
         if !site.valid(ev) {
