@@ -2319,6 +2319,9 @@ impl Compiler {
         if let Some(code) = self.try_reduce_inline(call) {
             return code;
         }
+        if let Some(code) = self.try_reduce_add_map(call) {
+            return code;
+        }
         if let Some(code) = self.try_some_inline(call) {
             return code;
         }
@@ -2740,6 +2743,133 @@ impl Compiler {
                 })
                 .map_err(|e| ev.throw(e))?;
                 Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
+            })
+        }))
+    }
+
+    /// Fuse `(reduce + init (map fn coll))` over a one-arg
+    /// anonymous fn literal: the walk runs the coll directly (no
+    /// map thunk between the reduce and its realization), the
+    /// body runs in the caller's frame per item, and the running
+    /// sum threads through registers. The `+` evaluates first
+    /// and must be the native adder at run time (anything else —
+    /// a rebound or shadowed `+` — runs the ordinary call, with
+    /// no double evaluation: only the pure `+` read repeats).
+    /// Same fn-shape rules as [`Self::try_mapv_inline`].
+    fn try_reduce_add_map(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([f, init, mapform], Some("reduce")) =
+            (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        if !matches!(f, Expr::Global(_) | Expr::Local(_)) {
+            return None;
+        }
+        let Expr::DirectNative(map) = mapform else {
+            return None;
+        };
+        if crate::vm_ops::core_name(map) != Some("map") {
+            return None;
+        }
+        let [mapfn, mapcoll] = map.args.as_slice() else {
+            return None;
+        };
+        let Expr::Fn(fun) = mapfn else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let (inlineable, _) = mapv_inlineable(&arity.body);
+        if !inlineable {
+            return None;
+        }
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let map_site = crate::vm_ops::Site::new(site_of(map));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let total = pattern_count(elem_pat);
+            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let om = self.mark();
+        // The `+` read never moves: the fallback re-reads it when
+        // the value check fails (a moved local would read nil).
+        let add_op = self.operand(f, false);
+        self.reset(om);
+        let om = self.mark();
+        let acc_op = self.operand(init, true);
+        self.reset(om);
+        let om = self.mark();
+        let coll_op = self.operand(mapcoll, true);
+        self.reset(om);
+        let base = self.visible();
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let elem = self.bind_inline_param(elem_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        let bind = elem.bind;
+        let raw = elem.raw;
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) || !map_site.valid(ev) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let add_val = add_op.eval(ev, f)?;
+            let prep = match Prepared::of(&add_val, 2) {
+                Some(prep @ Prepared::Native(n)) if n.fast == crate::ext::FastArith::Add => prep,
+                _ => return fallback(ev, f),
+            };
+            let acc_val = acc_op.eval(ev, f)?;
+            let cur = coll_op.eval(ev, f)?;
+            ev.with_native_span(span, |ev| {
+                use crate::ns::signal_to_native;
+                use crate::seqs::{Walk, walk_seq};
+                let mut acc = acc_val;
+                walk_seq(ev, cur, |ev, head| {
+                    set_reg(&mut f.regs[raw], head.clone());
+                    if let Some(bind) = &bind {
+                        bind(ev, f).map_err(signal_to_native)?;
+                    }
+                    let mut out = Value::Nil;
+                    for step in body.iter() {
+                        out = step(ev, f).map_err(signal_to_native)?;
+                    }
+                    // Sums never reduce (`+` throws on a reduced
+                    // value rather than returning one, like the
+                    // native step).
+                    let taken = std::mem::replace(&mut acc, Value::Nil);
+                    acc = prep.call2(ev, taken, out).map_err(signal_to_native)?;
+                    Ok(Walk::Continue)
+                })
+                .map_err(|e| ev.throw(e))?;
+                Ok(acc)
             })
         }))
     }
@@ -4977,6 +5107,51 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn reduce_add_map_fuses_sums_over_maps() {
+        // `(reduce + init (map fn coll))` walks the coll directly
+        // (no map thunk), summing the inlined body per item; the
+        // rest falls back.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (reduce + 0 (map (fn [x] (* x x)) [1 2 3])) 14)",
+            "(= (reduce + 0.0 (map (fn [[a b]] (+ a b)) [[1 2] [3 4]])) 10.0)",
+            "(= (let [k 10] (reduce + 0 (map (fn [x] (+ x k)) [1 2]))) 23)",
+            "(= (reduce + 99 (map (fn [x] x) [])) 99)",
+            "(= (reduce + 99 (map (fn [x] x) nil)) 99)",
+            "(= (reduce + 0 (map (fn [x] (* x 2)) (range 5))) 20)",
+            "(= (reduce + 0 (map (fn [e] 1) {:a 1 :b 2})) 2)",
+            "(= (reduce + 0 (map * [1 2] [3 4])) 11)",
+            "(= (reduce + 0 (map inc [1 2])) 5)",
+            "(= (let [n (atom 0)] (reduce + (do (swap! n inc) 0) (map (fn [x] x) [1])) @n) 1)",
+            "(= (with-redefs [+ (fn [& xs] :v)] (reduce + 0 (map (fn [x] x) [1]))) :v)",
+            "(= (let [+ *] (reduce + 1 (map (fn [x] x) [2 3]))) 6)",
+            "(= (reduce * 1 (map (fn [x] x) [2 3])) 6)",
+            "(= (reduce ((fn [] +)) 0 (map (fn [x] x) [1])) 1)",
+            "(= (reduce + 0 (map (fn [& xs] (count xs)) [[1] [2]])) 2)",
+            "(= (reduce + 0 (map (fn nm [x] x) [1 2])) 3)",
+            "(= (reduce + 0 (map (fn [x] ((fn [y] y) x)) [1 2])) 3)",
+            "(= (with-redefs [map (fn [& _] :v)] (try (reduce + 0 (map (fn [x] x) [1])) (catch IllegalArgumentException _ :err))) :err)",
+            "(= (with-redefs [reduce (fn [& _] :v)] (reduce + 0 (map (fn [x] x) [1]))) :v)",
+            "(= (let [m (map inc [1 2])] (reduce + 0 m)) 5)",
+            "(= (reduce + 0 (filter pos? [-1 2])) 2)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A rebound `+` over a fused site must not poison later
+        // ones (the `+` read never moves).
+        assert_eq!(
+            eval.eval_source("(do (with-redefs [+ (fn [& xs] :v)] (reduce + 0 (map (fn [x] x) [1]))) (let [+ *] (reduce + 1 (map (fn [x] x) [2 3]))))")
+                .unwrap()
+                .last(),
+            Some(&Value::Int(6)),
+        );
     }
 
     #[test]
