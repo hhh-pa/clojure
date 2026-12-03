@@ -366,6 +366,197 @@ fn tier_native(ev: &Evaluator, tier: &InlineTier, fun: &CompiledFun, argc: usize
     ready == 1
 }
 
+/// Count `coll`'s items whose inlined `body` is truthy (see
+/// `try_count_filter`): maps walk entries direct, like the native;
+/// everything else walks its seq.
+fn count_filter_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    cur: Value,
+    raw: usize,
+    bind: Option<&Exec>,
+    body: &[Exec],
+) -> Result<usize, crate::error::NativeError> {
+    use crate::ns::signal_to_native;
+    use crate::seqs::{Walk, walk_seq};
+    let mut run_body =
+        |ev: &mut Evaluator, item: Value| -> Result<bool, crate::error::NativeError> {
+            set_reg(&mut f.regs[raw], item);
+            if let Some(bind) = bind {
+                bind(ev, f).map_err(signal_to_native)?;
+            }
+            let mut out = Value::Nil;
+            for step in body.iter() {
+                out = step(ev, f).map_err(signal_to_native)?;
+            }
+            Ok(out.is_truthy())
+        };
+    if let Value::Map(m) = &cur {
+        let mut n: usize = 0;
+        for (key, value) in m.iter() {
+            let entry = clj_value::map_entry(key.clone(), value.clone());
+            if run_body(ev, entry)? {
+                n += 1;
+            }
+        }
+        return Ok(n);
+    }
+    let mut n: usize = 0;
+    walk_seq(ev, cur, |ev, head| {
+        if run_body(ev, head.clone())? {
+            n += 1;
+        }
+        Ok(Walk::Continue)
+    })?;
+    Ok(n)
+}
+
+/// Whether `e` may hoist out of a count-eq body: locals outside
+/// the element params, literals, and side-effect-free calls over
+/// those (arithmetic, casts, bit ops, comparisons, predicates — no
+/// invokes, loops, IO, or seq-forcing). Anything else evaluates per
+/// item on the inline road instead.
+fn count_eq_hoistable(e: &Expr, base: usize, total: usize) -> bool {
+    match e {
+        Expr::Local(i) => *i < base || *i >= base + total,
+        Expr::Literal(_) => true,
+        Expr::DirectNative(call) => {
+            let Some(name) = crate::vm_ops::core_name(call) else {
+                return false;
+            };
+            if !matches!(
+                name,
+                "char"
+                    | "int"
+                    | "long"
+                    | "double"
+                    | "float"
+                    | "short"
+                    | "byte"
+                    | "boolean"
+                    | "+"
+                    | "-"
+                    | "*"
+                    | "/"
+                    | "quot"
+                    | "rem"
+                    | "mod"
+                    | "inc"
+                    | "dec"
+                    | "min"
+                    | "max"
+                    | "="
+                    | "not="
+                    | "<"
+                    | ">"
+                    | "<="
+                    | ">="
+                    | "zero?"
+                    | "pos?"
+                    | "neg?"
+                    | "even?"
+                    | "odd?"
+                    | "nil?"
+                    | "some?"
+                    | "true?"
+                    | "false?"
+                    | "string?"
+                    | "keyword?"
+                    | "symbol?"
+                    | "char?"
+                    | "int?"
+                    | "number?"
+                    | "bit-and"
+                    | "bit-or"
+                    | "bit-xor"
+                    | "bit-not"
+                    | "bit-shift-left"
+                    | "bit-shift-right"
+                    | "unsigned-bit-shift-right"
+                    | "bit-clear"
+                    | "bit-set"
+                    | "bit-flip"
+                    | "bit-test"
+            ) {
+                return false;
+            }
+            call.args.iter().all(|a| count_eq_hoistable(a, base, total))
+        }
+        _ => false,
+    }
+}
+
+/// A count-eq `E`'s resolution: unevaluated, a char, or not.
+#[derive(Clone, Copy)]
+enum EqResolve {
+    Pending,
+    Char(char),
+    Other,
+}
+
+/// Count `coll`'s items equal to the hoisted `E` (see `try_count_eq`):
+/// `E` evaluates lazily on the first item (an empty coll never
+/// evaluates it), a char `E` counts by direct comparison, and
+/// anything else runs the count-filter road over the same value.
+#[allow(clippy::too_many_arguments)]
+fn count_eq_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    cur: Value,
+    raw: usize,
+    bind: Option<&Exec>,
+    x: &crate::vm_ops::InPlace,
+    e_op: &Operand,
+    body: &[Exec],
+) -> Result<usize, crate::error::NativeError> {
+    use crate::ns::signal_to_native;
+    use crate::seqs::{Walk, walk_seq};
+    let backup = cur.clone();
+    let mut resolve = EqResolve::Pending;
+    let mut n: usize = 0;
+    let mut step = |ev: &mut Evaluator, item: Value| -> Result<bool, crate::error::NativeError> {
+        set_reg(&mut f.regs[raw], item);
+        if let Some(bind) = bind {
+            bind(ev, f).map_err(signal_to_native)?;
+        }
+        if matches!(resolve, EqResolve::Pending) {
+            match e_op.eval(ev, f).map_err(signal_to_native)? {
+                Value::Char(ch) => resolve = EqResolve::Char(ch),
+                _ => {
+                    resolve = EqResolve::Other;
+                    return Ok(false);
+                }
+            }
+        }
+        if let EqResolve::Char(ch) = resolve {
+            if matches!(x.get(f), Value::Char(c) if *c == ch) {
+                n += 1;
+            }
+        }
+        Ok(true)
+    };
+    if let Value::Map(m) = &cur {
+        for (key, value) in m.iter() {
+            let entry = clj_value::map_entry(key.clone(), value.clone());
+            if !step(ev, entry)? {
+                break;
+            }
+        }
+    } else {
+        walk_seq(ev, cur, |ev, head| {
+            if step(ev, head.clone())? {
+                Ok(Walk::Continue)
+            } else {
+                Ok(Walk::Stop)
+            }
+        })?;
+    }
+    match resolve {
+        EqResolve::Other => count_filter_walk(ev, f, backup, raw, bind, body),
+        _ => Ok(n),
+    }
+}
+
 /// Compile one analyzed top-level form.
 pub(crate) fn compile_top(expr: &Expr) -> TopCode {
     let mut c = Compiler {
@@ -2568,6 +2759,12 @@ impl Compiler {
         if let Some(code) = self.try_every_inline(call) {
             return code;
         }
+        if let Some(code) = self.try_count_eq(call) {
+            return code;
+        }
+        if let Some(code) = self.try_count_filter(call) {
+            return code;
+        }
         if let Some(code) = self.try_update_arith(call) {
             return code;
         }
@@ -3525,6 +3722,181 @@ impl Compiler {
                 })
                 .map_err(|e| ev.throw(e))?;
                 Ok(Value::Bool(all))
+            })
+        }))
+    }
+
+    /// Inline `(count (filter (fn [x] (= x E)) coll))` with pure
+    /// closed `E`: `E` evaluates once, lazily on the first item (an
+    /// empty coll never evaluates it, like the source), and a char
+    /// `E` counts by direct comparison. Anything else runs the
+    /// count-filter road over the same value.
+    fn try_count_eq(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([filtered], Some("count")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let filter = core_call(filtered, "filter", 2)?;
+        let [pred, coll] = filter.args.as_slice() else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let total = pattern_count(elem_pat);
+        let (sbase, regs) = {
+            let scope = self.scope();
+            (scope.base, scope.locals.clone())
+        };
+        let base = sbase + regs.len();
+        let [eq] = arity.body.as_slice() else {
+            return None;
+        };
+        let eq_call = core_call(eq, "=", 2)?;
+        let [a, b] = eq_call.args.as_slice() else {
+            return None;
+        };
+        let in_range = |e: &Expr| matches!(e, Expr::Local(i) if *i >= base && *i < base + total);
+        let (x_expr, e_expr) = if in_range(a) && count_eq_hoistable(b, base, total) {
+            (a, b)
+        } else if in_range(b) && count_eq_hoistable(a, base, total) {
+            (b, a)
+        } else {
+            return None;
+        };
+        let sites = [call, filter, eq_call].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let frozen: Vec<(usize, usize, usize)> = {
+            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let elem = self.bind_inline_param(elem_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let e_op = self.operand(e_expr, false);
+        let x_ip = self.in_place(x_expr)?;
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        let bind = elem.bind;
+        let raw = elem.raw;
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let cur = input.eval(ev, f)?;
+            ev.with_native_span(span, |ev| {
+                let n = count_eq_walk(ev, f, cur, raw, bind.as_ref(), &x_ip, &e_op, &body)
+                    .map_err(|e| ev.throw(e))? as i64;
+                Ok(Value::Int(n))
+            })
+        }))
+    }
+
+    /// Inline `(count (filter pred coll))` over a one-arg anonymous
+    /// fn literal: the body runs in the caller's frame per item and
+    /// truthy values count, with no filtered seq between. Same shape
+    /// rules as [`Self::try_some_inline`]; the native road always
+    /// builds the intermediate seq, so no tier-up.
+    fn try_count_filter(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([filtered], Some("count")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let filter = core_call(filtered, "filter", 2)?;
+        let [pred, coll] = filter.args.as_slice() else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let (inlineable, _) = mapv_inlineable(&arity.body);
+        if !inlineable {
+            return None;
+        }
+        let sites = [call, filter].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let total = pattern_count(elem_pat);
+            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        let base = self.visible();
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let elem = self.bind_inline_param(elem_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        let bind = elem.bind;
+        let raw = elem.raw;
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let cur = input.eval(ev, f)?;
+            ev.with_native_span(span, |ev| {
+                Ok(Value::Int(
+                    count_filter_walk(ev, f, cur, raw, bind.as_ref(), &body)
+                        .map_err(|e| ev.throw(e))? as i64,
+                ))
             })
         }))
     }
