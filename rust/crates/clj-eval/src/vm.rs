@@ -2802,6 +2802,9 @@ impl Compiler {
         if let Some(code) = self.try_reduce_fold_map(call) {
             return code;
         }
+        if let Some(code) = self.try_some_prefix(call) {
+            return code;
+        }
         if let Some(code) = self.try_some_inline(call) {
             return code;
         }
@@ -3522,6 +3525,94 @@ impl Compiler {
                     Some(v) => Ok(v),
                     // Empty two-arg walk: call `f`, like the native.
                     None => crate::seqs::call_checked(ev, &add_val, &[]).map_err(|e| ev.throw(e)),
+                }
+            })
+        }))
+    }
+
+    /// Search `(some (fn [[a ...]] (= (subvec a-part 0 n)
+    /// (subvec v2 0 n))) coll)` without allocating subvectors: the
+    /// destructure reads inline per entry and prefixes compare
+    /// directly, stopping at the first hit. Lengths differing (or
+    /// anything the kernel declines) misses or runs the ordinary
+    /// call.
+    fn try_some_prefix(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let Pattern::Vec(vp) = elem_pat else {
+            return None;
+        };
+        if vp.rest.is_some() || vp.as_sym.is_some() {
+            return None;
+        }
+        if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+            return None;
+        }
+        let parts = vp.fixed.len();
+        if parts == 0 {
+            return None;
+        }
+        let [eq] = arity.body.as_slice() else {
+            return None;
+        };
+        let base = self.visible();
+        let (part, v2, n1, n2, eq_call, sub1, sub2) = some_prefix_eq(eq, base, parts)?;
+        let sites = [call, eq_call, sub1, sub2].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        let om = self.mark();
+        let v2_op = self.operand(v2, false);
+        self.reset(om);
+        let om = self.mark();
+        let n1_op = self.operand(n1, false);
+        self.reset(om);
+        let om = self.mark();
+        let n2_op = self.operand(n2, false);
+        self.reset(om);
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let cur = input.eval(ev, f)?;
+            let v2 = v2_op.eval(ev, f)?;
+            let (Value::Int(n1), Value::Int(n2)) = (n1_op.eval(ev, f)?, n2_op.eval(ev, f)?) else {
+                return fallback(ev, f);
+            };
+            if n1 != n2 {
+                return Ok(Value::Nil);
+            }
+            if n1 < 0 {
+                return fallback(ev, f);
+            }
+            ev.with_native_span(span, |ev| {
+                match crate::coll::some_prefix_search(ev, cur, parts, part, &v2, n1 as usize)
+                    .map_err(|e| ev.throw(e))?
+                {
+                    crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
+                    crate::coll::PrefixOut::Miss => Ok(Value::Nil),
+                    crate::coll::PrefixOut::Decline => fallback(ev, f),
                 }
             })
         }))
@@ -5985,6 +6076,59 @@ fn argmin_pos(elem_vecs: &mut Vec<usize>, arrs_idx: usize, idx: usize) -> usize 
     }
     elem_vecs.push(idx);
     elem_vecs.len() + 1
+}
+
+/// One `(subvec v 0 n)` side: the vector, the bound, and the call.
+fn some_prefix_side(e: &Expr) -> Option<(&Expr, &Expr, &DirectCall)> {
+    let sub = core_call(e, "subvec", 3)?;
+    let [v, start, n] = sub.args.as_slice() else {
+        return None;
+    };
+    if !matches!(start, Expr::Literal(Value::Int(0))) {
+        return None;
+    }
+    if !matches!(v, Expr::Local(_)) || !matches!(n, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    Some((v, n, sub))
+}
+
+/// A some-prefix `=`: two `(subvec v 0 n)` sides, one over a param
+/// part and one over an outer local, with bounds outside the
+/// params. Returns the part position, the outer form, the bounds
+/// (compared side first), and the calls.
+fn some_prefix_eq(
+    eq: &Expr,
+    base: usize,
+    parts: usize,
+) -> Option<(
+    usize,
+    &Expr,
+    &Expr,
+    &Expr,
+    &DirectCall,
+    &DirectCall,
+    &DirectCall,
+)> {
+    let eq_call = core_call(eq, "=", 2)?;
+    let [x, y] = eq_call.args.as_slice() else {
+        return None;
+    };
+    let (vx, nx, subx) = some_prefix_side(x)?;
+    let (vy, ny, suby) = some_prefix_side(y)?;
+    let in_params = |e: &Expr| matches!(e, Expr::Local(idx) if *idx >= base && *idx < base + parts);
+    if in_params(nx) || in_params(ny) {
+        return None;
+    }
+    let part = |e: &Expr| match e {
+        Expr::Local(idx) if *idx >= base && *idx < base + parts => Some(idx - base),
+        _ => None,
+    };
+    match (part(vx), part(vy)) {
+        (Some(p), None) => Some((p, vy, nx, ny, eq_call, subx, suby)),
+        (None, Some(p)) => Some((p, vx, ny, nx, eq_call, subx, suby)),
+        _ => None,
+    }
 }
 
 /// A best-index loop (see `try_argmin_loop`), with the loop counter

@@ -2999,6 +2999,142 @@ fn native_subvec(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeEr
     subvec3(&args[0], &args[1], &args[2])
 }
 
+/// A some-prefix search's outcome: a hit, a miss, or a declined
+/// row (the generic `some` runs instead).
+pub(crate) enum PrefixOut {
+    Hit,
+    Miss,
+    Decline,
+}
+
+/// One entry's destructure reads: `nth` over `0..parts`,
+/// throwing like the native, returning the compared part.
+fn prefix_entry(entry: &Value, parts: usize, part: usize) -> Result<Value, NativeError> {
+    if let Value::Vector(v) = entry {
+        for j in 0..parts {
+            if v.get(j).is_none() {
+                return Err(ioobe());
+            }
+        }
+        return v.get(part).ok_or_else(ioobe);
+    }
+    let mut out = Value::Nil;
+    for j in 0..parts {
+        let idx = i32::try_from(j).map_err(|_| ioobe())?;
+        let got = nth_indexed(entry, idx, None)?;
+        if j == part {
+            out = got;
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `v` takes `subvec` (mirroring [`subvec3`]'s admission).
+fn prefix_subvecable(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Vector(_) | Value::PrimitiveVector(_) | Value::MapEntry { .. }
+    ) || as_subvector(v).is_some()
+        || crate::lazy::as_splitvec(v).is_some()
+}
+
+/// One entry's prefix against `v2`'s first `n` items: full match
+/// or a differing pair; an error on the bounds/type failures
+/// `subvec` reports.
+fn prefix_hit(ev: &mut Evaluator, e0: &Value, v2: &[Value], n: usize) -> Result<bool, NativeError> {
+    if let Value::Vector(x) = e0 {
+        if x.len() < n {
+            return Err(ioobe());
+        }
+        for (j, b) in v2.iter().enumerate().take(n) {
+            let a = x.get(j).ok_or_else(ioobe)?;
+            if !prefix_eq(ev, &a, b)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(sv) = as_subvector(e0) {
+        if sv.len() < n {
+            return Err(ioobe());
+        }
+        for (j, b) in v2.iter().enumerate().take(n) {
+            let a = sv.nth(j).ok_or_else(ioobe)?;
+            if !prefix_eq(ev, &a, b)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if !prefix_subvecable(e0) {
+        return Err(cce_err(e0, "clojure.lang.IPersistentVector"));
+    }
+    for (j, b) in v2.iter().enumerate().take(n) {
+        let idx = i32::try_from(j).map_err(|_| ioobe())?;
+        let a = nth_indexed(e0, idx, None)?;
+        if !prefix_eq(ev, &a, b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// One prefix pair: `Int`s compare directly, anything else runs
+/// the generic equality.
+fn prefix_eq(ev: &mut Evaluator, a: &Value, b: &Value) -> Result<bool, NativeError> {
+    if let (Value::Int(x), Value::Int(y)) = (a, b) {
+        return Ok(x == y);
+    }
+    crate::lazy::equiv_vals(ev, a, b).map_err(signal_to_native)
+}
+
+/// A `(some (fn [[a ...]] (= (subvec a-part 0 n) (subvec v2 0 n)))
+/// coll)` search (see `try_some_prefix`): entries walk with the
+/// destructure's reads inline and prefixes compared without
+/// allocating subvectors. `Decline` (a row `v2` cannot cover) runs
+/// the generic `some`.
+pub(crate) fn some_prefix_search(
+    ev: &mut Evaluator,
+    coll: Value,
+    parts: usize,
+    part: usize,
+    v2: &Value,
+    n: usize,
+) -> Result<PrefixOut, NativeError> {
+    let row: Vec<Value> = match v2 {
+        Value::Vector(v) => {
+            if v.len() < n {
+                return Ok(PrefixOut::Decline);
+            }
+            (0..n).map(|j| v.get(j).unwrap_or(Value::Nil)).collect()
+        }
+        _ => match as_subvector(v2) {
+            Some(sv) if sv.len() >= n => (0..n).map(|j| sv.nth(j).unwrap_or(Value::Nil)).collect(),
+            _ => return Ok(PrefixOut::Decline),
+        },
+    };
+    if let Value::Map(m) = &coll {
+        for (key, value) in m.iter() {
+            let entry = clj_value::map_entry(key.clone(), value.clone());
+            let e0 = prefix_entry(&entry, parts, part)?;
+            if prefix_hit(ev, &e0, &row, n)? {
+                return Ok(PrefixOut::Hit);
+            }
+        }
+        return Ok(PrefixOut::Miss);
+    }
+    let mut hit = false;
+    crate::seqs::walk_seq(ev, coll, |ev, head| {
+        let e0 = prefix_entry(head, parts, part)?;
+        if prefix_hit(ev, &e0, &row, n)? {
+            hit = true;
+            return Ok(crate::seqs::Walk::Stop);
+        }
+        Ok(crate::seqs::Walk::Continue)
+    })?;
+    Ok(if hit { PrefixOut::Hit } else { PrefixOut::Miss })
+}
+
 fn native_replace(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/replace", args, &[2])?;
     let (smap, coll) = (&args[0], &args[1]);
