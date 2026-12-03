@@ -1702,6 +1702,114 @@ pub(crate) fn dp_fill_row(
     ))
 }
 
+/// One best-index element: a vector cell at `i` or `b`, the counter,
+/// the best, or an `Int` literal (see `try_argmin_loop`). Positions
+/// index the kernel's vector row.
+#[derive(Clone, Copy)]
+pub(crate) enum ArgminElem {
+    NthI(usize),
+    NthB(usize),
+    I,
+    B,
+    Lit(i64),
+}
+
+/// A best-index loop step over flat `Int` buffers (see
+/// `try_argmin_loop`): `vecs[0]` is the skip flags, `vecs[1]` the
+/// skip bound's vector, the rest the compared vectors. Skipped cells
+/// (`done[i]` truthy or `arrs[i] > now`) keep `b`; otherwise the
+/// smaller key (element-wise `Int` order) wins. `None` (any guard
+/// fails) runs the generic loop; an empty range is `b0`, like the
+/// loop's immediate exit.
+pub(crate) fn argmin_select(
+    vecs: &[Value],
+    now: &Value,
+    m: i64,
+    i0: usize,
+    b0: i64,
+    k: &[ArgminElem],
+    b_elems: &[ArgminElem],
+) -> Option<i64> {
+    if m < 1 || i0 >= m as usize {
+        return Some(b0);
+    }
+    if vecs.len() < 2 || k.len() != b_elems.len() {
+        return None;
+    }
+    for e in k.iter().chain(b_elems.iter()) {
+        match e {
+            ArgminElem::NthI(p) | ArgminElem::NthB(p) if *p == 0 || *p >= vecs.len() => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let Value::Int(now) = now else {
+        return None;
+    };
+    let m = m as usize;
+    if b0 >= 0 && b0 as u64 >= m as u64 {
+        return None;
+    }
+    let mut flats: Vec<Vec<i64>> = Vec::with_capacity(vecs.len());
+    for (pos, v) in vecs.iter().enumerate() {
+        let Value::Vector(vv) = v else {
+            return None;
+        };
+        if vv.len() < m {
+            return None;
+        }
+        if pos == 0 {
+            flats.push(Vec::new());
+            continue;
+        }
+        let mut flat = Vec::with_capacity(m);
+        for i in 0..m {
+            match vv.get(i) {
+                Some(Value::Int(n)) => flat.push(n),
+                _ => return None,
+            }
+        }
+        flats.push(flat);
+    }
+    let Value::Vector(done) = &vecs[0] else {
+        return None;
+    };
+    let elem = |e: &ArgminElem, i: usize, b: i64| -> i64 {
+        match e {
+            ArgminElem::NthI(p) => flats[*p][i],
+            ArgminElem::NthB(p) => flats[*p][b as usize],
+            ArgminElem::I => i as i64,
+            ArgminElem::B => b,
+            ArgminElem::Lit(n) => *n,
+        }
+    };
+    let mut b = b0;
+    for (step, arr) in flats[1][i0..m].iter().enumerate() {
+        let i = i0 + step;
+        let skip = done.get(i).is_some_and(|d| d.is_truthy()) || *arr > *now;
+        if skip {
+            continue;
+        }
+        if b < 0 {
+            b = i as i64;
+            continue;
+        }
+        let mut less = false;
+        for (ke, be) in k.iter().zip(b_elems.iter()) {
+            let (a, c) = (elem(ke, i, b), elem(be, i, b));
+            if a != c {
+                less = a < c;
+                break;
+            }
+        }
+        if less {
+            b = i as i64;
+        }
+    }
+    Some(b)
+}
+
 fn fast_inc_dec_delta(f: &Value) -> Option<i64> {
     match crate::ext::as_native(f)?.fast {
         crate::ext::FastArith::Inc => Some(1),

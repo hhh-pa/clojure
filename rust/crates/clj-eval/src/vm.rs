@@ -1895,8 +1895,57 @@ impl Compiler {
         if let Some(code) = self.try_fill_row(bindings, body) {
             return code;
         }
+        if let Some(code) = self.try_argmin_loop(bindings, body) {
+            return code;
+        }
         let code = self.compile_loop_code(bindings, body);
         Box::new(move |ev, f| run_loop(ev, f, &code))
+    }
+
+    /// A best-index loop (see [`argmin_shape`]): the counter scans
+    /// for the smallest key without stepping, allocating keys, or
+    /// calling `compare`. All reads are pure, so any guard miss —
+    /// rebound core ops, a non-`Int` bound, or a row the kernel
+    /// declines — runs the ordinary loop.
+    fn try_argmin_loop(
+        &mut self,
+        bindings: &[(Pattern, Expr)],
+        body: &Arc<[Expr]>,
+    ) -> Option<Exec> {
+        let shape = argmin_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let m_op = self.operand(shape.m, true);
+        let done = self.in_place(shape.done)?;
+        let arrs = self.in_place(shape.arrs)?;
+        let now = self.in_place(shape.now)?;
+        let mut vecs = Vec::with_capacity(2 + shape.elem_vecs.len());
+        vecs.push(done);
+        vecs.push(arrs);
+        for e in &shape.elem_vecs {
+            vecs.push(self.in_place(e)?);
+        }
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
+            .collect();
+        let group = next_site();
+        let (i0, b0, k, b_elems) = (shape.i0, shape.b0, shape.k, shape.b_elems);
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+                return run_loop(ev, f, &fallback);
+            }
+            let Value::Int(m) = m_op.eval(ev, f)? else {
+                return run_loop(ev, f, &fallback);
+            };
+            let row: Vec<Value> = vecs.iter().map(|ip| ip.get(f).clone()).collect();
+            match crate::vm_ops::argmin_select(&row, now.get(f), m, i0 as usize, b0, &k, &b_elems) {
+                Some(best) => Ok(Value::Int(best)),
+                None => run_loop(ev, f, &fallback),
+            }
+        }))
     }
 
     /// A DP fill-row loop (see [`fill_row_shape`]): a one-based
@@ -5589,6 +5638,427 @@ fn fill_row_text<'e>(
         return None;
     }
     Some((coll, ii))
+}
+
+/// A best-index loop's matched parts (see `try_argmin_loop`):
+/// `(loop [i i0 b b0] (if (>= i m) b ...))` keeping the index with
+/// the smallest key. Positions index `[done, arrs, ...elem_vecs]`.
+struct Argmin<'e> {
+    i0: i64,
+    b0: i64,
+    m: &'e Expr,
+    done: &'e Expr,
+    arrs: &'e Expr,
+    now: &'e Expr,
+    elem_vecs: Vec<&'e Expr>,
+    k: Vec<crate::vm_ops::ArgminElem>,
+    b_elems: Vec<crate::vm_ops::ArgminElem>,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A best-index loop's head: the inits, the bound, the skip test,
+/// and the select branch.
+struct ArgminHead<'e> {
+    i0: i64,
+    b0: i64,
+    m: &'e Expr,
+    skip: &'e Expr,
+    select: &'e Expr,
+    b: usize,
+}
+
+/// A best-index key element before positions resolve.
+enum ArgminRaw<'e> {
+    NthI(&'e Expr),
+    NthB(&'e Expr),
+    I,
+    B,
+    Lit(i64),
+}
+
+/// A best-index loop's head: `(loop [i i0 b b0] (if (>= i m) b
+/// (if skip (recur (inc i) b) select)))`.
+fn argmin_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    i: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<ArgminHead<'e>> {
+    let b = i + 1;
+    let [(ipat, i_init), (bpat, b_init)] = bindings else {
+        return None;
+    };
+    if !matches!(ipat, Pattern::Symbol(_)) || !matches!(bpat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let (Expr::Literal(Value::Int(i0)), Expr::Literal(Value::Int(b0))) = (i_init, b_init) else {
+        return None;
+    };
+    if *i0 < 0 {
+        return None;
+    }
+    let [only] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let gt = core_call(test, ">=", 2)?;
+    sites.push(site_of(gt));
+    let [ii, m] = gt.args.as_slice() else {
+        return None;
+    };
+    if fill_local(ii)? != i || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(then)? != b {
+        return None;
+    }
+    let Expr::If {
+        test: skip,
+        then: kept,
+        els: select,
+    } = els.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Recur(args) = kept.as_ref() else {
+        return None;
+    };
+    let [inc_i, bb] = args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc_i, "inc", i)?;
+    sites.push(site_of(inc));
+    if fill_local(bb)? != b {
+        return None;
+    }
+    Some(ArgminHead {
+        i0: *i0,
+        b0: *b0,
+        m,
+        skip,
+        select,
+        b,
+    })
+}
+
+/// A best-index skip: `(or (nth done i) (> (nth arrs i) now))`.
+/// The `or` temp reads from the AST (sibling lets reuse dead
+/// indices, so temps are never predicted).
+fn argmin_skip<'e>(
+    skip: &'e Expr,
+    i: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr, &'e Expr, usize)> {
+    let (a, b, gg) = fill_or_shape(skip)?;
+    if gg == i || gg == i + 1 {
+        return None;
+    }
+    let (done, a_key, nth_done) = fill_nth_call(a)?;
+    sites.push(site_of(nth_done));
+    if fill_local(a_key)? != i || !matches!(done, Expr::Local(_)) {
+        return None;
+    }
+    let gt = core_call(b, ">", 2)?;
+    sites.push(site_of(gt));
+    let [x, now] = gt.args.as_slice() else {
+        return None;
+    };
+    let (arrs, x_key, nth_arrs) = fill_nth_call(x)?;
+    sites.push(site_of(nth_arrs));
+    if fill_local(x_key)? != i || !matches!(arrs, Expr::Local(_)) || !matches!(now, Expr::Local(_))
+    {
+        return None;
+    }
+    Some((done, arrs, now, gg))
+}
+
+/// A best-index key element: `(nth v i|b)`, `i`, `b`, or an `Int`.
+fn argmin_elem<'e>(e: &'e Expr, i: usize, b: usize) -> Option<ArgminRaw<'e>> {
+    if let Some(idx) = fill_local(e) {
+        if idx == i {
+            return Some(ArgminRaw::I);
+        }
+        if idx == b {
+            return Some(ArgminRaw::B);
+        }
+        return None;
+    }
+    if let Expr::Literal(Value::Int(n)) = e {
+        return Some(ArgminRaw::Lit(*n));
+    }
+    let (v, key, _) = fill_nth_call(e)?;
+    if !matches!(v, Expr::Local(_)) {
+        return None;
+    }
+    match fill_local(key)? {
+        kk if kk == i => Some(ArgminRaw::NthI(v)),
+        kk if kk == b => Some(ArgminRaw::NthB(v)),
+        _ => None,
+    }
+}
+
+/// A best-index select's recurs: `(recur (inc i) i)` then
+/// `(recur (inc i) b)`.
+fn argmin_recurs(
+    take_i: &Expr,
+    keep_b: &Expr,
+    i: usize,
+    b: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let Expr::Recur(take_args) = take_i else {
+        return None;
+    };
+    let [inc1, ii] = take_args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc1, "inc", i)?;
+    sites.push(site_of(inc));
+    if fill_local(ii)? != i {
+        return None;
+    }
+    let Expr::Recur(keep_args) = keep_b else {
+        return None;
+    };
+    let [inc2, bb] = keep_args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc2, "inc", i)?;
+    sites.push(site_of(inc));
+    if fill_local(bb)? != b {
+        return None;
+    }
+    Some(())
+}
+
+/// A best-index better: `(or (neg? b) (neg? (compare k vecb)))` in
+/// either argument order. Returns the other key's elements with a
+/// swap flag (compare-argument order). The `k` read must be deeper
+/// than the loop vars but not the live `or` temp (a dead temp's
+/// reused slot is `k` by scoping).
+fn argmin_better<'e>(
+    better: &'e Expr,
+    i: usize,
+    b: usize,
+    g_skip: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, bool)> {
+    let (neg_b, neg_cmp, gg) = fill_or_shape(better)?;
+    if gg == i || gg == b {
+        return None;
+    }
+    let neg1 = core_call(neg_b, "neg?", 1)?;
+    sites.push(site_of(neg1));
+    if fill_local(&neg1.args[0])? != b {
+        return None;
+    }
+    let neg2 = core_call(neg_cmp, "neg?", 1)?;
+    sites.push(site_of(neg2));
+    let cmp = core_call(&neg2.args[0], "compare", 2)?;
+    sites.push(site_of(cmp));
+    let [x, y] = cmp.args.as_slice() else {
+        return None;
+    };
+    // The `k` read is the let's: the skip temp's reused slot or a
+    // deeper one — never a loop var, the live `or` temp, or an
+    // outer local.
+    let is_k = |kk: usize| kk == g_skip || (kk != i && kk != b && kk != gg && kk > i + 1);
+    let kx = fill_local(x).filter(|kk| is_k(*kk));
+    let ky = fill_local(y).filter(|kk| is_k(*kk));
+    if kx.is_some() == ky.is_some() {
+        return None;
+    }
+    if kx.is_some() {
+        Some((y, false))
+    } else {
+        Some((x, true))
+    }
+}
+
+/// Best-index raw keys in compare-argument order: `k`'s elements
+/// never read `b` (the key evaluates before the short-circuit).
+fn argmin_keys<'e>(
+    k_elems: &'e [Expr],
+    b_elems: &'e [Expr],
+    i: usize,
+    b: usize,
+    swapped: bool,
+) -> Option<(Vec<ArgminRaw<'e>>, Vec<ArgminRaw<'e>>)> {
+    if k_elems.len() != b_elems.len() {
+        return None;
+    }
+    let mut k_raw = Vec::with_capacity(k_elems.len());
+    for e in k_elems {
+        match argmin_elem(e, i, b)? {
+            raw @ (ArgminRaw::NthI(_) | ArgminRaw::I | ArgminRaw::Lit(_)) => k_raw.push(raw),
+            _ => return None,
+        }
+    }
+    let mut b_raw = Vec::with_capacity(b_elems.len());
+    for e in b_elems {
+        b_raw.push(argmin_elem(e, i, b)?);
+    }
+    if swapped {
+        Some((b_raw, k_raw))
+    } else {
+        Some((k_raw, b_raw))
+    }
+}
+
+/// A best-index select: `(let [k veck] (if better ...))`. Returns
+/// the raw keys in compare-argument order.
+fn argmin_select_shape<'e>(
+    select: &'e Expr,
+    i: usize,
+    b: usize,
+    g_skip: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(Vec<ArgminRaw<'e>>, Vec<ArgminRaw<'e>>)> {
+    let Expr::Let {
+        bindings: lets,
+        body: lbody,
+    } = select
+    else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), veck)] = lets.as_slice() else {
+        return None;
+    };
+    let [branch] = lbody.as_slice() else {
+        return None;
+    };
+    let Expr::If {
+        test: better,
+        then: take_i,
+        els: keep_b,
+    } = branch
+    else {
+        return None;
+    };
+    argmin_recurs(take_i, keep_b, i, b, sites)?;
+    let (vecb, swapped) = argmin_better(better, i, b, g_skip, sites)?;
+    let Expr::VecLit(k_elems, None) = veck else {
+        return None;
+    };
+    let Expr::VecLit(b_elems, None) = vecb else {
+        return None;
+    };
+    argmin_keys(k_elems, b_elems, i, b, swapped)
+}
+
+/// Resolve best-index raw keys to positions over `[done, arrs,
+/// ...elem_vecs]`: `arrs` reuses position 1, anything else takes a
+/// fresh one (position 0 stays the unscanned skip flags).
+fn argmin_resolve(
+    raw: &[ArgminRaw<'_>],
+    elem_vecs: &mut Vec<usize>,
+    arrs_idx: usize,
+) -> Vec<crate::vm_ops::ArgminElem> {
+    use crate::vm_ops::ArgminElem;
+    raw.iter()
+        .map(|e| match e {
+            ArgminRaw::NthI(v) => {
+                let idx = fill_local(v).expect("an argmin key vector is a local");
+                ArgminElem::NthI(argmin_pos(elem_vecs, arrs_idx, idx))
+            }
+            ArgminRaw::NthB(v) => {
+                let idx = fill_local(v).expect("an argmin key vector is a local");
+                ArgminElem::NthB(argmin_pos(elem_vecs, arrs_idx, idx))
+            }
+            ArgminRaw::I => ArgminElem::I,
+            ArgminRaw::B => ArgminElem::B,
+            ArgminRaw::Lit(n) => ArgminElem::Lit(*n),
+        })
+        .collect()
+}
+
+/// A key vector's position: `arrs` reuses position 1, anything else
+/// takes a fresh one past `[done, arrs]`.
+fn argmin_pos(elem_vecs: &mut Vec<usize>, arrs_idx: usize, idx: usize) -> usize {
+    if idx == arrs_idx {
+        return 1;
+    }
+    if let Some(p) = elem_vecs.iter().position(|v| *v == idx) {
+        return p + 2;
+    }
+    elem_vecs.push(idx);
+    elem_vecs.len() + 1
+}
+
+/// A best-index loop (see `try_argmin_loop`), with the loop counter
+/// at lexical index `i`. Every direct call in the shape joins
+/// `sites`, so a rebound core op falls back.
+fn argmin_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    i: usize,
+) -> Option<Argmin<'e>> {
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = argmin_head(bindings, body, i, &mut sites)?;
+    let (done, arrs, now, g_skip) = argmin_skip(head.skip, i, &mut sites)?;
+    let (k_raw, b_raw) = argmin_select_shape(head.select, i, head.b, g_skip, &mut sites)?;
+    // Hoisted reads are outer locals (below the loop counter), so
+    // they stay fixed for the scan.
+    let done_idx = fill_local(done)?;
+    let arrs_idx = fill_local(arrs)?;
+    let now_idx = fill_local(now)?;
+    if done_idx >= i || arrs_idx >= i || now_idx >= i {
+        return None;
+    }
+    if let Expr::Local(m_idx) = head.m {
+        if *m_idx >= i {
+            return None;
+        }
+    }
+    let mut vecs: Vec<usize> = Vec::new();
+    for e in k_raw.iter().chain(b_raw.iter()) {
+        match e {
+            ArgminRaw::NthI(v) | ArgminRaw::NthB(v) => {
+                let idx = fill_local(v)?;
+                if idx >= i {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let kk = argmin_resolve(&k_raw, &mut vecs, arrs_idx);
+    let bb = argmin_resolve(&b_raw, &mut vecs, arrs_idx);
+    let mut elem_vecs: Vec<&'e Expr> = Vec::with_capacity(vecs.len());
+    for idx in &vecs {
+        elem_vecs.push(argmin_vec_expr(&k_raw, &b_raw, *idx)?);
+    }
+    Some(Argmin {
+        i0: head.i0,
+        b0: head.b0,
+        m: head.m,
+        done,
+        arrs,
+        now,
+        elem_vecs,
+        k: kk,
+        b_elems: bb,
+        sites,
+    })
+}
+
+/// An element vector's form by lexical index (it matched one).
+fn argmin_vec_expr<'e>(
+    k_raw: &[ArgminRaw<'e>],
+    b_raw: &[ArgminRaw<'e>],
+    idx: usize,
+) -> Option<&'e Expr> {
+    for e in k_raw.iter().chain(b_raw.iter()) {
+        match e {
+            ArgminRaw::NthI(v) | ArgminRaw::NthB(v) if fill_local(v) == Some(idx) => {
+                return Some(v);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A DP fill-row loop (see `try_fill_row`), with the
