@@ -1884,6 +1884,140 @@ pub(crate) fn bfs_distances(q0: &Value, d0: &Value, adj: &Value) -> Option<Value
     ))
 }
 
+/// A matrix-row arithmetic op (see `try_matrix_row`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl MatOp {
+    fn apply(self, a: f64, b: f64) -> f64 {
+        match self {
+            MatOp::Add => a + b,
+            MatOp::Sub => a - b,
+            MatOp::Mul => a * b,
+            MatOp::Div => a / b,
+        }
+    }
+}
+
+/// A matrix-row loop's resolved inputs: the seed, the read
+/// matrices (`None` for the seed itself), the bounds, and the
+/// factor.
+pub(crate) struct MatRowIn<'v> {
+    pub seed: &'v Value,
+    pub r1: Option<&'v Value>,
+    pub r2: Option<&'v Value>,
+    pub m: i64,
+    pub j0: i64,
+    pub row_i: i64,
+    pub row_k: i64,
+    pub f: f64,
+    pub op: MatOp,
+    pub op2: MatOp,
+    pub a_first: bool,
+    pub f_first: bool,
+}
+
+/// One matrix row handle (`None` unless a vector row).
+fn mat_row_vec(mat: &Value, row: usize) -> Option<clj_value::Vector> {
+    let Value::Vector(outer) = mat else {
+        return None;
+    };
+    let row_v = outer.get(row)?;
+    match row_v {
+        Value::Vector(row_v) => Some(row_v),
+        _ => None,
+    }
+}
+
+/// One all-`Double` row's first `m` items, borrowed when packed.
+fn mat_flat_cow(row: &clj_value::Vector, m: usize) -> Option<std::borrow::Cow<'_, [f64]>> {
+    use std::borrow::Cow;
+    if row.len() < m {
+        return None;
+    }
+    if let Some(xs) = row.as_flat_doubles() {
+        return Some(Cow::Borrowed(&xs[..m]));
+    }
+    let mut flat = Vec::with_capacity(m);
+    for j in 0..m {
+        match row.get(j) {
+            Some(Value::Double(x)) => flat.push(x),
+            _ => return None,
+        }
+    }
+    Some(Cow::Owned(flat))
+}
+
+/// A matrix-row loop step over flat `Double` buffers (see
+/// `try_matrix_row`): `row[i][j0..m]` recomputed from the op pair,
+/// `None` (any guard fails) running the generic loop.
+pub(crate) fn matrix_row_update(inp: &MatRowIn) -> Option<Value> {
+    if inp.j0 >= inp.m {
+        return Some(inp.seed.clone());
+    }
+    if inp.j0 < 0 || inp.row_i < 0 || inp.row_k < 0 {
+        return None;
+    }
+    let (m, j0, row_i, row_k) = (
+        inp.m as usize,
+        inp.j0 as usize,
+        inp.row_i as usize,
+        inp.row_k as usize,
+    );
+    let Value::Vector(seed) = inp.seed else {
+        return None;
+    };
+    if seed.len() <= row_i {
+        return None;
+    }
+    let seed_i = mat_row_vec(inp.seed, row_i)?;
+    let row_meta = seed_i.meta().cloned();
+    let mut row = mat_flat_cow(&seed_i, m)?.into_owned();
+    let r1_h = match inp.r1 {
+        None => None,
+        Some(r1) => Some(mat_row_vec(r1, row_i)?),
+    };
+    let r1: std::borrow::Cow<'_, [f64]> = match &r1_h {
+        None => std::borrow::Cow::Owned(row.clone()),
+        Some(h) => mat_flat_cow(h, m)?,
+    };
+    let r2_h = match inp.r2 {
+        None if row_k != row_i => Some(mat_row_vec(inp.seed, row_k)?),
+        None => None,
+        Some(r2) => Some(mat_row_vec(r2, row_k)?),
+    };
+    let r2: std::borrow::Cow<'_, [f64]> = match &r2_h {
+        None => std::borrow::Cow::Owned(row.clone()),
+        Some(h) => mat_flat_cow(h, m)?,
+    };
+    for j in j0..m {
+        let (a, b) = (r1[j], r2[j]);
+        let inner = if inp.f_first {
+            inp.op2.apply(b, inp.f)
+        } else {
+            inp.op2.apply(inp.f, b)
+        };
+        row[j] = if inp.a_first {
+            inp.op.apply(a, inner)
+        } else {
+            inp.op.apply(inner, a)
+        };
+    }
+    let mut out = inp.seed.clone();
+    let Value::Vector(out_v) = &mut out else {
+        return None;
+    };
+    let cell = Value::Vector(clj_value::Vector::from_doubles(row).with_meta(row_meta));
+    let updated = out_v.clone().set_nth_owned(row_i, cell)?;
+    *out_v = updated;
+    Some(out)
+}
+
 fn fast_inc_dec_delta(f: &Value) -> Option<i64> {
     match crate::ext::as_native(f)?.fast {
         crate::ext::FastArith::Inc => Some(1),

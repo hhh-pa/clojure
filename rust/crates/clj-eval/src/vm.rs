@@ -1901,6 +1901,9 @@ impl Compiler {
         if let Some(code) = self.try_bfs_loop(bindings, body) {
             return code;
         }
+        if let Some(code) = self.try_matrix_row(bindings, body) {
+            return code;
+        }
         let code = self.compile_loop_code(bindings, body);
         Box::new(move |ev, f| run_loop(ev, f, &code))
     }
@@ -2046,6 +2049,81 @@ impl Compiler {
             match crate::vm_ops::bfs_distances(&q0, &d0, adj.get(f)) {
                 Some(v) => Ok(v),
                 None => run_loop_seeded2(ev, f, &fallback, q0, d0),
+            }
+        }))
+    }
+
+    /// A matrix-row loop (see [`mat_row_shape`]): one row
+    /// recomputed over flat `Double` buffers instead of stepping
+    /// `assoc-in` cells. The inits evaluate once, as the loop's own
+    /// would; any guard miss runs the ordinary loop with both
+    /// already in their registers.
+    fn try_matrix_row(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = mat_row_shape(bindings, body, self.visible())?;
+        let r = self.visible() + 1;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let j0_op = self.operand(shape.j_init, true);
+        let seed_op = self.operand(shape.seed, true);
+        let m_op = self.operand(shape.m, true);
+        let i_op = self.operand(shape.i, false);
+        let k_op = self.operand(shape.k, false);
+        let f_op = self.operand(shape.f, false);
+        let r1_seed = fill_local(shape.r1) == Some(r);
+        let r2_seed = fill_local(shape.r2) == Some(r);
+        let r1_op = (!r1_seed).then(|| self.operand(shape.r1, false));
+        let r2_op = (!r2_seed).then(|| self.operand(shape.r2, false));
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
+            .collect();
+        let group = next_site();
+        let (op, op2, a_first, f_first) = (shape.op, shape.op2, shape.a_first, shape.f_first);
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+                return run_loop(ev, f, &fallback);
+            }
+            let j0 = j0_op.eval(ev, f)?;
+            let seed = seed_op.eval(ev, f)?;
+            let m = m_op.eval(ev, f)?;
+            let i = i_op.eval(ev, f)?;
+            let k = k_op.eval(ev, f)?;
+            let fv = f_op.eval(ev, f)?;
+            let r1v = r1_op.as_ref().map(|op| op.eval(ev, f)).transpose()?;
+            let r2v = r2_op.as_ref().map(|op| op.eval(ev, f)).transpose()?;
+            let j0i = match &j0 {
+                Value::Int(n) => *n,
+                _ => return run_loop_seeded2(ev, f, &fallback, j0, seed),
+            };
+            let (m, row_i, row_k) = match (m, i, k) {
+                (Value::Int(m), Value::Int(i), Value::Int(k)) => (m, i, k),
+                _ => return run_loop_seeded2(ev, f, &fallback, Value::Int(j0i), seed),
+            };
+            let factor = match fv {
+                Value::Double(x) => x,
+                Value::Int(x) => x as f64,
+                _ => return run_loop_seeded2(ev, f, &fallback, Value::Int(j0i), seed),
+            };
+            let j0 = j0i;
+            let inp = crate::vm_ops::MatRowIn {
+                seed: &seed,
+                r1: r1v.as_ref(),
+                r2: r2v.as_ref(),
+                m,
+                j0,
+                row_i,
+                row_k,
+                f: factor,
+                op,
+                op2,
+                a_first,
+                f_first,
+            };
+            match crate::vm_ops::matrix_row_update(&inp) {
+                Some(v) => Ok(v),
+                None => run_loop_seeded2(ev, f, &fallback, Value::Int(j0), seed),
             }
         }))
     }
@@ -6486,6 +6564,208 @@ fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()>
         return None;
     }
     Some(())
+}
+
+/// A matrix-row loop's matched parts (see `try_matrix_row`).
+struct MatRow<'e> {
+    j_init: &'e Expr,
+    seed: &'e Expr,
+    m: &'e Expr,
+    i: &'e Expr,
+    k: &'e Expr,
+    f: &'e Expr,
+    r1: &'e Expr,
+    r2: &'e Expr,
+    op: crate::vm_ops::MatOp,
+    op2: crate::vm_ops::MatOp,
+    a_first: bool,
+    f_first: bool,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A `(nth (nth r x) y)`: the matrix, the row, the column, and the
+/// calls (inner first).
+fn mat_nth2(e: &Expr) -> Option<(&Expr, &Expr, &Expr, &DirectCall, &DirectCall)> {
+    let outer = core_call(e, "nth", 2)?;
+    let [mid, col] = outer.args.as_slice() else {
+        return None;
+    };
+    let (mat, row, inner) = fill_nth_call(mid)?;
+    Some((mat, row, col, inner, outer))
+}
+
+/// A matrix-row value's matched parts.
+struct MatVal<'e> {
+    op: crate::vm_ops::MatOp,
+    op2: crate::vm_ops::MatOp,
+    a_first: bool,
+    f_first: bool,
+    r1: &'e Expr,
+    i_side: &'e Expr,
+    r2: &'e Expr,
+    k_side: &'e Expr,
+    f_side: &'e Expr,
+    calls: [&'e DirectCall; 6],
+}
+
+/// An arithmetic core op by name.
+fn mat_op(name: &str) -> Option<crate::vm_ops::MatOp> {
+    match name {
+        "+" => Some(crate::vm_ops::MatOp::Add),
+        "-" => Some(crate::vm_ops::MatOp::Sub),
+        "*" => Some(crate::vm_ops::MatOp::Mul),
+        "/" => Some(crate::vm_ops::MatOp::Div),
+        _ => None,
+    }
+}
+
+/// A matrix-row value's outer op: `(op a (op2 ...))` in either
+/// order. Returns the op, the `a` side, and the inner call.
+fn mat_val_outer(
+    val: &Expr,
+) -> Option<(crate::vm_ops::MatOp, bool, &Expr, &DirectCall, &DirectCall)> {
+    let Expr::DirectNative(op_call) = val else {
+        return None;
+    };
+    let op = mat_op(crate::vm_ops::core_name(op_call)?)?;
+    let [x, y] = op_call.args.as_slice() else {
+        return None;
+    };
+    let a_first = mat_nth2(x).is_some();
+    let inner = if a_first { y } else { x };
+    let Expr::DirectNative(op2_call) = inner else {
+        return None;
+    };
+    Some((op, a_first, if a_first { x } else { y }, op_call, op2_call))
+}
+
+/// A matrix-row value (see [`mat_val_outer`]): the inner op's
+/// operands resolve to a double-`nth` over the counter and a local
+/// or literal factor.
+fn mat_val(val: &Expr, j: usize) -> Option<MatVal<'_>> {
+    let (op, a_first, a_side, op_call, op2_call) = mat_val_outer(val)?;
+    let op2 = mat_op(crate::vm_ops::core_name(op2_call)?)?;
+    let [p, q] = op2_call.args.as_slice() else {
+        return None;
+    };
+    let (r1, i_side, aj, in1, out1) = mat_nth2(a_side)?;
+    if fill_local(aj)? != j || !matches!(r1, Expr::Local(_)) {
+        return None;
+    }
+    let f_first = mat_nth2(q).is_some();
+    let (b_side, f_side) = if f_first { (q, p) } else { (p, q) };
+    let (r2, k_side, bj, in2, out2) = mat_nth2(b_side)?;
+    if fill_local(bj)? != j || !matches!(r2, Expr::Local(_)) {
+        return None;
+    }
+    if !matches!(f_side, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(r1) == Some(j) || fill_local(r2) == Some(j) {
+        return None;
+    }
+    Some(MatVal {
+        op,
+        op2,
+        a_first,
+        f_first,
+        r1,
+        i_side,
+        r2,
+        k_side,
+        f_side,
+        calls: [op_call, op2_call, in1, out1, in2, out2],
+    })
+}
+
+/// A matrix-row loop (see `try_matrix_row`), with the counter at
+/// lexical index `j`.
+fn mat_row_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    j: usize,
+) -> Option<MatRow<'e>> {
+    let r = j + 1;
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let [(jpat, j_init), (vpat, seed)] = bindings else {
+        return None;
+    };
+    if !matches!(jpat, Pattern::Symbol(_)) || !matches!(vpat, Pattern::Symbol(_)) {
+        return None;
+    }
+    if !matches!(j_init, Expr::Literal(Value::Int(_))) && core_call(j_init, "inc", 1).is_none() {
+        return None;
+    }
+    let [only] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let gt = core_call(test, ">=", 2)?;
+    sites.push(site_of(gt));
+    let [jj, m] = gt.args.as_slice() else {
+        return None;
+    };
+    if fill_local(jj)? != j || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(then)? != r {
+        return None;
+    }
+    let Expr::Recur(args) = els.as_ref() else {
+        return None;
+    };
+    let [inc_j, assoc] = args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc_j, "inc", j)?;
+    sites.push(site_of(inc));
+    let assoc_call = core_call(assoc, "assoc-in", 3)?;
+    sites.push(site_of(assoc_call));
+    let [rr, path, val] = assoc_call.args.as_slice() else {
+        return None;
+    };
+    if fill_local(rr)? != r {
+        return None;
+    }
+    let Expr::VecLit(path, None) = path else {
+        return None;
+    };
+    let [ipe, jpe] = path.as_slice() else {
+        return None;
+    };
+    if fill_local(jpe)? != j || !matches!(ipe, Expr::Local(_)) {
+        return None;
+    }
+    let mv = mat_val(val, j)?;
+    for c in mv.calls {
+        sites.push(site_of(c));
+    }
+    if fill_local(mv.i_side)? != fill_local(ipe)? {
+        return None;
+    }
+    if fill_local(ipe) == Some(j) || fill_local(mv.k_side) == Some(j) {
+        return None;
+    }
+    if matches!(mv.f_side, Expr::Local(idx) if *idx == j) {
+        return None;
+    }
+    Some(MatRow {
+        j_init,
+        seed,
+        m,
+        i: ipe,
+        k: mv.k_side,
+        f: mv.f_side,
+        r1: mv.r1,
+        r2: mv.r2,
+        op: mv.op,
+        op2: mv.op2,
+        a_first: mv.a_first,
+        f_first: mv.f_first,
+        sites,
+    })
 }
 
 /// A BFS loop (see `try_bfs_loop`), with the queue at lexical
