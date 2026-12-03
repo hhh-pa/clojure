@@ -2417,6 +2417,7 @@ impl Compiler {
             let total = pattern_count(elem_pat);
             crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
                 .into_iter()
+                .filter(|lex| *lex >= sbase)
                 .map(|lex| (lex, regs[lex - sbase], self.alloc()))
                 .collect()
         };
@@ -2528,6 +2529,7 @@ impl Compiler {
             let total = pattern_count(acc_pat) + pattern_count(elem_pat);
             crate::vm_live::free_enclosing(&arity.body, &[acc_pat, elem_pat], total, base)
                 .into_iter()
+                .filter(|lex| *lex >= sbase)
                 .map(|lex| (lex, regs[lex - sbase], self.alloc()))
                 .collect()
         };
@@ -4334,6 +4336,7 @@ mod tests {
             "(= (mapv (fn [[x :as v]] [x v]) [[1 2]]) [[1 [1 2]]])",
             "(= (let [u [1]] (mapv (fn [x] (+ x (first u))) u)) [2])",
             "(= (let [k 5] (mapv (fn [{x :x :or {x k}}] x) (vector {} k))) [5 5])",
+            "(= (let [o 100] ((fn [c] (mapv (fn [x] (+ x o c)) [1 2])) 10)) [111 112])",
             "(= (mapv #(Long/parseLong %) [\"1\" \"2\"]) [1 2])",
             "(= (mapv #(Integer/parseInt %) [\"3\"]) [3])",
             "(= (mapv (fn [s] (Long/parseLong s)) [\"4\"]) [4])",
@@ -4398,6 +4401,7 @@ mod tests {
             "(= (let [k 100] (reduce (fn [a x] (+ a x k)) 0 (eduction (map inc) [1 2]))) 205)",
             "(= (reduce (fn [a x] (+ a (* x x))) 0 (range 100)) 328350)",
             "(= (reduce (fn [a x] (conj a x)) [] (range 20)) (vec (range 20)))",
+            "(= (let [o 100] ((fn [c] (reduce (fn [a x] (+ a x o c)) 0 [1 2])) 10)) 223)",
             "(= (try (reduce (fn [a x] x) 0 5) (catch IllegalArgumentException _ :err)) :err)",
             "(= (with-redefs [reduce (fn [& _] :v)] (reduce (fn [a x] x) 0 [1])) :v)",
         ] {
