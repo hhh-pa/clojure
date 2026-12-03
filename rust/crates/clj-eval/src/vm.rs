@@ -2251,6 +2251,12 @@ impl Compiler {
         if let Some(code) = self.try_vec_concat(call) {
             return code;
         }
+        if let Some(code) = self.try_mapv_inline(call) {
+            return code;
+        }
+        if let Some(code) = self.try_reduce_inline(call) {
+            return code;
+        }
         self.compile_direct_plain(call)
     }
 
@@ -2295,6 +2301,191 @@ impl Compiler {
             }
             ev.with_native_span(span, |ev| {
                 crate::coll::vec_concat_owned(ev, values).map_err(|e| ev.throw(e))
+            })
+        }))
+    }
+
+    /// Inline `(mapv fn coll)` over a one-arg anonymous fn literal:
+    /// the body runs in the caller's frame per item (no call per
+    /// element), collecting into a transient. Captures resolve
+    /// like any enclosing locals; anything else (multi-arity or
+    /// named fns, bodies with their own loops, fns, recur or try,
+    /// a rebound `mapv`) runs the ordinary direct call.
+    fn try_mapv_inline(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([f, coll], Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = f else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+            return None;
+        };
+        if !mapv_inlineable(&arity.body) {
+            return None;
+        }
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        // Each operand compiles isolated first (no moves: enclosing
+        // liveness cannot see the inlined body's reads, so a capture
+        // moved by an operand would read nil); temps freed before
+        // params bind, so nested fns inside operands keep their own
+        // bases. Params then bind at the fn's base and the body gets
+        // its own last-uses (params and below stay put, temps move).
+        let saved = std::mem::take(&mut self.scope().last);
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        let base = self.visible();
+        let param = self.push_local();
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + 1);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.scope().last = saved;
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) {
+                return fallback(ev, f);
+            }
+            let mut cur = input.eval(ev, f)?;
+            ev.with_native_span(span, |ev| {
+                use crate::lazy::{StepUnit, step_unit};
+                let mut tv = clj_value::TransientVector::new();
+                loop {
+                    match step_unit(ev, &cur)? {
+                        StepUnit::Empty => break,
+                        StepUnit::One { head, tail } => {
+                            set_reg(&mut f.regs[param], head);
+                            let mut out = Value::Nil;
+                            for step in &body {
+                                out = step(ev, f)?;
+                            }
+                            tv.conj(out).expect("fresh transient accepts conj");
+                            cur = tail;
+                        }
+                        StepUnit::Chunk { items, tail } => {
+                            for head in items.iter().cloned() {
+                                set_reg(&mut f.regs[param], head);
+                                let mut out = Value::Nil;
+                                for step in &body {
+                                    out = step(ev, f)?;
+                                }
+                                tv.conj(out).expect("fresh transient accepts conj");
+                            }
+                            cur = tail;
+                        }
+                    }
+                }
+                Ok(Value::Vector(
+                    tv.persistent().expect("fresh transient is valid at freeze"),
+                ))
+            })
+        }))
+    }
+
+    /// Inline `(reduce fn init coll)` over a two-arg anonymous fn
+    /// literal: the body runs in the caller's frame per item with
+    /// the accumulator threaded through registers (no call per
+    /// element). Same shape rules as [`Self::try_mapv_inline`].
+    fn try_reduce_inline(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([f, init, coll], Some("reduce")) =
+            (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = f else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [Pattern::Symbol(_), Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+            return None;
+        };
+        if !mapv_inlineable(&arity.body) {
+            return None;
+        }
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        // Operands isolated first (moves off), then params at the
+        // fn's base and body last-uses over both params (see
+        // try_mapv_inline).
+        let saved = std::mem::take(&mut self.scope().last);
+        let om = self.mark();
+        let acc_op = self.operand(init, true);
+        self.reset(om);
+        let om = self.mark();
+        let coll_op = self.operand(coll, true);
+        self.reset(om);
+        let base = self.visible();
+        let acc = self.push_local();
+        let param = self.push_local();
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + 2);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.scope().last = saved;
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) {
+                return fallback(ev, f);
+            }
+            let acc_val = acc_op.eval(ev, f)?;
+            let mut cur = coll_op.eval(ev, f)?;
+            ev.with_native_span(span, |ev| {
+                use crate::lazy::{StepUnit, step_unit};
+                set_reg(&mut f.regs[acc], acc_val);
+                'outer: loop {
+                    match step_unit(ev, &cur)? {
+                        StepUnit::Empty => break,
+                        StepUnit::One { head, tail } => {
+                            set_reg(&mut f.regs[param], head);
+                            let mut out = Value::Nil;
+                            for step in &body {
+                                out = step(ev, f)?;
+                            }
+                            if let Some(inner) = crate::core::as_reduced(&out) {
+                                set_reg(&mut f.regs[acc], inner.clone());
+                                break 'outer;
+                            }
+                            set_reg(&mut f.regs[acc], out);
+                            cur = tail;
+                        }
+                        StepUnit::Chunk { items, tail } => {
+                            for head in items.iter().cloned() {
+                                set_reg(&mut f.regs[param], head);
+                                let mut out = Value::Nil;
+                                for step in &body {
+                                    out = step(ev, f)?;
+                                }
+                                if let Some(inner) = crate::core::as_reduced(&out) {
+                                    set_reg(&mut f.regs[acc], inner.clone());
+                                    break 'outer;
+                                }
+                                set_reg(&mut f.regs[acc], out);
+                            }
+                            cur = tail;
+                        }
+                    }
+                }
+                Ok(std::mem::replace(&mut f.regs[acc], Value::Nil))
             })
         }))
     }
@@ -3681,6 +3872,80 @@ fn conj_disj_shape(call: &DirectCall) -> Option<(&DirectCall, &Expr, &Expr, &Exp
     Some((disj, h, k, v))
 }
 
+/// Whether a `mapv` fn body inlines into the caller's frame (see
+/// `Compiler::try_mapv_inline`): no new numbering (`fn`, `loop`
+/// and friends rebind locals the inline scope does not model),
+/// no `recur` (it would target the wrong loop) and no `try`
+/// (unwinding through the fused loop is untested). Anything
+/// unlisted falls back rather than risk a miscompile.
+fn mapv_inlineable(body: &[Expr]) -> bool {
+    body.iter().all(mapv_inlineable_one)
+}
+
+fn mapv_inlineable_one(e: &Expr) -> bool {
+    match e {
+        Expr::Recur(_)
+        | Expr::Loop { .. }
+        | Expr::Fn(_)
+        | Expr::BoundFn { .. }
+        | Expr::LetFn { .. }
+        | Expr::Try { .. }
+        | Expr::Def { .. }
+        | Expr::DefMacro { .. }
+        | Expr::Ns { .. }
+        | Expr::Declare { .. } => false,
+        Expr::Literal(_)
+        | Expr::Quote(_)
+        | Expr::VarRef(_)
+        | Expr::Global(_)
+        | Expr::Local(_)
+        | Expr::NewThrowable { .. } => true,
+        Expr::If { test, then, els } => {
+            mapv_inlineable_one(test) && mapv_inlineable_one(then) && mapv_inlineable_one(els)
+        }
+        Expr::Do(body) => mapv_inlineable(body),
+        Expr::Let { bindings, body } => {
+            bindings.iter().all(|(_, init)| mapv_inlineable_one(init)) && mapv_inlineable(body)
+        }
+        Expr::Throw(inner) => mapv_inlineable_one(inner),
+        Expr::Set { val, .. } => mapv_inlineable_one(val),
+        Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => {
+            pairs.iter().all(|(_, init)| mapv_inlineable_one(init)) && mapv_inlineable(body)
+        }
+        Expr::WithBindings { map, body } => mapv_inlineable_one(map) && mapv_inlineable(body),
+        Expr::Assert { test, message, .. } => {
+            mapv_inlineable_one(test) && message.as_ref().is_none_or(|m| mapv_inlineable_one(m))
+        }
+        Expr::Time { expr } => mapv_inlineable_one(expr),
+        Expr::WithOutStr { body, .. } => mapv_inlineable(body),
+        Expr::WithInStr { s, body, .. } => mapv_inlineable_one(s) && mapv_inlineable(body),
+        Expr::LazySeqStar { body } => mapv_inlineable(body),
+        Expr::DelayStar { body, .. } => mapv_inlineable(body),
+        Expr::Locking { lockee, body } => mapv_inlineable_one(lockee) && mapv_inlineable(body),
+        Expr::Sync { body } | Expr::Io { body } => mapv_inlineable(body),
+        Expr::CaseStar {
+            expr,
+            default,
+            cases,
+            ..
+        } => {
+            mapv_inlineable_one(expr)
+                && mapv_inlineable_one(default)
+                && cases
+                    .iter()
+                    .all(|(_, test, then)| mapv_inlineable_one(test) && mapv_inlineable_one(then))
+        }
+        Expr::Invoke { head, args, .. } => mapv_inlineable_one(head) && mapv_inlineable(args),
+        Expr::DirectNative(call) => mapv_inlineable(&call.args),
+        Expr::InlineCall(inner) => mapv_inlineable(&inner.args) && mapv_inlineable(&inner.body),
+        Expr::VecLit(items, _) => mapv_inlineable(items),
+        Expr::SetLit(items, _) => mapv_inlineable(items),
+        Expr::MapLit(pairs, _) => pairs
+            .iter()
+            .all(|(k, v)| mapv_inlineable_one(k) && mapv_inlineable_one(v)),
+    }
+}
+
 /// A `(Math/pow x y)` static call's parts (`None` for any
 /// other shape): the head var, the class and member consts, and
 /// the value operands.
@@ -3885,6 +4150,76 @@ mod tests {
     }
 
     #[test]
+    fn mapv_inline_runs_literal_bodies_without_calls() {
+        // `(mapv (fn [x] ...) coll)` over a one-arg anonymous fn
+        // inlines the body per item; captures resolve, and the rest
+        // falls back.
+        let mut eval = crate::boot();
+        eval.eval_source("(defn mv2 [c] (mapv (fn [x] (* x 2)) c))")
+            .unwrap();
+        for src in [
+            "(= (mapv (fn [x] (* x 2)) [1 2 3]) [2 4 6])",
+            "(= (let [k 10] (mapv (fn [x] (+ x k)) [1 2])) [11 12])",
+            "(= (mapv (fn [x] (if (pos? x) :p :n)) [-1 2]) [:n :p])",
+            "(= (mapv (fn [x] x) nil) [])",
+            "(= (mapv (fn [[a b]] (+ a b)) [[1 2] [3 4]]) [3 7])",
+            "(= (mapv str [1 2]) [\"1\" \"2\"])",
+            "(= (mapv (fn ([x] x) ([x y] y)) [1]) [1])",
+            "(= (mapv (fn [& xs] xs) [1]) [[1]])",
+            "(= (mapv (fn foo [x] x) [1 2]) [1 2])",
+            "(= (mapv (fn [x] ((fn [y] y) x)) [1 2]) [1 2])",
+            "(= (mapv (fn [x] (loop [i x] (if (zero? i) :d (recur (dec i))))) [2]) [:d])",
+            "(= (try (mapv (fn [x] x) 5) (catch IllegalArgumentException _ :err)) :err)",
+            "(= (let [p {:a 1}] (mapv (fn [k] (get p k)) (keys p))) [1])",
+            "(= (mv2 [1 2]) [2 4])",
+            "(= (with-redefs [mapv (fn [& _] :v)] (mv2 [1])) :v)",
+            "(= (with-redefs [mapv (fn [& _] :v)] (mapv (fn [x] x) [1])) :v)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn reduce_inline_runs_literal_bodies_without_calls() {
+        // `(reduce (fn [a x] ...) init coll)` threads the
+        // accumulator through registers; the rest falls back.
+        let mut eval = crate::boot();
+        eval.eval_source("(defn rd2 [c] (reduce (fn [a x] (+ a x)) 0 c))")
+            .unwrap();
+        for src in [
+            "(= (reduce (fn [a x] (+ a x)) 0 [1 2 3]) 6)",
+            "(= (reduce (fn bar [a x] (+ a x)) 0 [1 2]) 3)",
+            "(= (reduce (fn [a & xs] a) 0 [1]) 0)",
+            "(= (rd2 [1 2]) 3)",
+            "(= (with-redefs [reduce (fn [& _] :v)] (rd2 [1])) :v)",
+            "(= (let [k 10] (reduce (fn [a x] (+ a (* x k))) 0 [1 2])) 30)",
+            "(= (reduce (fn [a x] (if (pos? x) (inc a) a)) 0 [-1 2 -3 4]) 2)",
+            "(= (reduce (fn [a x] (+ a x)) 99 nil) 99)",
+            "(= (reduce (fn [a x] (if (> x 2) (reduced a) (+ a x))) 0 [1 2 3 4]) 3)",
+            "(= (reduce (fn [a x] (+ a x)) 0 (range 4)) 6)",
+            "(= (let [p {:a 1}] (reduce (fn [a k] (conj a (get p k))) [] (keys p))) [1])",
+            "(= (reduce + 0 [1 2 3]) 6)",
+            "(= (reduce + 0.0 [1 2]) 3.0)",
+            "(= (try (reduce + 9223372036854775807 [1]) (catch ArithmeticException _ :err)) :err)",
+            "(= (with-redefs [+ (fn [& _] :v)] (reduce + 0 [1])) :v)",
+            "(= (reduce (fn ([a x] (+ a x)) ([a x y] x)) 0 [1 2]) 3)",
+            "(= (reduce (fn [a [x y]] (+ a x y)) 0 [[1 2]]) 3)",
+            "(= (try (reduce (fn [a x] x) 0 5) (catch IllegalArgumentException _ :err)) :err)",
+            "(= (with-redefs [reduce (fn [& _] :v)] (reduce (fn [a x] x) 0 [1])) :v)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
     fn vec_concat_owned_walks_non_vector_parts() {
         // Defensive: the fused call filters to vectors first, so
         // this arm only runs when called directly.
@@ -3897,6 +4232,68 @@ mod tests {
         let mut eval2 = crate::boot();
         let want = eval2.eval_source("[9 0 1 2]").unwrap().pop().unwrap();
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn mapv_inlineable_walks_exotic_forms() {
+        use super::{Expr, Var};
+
+        let local = Expr::Local(0);
+        let var = Var {
+            id: 0,
+            sym: clj_value::Symbol::new(None, "x"),
+        };
+        let sym = clj_value::Symbol::new(None, "s");
+        assert!(super::mapv_inlineable(&[
+            Expr::Set {
+                var: var.clone(),
+                val: Box::new(local.clone()),
+            },
+            Expr::WithBindings {
+                map: Box::new(local.clone()),
+                body: vec![local.clone()],
+            },
+            Expr::Assert {
+                test: Box::new(local.clone()),
+                message: Some(Box::new(local.clone())),
+                form: String::new(),
+            },
+            Expr::Assert {
+                test: Box::new(local.clone()),
+                message: None,
+                form: String::new(),
+            },
+            Expr::Time {
+                expr: Box::new(local.clone()),
+            },
+            Expr::WithOutStr {
+                out: sym.clone(),
+                body: vec![local.clone()],
+            },
+            Expr::WithInStr {
+                input: sym.clone(),
+                s: Box::new(local.clone()),
+                body: vec![local.clone()],
+            },
+            Expr::LazySeqStar {
+                body: std::sync::Arc::new(vec![local.clone()]),
+            },
+            Expr::DelayStar {
+                display: String::new(),
+                body: vec![local.clone()],
+            },
+            Expr::Locking {
+                lockee: Box::new(local.clone()),
+                body: vec![local.clone()],
+            },
+            Expr::Sync {
+                body: vec![local.clone()],
+            },
+            Expr::Io {
+                body: vec![local.clone()],
+            },
+        ]));
+        assert!(!super::mapv_inlineable(&[Expr::Recur(vec![local])]));
     }
 
     #[test]
