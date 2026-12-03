@@ -2754,16 +2754,21 @@ impl Compiler {
     /// anonymous fn literal: the walk runs the coll directly (no
     /// map thunk between the reduce and its realization), the
     /// body runs in the caller's frame per item, and the running
-    /// sum threads through registers. The `+` evaluates first
-    /// and must be the native adder at run time (anything else —
-    /// a rebound or shadowed `+` — runs the ordinary call, with
-    /// no double evaluation: only the pure `+` read repeats).
-    /// Same fn-shape rules as [`Self::try_mapv_inline`].
+    /// sum threads through registers. The two-arg form seeds the
+    /// sum from the first mapped item (calling `+` on empty, like
+    /// the native). The `+` evaluates first and must be the native
+    /// adder at run time (anything else — a rebound or shadowed
+    /// `+` — runs the ordinary call, with no double evaluation:
+    /// only the pure `+` read repeats). Same fn-shape rules as
+    /// [`Self::try_mapv_inline`].
     fn try_reduce_add_map(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([f, init, mapform], Some("reduce")) =
-            (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
+        let (args, Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
             return None;
+        };
+        let (f, init, mapform) = match args {
+            [f, init, mapform] => (f, Some(init), mapform),
+            [f, mapform] => (f, None, mapform),
+            _ => return None,
         };
         if !matches!(f, Expr::Global(_) | Expr::Local(_)) {
             return None;
@@ -2820,7 +2825,7 @@ impl Compiler {
         let add_op = self.operand(f, false);
         self.reset(om);
         let om = self.mark();
-        let acc_op = self.operand(init, true);
+        let acc_op = init.map(|init| self.operand(init, true));
         self.reset(om);
         let om = self.mark();
         let coll_op = self.operand(mapcoll, true);
@@ -2849,7 +2854,10 @@ impl Compiler {
                 Some(prep @ Prepared::Native(n)) if n.fast == crate::ext::FastArith::Add => prep,
                 _ => return fallback(ev, f),
             };
-            let acc_val = acc_op.eval(ev, f)?;
+            let acc_val = match &acc_op {
+                Some(op) => Some(op.eval(ev, f)?),
+                None => None,
+            };
             let cur = coll_op.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
                 use crate::ns::signal_to_native;
@@ -2867,12 +2875,20 @@ impl Compiler {
                     // Sums never reduce (`+` throws on a reduced
                     // value rather than returning one, like the
                     // native step).
-                    let taken = std::mem::replace(&mut acc, Value::Nil);
-                    acc = prep.call2(ev, taken, out).map_err(signal_to_native)?;
+                    match acc.take() {
+                        Some(taken) => {
+                            acc = Some(prep.call2(ev, taken, out).map_err(signal_to_native)?);
+                        }
+                        None => acc = Some(out),
+                    }
                     Ok(Walk::Continue)
                 })
                 .map_err(|e| ev.throw(e))?;
-                Ok(acc)
+                match acc {
+                    Some(v) => Ok(v),
+                    // Empty two-arg walk: call `+`, like the native.
+                    None => crate::seqs::call_checked(ev, &add_val, &[]).map_err(|e| ev.throw(e)),
+                }
             })
         }))
     }
@@ -5200,6 +5216,11 @@ mod tests {
             "(= (with-redefs [reduce (fn [& _] :v)] (reduce + 0 (map (fn [x] x) [1]))) :v)",
             "(= (let [m (map inc [1 2])] (reduce + 0 m)) 5)",
             "(= (reduce + 0 (filter pos? [-1 2])) 2)",
+            "(= (reduce + (map (fn [x] (* x x)) [1 2 3])) 14)",
+            "(= (reduce + (map (fn [x] x) [])) 0)",
+            "(= (reduce + (map (fn [x] x) nil)) 0)",
+            "(= (reduce + (map (fn [x] \"a\") [1])) \"a\")",
+            "(= (reduce + (map (fn [[a b]] (+ a b)) [[1 2]])) 3)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
