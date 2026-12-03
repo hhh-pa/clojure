@@ -2329,6 +2329,9 @@ impl Compiler {
         if let Some(exec) = self.try_static_pow(head, args, span) {
             return exec;
         }
+        if let Some(exec) = self.try_static_abs(head, args, span) {
+            return exec;
+        }
         self.compile_general_invoke(head, args, span)
     }
 
@@ -3922,6 +3925,35 @@ impl Compiler {
         }))
     }
 
+    /// Run `(Math/abs x)` over ints and doubles without the static
+    /// dispatch (wrapping, like the JVM). Anything else (a rebound
+    /// `__static*`, other types) re-resolves and runs the ordinary
+    /// call, which keeps overloads and errors.
+    fn try_static_abs(&mut self, head: &Expr, args: &[Expr], span: Span) -> Option<Exec> {
+        let (var, fqn, member, x) = static_abs_shape(head, args)?;
+        let x = self.operand(x, true);
+        let site = next_site();
+        let var = var.clone();
+        let fallback = self.compile_general_invoke(head, args, span);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(site, |ev| is_native_static(ev, &var)) {
+                return fallback(ev, f);
+            }
+            let a = x.eval(ev, f)?;
+            match &a {
+                Value::Int(n) => return Ok(Value::Int(n.wrapping_abs())),
+                Value::Double(x) => return Ok(Value::Double(x.abs())),
+                _ => {}
+            }
+            let callee = ev.deref_var_cached(var.id, &var.sym);
+            let mut values: SmallVec<[Value; 4]> = SmallVec::new();
+            values.push(fqn.clone());
+            values.push(member.clone());
+            values.push(a);
+            ev.invoke_args(&callee, values, span)
+        }))
+    }
+
     /// Fuse the reads of `(nth coll (peek stack))` when both operands
     /// are already available and both core vars still hold their natives.
     fn try_nth_peek(&mut self, call: &DirectCall) -> Option<Exec> {
@@ -5425,6 +5457,33 @@ fn static_pow_shape<'e>(
     ))
 }
 
+/// A `(Math/abs x)` static call's parts (`None` for any other
+/// shape): the head var, the class and member consts, and the
+/// value operand.
+fn static_abs_shape<'e>(
+    head: &'e Expr,
+    args: &'e [Expr],
+) -> Option<(&'e Var, Value, Value, &'e Expr)> {
+    let Expr::Global(var) = head else {
+        return None;
+    };
+    if var.sym.namespace() != Some("clojure.core") || var.sym.name() != "__static*" {
+        return None;
+    }
+    let [fqn, member, x] = args else {
+        return None;
+    };
+    let (Some(fqn), Some(member)) = (str_const(fqn), str_const(member)) else {
+        return None;
+    };
+    (&fqn[..] == "java.lang.Math" && &member[..] == "abs").then_some((
+        var,
+        Value::Str(fqn),
+        Value::Str(member),
+        x,
+    ))
+}
+
 /// A string constant's text (quoted or literal).
 fn str_const(e: &Expr) -> Option<Arc<str>> {
     if let Expr::Quote(Value::Str(s)) | Expr::Literal(Value::Str(s)) = e {
@@ -6048,6 +6107,94 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn static_abs_runs_ints_and_doubles_inline() {
+        // `(Math/abs x)` answers ints and doubles without the
+        // static dispatch; anything else re-resolves.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (Math/abs -5) 5)",
+            "(= (Math/abs 5) 5)",
+            "(= (Math/abs -5.5) 5.5)",
+            "(= (Math/abs -9223372036854775808) -9223372036854775808)",
+            "(= (Math/abs -0.0) 0.0)",
+            "(= (Math/abs 5N) 5.0)",
+            "(= (try (Math/abs \"a\") (catch ClassCastException _ :err)) :err)",
+            "(= (with-redefs [clojure.core/__static* (fn [& _] :v)] (Math/abs -5)) :v)",
+            "(= (Math/pow 2.0 3.0) 8.0)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_abs_shape_leaves_computed_names_to_general_invocation() {
+        use super::{Expr, Var};
+
+        let head = Expr::Global(Var {
+            id: 0,
+            sym: clj_value::Symbol::new(Some("clojure.core"), "__static*"),
+        });
+        let abs = clj_value::Value::Str("abs".into());
+        // Computed names (not string consts) never match.
+        assert!(
+            super::static_abs_shape(
+                &head,
+                &[Expr::Local(0), Expr::Quote(abs.clone()), Expr::Local(1)]
+            )
+            .is_none()
+        );
+        assert!(
+            super::static_abs_shape(
+                &head,
+                &[Expr::Quote(abs.clone()), Expr::Local(0), Expr::Local(1)]
+            )
+            .is_none()
+        );
+        // Other classes, members, and arities never match.
+        let math = clj_value::Value::Str("java.lang.Math".into());
+        assert!(
+            super::static_abs_shape(
+                &head,
+                &[
+                    Expr::Quote(math.clone()),
+                    Expr::Quote(abs.clone()),
+                    Expr::Local(0),
+                    Expr::Local(1)
+                ]
+            )
+            .is_none()
+        );
+        let max = clj_value::Value::Str("max".into());
+        assert!(
+            super::static_abs_shape(
+                &head,
+                &[
+                    Expr::Quote(math.clone()),
+                    Expr::Quote(max.clone()),
+                    Expr::Local(0)
+                ]
+            )
+            .is_none()
+        );
+        let long = clj_value::Value::Str("java.lang.Long".into());
+        assert!(
+            super::static_abs_shape(
+                &head,
+                &[
+                    Expr::Quote(long.clone()),
+                    Expr::Quote(abs.clone()),
+                    Expr::Local(0)
+                ]
+            )
+            .is_none()
+        );
     }
 
     #[test]
