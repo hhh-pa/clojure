@@ -2750,7 +2750,7 @@ impl Compiler {
         if let Some(code) = self.try_reduce_inline(call) {
             return code;
         }
-        if let Some(code) = self.try_reduce_add_map(call) {
+        if let Some(code) = self.try_reduce_fold_map(call) {
             return code;
         }
         if let Some(code) = self.try_some_inline(call) {
@@ -3333,18 +3333,18 @@ impl Compiler {
         }))
     }
 
-    /// Fuse `(reduce + init (map fn coll))` over a one-arg
+    /// Fuse `(reduce f init (map fn coll))` over a one-arg
     /// anonymous fn literal: the walk runs the coll directly (no
     /// map thunk between the reduce and its realization), the
     /// body runs in the caller's frame per item, and the running
-    /// sum threads through registers. The two-arg form seeds the
-    /// sum from the first mapped item (calling `+` on empty, like
-    /// the native). The `+` evaluates first and must be the native
-    /// adder at run time (anything else — a rebound or shadowed
-    /// `+` — runs the ordinary call, with no double evaluation:
-    /// only the pure `+` read repeats). Same fn-shape rules as
-    /// [`Self::try_mapv_inline`].
-    fn try_reduce_add_map(&mut self, call: &DirectCall) -> Option<Exec> {
+    /// value threads through registers. The two-arg form seeds
+    /// from the first mapped item (calling `f` on empty, like the
+    /// native). The `f` evaluates first and must prepare at run
+    /// time (anything else runs the ordinary call, with no double
+    /// evaluation: only the pure `f` read repeats). A `reduced`
+    /// step stops the walk with its value, like the native. Same
+    /// fn-shape rules as [`Self::try_mapv_inline`].
+    fn try_reduce_fold_map(&mut self, call: &DirectCall) -> Option<Exec> {
         let (args, Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
             return None;
         };
@@ -3403,7 +3403,7 @@ impl Compiler {
                 .collect()
         };
         let om = self.mark();
-        // The `+` read never moves: the fallback re-reads it when
+        // The `f` read never moves: the fallback re-reads it when
         // the value check fails (a moved local would read nil).
         let add_op = self.operand(f, false);
         self.reset(om);
@@ -3434,7 +3434,7 @@ impl Compiler {
             }
             let add_val = add_op.eval(ev, f)?;
             let prep = match Prepared::of(&add_val, 2) {
-                Some(prep @ Prepared::Native(n)) if n.fast == crate::ext::FastArith::Add => prep,
+                Some(prep) => prep,
                 _ => return fallback(ev, f),
             };
             let acc_val = match &acc_op {
@@ -3455,12 +3455,14 @@ impl Compiler {
                     for step in body.iter() {
                         out = step(ev, f).map_err(signal_to_native)?;
                     }
-                    // Sums never reduce (`+` throws on a reduced
-                    // value rather than returning one, like the
-                    // native step).
                     match acc.take() {
                         Some(taken) => {
-                            acc = Some(prep.call2(ev, taken, out).map_err(signal_to_native)?);
+                            let stepped = prep.call2(ev, taken, out).map_err(signal_to_native)?;
+                            if let Some(unwrapped) = crate::core::as_reduced(&stepped) {
+                                acc = Some(unwrapped.clone());
+                                return Ok(Walk::Stop);
+                            }
+                            acc = Some(stepped);
                         }
                         None => acc = Some(out),
                     }
@@ -3469,7 +3471,7 @@ impl Compiler {
                 .map_err(|e| ev.throw(e))?;
                 match acc {
                     Some(v) => Ok(v),
-                    // Empty two-arg walk: call `+`, like the native.
+                    // Empty two-arg walk: call `f`, like the native.
                     None => crate::seqs::call_checked(ev, &add_val, &[]).map_err(|e| ev.throw(e)),
                 }
             })
@@ -6785,8 +6787,8 @@ mod tests {
 
     #[test]
     fn reduce_add_map_fuses_sums_over_maps() {
-        // `(reduce + init (map fn coll))` walks the coll directly
-        // (no map thunk), summing the inlined body per item; the
+        // `(reduce f init (map fn coll))` walks the coll directly
+        // (no map thunk), folding the inlined body per item; the
         // rest falls back.
         let mut eval = crate::boot();
         for src in [
@@ -6816,6 +6818,12 @@ mod tests {
             "(= (reduce + (map (fn [x] x) nil)) 0)",
             "(= (reduce + (map (fn [x] \"a\") [1])) \"a\")",
             "(= (reduce + (map (fn [[a b]] (+ a b)) [[1 2]])) 3)",
+            "(= (reduce max 0 (map (fn [x] (* x x)) [1 2 3])) 9)",
+            "(= (reduce min 9 (map (fn [x] (* x x)) [1 2 3])) 1)",
+            "(= (reduce max (map (fn [x] x) [1 3 2])) 3)",
+            "(= (let [f (fn [a x] (if (> x 2) (reduced :stop) (+ a x)))] (reduce f 0 (map (fn [x] x) [1 2 3 4]))) :stop)",
+            "(= (let [f (fn [a x] (+ a x))] (reduce f 0 (map (fn [x] x) [1 2 3]))) 6)",
+            "(= (reduce str \"\" (map (fn [x] x) [1 2])) \"12\")",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
