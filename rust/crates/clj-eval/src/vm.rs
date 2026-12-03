@@ -2386,6 +2386,12 @@ impl Compiler {
         if !mapv_inlineable(&arity.body) {
             return None;
         }
+        if mapv_static_parse_shape(arity) {
+            // The native answers static numeric parses in one Rust
+            // loop (see `try_mapv_static_parse`): per-item inlined
+            // calls would only bypass it.
+            return None;
+        }
         let site = crate::vm_ops::Site::new(site_of(call));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
@@ -2434,58 +2440,27 @@ impl Compiler {
             for (src, dst) in &frozen {
                 f.regs[*dst] = f.regs[*src].clone();
             }
-            let mut cur = input.eval(ev, f)?;
+            let cur = input.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
-                use crate::lazy::{StepUnit, step_unit};
+                use crate::ns::signal_to_native;
+                use crate::seqs::{Walk, walk_seq};
+                // The native's own walk (indexed vectors, split
+                // spans, ranges; seqs last): only the per-item call
+                // is inlined.
                 let mut tv = clj_value::TransientVector::new();
-                // Vectors iterate indexed, like `walk_direct`:
-                // stepping them as seqs chunk-copies the trie per
-                // item.
-                if let Value::Vector(v) = &cur {
-                    for head in v.iter() {
-                        set_reg(&mut f.regs[raw], head);
-                        if let Some(bind) = &bind {
-                            bind(ev, f)?;
-                        }
-                        let mut out = Value::Nil;
-                        for step in &body {
-                            out = step(ev, f)?;
-                        }
-                        tv.conj(out).expect("fresh transient accepts conj");
+                walk_seq(ev, cur, |ev, head| {
+                    set_reg(&mut f.regs[raw], head.clone());
+                    if let Some(bind) = &bind {
+                        bind(ev, f).map_err(signal_to_native)?;
                     }
-                } else {
-                    loop {
-                        match step_unit(ev, &cur)? {
-                            StepUnit::Empty => break,
-                            StepUnit::One { head, tail } => {
-                                set_reg(&mut f.regs[raw], head);
-                                if let Some(bind) = &bind {
-                                    bind(ev, f)?;
-                                }
-                                let mut out = Value::Nil;
-                                for step in &body {
-                                    out = step(ev, f)?;
-                                }
-                                tv.conj(out).expect("fresh transient accepts conj");
-                                cur = tail;
-                            }
-                            StepUnit::Chunk { items, tail } => {
-                                for head in items.iter().cloned() {
-                                    set_reg(&mut f.regs[raw], head);
-                                    if let Some(bind) = &bind {
-                                        bind(ev, f)?;
-                                    }
-                                    let mut out = Value::Nil;
-                                    for step in &body {
-                                        out = step(ev, f)?;
-                                    }
-                                    tv.conj(out).expect("fresh transient accepts conj");
-                                }
-                                cur = tail;
-                            }
-                        }
+                    let mut out = Value::Nil;
+                    for step in body.iter() {
+                        out = step(ev, f).map_err(signal_to_native)?;
                     }
-                }
+                    tv.conj(out).expect("fresh transient accepts conj");
+                    Ok(Walk::Continue)
+                })
+                .map_err(|e| ev.throw(e))?;
                 Ok(Value::Vector(
                     tv.persistent().expect("fresh transient is valid at freeze"),
                 ))
@@ -2497,7 +2472,9 @@ impl Compiler {
     /// literal: the body runs in the caller's frame per item with
     /// the accumulator threaded through registers (no call per
     /// element). Destructured params unpack per item, like the
-    /// fn's own binds. Same shape rules as [`Self::try_mapv_inline`].
+    /// fn's own binds. Eductions run the native (completing),
+    /// and long ranges try the scalar tier first. Same shape
+    /// rules as [`Self::try_mapv_inline`].
     fn try_reduce_inline(&mut self, call: &DirectCall) -> Option<Exec> {
         let ([f, init, coll], Some("reduce")) =
             (call.args.as_slice(), crate::vm_ops::core_name(call))
@@ -2542,6 +2519,12 @@ impl Compiler {
         let base = self.visible();
         let saved = std::mem::take(&mut self.scope().last);
         self.freeze_enclosing(&frozen);
+        // The fn value for the guard paths below, compiled under
+        // the freeze (its captures read the frozen regs, so it may
+        // evaluate after the operands moved) and before the params
+        // bind (its scope base is the enclosing count, like any
+        // nested fn's).
+        let fun_op = self.operand(f, true);
         let acc = self.bind_inline_param(acc_pat);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
@@ -2562,78 +2545,56 @@ impl Compiler {
                 f.regs[*dst] = f.regs[*src].clone();
             }
             let acc_val = acc_op.eval(ev, f)?;
-            let mut cur = coll_op.eval(ev, f)?;
-            ev.with_native_span(span, |ev| {
-                use crate::lazy::{StepUnit, step_unit};
-                set_reg(&mut f.regs[acc_raw], acc_val);
-                // Vectors iterate indexed, like `walk_direct` (see
-                // try_mapv_inline).
-                if let Value::Vector(v) = &cur {
-                    for head in v.iter() {
-                        if let Some(bind) = &acc_bind {
-                            bind(ev, f)?;
-                        }
-                        set_reg(&mut f.regs[elem_raw], head);
-                        if let Some(bind) = &elem_bind {
-                            bind(ev, f)?;
-                        }
-                        let mut out = Value::Nil;
-                        for step in &body {
-                            out = step(ev, f)?;
-                        }
-                        if let Some(inner) = crate::core::as_reduced(&out) {
-                            set_reg(&mut f.regs[acc_raw], inner.clone());
-                            break;
-                        }
-                        set_reg(&mut f.regs[acc_raw], out);
-                    }
-                } else {
-                    'outer: loop {
-                        match step_unit(ev, &cur)? {
-                            StepUnit::Empty => break,
-                            StepUnit::One { head, tail } => {
-                                if let Some(bind) = &acc_bind {
-                                    bind(ev, f)?;
-                                }
-                                set_reg(&mut f.regs[elem_raw], head);
-                                if let Some(bind) = &elem_bind {
-                                    bind(ev, f)?;
-                                }
-                                let mut out = Value::Nil;
-                                for step in &body {
-                                    out = step(ev, f)?;
-                                }
-                                if let Some(inner) = crate::core::as_reduced(&out) {
-                                    set_reg(&mut f.regs[acc_raw], inner.clone());
-                                    break 'outer;
-                                }
-                                set_reg(&mut f.regs[acc_raw], out);
-                                cur = tail;
-                            }
-                            StepUnit::Chunk { items, tail } => {
-                                for head in items.iter().cloned() {
-                                    if let Some(bind) = &acc_bind {
-                                        bind(ev, f)?;
-                                    }
-                                    set_reg(&mut f.regs[elem_raw], head);
-                                    if let Some(bind) = &elem_bind {
-                                        bind(ev, f)?;
-                                    }
-                                    let mut out = Value::Nil;
-                                    for step in &body {
-                                        out = step(ev, f)?;
-                                    }
-                                    if let Some(inner) = crate::core::as_reduced(&out) {
-                                        set_reg(&mut f.regs[acc_raw], inner.clone());
-                                        break 'outer;
-                                    }
-                                    set_reg(&mut f.regs[acc_raw], out);
-                                }
-                                cur = tail;
-                            }
+            let cur = coll_op.eval(ev, f)?;
+            // Eductions complete through the native (see
+            // `reduce_early`): run it on the evaluated values.
+            if crate::xform::Eduction::parts(&cur).is_some() {
+                let f_val = fun_op.eval(ev, f)?;
+                return ev.with_native_span(span, |ev| {
+                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                    args.push(f_val);
+                    args.push(acc_val);
+                    args.push(cur);
+                    crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+                });
+            }
+            // A long range may run the scalar tier (see
+            // `try_reduce_long_range`); when it declines, the walk
+            // below runs on the evaluated values.
+            if let Some((start, step, count)) = crate::seqs::long_range(&cur) {
+                if let Ok(n) = usize::try_from(count) {
+                    if n >= 8 {
+                        let f_val = fun_op.eval(ev, f)?;
+                        if let Some(v) = reduce_range(ev, &f_val, &acc_val, start, step, n) {
+                            return Ok(v);
                         }
                     }
                 }
+            }
+            ev.with_native_span(span, |ev| {
+                use crate::ns::signal_to_native;
+                use crate::seqs::{Walk, walk_seq};
+                set_reg(&mut f.regs[acc_raw], acc_val);
+                walk_seq(ev, cur, |ev, head| {
+                    if let Some(bind) = &acc_bind {
+                        bind(ev, f).map_err(signal_to_native)?;
+                    }
+                    set_reg(&mut f.regs[elem_raw], head.clone());
+                    if let Some(bind) = &elem_bind {
+                        bind(ev, f).map_err(signal_to_native)?;
+                    }
+                    let mut out = Value::Nil;
+                    for step in body.iter() {
+                        out = step(ev, f).map_err(signal_to_native)?;
+                    }
+                    if let Some(inner) = crate::core::as_reduced(&out) {
+                        set_reg(&mut f.regs[acc_raw], inner.clone());
+                        return Ok(Walk::Stop);
+                    }
+                    set_reg(&mut f.regs[acc_raw], out);
+                    Ok(Walk::Continue)
+                })
+                .map_err(|e| ev.throw(e))?;
                 Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
             })
         }))
@@ -4021,6 +3982,39 @@ fn conj_disj_shape(call: &DirectCall) -> Option<(&DirectCall, &Expr, &Expr, &Exp
     Some((disj, h, k, v))
 }
 
+/// Whether the arity is the native static-parser shape (a
+/// single `__static*` numeric parse over a symbol param): the
+/// native answers those in one Rust loop (see
+/// [`crate::classemu::try_mapv_static_parse`]).
+fn mapv_static_parse_shape(arity: &Arity) -> bool {
+    if !matches!(arity.fixed.as_slice(), [Pattern::Symbol(_)]) {
+        return false;
+    }
+    let [Expr::Invoke { head, args, .. }] = arity.body.as_slice() else {
+        return false;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return false;
+    };
+    if var.sym.namespace() != Some("clojure.core") || var.sym.name() != "__static*" {
+        return false;
+    }
+    let [
+        Expr::Quote(Value::Str(class)),
+        Expr::Quote(Value::Str(method)),
+        Expr::Local(_),
+    ] = args.as_slice()
+    else {
+        return false;
+    };
+    matches!(
+        (class.as_ref(), method.as_ref()),
+        ("java.lang.Long", "parseLong")
+            | ("java.lang.Integer", "parseInt")
+            | ("java.lang.Double", "parseDouble")
+    )
+}
+
 /// Whether a `mapv` fn body inlines into the caller's frame (see
 /// `Compiler::try_mapv_inline`): no new numbering (`fn`, `loop`
 /// and friends rebind locals the inline scope does not model),
@@ -4306,6 +4300,7 @@ mod tests {
         let mut eval = crate::boot();
         eval.eval_source("(defn mv2 [c] (mapv (fn [x] (* x 2)) c))")
             .unwrap();
+        eval.eval_source("(defn plus1 [x] (+ x 1))").unwrap();
         for src in [
             "(= (mapv (fn [x] (* x 2)) [1 2 3]) [2 4 6])",
             "(= (let [k 10] (mapv (fn [x] (+ x k)) [1 2])) [11 12])",
@@ -4318,6 +4313,14 @@ mod tests {
             "(= (mapv (fn [[x :as v]] [x v]) [[1 2]]) [[1 [1 2]]])",
             "(= (let [u [1]] (mapv (fn [x] (+ x (first u))) u)) [2])",
             "(= (let [k 5] (mapv (fn [{x :x :or {x k}}] x) (vector {} k))) [5 5])",
+            "(= (mapv #(Long/parseLong %) [\"1\" \"2\"]) [1 2])",
+            "(= (mapv #(Integer/parseInt %) [\"3\"]) [3])",
+            "(= (mapv (fn [s] (Long/parseLong s)) [\"4\"]) [4])",
+            "(= (mapv (fn [[x]] (Long/parseLong x)) [[\"5\"]]) [5])",
+            "(= (mapv (fn [f] (f 1)) [inc]) [2])",
+            "(= (mapv (fn [x] (plus1 x)) [1]) [2])",
+            "(= (mapv (fn [s] (Long/parseLong s 16)) [\"ff\"]) [255])",
+            "(= (mapv (fn [x] (Long/bitCount x)) [255]) [8])",
             "(= (mapv str [1 2]) [\"1\" \"2\"])",
             "(= (mapv (fn ([x] x) ([x y] y)) [1]) [1])",
             "(= (mapv (fn [& xs] xs) [1]) [[1]])",
@@ -4370,6 +4373,10 @@ mod tests {
             "(= (try (reduce (fn [{a :a} x] (+ a x)) {:a 10} [1 2]) (catch NullPointerException _ :npe)) :npe)",
             "(= (let [d [10 20]] (reduce (fn [a x] (+ a x (first d))) 0 d)) 50)",
             "(= (let [d 100] (reduce (fn [a x] (+ a x d)) d [1 2])) 303)",
+            "(= (reduce (fn [a x] (+ a x)) 0 (eduction (map inc) [1 2 3])) 9)",
+            "(= (let [k 100] (reduce (fn [a x] (+ a x k)) 0 (eduction (map inc) [1 2]))) 205)",
+            "(= (reduce (fn [a x] (+ a (* x x))) 0 (range 100)) 328350)",
+            "(= (reduce (fn [a x] (conj a x)) [] (range 20)) (vec (range 20)))",
             "(= (try (reduce (fn [a x] x) 0 5) (catch IllegalArgumentException _ :err)) :err)",
             "(= (with-redefs [reduce (fn [& _] :v)] (reduce (fn [a x] x) 0 [1])) :v)",
         ] {
