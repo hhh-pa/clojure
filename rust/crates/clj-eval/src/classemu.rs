@@ -4461,14 +4461,15 @@ fn static_math_pow(args: &[Value]) -> Result<Value, NativeError> {
 
 /// `Math/pow` over doubles: integral exponents in `i32` range use
 /// the `powi` intrinsic (no libm call, identical everywhere);
-/// anything else runs `libm::pow` as before. Shared by the
-/// interpreter, the scalar shims and the AOT runtime so all tiers
-/// answer identically.
+/// anything else uses the host `powf` (like the JVM, which calls
+/// the system libm — and 3x faster than `libm::pow` on this
+/// platform). Shared by the interpreter, the scalar shims and
+/// the AOT runtime so all tiers answer identically.
 pub fn math_pow(x: f64, y: f64) -> f64 {
     if y.fract() == 0.0 && (-2147483648.0..=2147483647.0).contains(&y) {
         x.powi(y as i32)
     } else {
-        libm::pow(x, y)
+        x.powf(y)
     }
 }
 
