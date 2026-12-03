@@ -3845,9 +3845,11 @@ mod tests {
 
     #[test]
     fn vec_concat_fuses_parts_and_falls_back_on_redefinition() {
-        // `(vec (concat ...))` splices without the lazy seq;
-        // rebound `vec`/`concat` run the ordinary direct call.
+        // `(vec (concat ...))` splices without the lazy seq. The
+        // fallback runs calls compiled fused before the rebind.
         let mut eval = crate::boot();
+        eval.eval_source("(defn vc2 [a b] (vec (concat a b)))")
+            .unwrap();
         for src in [
             "(= (vec (concat [1 2] [3])) [1 2 3])",
             "(= (vec (concat nil [1] nil [2 3] nil)) [1 2 3])",
@@ -3855,8 +3857,9 @@ mod tests {
             "(= (vec (concat [1] (list 2 3) (range 3 5))) [1 2 3 3 4])",
             "(= (vec (concat \"ab\" [1])) [\\a \\b 1])",
             "(= (try (vec (concat [1] 2)) (catch IllegalArgumentException _ :err)) :err)",
-            "(= (with-redefs [concat (fn [& _] [:rebound])] (vec (concat [1]))) [:rebound])",
-            "(= (with-redefs [vec (fn [_] :v)] (vec (concat [1 2]))) :v)",
+            "(= (vc2 [1 2] [3]) [1 2 3])",
+            "(= (with-redefs [concat (fn [& _] [:rebound])] (vc2 [1] [2])) [:rebound])",
+            "(= (with-redefs [vec (fn [_] :v)] (vc2 [1] [2])) :v)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
