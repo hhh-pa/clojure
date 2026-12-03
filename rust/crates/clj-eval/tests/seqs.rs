@@ -91,7 +91,10 @@ fn vec_concat_preserves_order_and_mixed_numeric_types() {
         ("(vec (concat [\\a] [\\b]))", "[\\a \\b]"),
         // The same shapes through a local (no vec-concat fusion),
         // exercising the lazy concat collector's packed paths.
-        ("(let [c (concat [] [1.0 2.0] [3.0])] (vec c))", "[1.0 2.0 3.0]"),
+        (
+            "(let [c (concat [] [1.0 2.0] [3.0])] (vec c))",
+            "[1.0 2.0 3.0]",
+        ),
         ("(let [c (concat (repeat 2 5) [6])] (vec c))", "[5 5 6]"),
         ("(let [c (concat (repeat 2 :a) [1])] (vec c))", "[:a :a 1]"),
         ("(let [c (concat [\\a \\b] nil [])] (vec c))", "[\\a \\b]"),

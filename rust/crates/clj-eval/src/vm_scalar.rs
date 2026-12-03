@@ -169,7 +169,7 @@ pub const MATH_UNARY: &[MathUnarySpec] = &[
 
 /// Binary `java.lang.Math` functions lowered as direct `(f64, f64) -> f64` shims.
 pub const MATH_BINARY: &[MathBinarySpec] = &[
-    ("pow", "rt_n_math_pow", libm::pow),
+    ("pow", "rt_n_math_pow", crate::classemu::math_pow),
     ("atan2", "rt_n_math_atan2", libm::atan2),
     ("hypot", "rt_n_math_hypot", libm::hypot),
 ];

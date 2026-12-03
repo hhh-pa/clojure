@@ -4451,11 +4451,24 @@ fn static_math_exp(args: &[Value]) -> Result<Value, NativeError> {
 
 fn static_math_pow(args: &[Value]) -> Result<Value, NativeError> {
     match args.len() {
-        2 => Ok(Value::Double(libm::pow(
+        2 => Ok(Value::Double(math_pow(
             math_double_arg(&args[0], "pow")?,
             math_double_arg(&args[1], "pow")?,
         ))),
         n => Err(crate::types::no_method("pow", n, "java.lang.Math")),
+    }
+}
+
+/// `Math/pow` over doubles: integral exponents in `i32` range use
+/// the `powi` intrinsic (no libm call, identical everywhere);
+/// anything else runs `libm::pow` as before. Shared by the
+/// interpreter, the scalar shims and the AOT runtime so all tiers
+/// answer identically.
+pub fn math_pow(x: f64, y: f64) -> f64 {
+    if y.fract() == 0.0 && (-2147483648.0..=2147483647.0).contains(&y) {
+        x.powi(y as i32)
+    } else {
+        libm::pow(x, y)
     }
 }
 

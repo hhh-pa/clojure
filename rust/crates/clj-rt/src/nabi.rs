@@ -1579,9 +1579,15 @@ def_math_unary! {
 }
 
 def_math_binary! {
-    rt_n_math_pow => pow,
     rt_n_math_atan2 => atan2,
     rt_n_math_hypot => hypot,
+}
+
+/// `Math/pow` (not plain libm: integral exponents take the shared
+/// `powi` fast path, like the interpreter and scalar tiers).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_math_pow(x: f64, y: f64) -> f64 {
+    clj_eval::classemu::math_pow(x, y)
 }
 
 /// Every `rt_n_*` shim by symbol name (the in-process JIT maps a
