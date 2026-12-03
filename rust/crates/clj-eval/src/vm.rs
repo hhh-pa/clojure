@@ -1898,6 +1898,9 @@ impl Compiler {
         if let Some(code) = self.try_argmin_loop(bindings, body) {
             return code;
         }
+        if let Some(code) = self.try_bfs_loop(bindings, body) {
+            return code;
+        }
         let code = self.compile_loop_code(bindings, body);
         Box::new(move |ev, f| run_loop(ev, f, &code))
     }
@@ -2012,6 +2015,37 @@ impl Compiler {
             match crate::vm_ops::dp_fill_row(pat.get(f), dp.get(f), &seed, m, star, q, t) {
                 Some(v) => Ok(v),
                 None => run_loop_seeded(ev, f, &fallback, seed),
+            }
+        }))
+    }
+
+    /// A BFS loop (see [`bfs_shape`]): distances over flat buffers
+    /// instead of stepping queue/dist reduces. The inits evaluate
+    /// once, as the loop's own would; any guard miss runs the
+    /// ordinary loop with both already in their registers.
+    fn try_bfs_loop(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = bfs_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let q_op = self.operand(shape.q_init, true);
+        let d_op = self.operand(shape.d_init, true);
+        let adj = self.in_place(shape.adj)?;
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
+            .collect();
+        let group = next_site();
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+                return run_loop(ev, f, &fallback);
+            }
+            let q0 = q_op.eval(ev, f)?;
+            let d0 = d_op.eval(ev, f)?;
+            match crate::vm_ops::bfs_distances(&q0, &d0, adj.get(f)) {
+                Some(v) => Ok(v),
+                None => run_loop_seeded2(ev, f, &fallback, q0, d0),
             }
         }))
     }
@@ -5164,6 +5198,20 @@ fn run_loop_seeded(
     run_loop_body(ev, f, code)
 }
 
+/// A two-init fallback (see `try_bfs_loop`) whose inits already
+/// evaluated: place both, then run the body.
+fn run_loop_seeded2(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    code: &LoopCode,
+    first: Value,
+    second: Value,
+) -> Result<Value, Signal> {
+    set_reg(&mut f.regs[code.targets[0]], first);
+    set_reg(&mut f.regs[code.targets[1]], second);
+    run_loop_body(ev, f, code)
+}
+
 /// Run a loop whose scalar program is not compiled yet: boxed,
 /// ticking toward [`HOT`] (see [`tick`]), and counting the entry
 /// into the history (unless it handed over). The entry that gives
@@ -6203,6 +6251,259 @@ fn argmin_vec_expr<'e>(
         }
     }
     None
+}
+
+/// A BFS loop's matched parts (see `try_bfs_loop`): a queue and
+/// distance vector threaded through neighbor reduces.
+struct Bfs<'e> {
+    q_init: &'e Expr,
+    d_init: &'e Expr,
+    adj: &'e Expr,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A BFS loop's head: the inits and the reduce.
+struct BfsHead<'e> {
+    q_init: &'e Expr,
+    d_init: &'e Expr,
+    red: &'e Expr,
+    q: usize,
+    d: usize,
+    u: usize,
+}
+
+/// A BFS loop's head: `(loop [q qi d di] (if (empty? q) d
+/// (let [u (peek q)] step)))`.
+fn bfs_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    q: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<BfsHead<'e>> {
+    let d = q + 1;
+    let u = q + 2;
+    let [(qpat, q_init), (dpat, d_init)] = bindings else {
+        return None;
+    };
+    if !matches!(qpat, Pattern::Symbol(_)) || !matches!(dpat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [only] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let empty = core_call(test, "empty?", 1).filter(|c| fill_local(&c.args[0]) == Some(q))?;
+    sites.push(site_of(empty));
+    if fill_local(then)? != d {
+        return None;
+    }
+    let Expr::Let {
+        bindings: lets,
+        body: lbody,
+    } = els.as_ref()
+    else {
+        return None;
+    };
+    // The analyzer merges the nested lets: `[u (peek q)]` and
+    // `[[q2 d2] (reduce ...)]` arrive as one two-binding `let`.
+    let [(Pattern::Symbol(_), u_init), (Pattern::Vec(vp), red)] = lets.as_slice() else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() || vp.fixed.len() != 2 {
+        return None;
+    }
+    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [rec] = lbody.as_slice() else {
+        return None;
+    };
+    let Expr::Recur(args) = rec else {
+        return None;
+    };
+    let [a, b] = args.as_slice() else {
+        return None;
+    };
+    let (Expr::Local(a), Expr::Local(b)) = (a, b) else {
+        return None;
+    };
+    if *a == *b || [*a, *b].iter().any(|x| *x < u + 1) {
+        return None;
+    }
+    let peek = core_call(u_init, "peek", 1)?;
+    sites.push(site_of(peek));
+    if fill_local(&peek.args[0])? != q {
+        return None;
+    }
+    Some(BfsHead {
+        q_init,
+        d_init,
+        red,
+        q,
+        d,
+        u,
+    })
+}
+
+/// A BFS reduce's adjacency: `(reduce rfn [(pop q) d] (nth adj u))`
+/// returns `adj`.
+fn step_adj<'e>(
+    red: &'e Expr,
+    q: usize,
+    d: usize,
+    u: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let call = core_call(red, "reduce", 3)?;
+    sites.push(site_of(call));
+    let [rfn, init, coll] = call.args.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(inits, None) = init else {
+        return None;
+    };
+    let [pop_q, dd] = inits.as_slice() else {
+        return None;
+    };
+    let pop = core_call(pop_q, "pop", 1)?;
+    sites.push(site_of(pop));
+    if fill_local(&pop.args[0])? != q || fill_local(dd)? != d {
+        return None;
+    }
+    let (adj, adj_key, nth_adj) = fill_nth_call(coll)?;
+    sites.push(site_of(nth_adj));
+    if fill_local(adj_key)? != u || !matches!(adj, Expr::Local(_)) {
+        return None;
+    }
+    bfs_rfn(rfn, u, sites)?;
+    Some(adj)
+}
+
+/// A BFS neighbor test: `(neg? (nth d w))`.
+fn bfs_rfn_test(test: &Expr, rd: usize, rw: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let neg = core_call(test, "neg?", 1)?;
+    sites.push(site_of(neg));
+    let (dd, dw, nth_dw) = fill_nth_call(&neg.args[0])?;
+    sites.push(site_of(nth_dw));
+    if fill_local(dd)? != rd || fill_local(dw)? != rw {
+        return None;
+    }
+    Some(())
+}
+
+/// A BFS neighbor take: `[(conj q w) (assoc d w (inc (nth d u)))]`.
+fn bfs_rfn_take(
+    then: &Expr,
+    rq: usize,
+    rd: usize,
+    rw: usize,
+    u: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let Expr::VecLit(take, None) = then else {
+        return None;
+    };
+    let [conj_qw, assoc_dw] = take.as_slice() else {
+        return None;
+    };
+    let conj = core_call(conj_qw, "conj", 2)?;
+    sites.push(site_of(conj));
+    let [qq, ww] = conj.args.as_slice() else {
+        return None;
+    };
+    if fill_local(qq)? != rq || fill_local(ww)? != rw {
+        return None;
+    }
+    let assoc = core_call(assoc_dw, "assoc", 3)?;
+    sites.push(site_of(assoc));
+    let [ddd, www, inc_du] = assoc.args.as_slice() else {
+        return None;
+    };
+    if fill_local(ddd)? != rd || fill_local(www)? != rw {
+        return None;
+    }
+    let inc = core_call(inc_du, "inc", 1)?;
+    sites.push(site_of(inc));
+    let (dddd, du, nth_du) = fill_nth_call(&inc.args[0])?;
+    sites.push(site_of(nth_du));
+    if fill_local(dddd)? != rd || fill_local(du)? != u {
+        return None;
+    }
+    Some(())
+}
+
+/// A BFS neighbor fn: `(fn [[q d] w] (if (neg? (nth d w))
+/// [(conj q w) (assoc d w (inc (nth d u)))] [q d]))` with params
+/// right past `u` (no closed lets between, so no reuse).
+fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::Fn(fun) = rfn else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [acc_pat, w_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = acc_pat else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() || vp.fixed.len() != 2 {
+        return None;
+    }
+    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    if !matches!(w_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let rq = u + 1;
+    let rd = u + 2;
+    let rw = u + 3;
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    bfs_rfn_test(test, rd, rw, sites)?;
+    bfs_rfn_take(then, rq, rd, rw, u, sites)?;
+    let Expr::VecLit(keep, None) = els.as_ref() else {
+        return None;
+    };
+    let [kq, kd] = keep.as_slice() else {
+        return None;
+    };
+    if fill_local(kq)? != rq || fill_local(kd)? != rd {
+        return None;
+    }
+    Some(())
+}
+
+/// A BFS loop (see `try_bfs_loop`), with the queue at lexical
+/// index `q`. Every direct call in the shape joins `sites`, so a
+/// rebound core op falls back.
+fn bfs_shape<'e>(bindings: &'e [(Pattern, Expr)], body: &'e [Expr], q: usize) -> Option<Bfs<'e>> {
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = bfs_head(bindings, body, q, &mut sites)?;
+    let adj = step_adj(head.red, head.q, head.d, head.u, &mut sites)?;
+    if fill_local(adj)? >= q {
+        return None;
+    }
+    Some(Bfs {
+        q_init: head.q_init,
+        d_init: head.d_init,
+        adj,
+        sites,
+    })
 }
 
 /// A DP fill-row loop (see `try_fill_row`), with the

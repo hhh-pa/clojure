@@ -1810,6 +1810,80 @@ pub(crate) fn argmin_select(
     Some(b)
 }
 
+/// A BFS over flat buffers (see `try_bfs_loop`): distances from
+/// the queued starts over an `Int` adjacency, `None` (any guard
+/// fails) running the generic loop. An empty queue is the seed
+/// distances themselves, like the loop's immediate exit.
+pub(crate) fn bfs_distances(q0: &Value, d0: &Value, adj: &Value) -> Option<Value> {
+    let q = crate::coll::as_queue(q0)?;
+    let Value::Vector(dv) = d0 else {
+        return None;
+    };
+    let n = dv.len();
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for item in q.iter() {
+        let Value::Int(id) = item else {
+            return None;
+        };
+        let Ok(id) = usize::try_from(id) else {
+            return None;
+        };
+        queue.push_back(id);
+    }
+    if queue.is_empty() {
+        return Some(d0.clone());
+    }
+    let mut dist = Vec::with_capacity(n);
+    for i in 0..n {
+        match dv.get(i) {
+            Some(Value::Int(x)) => dist.push(x),
+            _ => return None,
+        }
+    }
+    let Value::Vector(av) = adj else {
+        return None;
+    };
+    if av.len() < n {
+        return None;
+    }
+    if queue.iter().any(|id| *id >= n) {
+        return None;
+    }
+    let mut nbrs: Vec<Vec<usize>> = Vec::with_capacity(n);
+    for u in 0..n {
+        let Some(Value::Vector(row)) = av.get(u) else {
+            return None;
+        };
+        let mut out = Vec::with_capacity(row.len());
+        for w in row.iter() {
+            let Value::Int(w) = w else {
+                return None;
+            };
+            let Ok(w) = usize::try_from(w) else {
+                return None;
+            };
+            if w >= n {
+                return None;
+            }
+            out.push(w);
+        }
+        nbrs.push(out);
+    }
+    while let Some(u) = queue.pop_front() {
+        let du = dist[u];
+        for w in &nbrs[u] {
+            if dist[*w] < 0 {
+                dist[*w] = du.checked_add(1)?;
+                queue.push_back(*w);
+            }
+        }
+    }
+    let meta = dv.meta().cloned();
+    Some(Value::Vector(
+        clj_value::Vector::from_ints(dist).with_meta(meta),
+    ))
+}
+
 fn fast_inc_dec_delta(f: &Value) -> Option<i64> {
     match crate::ext::as_native(f)?.fast {
         crate::ext::FastArith::Inc => Some(1),
