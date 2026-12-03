@@ -175,6 +175,152 @@ struct InlineParam {
     bind: Option<Exec>,
 }
 
+/// One fused `for` level's coll: an indexed vector or a counted
+/// long range (`None`: walk as a seq).
+enum ForInput {
+    Vec(Vector, usize),
+    Range(i64, i64, usize),
+}
+
+/// A fused `for` level's coll when directly indexable.
+fn for_input(coll: &Value) -> Option<ForInput> {
+    if let Value::Vector(v) = coll {
+        return Some(ForInput::Vec(v.clone(), v.len()));
+    }
+    let (cur, step, n) = crate::seqs::long_range(coll)?;
+    Some(ForInput::Range(
+        cur,
+        step,
+        usize::try_from(n).unwrap_or(usize::MAX),
+    ))
+}
+
+impl ForInput {
+    /// The level's item count.
+    fn len(&self) -> usize {
+        match self {
+            ForInput::Vec(_, len) => *len,
+            ForInput::Range(_, _, n) => *n,
+        }
+    }
+
+    /// The level's `k`th item in order (like `walk_direct`'s).
+    fn at(&self, k: usize) -> Value {
+        match self {
+            ForInput::Vec(v, _) => v.get(k).unwrap_or(Value::Nil),
+            ForInput::Range(cur, step, _) => Value::Int(cur + (k as i64) * step),
+        }
+    }
+}
+
+/// A matched two-level `for` comprehension (see `for_nest_shape`):
+/// an outer `mapcat` stage over an inner `map`/`__for-keep*`
+/// stage, with the pieces the fused walk compiles. Anything else
+/// (other arities, named/rest/multi-arity fns, deeper nests,
+/// `:while`, a computed skip) falls back.
+struct ForNest<'e> {
+    mapcat: &'e DirectCall,
+    inner: &'e DirectCall,
+    outer_pat: &'e Pattern,
+    inner_pat: &'e Pattern,
+    inner_coll: &'e Expr,
+    inner_body: &'e [Expr],
+    skip: Option<&'e Expr>,
+}
+
+/// A one-param anonymous fn literal's arity: single arity, no
+/// rest (see [`Compiler::try_mapv_inline`]'s shape rules).
+fn fn_arity_shape(f: &Expr) -> Option<&Arity> {
+    let Expr::Fn(fun) = f else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    Some(arity)
+}
+
+/// Match `(mapcat (fn [i] INNER) r1)` with `INNER` a single map
+/// or keep stage over a literal fn, as `for` expands two
+/// bindings (see `for_nest_shape`).
+fn for_nest_shape(for_form: &Expr) -> Option<ForNest<'_>> {
+    let Expr::DirectNative(mapcat) = for_form else {
+        return None;
+    };
+    if crate::vm_ops::core_name(mapcat) != Some("mapcat") {
+        return None;
+    }
+    let [outer_fn, _] = mapcat.args.as_slice() else {
+        return None;
+    };
+    let outer_arity = fn_arity_shape(outer_fn)?;
+    let [outer_pat] = outer_arity.fixed.as_slice() else {
+        return None;
+    };
+    let [inner_form] = outer_arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(inner) = inner_form else {
+        return None;
+    };
+    match crate::vm_ops::core_name(inner) {
+        Some("map") => {
+            let [inner_fn, inner_coll] = inner.args.as_slice() else {
+                return None;
+            };
+            let inner_arity = fn_arity_shape(inner_fn)?;
+            let (inlineable, _) = mapv_inlineable(&inner_arity.body);
+            if !inlineable {
+                return None;
+            }
+            let [inner_pat] = inner_arity.fixed.as_slice() else {
+                return None;
+            };
+            Some(ForNest {
+                mapcat,
+                inner,
+                outer_pat,
+                inner_pat,
+                inner_coll,
+                inner_body: &inner_arity.body,
+                skip: None,
+            })
+        }
+        Some("__for-keep*") => {
+            let [inner_fn, inner_coll, skip] = inner.args.as_slice() else {
+                return None;
+            };
+            if !matches!(skip, Expr::Global(_) | Expr::Quote(_) | Expr::Literal(_)) {
+                return None;
+            }
+            let inner_arity = fn_arity_shape(inner_fn)?;
+            let (inlineable, _) = mapv_inlineable(&inner_arity.body);
+            if !inlineable {
+                return None;
+            }
+            let [inner_pat] = inner_arity.fixed.as_slice() else {
+                return None;
+            };
+            Some(ForNest {
+                mapcat,
+                inner,
+                outer_pat,
+                inner_pat,
+                inner_coll,
+                inner_body: &inner_arity.body,
+                skip: Some(skip),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// An inlined call site's scalar tier-up state: the boxed walk
 /// starts fast, and past the native's own hot threshold a primed
 /// scalar program (fused, unboxed) takes over through the native.
@@ -2313,6 +2459,15 @@ impl Compiler {
         if let Some(code) = self.try_vec_concat(call) {
             return code;
         }
+        if let Some(code) = self.try_for_count(call) {
+            return code;
+        }
+        if let Some(code) = self.try_for_count(call) {
+            return code;
+        }
+        if let Some(code) = self.try_for_reduce(call) {
+            return code;
+        }
         if let Some(code) = self.try_mapv_inline(call) {
             return code;
         }
@@ -3348,6 +3503,369 @@ impl Compiler {
                     }
                 };
                 crate::coll::assoc3(ev, m, &k, new).map_err(|e| ev.throw(e))
+            })
+        }))
+    }
+
+    /// Fuse `(count (for [i r1 j r2] ...))` over a two-level
+    /// comprehension: the walk indexes both levels directly (no
+    /// lazy cells between the `for` and its realization), the
+    /// inner body runs in the caller's frame per item, and
+    /// `:when` stages filter by the skip identity. Anything else
+    /// counts the evaluated comprehension normally.
+    fn try_for_count(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([coll], Some("count")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+            return None;
+        };
+        let nest = for_nest_shape(coll)?;
+        let sites =
+            [call, nest.mapcat, nest.inner].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let for_op = self.operand(coll, true);
+        self.reset(om);
+        let base = self.visible();
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let pats = [nest.outer_pat, nest.inner_pat];
+            let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
+            let mut reads = crate::vm_live::free_enclosing(nest.inner_body, &pats, total, base);
+            reads.extend(crate::vm_live::free_enclosing(
+                std::slice::from_ref(nest.inner_coll),
+                &[],
+                0,
+                base,
+            ));
+            reads.sort_unstable();
+            reads.dedup();
+            reads
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let outer = self.bind_inline_param(nest.outer_pat);
+        let om = self.mark();
+        let inner_coll_op = self.operand(nest.inner_coll, false);
+        self.reset(om);
+        let inner = self.bind_inline_param(nest.inner_pat);
+        let nlocals = self.visible() - base;
+        // Trailing synthetic uses keep the outer params live: they
+        // rebind per outer item, not per inner one, so the inner
+        // body must never move them.
+        let mut live_body = nest.inner_body.to_vec();
+        live_body.extend((0..pattern_count(nest.outer_pat)).map(|k| Expr::Local(base + k)));
+        self.scope().last = crate::vm_live::last_uses(&live_body, base, base + nlocals);
+        let body: Vec<Exec> = nest.inner_body.iter().map(|e| self.compile(e)).collect();
+        let skip_op = nest.skip.map(|skip| self.operand(skip, true));
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let for_val = for_op.eval(ev, f)?;
+            let skip_val = match &skip_op {
+                Some(op) => Some(op.eval(ev, f)?),
+                None => None,
+            };
+            let outer_walk =
+                match crate::lazy::for_nest_outer(&for_val).and_then(|r1| for_input(&r1)) {
+                    Some(walk) => walk,
+                    None => {
+                        return ev.with_native_span(span, |ev| {
+                            Ok(Value::Int(
+                                crate::coll::count_of(ev, &for_val).map_err(|e| ev.throw(e))?,
+                            ))
+                        });
+                    }
+                };
+            ev.with_native_span(span, |ev| {
+                use crate::ns::signal_to_native;
+                use crate::seqs::{Walk, walk_seq};
+                let mut n: usize = 0;
+                for oi in 0..outer_walk.len() {
+                    let outer_head = outer_walk.at(oi);
+                    set_reg(&mut f.regs[outer.raw], outer_head);
+                    if let Some(bind) = &outer.bind {
+                        bind(ev, f)?;
+                    }
+                    let inner_coll = inner_coll_op.eval(ev, f)?;
+                    match for_input(&inner_coll) {
+                        Some(inner_walk) => {
+                            for k in 0..inner_walk.len() {
+                                let head = inner_walk.at(k);
+                                set_reg(&mut f.regs[inner.raw], head);
+                                if let Some(bind) = &inner.bind {
+                                    bind(ev, f)?;
+                                }
+                                let mut out = Value::Nil;
+                                for step in &body {
+                                    out = step(ev, f)?;
+                                }
+                                let dropped = match &skip_val {
+                                    Some(skip) => crate::lazy::keep_dropped(&out, Some(skip)),
+                                    None => false,
+                                };
+                                if !dropped {
+                                    n += 1;
+                                }
+                            }
+                        }
+                        None => {
+                            walk_seq(ev, inner_coll, |ev, head| {
+                                set_reg(&mut f.regs[inner.raw], head.clone());
+                                if let Some(bind) = &inner.bind {
+                                    bind(ev, f).map_err(signal_to_native)?;
+                                }
+                                let mut out = Value::Nil;
+                                for step in body.iter() {
+                                    out = step(ev, f).map_err(signal_to_native)?;
+                                }
+                                let dropped = match &skip_val {
+                                    Some(skip) => crate::lazy::keep_dropped(&out, Some(skip)),
+                                    None => false,
+                                };
+                                if !dropped {
+                                    n += 1;
+                                }
+                                Ok(Walk::Continue)
+                            })
+                            .map_err(|e| ev.throw(e))?;
+                        }
+                    }
+                }
+                Ok(Value::Int(n as i64))
+            })
+        }))
+    }
+
+    /// Fuse `(reduce f init (for [i r1 j r2] ...))` over a
+    /// two-level comprehension: the walk indexes both levels
+    /// directly, the inner body runs in the caller's frame per
+    /// item, and each emitted item combines through `f` (the
+    /// two-arg form seeds from the first item, like the native).
+    /// Anything else reduces the evaluated comprehension
+    /// normally.
+    fn try_for_reduce(&mut self, call: &DirectCall) -> Option<Exec> {
+        let (args, Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+            return None;
+        };
+        let (f, init, for_form) = match args {
+            [f, init, for_form] => (f, Some(init), for_form),
+            [f, for_form] => (f, None, for_form),
+            _ => return None,
+        };
+        let nest = for_nest_shape(for_form)?;
+        let sites =
+            [call, nest.mapcat, nest.inner].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let f_op = self.operand(f, true);
+        self.reset(om);
+        let om = self.mark();
+        let acc_op = init.map(|init| self.operand(init, true));
+        self.reset(om);
+        let om = self.mark();
+        let for_op = self.operand(for_form, true);
+        self.reset(om);
+        let base = self.visible();
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let pats = [nest.outer_pat, nest.inner_pat];
+            let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
+            let mut reads = crate::vm_live::free_enclosing(nest.inner_body, &pats, total, base);
+            reads.extend(crate::vm_live::free_enclosing(
+                std::slice::from_ref(nest.inner_coll),
+                &[],
+                0,
+                base,
+            ));
+            reads.sort_unstable();
+            reads.dedup();
+            reads
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let outer = self.bind_inline_param(nest.outer_pat);
+        let om = self.mark();
+        let inner_coll_op = self.operand(nest.inner_coll, false);
+        self.reset(om);
+        let inner = self.bind_inline_param(nest.inner_pat);
+        let nlocals = self.visible() - base;
+        // Trailing synthetic uses keep the outer params live: they
+        // rebind per outer item, not per inner one, so the inner
+        // body must never move them.
+        let mut live_body = nest.inner_body.to_vec();
+        live_body.extend((0..pattern_count(nest.outer_pat)).map(|k| Expr::Local(base + k)));
+        self.scope().last = crate::vm_live::last_uses(&live_body, base, base + nlocals);
+        let body: Vec<Exec> = nest.inner_body.iter().map(|e| self.compile(e)).collect();
+        let skip_op = nest.skip.map(|skip| self.operand(skip, true));
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let f_val = f_op.eval(ev, f)?;
+            let acc_val = match &acc_op {
+                Some(op) => Some(op.eval(ev, f)?),
+                None => None,
+            };
+            let for_val = for_op.eval(ev, f)?;
+            let outer_walk =
+                match crate::lazy::for_nest_outer(&for_val).and_then(|r1| for_input(&r1)) {
+                    Some(walk) => walk,
+                    None => {
+                        return ev.with_native_span(span, |ev| {
+                            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                            args.push(f_val);
+                            if let Some(init) = acc_val {
+                                args.push(init);
+                            }
+                            args.push(for_val);
+                            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+                        });
+                    }
+                };
+            let skip_val = match &skip_op {
+                Some(op) => Some(op.eval(ev, f)?),
+                None => None,
+            };
+            let prep = Prepared::of(&f_val, 2);
+            ev.with_native_span(span, |ev| {
+                use crate::ns::signal_to_native;
+                use crate::seqs::{Walk, walk_seq};
+                let mut acc = acc_val;
+                'outer: for oi in 0..outer_walk.len() {
+                    let outer_head = outer_walk.at(oi);
+                    set_reg(&mut f.regs[outer.raw], outer_head);
+                    if let Some(bind) = &outer.bind {
+                        bind(ev, f)?;
+                    }
+                    let inner_coll = inner_coll_op.eval(ev, f)?;
+                    match for_input(&inner_coll) {
+                        Some(inner_walk) => {
+                            for k in 0..inner_walk.len() {
+                                let head = inner_walk.at(k);
+                                set_reg(&mut f.regs[inner.raw], head);
+                                if let Some(bind) = &inner.bind {
+                                    bind(ev, f)?;
+                                }
+                                let mut out = Value::Nil;
+                                for step in &body {
+                                    out = step(ev, f)?;
+                                }
+                                if let Some(skip) = &skip_val {
+                                    if crate::lazy::keep_dropped(&out, Some(skip)) {
+                                        continue;
+                                    }
+                                }
+                                match acc.take() {
+                                    Some(taken) => {
+                                        let stepped = match &prep {
+                                            Some(p) => p.call2(ev, taken, out)?,
+                                            None => {
+                                                let mut step_args: SmallVec<[Value; 4]> =
+                                                    SmallVec::new();
+                                                step_args.push(taken);
+                                                step_args.push(out);
+                                                crate::seqs::call_checked_owned(
+                                                    ev, &f_val, step_args,
+                                                )
+                                                .map_err(|e| ev.throw(e))?
+                                            }
+                                        };
+                                        if let Some(inner) = crate::core::as_reduced(&stepped) {
+                                            acc = Some(inner.clone());
+                                            break 'outer;
+                                        }
+                                        acc = Some(stepped);
+                                    }
+                                    None => acc = Some(out),
+                                }
+                            }
+                        }
+                        None => {
+                            let mut stopped = false;
+                            walk_seq(ev, inner_coll, |ev, head| {
+                                set_reg(&mut f.regs[inner.raw], head.clone());
+                                if let Some(bind) = &inner.bind {
+                                    bind(ev, f).map_err(signal_to_native)?;
+                                }
+                                let mut out = Value::Nil;
+                                for step in body.iter() {
+                                    out = step(ev, f).map_err(signal_to_native)?;
+                                }
+                                if let Some(skip) = &skip_val {
+                                    if crate::lazy::keep_dropped(&out, Some(skip)) {
+                                        return Ok(Walk::Continue);
+                                    }
+                                }
+                                match acc.take() {
+                                    Some(taken) => {
+                                        let stepped = match &prep {
+                                            Some(p) => {
+                                                p.call2(ev, taken, out).map_err(signal_to_native)?
+                                            }
+                                            None => {
+                                                let mut step_args: SmallVec<[Value; 4]> =
+                                                    SmallVec::new();
+                                                step_args.push(taken);
+                                                step_args.push(out);
+                                                crate::seqs::call_checked_owned(
+                                                    ev, &f_val, step_args,
+                                                )?
+                                            }
+                                        };
+                                        if let Some(inner) = crate::core::as_reduced(&stepped) {
+                                            acc = Some(inner.clone());
+                                            stopped = true;
+                                            return Ok(Walk::Stop);
+                                        }
+                                        acc = Some(stepped);
+                                    }
+                                    None => acc = Some(out),
+                                }
+                                Ok(Walk::Continue)
+                            })
+                            .map_err(|e| ev.throw(e))?;
+                            if stopped {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                match acc {
+                    Some(v) => Ok(v),
+                    None => crate::seqs::call_checked(ev, &f_val, &[]).map_err(|e| ev.throw(e)),
+                }
             })
         }))
     }
@@ -5442,6 +5960,87 @@ mod tests {
             "(= (mapv (fn nm [a b] (+ a b)) [1] [2]) [3])",
             "(= (mapv (fn [a b] ((fn [x] x) a)) [1] [2]) [1])",
             "(= (with-redefs [mapv (fn [& _] :v)] (mapv (fn [a b] a) [1] [2])) :v)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_count_fuses_two_level_comprehensions() {
+        // `(count (for [i r1 j r2] ...))` walks both levels
+        // directly; anything else counts normally.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (count (for [i (range 3) j (range 3)] [i j])) 9)",
+            "(= (count (for [i (range 3) j (range (inc i) 3)] 1)) 3)",
+            "(= (count (for [i [1 2] j [10 20]] (+ i j))) 4)",
+            "(= (count (for [i (range 3) j (range 3) :when (> j i)] 1)) 3)",
+            "(= (count (for [i (range 3) j (range 3) :when (> j 10)] 1)) 0)",
+            "(= (let [k 1] (count (for [i (range 2) j (range 2) :when (= (+ i j) k)] 1))) 2)",
+            "(= (count (for [[a b] [[1 2] [3 4]] j (range a)] 1)) 4)",
+            "(= (count (for [i [] j (range 3)] 1)) 0)",
+            "(= (count (for [i (range 3) j []] 1)) 0)",
+            "(= (count (for [i (range 2) j (map inc [10 20])] 1)) 4)",
+            "(= (count (for [i (map inc [1 2]) j (range 2)] 1)) 4)",
+            "(= (count [1 2 3]) 3)",
+            "(= (count (map inc [1 2])) 2)",
+            "(= (count (mapcat (fn [i] [i]) [1 2])) 2)",
+            "(= (count (mapcat list [1 2])) 2)",
+            "(= (count (mapcat (fn nm [i] [i]) [1])) 1)",
+            "(= (count (mapcat (fn [& xs] xs) [1])) 1)",
+            "(= (count (mapcat (fn ([i] [i]) ([i j] [i j])) [1])) 1)",
+            "(= (count (mapcat (fn [i] i [i]) [1 2])) 2)",
+            "(= (count (mapcat (fn [i] (filter pos? [i])) [1 -2])) 1)",
+            "(= (count (mapcat (fn [i] (map vector [i] [i])) [1])) 1)",
+            "(= (try (count (mapcat (fn [i] (map (fn [a b] a) [i])) [1 2])) (catch clojure.lang.ArityException _ :err)) :err)",
+            "(= (count (mapcat (fn [i] (map (fn nm [j] j) [i])) [1])) 1)",
+            "(= (count (mapcat (fn [i] (map (fn [j] ((fn [x] x) j)) [i])) [1 2])) 2)",
+            "(= (count (for [i (range 2) j (range 2) k (range 2)] 1)) 8)",
+            "(= (with-redefs [count (fn [& _] :v)] (count (for [i [1] j [2]] 1))) :v)",
+            "(= (try (with-redefs [mapcat (fn [& _] :v)] (count (for [i [1] j [2]] 1))) (catch UnsupportedOperationException _ :err)) :err)",
+            "(= (try (count (mapcat (fn [a b] a) [1])) (catch clojure.lang.ArityException _ :err)) :err)",
+            "(= (try (count (mapcat (fn [i] (map (fn [a b] a) [i])) [1])) (catch clojure.lang.ArityException _ :err)) :err)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_reduce_fuses_two_level_comprehensions() {
+        // `(reduce f init (for [i r1 j r2] ...))` walks both
+        // levels directly, combining per item; anything else
+        // reduces the evaluated comprehension normally.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (reduce + 0 (for [i (range 3) j (range 3)] (+ i j))) 18)",
+            "(= (reduce + (for [i (range 3) j (range 3)] (+ i j))) 18)",
+            "(= (reduce + (for [i [] j [1]] 1)) 0)",
+            "(= (reduce + (for [i [1] j [1]] \"a\")) \"a\")",
+            "(= (reduce (fn [a x] (+ a x)) 0 (for [i (range 2) j (range (inc i) 2)] 1)) 1)",
+            "(= (reduce conj [] (for [i (range 2) j (range 2)] [i j])) [[0 0] [0 1] [1 0] [1 1]])",
+            "(= (let [k 10] (reduce + 0 (for [i (range 2) j (range 2) :when (= (+ i j) k)] 1))) 0)",
+            "(= (reduce + 0 (for [i (range 2) j (map inc [1 2])] j)) 10)",
+            "(= (reduce + 0 (for [i (map inc [1 2]) j (range 2)] 1)) 4)",
+            "(= (reduce (fn [a x] (if (> a 3) (reduced :done) (+ a x))) 0 (for [i (range 5) j (range 5)] 1)) :done)",
+            "(= (reduce (fn [a x] (if (> a 3) (reduced :done) (+ a x))) 0 (for [i [1] j (map inc [1 2 3 4 5])] 1)) :done)",
+            "(= (reduce + 0 (for [i (range 2) j (range 2) :when (even? (+ i j))] 1)) 2)",
+            "(= (reduce + 0 (for [i (range 2) j (map inc [1 2]) :when (even? j)] j)) 4)",
+            "(= (let [op +] (reduce op 0 (for [i (range 2) j (range 2)] 1))) 4)",
+            "(= (try (reduce 5 0 (for [i (range 2) j (range 2)] 1)) (catch ClassCastException _ :err)) :err)",
+            "(= (try (reduce 5 0 (for [i (range 2) j (map inc [1])] 1)) (catch ClassCastException _ :err)) :err)",
+            "(= (reduce + 0 [1 2]) 3)",
+            "(= (reduce + 0 (map inc [1 2])) 5)",
+            "(= (try (reduce +) (catch clojure.lang.ArityException _ :err)) :err)",
+            "(= (with-redefs [reduce (fn [& _] :v)] (reduce + 0 (for [i [1] j [2]] 1))) :v)",
+            "(= (with-redefs [mapcat (fn [& _] [5])] (reduce + 0 (for [i [1] j [2]] 1))) 5)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),

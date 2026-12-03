@@ -2136,6 +2136,33 @@ fn visit_all(
 
 /// `coll`'s parts when it is an unforced combinator seq with no other
 /// handle (`map`, `mapcat`, `filter`, `remove`, `take`, `concat`).
+/// The outer coll of a two-level `for` thunk (`mapcat` over a
+/// single-input `map`), for the fused `for` walk (see
+/// `try_for_count`): `None` for anything else. Read-only (no
+/// sole handle needed, unlike [`sole_map_parts`]).
+pub(crate) fn for_nest_outer(coll: &Value) -> Option<Value> {
+    let outer = {
+        let p = as_pending(coll)?;
+        let state = p.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            SeqState::Pending(thunk) => match &**thunk {
+                Thunk::MapCat { outer } => outer.clone(),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    };
+    let p = as_pending(&outer)?;
+    let state = p.state.lock().unwrap_or_else(|e| e.into_inner());
+    match &*state {
+        SeqState::Pending(thunk) => match &**thunk {
+            Thunk::Map { inputs, .. } if inputs.len() == 1 => Some(inputs[0].clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn sole_map_parts(coll: &Value) -> Option<SoleMap> {
     let Value::Extension(e) = coll else {
         return None;
@@ -2527,7 +2554,7 @@ fn call_keep_item(
 
 /// Whether a `keep` result drops: nil results without a skip
 /// sentinel, else pointer-identical sentinel extensions only.
-fn keep_dropped(kept_item: &Value, skip: Option<&Value>) -> bool {
+pub(crate) fn keep_dropped(kept_item: &Value, skip: Option<&Value>) -> bool {
     match skip {
         None => matches!(kept_item, Value::Nil),
         Some(s) => matches!(
