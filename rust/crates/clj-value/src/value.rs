@@ -1938,6 +1938,30 @@ impl Vector {
         }
     }
 
+    /// The item at `index` as an `Int` (`None` past the end or
+    /// for a non-`Int` item): the clone-free read for
+    /// integer-scanning callers.
+    #[inline]
+    #[must_use]
+    pub fn get_int(&self, index: usize) -> Option<i64> {
+        match &self.0.inner {
+            VectorInner::Generic(t) => match t.get(index)? {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            },
+            VectorInner::Ints(t) => t.get(index).copied(),
+            _ => None,
+        }
+    }
+
+    /// Whether `other` shares this vector's storage (same
+    /// allocation, hence — vectors are immutable — same items).
+    #[inline]
+    #[must_use]
+    pub fn same_storage(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// The items from `index` to the end of its 32-item chunk (the
     /// JVM `ChunkedSeq` chunk; empty past the end): borrowed from
     /// generic storage, boxed from typed.

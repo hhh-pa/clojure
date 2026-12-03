@@ -29,7 +29,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use clj_value::{Map, Symbol, ThrowClass, Throwable, Value, Var, Vector};
 use smallvec::SmallVec;
@@ -318,6 +318,74 @@ fn for_nest_shape(for_form: &Expr) -> Option<ForNest<'_>> {
             })
         }
         _ => None,
+    }
+}
+
+/// A face-bounds summary's global fn name (`None` unless a plain
+/// global; the runtime display check is the real guard).
+fn face_bounds_core_name(e: &Expr) -> Option<&str> {
+    let Expr::Global(var) = e else {
+        return None;
+    };
+    match var.sym.namespace() {
+        None | Some("clojure.core") => Some(var.sym.name()),
+        _ => None,
+    }
+}
+
+/// Whether a `:when` stage's else branch answers its skip
+/// sentinel: the same var (both reads share the root), or the
+/// same unique const object. Anything else keeps the ordinary
+/// keep (a non-unique sentinel never drops).
+fn face_bounds_same_sentinel(els: &Expr, skip: &Expr) -> bool {
+    match (els, skip) {
+        (Expr::Global(va), Expr::Global(vb)) => va.id == vb.id,
+        (Expr::Literal(x), Expr::Literal(y)) | (Expr::Quote(x), Expr::Quote(y)) => match (x, y) {
+            (Value::Extension(a), Value::Extension(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `v` is the pristine core native `display` (a rebound
+/// root fails closed).
+fn face_bounds_is_core(v: Value, display: &str) -> bool {
+    crate::ext::as_native(&v).is_some_and(|n| &*n.display == display)
+}
+
+/// One face's emit-coordinate ranges over a bounds pass.
+#[derive(Clone, Copy)]
+struct FaceBoundsAcc {
+    n: u64,
+    fmin: i64,
+    fmax: i64,
+    smin: i64,
+    smax: i64,
+}
+
+impl FaceBoundsAcc {
+    const EMPTY: Self = FaceBoundsAcc {
+        n: 0,
+        fmin: 0,
+        fmax: 0,
+        smin: 0,
+        smax: 0,
+    };
+
+    fn add(&mut self, fv: i64, sv: i64) {
+        if self.n == 0 {
+            self.fmin = fv;
+            self.fmax = fv;
+            self.smin = sv;
+            self.smax = sv;
+        } else {
+            self.fmin = self.fmin.min(fv);
+            self.fmax = self.fmax.max(fv);
+            self.smin = self.smin.min(sv);
+            self.smax = self.smax.max(sv);
+        }
+        self.n += 1;
     }
 }
 
@@ -3021,6 +3089,9 @@ impl Compiler {
         if let Some(code) = self.try_for_reduce(call) {
             return code;
         }
+        if let Some(code) = self.try_face_bounds(call) {
+            return code;
+        }
         if let Some(code) = self.try_mapv_inline(call) {
             return code;
         }
@@ -3037,6 +3108,9 @@ impl Compiler {
             return code;
         }
         if let Some(code) = self.try_some_prefix(call) {
+            return code;
+        }
+        if let Some(code) = self.try_some_compare(call) {
             return code;
         }
         if let Some(code) = self.try_some_inline(call) {
@@ -3083,19 +3157,11 @@ impl Compiler {
             }
             let mut values: SmallVec<[Value; 4]> = SmallVec::new();
             eval_operands(ev, f, &parts, &mut values)?;
-            if !values
-                .iter()
-                .all(|p| matches!(p, Value::Vector(_) | Value::Nil))
-            {
-                // Mixed parts: the ordinary natives on the evaluated
-                // values (no re-evaluation, sites already valid).
-                return ev.with_native_span(span, |ev| {
-                    let seq = crate::lazy::concat_thunk(&values);
-                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                    args.push(seq);
-                    crate::coll::native_vec_owned(ev, args).map_err(|e| ev.throw(e))
-                });
-            }
+            // Every part shape walks through the same collector
+            // `vec` uses (see `vec_concat_owned`): vectors splice
+            // by move, nils vanish, and seqs (lazy `for` results,
+            // `rest` tails, ranges) step directly with no
+            // intermediate concat thunk per call.
             ev.with_native_span(span, |ev| {
                 crate::coll::vec_concat_owned(ev, values).map_err(|e| ev.throw(e))
             })
@@ -3760,6 +3826,275 @@ impl Compiler {
                     // Empty two-arg walk: call `f`, like the native.
                     None => crate::seqs::call_checked(ev, &add_val, &[]).map_err(|e| ev.throw(e)),
                 }
+            })
+        }))
+    }
+
+    /// Search `(some (fn [[a ...]] bool) coll)` with a boolean
+    /// combination of comparisons over parts, outer locals,
+    /// literals, and outer `(nth v k)`: entries destructure
+    /// directly and the test evaluates without calls per item.
+    /// Anything declined runs the ordinary call.
+    fn try_some_compare(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let Pattern::Vec(vp) = elem_pat else {
+            return None;
+        };
+        if vp.rest.is_some() || vp.as_sym.is_some() {
+            return None;
+        }
+        if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+            return None;
+        }
+        let parts = vp.fixed.len();
+        if parts == 0 {
+            return None;
+        }
+        let [body] = arity.body.as_slice() else {
+            return None;
+        };
+        let base = self.visible();
+        let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+        let test = cmp_test(body, base, parts, &mut sites)?;
+        sites.push(site_of(call));
+        let sites: Vec<crate::vm_ops::Site> =
+            sites.into_iter().map(crate::vm_ops::Site::new).collect();
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let input = self.operand(coll, false);
+        self.reset(om);
+        let mut outers = Vec::new();
+        let mut nths = Vec::new();
+        let resolved = cmp_resolve(&test, &mut outers, &mut nths, self)?;
+        // The `Int`-road skeleton compiles once; each call only
+        // fills its per-call slots (no per-call lowering).
+        let flat_static: Option<CmpFlat> = if parts > 8 {
+            None
+        } else {
+            let mut ops = Vec::new();
+            cmp_flatten(&resolved, &mut ops, 0).map(|()| CmpFlat { ops })
+        };
+        let memo_keys = outers.len() + nths.len() <= 6;
+        let memo = Mutex::new(CmpMemo::new());
+        let (fun_op, _) = self.compile_closure(pred, fun);
+        self.reset(mark);
+        #[cfg(test)]
+        SOME_COMPARE_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            // The collection first (effect order); computed
+            // forms evaluate once into `cc`, and the walk below
+            // borrows it (or the frame) in place.
+            let cc = input.computed(ev, f)?;
+            // Nth keys (effect order: after the collection):
+            // reads and literals borrow, computed keys evaluate
+            // into loop-local temps; a failing key replays the
+            // ordinary call, a failing computed key the closure.
+            let mut kk: SmallVec<[i32; 4]> = SmallVec::new();
+            for (_, key) in &nths {
+                let kv: Value;
+                let kv_ref = match key {
+                    CmpNthKey::Read(ip) => ip.get(f),
+                    CmpNthKey::Lit(v) => v,
+                    CmpNthKey::Exec(op) => match op.eval(ev, f) {
+                        Ok(v) => {
+                            kv = v;
+                            &kv
+                        }
+                        Err(_) => {
+                            let cur_owned = input.read(f, cc.as_ref()).clone();
+                            let f_val = fun_op(ev, f)?;
+                            return ev.with_native_span(span, |ev| {
+                                crate::seqs::native_some_owned(
+                                    ev,
+                                    smallvec::SmallVec::from_vec(vec![f_val, cur_owned]),
+                                )
+                                .map_err(|e| ev.throw(e))
+                            });
+                        }
+                    },
+                };
+                let Ok(k) = crate::core::nth_index(kv_ref) else {
+                    return fallback(ev, f);
+                };
+                kk.push(k);
+            }
+            let cur = input.read(f, cc.as_ref());
+            // Borrowed nth rows; the vectors stay in the frame.
+            let mut rows: SmallVec<[CmpNth<'_>; 4]> = SmallVec::new();
+            for (i, (vv, _)) in nths.iter().enumerate() {
+                rows.push(CmpNth {
+                    v: vv.get(f),
+                    k: kk[i],
+                });
+            }
+            // Per-call `Int` values for the static road (`None`
+            // anywhere keeps the general road for every entry).
+            let mut flats = true;
+            let mut ovals: SmallVec<[i64; 8]> = SmallVec::new();
+            for ip in &outers {
+                match ip.get(f) {
+                    Value::Int(n) => ovals.push(*n),
+                    _ => {
+                        flats = false;
+                        break;
+                    }
+                }
+            }
+            let mut nvals: SmallVec<[i64; 8]> = SmallVec::new();
+            if flats {
+                for row in &rows {
+                    match row.v {
+                        Value::Vector(v) => {
+                            match usize::try_from(row.k).ok().and_then(|i| v.get_int(i)) {
+                                Some(n) => nvals.push(n),
+                                None => {
+                                    flats = false;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            flats = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            let ops = if flats { flat_static.as_ref() } else { None };
+            ev.with_native_span(span, |ev| {
+                use crate::seqs::{Walk, walk_seq};
+                let mut found = false;
+                let mut ps = Vec::with_capacity(parts);
+                let mut pmemo: [Option<i64>; 8] = [None; 8];
+                if let Value::Map(m) = cur {
+                    for (key, value) in m.iter() {
+                        let entry = clj_value::map_entry(key.clone(), value.clone());
+                        if let Some(t) = ops {
+                            #[cfg(test)]
+                            SOME_COMPARE_INT_ITEMS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(hit) =
+                                cmp_entry_static(t, &entry, parts, &mut pmemo, &ovals, &nvals)
+                            {
+                                if hit {
+                                    found = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                        cmp_parts(ev, &entry, parts, &mut ps).map_err(|e| ev.throw(e))?;
+                        if cmp_test_eval(ev, f, &resolved, &ps, &outers, &rows)
+                            .map_err(|e| ev.throw(e))?
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                } else if let Value::Vector(v) = cur {
+                    // Memoized scan: a repeat (outer, `nth`) key
+                    // over the same collection skips the walk.
+                    let memo_on = ops.is_some() && memo_keys && v.len() <= 65536;
+                    let mut key = [0i64; 6];
+                    let mut klen = 0;
+                    let mut remembered = None;
+                    if memo_on {
+                        klen = ovals.len() + nvals.len();
+                        key[..ovals.len()].copy_from_slice(&ovals);
+                        key[ovals.len()..klen].copy_from_slice(&nvals);
+                        if let Ok(mut m) = memo.lock() {
+                            remembered = m.lookup(v, &key[..klen]);
+                        }
+                    }
+                    if let Some(h) = remembered {
+                        found = h;
+                    } else {
+                        // Index walk: entries borrow in place, no
+                        // iterator clones.
+                        let len = v.len();
+                        let mut i = 0;
+                        while i < len && !found {
+                            let step = v.read_at(i, |entry| {
+                                if let Some(t) = ops {
+                                    #[cfg(test)]
+                                    SOME_COMPARE_INT_ITEMS
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if let Some(hit) = cmp_entry_static(
+                                        t, entry, parts, &mut pmemo, &ovals, &nvals,
+                                    ) {
+                                        found = hit;
+                                        return Some(Ok(()));
+                                    }
+                                }
+                                Some((|| {
+                                    cmp_parts(ev, entry, parts, &mut ps)?;
+                                    if cmp_test_eval(ev, f, &resolved, &ps, &outers, &rows)? {
+                                        found = true;
+                                    }
+                                    Ok(())
+                                })())
+                            });
+                            if let Some(r) = step {
+                                r.map_err(|e| ev.throw(e))?;
+                            }
+                            i += 1;
+                        }
+                        if memo_on {
+                            if let Ok(mut m) = memo.lock() {
+                                m.store(v, &key[..klen], found);
+                            }
+                        }
+                    }
+                } else {
+                    let owned = cur.clone();
+                    walk_seq(ev, owned, |ev, head| {
+                        if let Some(t) = ops {
+                            #[cfg(test)]
+                            SOME_COMPARE_INT_ITEMS
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if let Some(hit) =
+                                cmp_entry_static(t, head, parts, &mut pmemo, &ovals, &nvals)
+                            {
+                                if hit {
+                                    found = true;
+                                    return Ok(Walk::Stop);
+                                }
+                                return Ok(Walk::Continue);
+                            }
+                        }
+                        cmp_parts(ev, head, parts, &mut ps)?;
+                        if cmp_test_eval(ev, f, &resolved, &ps, &outers, &rows)? {
+                            found = true;
+                            return Ok(Walk::Stop);
+                        }
+                        Ok(Walk::Continue)
+                    })
+                    .map_err(|e| ev.throw(e))?;
+                }
+                Ok(if found { Value::Bool(true) } else { Value::Nil })
             })
         }))
     }
@@ -4793,6 +5128,379 @@ impl Compiler {
                     Some(v) => Ok(v),
                     None => crate::seqs::call_checked(ev, &f_val, &[]).map_err(|e| ev.throw(e)),
                 }
+            })
+        }))
+    }
+
+    /// Fuse a per-face bounding-box reduce over a grid
+    /// comprehension (motion_planning `bounds`): `(reduce (fn
+    /// [acc f] (let [cells (for [i (range nx) j (range ny)
+    /// :when (= (get-in face [i j]) f)] [i j])] (assoc acc f
+    /// [(apply min (map first cells)) (apply max (map first
+    /// cells)) (apply min (map second cells)) (apply max (map
+    /// second cells))]))) {} (range nfaces))` scans the grid once
+    /// per face; the fused walk passes once, accumulating each
+    /// face's emit-coordinate ranges, then assocs each face's box
+    /// in ascending order. Min/max over first/second match in any
+    /// order or positions; the emit pair and the get-in path may
+    /// name the loop vars in either order. Anything else runs the
+    /// ordinary call (missing rows/cells still read nil like
+    /// `get-in`, but non-vector rows, a non-vector grid,
+    /// non-`Int` bounds, an empty face, or a rebound
+    /// min/max/first/second/`__for-keep*`).
+    fn try_face_bounds(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([rfn, init, coll], Some("reduce")) =
+            (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::MapLit(pairs, None) = init else {
+            return None;
+        };
+        if !pairs.is_empty() {
+            return None;
+        }
+        let Expr::DirectNative(range_nf) = coll else {
+            return None;
+        };
+        if crate::vm_ops::core_name(range_nf) != Some("range") {
+            return None;
+        };
+        let [nf_expr] = range_nf.args.as_slice() else {
+            return None;
+        };
+        let arity = fn_arity_shape(rfn)?;
+        let [acc_pat, f_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        if !matches!(acc_pat, Pattern::Symbol(_)) || !matches!(f_pat, Pattern::Symbol(_)) {
+            return None;
+        }
+        let [body] = arity.body.as_slice() else {
+            return None;
+        };
+        let Expr::Let {
+            bindings,
+            body: let_body,
+        } = body
+        else {
+            return None;
+        };
+        let [(Pattern::Symbol(_), for_form)] = bindings.as_slice() else {
+            return None;
+        };
+        let [assoc_form] = let_body.as_slice() else {
+            return None;
+        };
+        let Expr::DirectNative(assoc_call) = assoc_form else {
+            return None;
+        };
+        if crate::vm_ops::core_name(assoc_call) != Some("assoc") {
+            return None;
+        };
+        let [acc_use, f_use, Expr::VecLit(specs, None)] = assoc_call.args.as_slice() else {
+            return None;
+        };
+        if specs.len() != 4 {
+            return None;
+        }
+        let base = self.visible();
+        let (Expr::Local(acc_i), Expr::Local(f_i)) = (acc_use, f_use) else {
+            return None;
+        };
+        if *acc_i != base || *f_i != base + 1 {
+            return None;
+        }
+        // Four `(apply min|max (map first|second cells))` summaries
+        // over one shared `cells` local.
+        let mut kinds: [(bool, bool); 4] = [(false, false); 4];
+        let mut cells_i: Option<usize> = None;
+        let mut apply_calls: Vec<&DirectCall> = Vec::with_capacity(4);
+        let mut map_calls: Vec<&DirectCall> = Vec::with_capacity(4);
+        let mut fn_exprs: Vec<(&Expr, &'static str)> = Vec::with_capacity(8);
+        for (k, s) in specs.iter().enumerate() {
+            let Expr::DirectNative(apply) = s else {
+                return None;
+            };
+            if crate::vm_ops::core_name(apply) != Some("apply") {
+                return None;
+            };
+            let [mm, Expr::DirectNative(map)] = apply.args.as_slice() else {
+                return None;
+            };
+            if crate::vm_ops::core_name(map) != Some("map") {
+                return None;
+            };
+            let [fs, cells_use] = map.args.as_slice() else {
+                return None;
+            };
+            let Expr::Local(c) = cells_use else {
+                return None;
+            };
+            if cells_i.replace(*c).is_some_and(|prev| prev != *c) {
+                return None;
+            }
+            let is_min = match face_bounds_core_name(mm)? {
+                "min" => true,
+                "max" => false,
+                _ => return None,
+            };
+            let is_first = match face_bounds_core_name(fs)? {
+                "first" => true,
+                "second" => false,
+                _ => return None,
+            };
+            kinds[k] = (is_min, is_first);
+            apply_calls.push(apply);
+            map_calls.push(map);
+            fn_exprs.push((
+                mm,
+                if is_min {
+                    "clojure.core/min"
+                } else {
+                    "clojure.core/max"
+                },
+            ));
+            fn_exprs.push((
+                fs,
+                if is_first {
+                    "clojure.core/first"
+                } else {
+                    "clojure.core/second"
+                },
+            ));
+        }
+        let nest = for_nest_shape(for_form)?;
+        if !matches!(nest.outer_pat, Pattern::Symbol(_))
+            || !matches!(nest.inner_pat, Pattern::Symbol(_))
+        {
+            return None;
+        }
+        let [_, outer_coll] = nest.mapcat.args.as_slice() else {
+            return None;
+        };
+        let Expr::DirectNative(range_nx) = outer_coll else {
+            return None;
+        };
+        if crate::vm_ops::core_name(range_nx) != Some("range") {
+            return None;
+        };
+        let [nx_expr] = range_nx.args.as_slice() else {
+            return None;
+        };
+        let Expr::DirectNative(range_ny) = nest.inner_coll else {
+            return None;
+        };
+        if crate::vm_ops::core_name(range_ny) != Some("range") {
+            return None;
+        };
+        let [ny_expr] = range_ny.args.as_slice() else {
+            return None;
+        };
+        let [inner_one] = nest.inner_body else {
+            return None;
+        };
+        let Expr::If { test, then, els } = inner_one else {
+            return None;
+        };
+        let Expr::VecLit(emit, None) = then.as_ref() else {
+            return None;
+        };
+        let [e1, e2] = emit.as_slice() else {
+            return None;
+        };
+        let skip = nest.skip?;
+        if !face_bounds_same_sentinel(els.as_ref(), skip) {
+            return None;
+        }
+        let Expr::DirectNative(eq) = test.as_ref() else {
+            return None;
+        };
+        if crate::vm_ops::core_name(eq) != Some("=") {
+            return None;
+        };
+        let [a, b] = eq.args.as_slice() else {
+            return None;
+        };
+        let getin_expr = match (a, b) {
+            (Expr::Local(i), g) if *i == base + 1 => g,
+            (g, Expr::Local(i)) if *i == base + 1 => g,
+            _ => return None,
+        };
+        let Expr::DirectNative(getin) = getin_expr else {
+            return None;
+        };
+        if crate::vm_ops::core_name(getin) != Some("get-in") {
+            return None;
+        };
+        let [face_expr, Expr::VecLit(path, None)] = getin.args.as_slice() else {
+            return None;
+        };
+        let [k1, k2] = path.as_slice() else {
+            return None;
+        };
+        // Role resolution by scope position: the analyzer pops
+        // each stage, so the stages bind i at base+2 and j at
+        // base+3 inside the `for`, while `cells` reuses base+2
+        // after the init. The get-in path and the emit pair name
+        // the two loop vars (either order).
+        let (Expr::Local(k1i), Expr::Local(k2i)) = (k1, k2) else {
+            return None;
+        };
+        let (Expr::Local(e1i), Expr::Local(e2i)) = (e1, e2) else {
+            return None;
+        };
+        if k1i == k2i {
+            return None;
+        }
+        if !((e1i == k1i && e2i == k2i) || (e1i == k2i && e2i == k1i)) {
+            return None;
+        }
+        if cells_i? != base + 2 {
+            return None;
+        }
+        if !(*k1i == base + 2 && *k2i == base + 3 || *k1i == base + 3 && *k2i == base + 2) {
+            return None;
+        }
+        let path_outer = [*k1i == base + 2, *k2i == base + 2];
+        let first_is_outer = *e1i == base + 2;
+        // Effect-free grid inputs (locals/literals evaluate once).
+        let nf_ip = self.in_place(nf_expr)?;
+        let nx_ip = self.in_place(nx_expr)?;
+        let ny_ip = self.in_place(ny_expr)?;
+        let face_ip = self.in_place(face_expr)?;
+        let mut sites: Vec<Arc<DirectCall>> = vec![
+            site_of(call),
+            site_of(range_nf),
+            site_of(range_nx),
+            site_of(range_ny),
+            site_of(nest.mapcat),
+            site_of(nest.inner),
+            site_of(eq),
+            site_of(getin),
+            site_of(assoc_call),
+        ];
+        sites.extend(apply_calls.iter().map(|c| site_of(c)));
+        sites.extend(map_calls.iter().map(|c| site_of(c)));
+        let sites: Vec<crate::vm_ops::Site> =
+            sites.into_iter().map(crate::vm_ops::Site::new).collect();
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let skip_op = self.operand(skip, false);
+        self.reset(om);
+        let mut fn_ops: Vec<Operand> = Vec::with_capacity(8);
+        let mut fn_names: Vec<&'static str> = Vec::with_capacity(8);
+        for (e, name) in fn_exprs {
+            let om = self.mark();
+            fn_ops.push(self.operand(e, false));
+            self.reset(om);
+            fn_names.push(name);
+        }
+        self.reset(mark);
+        #[cfg(test)]
+        FACE_BOUNDS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let nf = match nf_ip.get(f) {
+                Value::Int(n) => *n,
+                _ => return fallback(ev, f),
+            };
+            if nf <= 0 {
+                return Ok(Value::Map(clj_value::new_map()));
+            }
+            let (Ok(nf), Ok(nx), Ok(ny)) = (
+                usize::try_from(nf),
+                usize::try_from(match nx_ip.get(f) {
+                    Value::Int(n) => *n,
+                    _ => return fallback(ev, f),
+                }),
+                usize::try_from(match ny_ip.get(f) {
+                    Value::Int(n) => *n,
+                    _ => return fallback(ev, f),
+                }),
+            ) else {
+                return fallback(ev, f);
+            };
+            if nf > 1_000_000 {
+                return fallback(ev, f);
+            }
+            if nx == 0 || ny == 0 {
+                // Empty cells throw per face, like `(apply min [])`.
+                return fallback(ev, f);
+            }
+            for (op, name) in fn_ops.iter().zip(fn_names.iter()) {
+                if !face_bounds_is_core(op.eval(ev, f)?, name) {
+                    return fallback(ev, f);
+                }
+            }
+            if !matches!(skip_op.eval(ev, f)?, Value::Extension(_)) {
+                return fallback(ev, f);
+            }
+            let Value::Vector(grid) = face_ip.get(f) else {
+                return fallback(ev, f);
+            };
+            // Every addressed row is a vector (missing rows read
+            // nil, like `get-in`).
+            for i in 0..nx.min(grid.len()) {
+                if !matches!(grid.get_ref(i), Some(Value::Vector(_))) {
+                    return fallback(ev, f);
+                }
+            }
+            // One grid pass over borrowed rows (no allocation but
+            // the table).
+            let mut acc = vec![FaceBoundsAcc::EMPTY; nf];
+            for oi in 0..nx {
+                for ii in 0..ny {
+                    let rk = if path_outer[0] { oi } else { ii };
+                    let ck = if path_outer[1] { oi } else { ii };
+                    let row = match grid.get_ref(rk) {
+                        Some(Value::Vector(r)) => r,
+                        _ => continue,
+                    };
+                    let Some(id) = row.get_int(ck) else {
+                        continue;
+                    };
+                    let Ok(k) = usize::try_from(id) else {
+                        continue;
+                    };
+                    if k >= nf {
+                        continue;
+                    }
+                    let (fv, sv) = if first_is_outer {
+                        (oi as i64, ii as i64)
+                    } else {
+                        (ii as i64, oi as i64)
+                    };
+                    acc[k].add(fv, sv);
+                }
+            }
+            // Every face needs a cell, else the ordinary `(apply
+            // min [])` throws.
+            if acc.iter().any(|a| a.n == 0) {
+                return fallback(ev, f);
+            }
+            ev.with_native_span(span, |ev| {
+                let mut out = Value::Map(clj_value::new_map());
+                for (f, a) in acc.iter().enumerate() {
+                    let mut items = Vec::with_capacity(4);
+                    for (is_min, is_first) in &kinds {
+                        items.push(Value::Int(match (is_min, is_first) {
+                            (true, true) => a.fmin,
+                            (true, false) => a.smin,
+                            (false, true) => a.fmax,
+                            (false, false) => a.smax,
+                        }));
+                    }
+                    let key = Value::Int(f as i64);
+                    out =
+                        crate::coll::assoc3(ev, out, &key, Value::Vector(Vector::from_vec(items)))
+                            .map_err(|e| ev.throw(e))?;
+                }
+                Ok(out)
             })
         }))
     }
@@ -7141,6 +7849,676 @@ fn updred_shape<'e>(call: &'e DirectCall, base: usize) -> Option<UpdRed<'e>> {
     })
 }
 
+/// A some-compare operand: a destructure part, an outer local, a
+/// literal, or `(nth v k)` over outer locals.
+enum CmpOperand<'e> {
+    Part(usize),
+    Outer(&'e Expr),
+    Lit(Value),
+    Nth(&'e Expr, &'e Expr),
+}
+
+/// A some-compare test: boolean combinations over comparisons.
+enum CmpTest<'e> {
+    And(Vec<CmpTest<'e>>),
+    Or(Vec<CmpTest<'e>>),
+    Not(Box<CmpTest<'e>>),
+    Cmp {
+        op: &'e str,
+        a: CmpOperand<'e>,
+        b: CmpOperand<'e>,
+    },
+}
+
+/// A some-compare operand: params resolve to parts, anything else
+/// must avoid them.
+fn cmp_operand<'e>(e: &'e Expr, base: usize, parts: usize) -> Option<CmpOperand<'e>> {
+    if let Expr::Local(idx) = e {
+        if *idx >= base && *idx < base + parts {
+            return Some(CmpOperand::Part(idx - base));
+        }
+        return Some(CmpOperand::Outer(e));
+    }
+    if let Expr::Literal(v) = e {
+        return Some(CmpOperand::Lit(v.clone()));
+    }
+    let (v, k, _) = fill_nth_call(e)?;
+    if !matches!(v, Expr::Local(_)) {
+        return None;
+    }
+    if matches!(v, Expr::Local(idx) if *idx >= base && *idx < base + parts) {
+        return None;
+    }
+    if !cmp_key_pure(k, base, parts) {
+        return None;
+    }
+    Some(CmpOperand::Nth(v, k))
+}
+
+/// A some-compare nth key: a local, a literal, or `(inc`/`dec`
+/// over one) outside the params — pure, so it evaluates once.
+fn cmp_key_pure(e: &Expr, base: usize, parts: usize) -> bool {
+    match e {
+        Expr::Local(idx) => *idx < base || *idx >= base + parts,
+        Expr::Literal(_) => true,
+        _ => {
+            let Some(call) = core_call(e, "inc", 1).or_else(|| core_call(e, "dec", 1)) else {
+                return false;
+            };
+            call.args.len() == 1 && cmp_key_pure(&call.args[0], base, parts)
+        }
+    }
+}
+
+/// Fused some-compare sites compiled (test-only firing witness).
+#[cfg(test)]
+static SOME_COMPARE_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Some-compare int-walk items evaluated (test-only witness).
+#[cfg(test)]
+static SOME_COMPARE_INT_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused face-bounds sites compiled (test-only firing witness).
+#[cfg(test)]
+static FACE_BOUNDS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Memoized some-compare scans: the test is pure over the
+/// collection plus its per-call outer/`nth` values, and scans
+/// like flood fill re-check each edge twice, so a
+/// direct-mapped cache of recent keys skips repeat walks. The
+/// epoch pins the cached collection (same allocation means
+/// same contents, so address reuse cannot alias); any other
+/// collection clears the slots. Only completed scans store —
+/// a throwing walk propagates and stores nothing.
+struct CmpMemo {
+    epoch: Option<Vector>,
+    slots: Box<[CmpMemoSlot; 4096]>,
+}
+
+/// One memo slot: a memoized (outer, `nth`) key and its result.
+#[derive(Clone, Copy)]
+struct CmpMemoSlot {
+    occupied: bool,
+    result: bool,
+    len: u8,
+    key: [i64; 6],
+}
+
+impl CmpMemo {
+    fn new() -> Self {
+        CmpMemo {
+            epoch: None,
+            slots: Box::new(
+                [CmpMemoSlot {
+                    occupied: false,
+                    result: false,
+                    len: 0,
+                    key: [0; 6],
+                }; 4096],
+            ),
+        }
+    }
+
+    /// A memoized result for (`coll`, `key`) (`None`: miss —
+    /// the caller scans, then [`CmpMemo::store`]s).
+    fn lookup(&mut self, coll: &Vector, key: &[i64]) -> Option<bool> {
+        match &self.epoch {
+            Some(v) if v.same_storage(coll) => {}
+            _ => {
+                self.epoch = Some(coll.clone());
+                for s in self.slots.iter_mut() {
+                    s.occupied = false;
+                }
+                return None;
+            }
+        }
+        let s = &self.slots[cmp_memo_hash(key) as usize & 4095];
+        if s.occupied && s.len as usize == key.len() && s.key[..key.len()] == key[..] {
+            Some(s.result)
+        } else {
+            None
+        }
+    }
+
+    /// Store a completed scan's result (a collection switch
+    /// under us skips the store rather than mixing epochs).
+    fn store(&mut self, coll: &Vector, key: &[i64], result: bool) {
+        match &self.epoch {
+            Some(v) if v.same_storage(coll) => {}
+            _ => return,
+        }
+        let s = &mut self.slots[cmp_memo_hash(key) as usize & 4095];
+        s.occupied = true;
+        s.result = result;
+        s.len = key.len() as u8;
+        s.key[..key.len()].copy_from_slice(key);
+    }
+}
+
+/// FNV-1a over a memo key (cache indexing only; slots compare
+/// full keys).
+fn cmp_memo_hash(key: &[i64]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &w in key {
+        h ^= w as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// A some-compare `and`'s expansion: `(let [g a] (if g b g))` in
+/// either branch order is handled by the caller chaining; this
+/// matches one level.
+fn cmp_and_shape(e: &Expr) -> Option<(&Expr, &Expr)> {
+    let Expr::Let { bindings, body } = e else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), a)] = bindings.as_slice() else {
+        return None;
+    };
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = b else {
+        return None;
+    };
+    let g = fill_local(test)?;
+    if fill_local(then) == Some(g) {
+        return None;
+    }
+    if fill_local(els)? != g {
+        return None;
+    }
+    Some((a, then))
+}
+
+/// A some-compare test: comparisons over parts, outer locals,
+/// literals, and outer `(nth v k)`, combined with `and`/`or`/`not`.
+/// Every direct call joins `sites`.
+fn cmp_test<'e>(
+    e: &'e Expr,
+    base: usize,
+    parts: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<CmpTest<'e>> {
+    if let Some(call) = core_call(e, "not", 1) {
+        sites.push(site_of(call));
+        let [x] = call.args.as_slice() else {
+            return None;
+        };
+        return Some(CmpTest::Not(Box::new(cmp_test(x, base, parts, sites)?)));
+    }
+    if let Some((a, b, g)) = fill_or_shape(e) {
+        // `(or A g)` and `(and A g)` expand identically; decline.
+        if fill_local(b) == Some(g) {
+            return None;
+        }
+        return Some(CmpTest::Or(vec![
+            cmp_test(a, base, parts, sites)?,
+            cmp_test(b, base, parts, sites)?,
+        ]));
+    }
+    if let Some((a, b)) = cmp_and_shape(e) {
+        return Some(CmpTest::And(vec![
+            cmp_test(a, base, parts, sites)?,
+            cmp_test(b, base, parts, sites)?,
+        ]));
+    }
+    let call = core_call(e, "=", 2)
+        .or_else(|| core_call(e, "not=", 2))
+        .or_else(|| core_call(e, "<", 2))
+        .or_else(|| core_call(e, ">", 2))
+        .or_else(|| core_call(e, "<=", 2))
+        .or_else(|| core_call(e, ">=", 2))?;
+    sites.push(site_of(call));
+    let [a, b] = call.args.as_slice() else {
+        return None;
+    };
+    let op = crate::vm_ops::core_name(call)?;
+    Some(CmpTest::Cmp {
+        op,
+        a: cmp_operand(a, base, parts)?,
+        b: cmp_operand(b, base, parts)?,
+    })
+}
+
+/// A resolved some-compare operand: a part, an outer read, a
+/// literal, or a validated `(nth v k)` row.
+enum CmpOpnd {
+    Part(usize),
+    Outer(usize),
+    Lit(Value),
+    Nth(usize),
+}
+
+/// A resolved some-compare test.
+enum CmpT {
+    And(Vec<CmpT>),
+    Or(Vec<CmpT>),
+    Not(Box<CmpT>),
+    Cmp { op: CmpKind, a: CmpOpnd, b: CmpOpnd },
+}
+
+/// An `Int`-only some-compare operand: an entry part, a
+/// per-call outer or `nth` value, or an `Int` literal. The
+/// skeleton compiles once; each call fills the per-call slots.
+#[derive(Clone, Copy)]
+enum CmpSlot {
+    Part(usize),
+    Outer(usize),
+    Nth(usize),
+    Imm(i64),
+}
+
+/// A flattened `Int`-only test: postfix ops with jump targets for
+/// short-circuiting.
+struct CmpFlat {
+    ops: Vec<CmpFlatOp>,
+}
+
+/// One flattened op: a comparison pushing its result, a jump on the
+/// top of stack, or a negation.
+enum CmpFlatOp {
+    Cmp { op: CmpKind, a: CmpSlot, b: CmpSlot },
+    JumpIfFalse(usize),
+    JumpIfTrue(usize),
+    Not,
+}
+
+/// Flatten a resolved test to postfix ops (`None` past the
+/// evaluator's stack depth, or for a non-`Int` literal, which
+/// keeps the general road).
+fn cmp_flatten(t: &CmpT, ops: &mut Vec<CmpFlatOp>, depth: usize) -> Option<()> {
+    if depth > 32 {
+        return None;
+    }
+    match t {
+        CmpT::And(arms) => {
+            let mut jumps = Vec::with_capacity(arms.len());
+            for (k, a) in arms.iter().enumerate() {
+                cmp_flatten(a, ops, depth + 1)?;
+                if k + 1 < arms.len() {
+                    jumps.push(ops.len());
+                    ops.push(CmpFlatOp::JumpIfFalse(0));
+                }
+            }
+            let end = ops.len();
+            for j in jumps {
+                ops[j] = CmpFlatOp::JumpIfFalse(end);
+            }
+        }
+        CmpT::Or(arms) => {
+            let mut jumps = Vec::with_capacity(arms.len());
+            for (k, a) in arms.iter().enumerate() {
+                cmp_flatten(a, ops, depth + 1)?;
+                if k + 1 < arms.len() {
+                    jumps.push(ops.len());
+                    ops.push(CmpFlatOp::JumpIfTrue(0));
+                }
+            }
+            let end = ops.len();
+            for j in jumps {
+                ops[j] = CmpFlatOp::JumpIfTrue(end);
+            }
+        }
+        CmpT::Not(x) => {
+            cmp_flatten(x, ops, depth + 1)?;
+            ops.push(CmpFlatOp::Not);
+        }
+        CmpT::Cmp { op, a, b } => ops.push(CmpFlatOp::Cmp {
+            op: *op,
+            a: cmp_slot(a)?,
+            b: cmp_slot(b)?,
+        }),
+    }
+    Some(())
+}
+
+/// One resolved operand as a per-call slot.
+fn cmp_slot(o: &CmpOpnd) -> Option<CmpSlot> {
+    match o {
+        CmpOpnd::Part(i) => Some(CmpSlot::Part(*i)),
+        CmpOpnd::Outer(i) => Some(CmpSlot::Outer(*i)),
+        CmpOpnd::Lit(Value::Int(n)) => Some(CmpSlot::Imm(*n)),
+        CmpOpnd::Lit(_) => None,
+        CmpOpnd::Nth(i) => Some(CmpSlot::Nth(*i)),
+    }
+}
+
+/// One slot's value: parts read on demand through `memo` (a
+/// short-circuiting test skips the parts it never compares).
+fn cmp_slot_val(
+    o: &CmpSlot,
+    entry: &Vector,
+    memo: &mut [Option<i64>; 8],
+    ovals: &[i64],
+    nvals: &[i64],
+) -> Option<i64> {
+    match o {
+        CmpSlot::Part(i) => {
+            if let Some(n) = memo[*i] {
+                return Some(n);
+            }
+            let n = entry.get_int(*i)?;
+            memo[*i] = Some(n);
+            Some(n)
+        }
+        CmpSlot::Outer(i) => Some(ovals[*i]),
+        CmpSlot::Nth(i) => Some(nvals[*i]),
+        CmpSlot::Imm(n) => Some(*n),
+    }
+}
+
+/// Evaluate flattened ops over an entry row (`None`: a needed
+/// part is not an `Int` — the caller runs the general road).
+/// No recursion, no allocation.
+fn cmp_flat_eval_static(
+    t: &CmpFlat,
+    entry: &Vector,
+    memo: &mut [Option<i64>; 8],
+    ovals: &[i64],
+    nvals: &[i64],
+) -> Option<bool> {
+    let mut stack = [false; 64];
+    let mut top = 0;
+    let mut pc = 0;
+    while pc < t.ops.len() {
+        match &t.ops[pc] {
+            CmpFlatOp::Cmp { op, a, b } => {
+                let x = cmp_slot_val(a, entry, memo, ovals, nvals)?;
+                let y = cmp_slot_val(b, entry, memo, ovals, nvals)?;
+                stack[top] = match op {
+                    CmpKind::Eq => x == y,
+                    CmpKind::Ne => x != y,
+                    CmpKind::Lt => x < y,
+                    CmpKind::Gt => x > y,
+                    CmpKind::Lte => x <= y,
+                    CmpKind::Gte => x >= y,
+                };
+                top += 1;
+                pc += 1;
+            }
+            CmpFlatOp::JumpIfFalse(tgt) => {
+                if !stack[top - 1] {
+                    pc = *tgt;
+                } else {
+                    top -= 1;
+                    pc += 1;
+                }
+            }
+            CmpFlatOp::JumpIfTrue(tgt) => {
+                if stack[top - 1] {
+                    pc = *tgt;
+                } else {
+                    top -= 1;
+                    pc += 1;
+                }
+            }
+            CmpFlatOp::Not => {
+                stack[top - 1] = !stack[top - 1];
+                pc += 1;
+            }
+        }
+    }
+    Some(stack[0])
+}
+
+/// A some-compare comparison operator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CmpKind {
+    Eq,
+    Ne,
+    Lt,
+    Gt,
+    Lte,
+    Gte,
+}
+
+/// One validated `(nth v k)` row: the borrowed vector or string
+/// and the coerced index. Frame-owned, so the walk borrows it.
+struct CmpNth<'f> {
+    v: &'f Value,
+    k: i32,
+}
+
+/// Resolve a some-compare test, collecting outer reads and nth
+/// rows. Returns the test with the row count.
+fn cmp_resolve(
+    t: &CmpTest,
+    outers: &mut Vec<crate::vm_ops::InPlace>,
+    nths: &mut Vec<(crate::vm_ops::InPlace, CmpNthKey)>,
+    compiler: &mut Compiler,
+) -> Option<CmpT> {
+    match t {
+        CmpTest::And(arms) => Some(CmpT::And(
+            arms.iter()
+                .map(|a| cmp_resolve(a, outers, nths, compiler))
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        CmpTest::Or(arms) => Some(CmpT::Or(
+            arms.iter()
+                .map(|a| cmp_resolve(a, outers, nths, compiler))
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        CmpTest::Not(x) => Some(CmpT::Not(Box::new(cmp_resolve(x, outers, nths, compiler)?))),
+        CmpTest::Cmp { op, a, b, .. } => {
+            let kind = match *op {
+                "=" => CmpKind::Eq,
+                "not=" => CmpKind::Ne,
+                "<" => CmpKind::Lt,
+                ">" => CmpKind::Gt,
+                "<=" => CmpKind::Lte,
+                ">=" => CmpKind::Gte,
+                _ => return None,
+            };
+            Some(CmpT::Cmp {
+                op: kind,
+                a: cmp_operand_resolve(a, outers, nths, compiler)?,
+                b: cmp_operand_resolve(b, outers, nths, compiler)?,
+            })
+        }
+    }
+}
+
+/// A some-compare nth key: an outer read, a literal, or a pure
+/// computed form.
+enum CmpNthKey {
+    Read(crate::vm_ops::InPlace),
+    Lit(Value),
+    Exec(Operand),
+}
+
+/// Resolve one operand, collecting reads and rows.
+fn cmp_operand_resolve(
+    e: &CmpOperand,
+    outers: &mut Vec<crate::vm_ops::InPlace>,
+    nths: &mut Vec<(crate::vm_ops::InPlace, CmpNthKey)>,
+    compiler: &mut Compiler,
+) -> Option<CmpOpnd> {
+    match e {
+        CmpOperand::Part(i) => Some(CmpOpnd::Part(*i)),
+        CmpOperand::Outer(x) => {
+            let pos = outers.len();
+            outers.push(compiler.in_place(x)?);
+            Some(CmpOpnd::Outer(pos))
+        }
+        CmpOperand::Lit(v) => Some(CmpOpnd::Lit(v.clone())),
+        CmpOperand::Nth(v, k) => {
+            let vv = compiler.in_place(v)?;
+            let kk = match k {
+                Expr::Literal(v) => CmpNthKey::Lit(v.clone()),
+                Expr::Local(_) => CmpNthKey::Read(compiler.in_place(k)?),
+                _ => CmpNthKey::Exec(compiler.operand(k, false)),
+            };
+            let pos = nths.len();
+            nths.push((vv, kk));
+            Some(CmpOpnd::Nth(pos))
+        }
+    }
+}
+
+/// One some-compare comparison: `Int`s compare directly, anything
+/// else runs the generic equality or ordering.
+fn cmp_apply(
+    ev: &mut Evaluator,
+    op: CmpKind,
+    a: &Value,
+    b: &Value,
+) -> Result<bool, crate::error::NativeError> {
+    use crate::ns::signal_to_native;
+    use std::cmp::Ordering;
+    if let (Value::Int(x), Value::Int(y)) = (a, b) {
+        return Ok(match op {
+            CmpKind::Eq => x == y,
+            CmpKind::Ne => x != y,
+            CmpKind::Lt => x < y,
+            CmpKind::Gt => x > y,
+            CmpKind::Lte => x <= y,
+            CmpKind::Gte => x >= y,
+        });
+    }
+    match op {
+        CmpKind::Eq => crate::lazy::equiv_vals(ev, a, b).map_err(signal_to_native),
+        CmpKind::Ne => Ok(!crate::lazy::equiv_vals(ev, a, b).map_err(signal_to_native)?),
+        CmpKind::Lt => Ok(crate::core::jvm_compare(a, b)? == Ordering::Less),
+        CmpKind::Gt => Ok(crate::core::jvm_compare(a, b)? == Ordering::Greater),
+        CmpKind::Lte => Ok(matches!(
+            crate::core::jvm_compare(a, b)?,
+            Ordering::Less | Ordering::Equal
+        )),
+        CmpKind::Gte => Ok(matches!(
+            crate::core::jvm_compare(a, b)?,
+            Ordering::Greater | Ordering::Equal
+        )),
+    }
+}
+
+/// One resolved operand's value: parts, outer reads, and
+/// literals borrow; `nth` rows read directly.
+fn cmp_operand_eval<'a>(
+    ev: &mut Evaluator,
+    f: &'a Frame<'_>,
+    o: &'a CmpOpnd,
+    parts: &'a [Value],
+    outers: &'a [crate::vm_ops::InPlace],
+    nths: &'a [CmpNth],
+) -> Result<std::borrow::Cow<'a, Value>, crate::error::NativeError> {
+    use std::borrow::Cow;
+    match o {
+        CmpOpnd::Part(i) => Ok(Cow::Borrowed(&parts[*i])),
+        CmpOpnd::Outer(i) => Ok(Cow::Borrowed(outers[*i].get(f))),
+        CmpOpnd::Lit(v) => Ok(Cow::Borrowed(v)),
+        CmpOpnd::Nth(p) => {
+            let row = &nths[*p];
+            match row.v {
+                Value::Vector(v) => match usize::try_from(row.k).ok().and_then(|i| v.get(i)) {
+                    Some(x) => Ok(Cow::Owned(x)),
+                    None => Err(crate::error::NativeError::new(
+                        ThrowClass::IndexOutOfBoundsException,
+                        String::new(),
+                    )),
+                },
+                Value::Str(s) => Ok(Cow::Owned(crate::coll::nth_str(s, row.k, None)?)),
+                _ => Ok(Cow::Owned(crate::coll::native_nth(
+                    ev,
+                    &[row.v.clone(), Value::Int(row.k as i64)],
+                )?)),
+            }
+        }
+    }
+}
+
+/// Evaluate a resolved test over an entry's parts.
+fn cmp_test_eval(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    t: &CmpT,
+    parts: &[Value],
+    outers: &[crate::vm_ops::InPlace],
+    nths: &[CmpNth<'_>],
+) -> Result<bool, crate::error::NativeError> {
+    match t {
+        CmpT::And(arms) => {
+            for a in arms {
+                if !cmp_test_eval(ev, f, a, parts, outers, nths)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        CmpT::Or(arms) => {
+            for a in arms {
+                if cmp_test_eval(ev, f, a, parts, outers, nths)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        CmpT::Not(x) => Ok(!cmp_test_eval(ev, f, x, parts, outers, nths)?),
+        CmpT::Cmp { op, a, b } => {
+            let av = cmp_operand_eval(ev, f, a, parts, outers, nths)?;
+            let bv = cmp_operand_eval(ev, f, b, parts, outers, nths)?;
+            cmp_apply(ev, *op, &av, &bv)
+        }
+    }
+}
+
+/// One entry on the `Int` road (`None`: not a long-enough
+/// vector row, too many parts for the memo, or a needed part
+/// is not an `Int` — the caller runs the general road).
+fn cmp_entry_static(
+    t: &CmpFlat,
+    entry: &Value,
+    parts: usize,
+    memo: &mut [Option<i64>; 8],
+    ovals: &[i64],
+    nvals: &[i64],
+) -> Option<bool> {
+    if parts > 8 {
+        return None;
+    }
+    let Value::Vector(v) = entry else {
+        return None;
+    };
+    if v.len() < parts {
+        return None;
+    }
+    memo[..parts].fill(None);
+    cmp_flat_eval_static(t, v, memo, ovals, nvals)
+}
+
+/// Destructure one some-compare entry into `out`, throwing like
+/// the native `nth` chain.
+fn cmp_parts(
+    ev: &mut Evaluator,
+    entry: &Value,
+    parts: usize,
+    out: &mut Vec<Value>,
+) -> Result<(), crate::error::NativeError> {
+    out.clear();
+    if let Value::Vector(v) = entry {
+        for j in 0..parts {
+            match v.get(j) {
+                Some(x) => out.push(x),
+                None => {
+                    return Err(crate::error::NativeError::new(
+                        ThrowClass::IndexOutOfBoundsException,
+                        String::new(),
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    for j in 0..parts {
+        out.push(crate::coll::native_nth(
+            ev,
+            &[entry.clone(), Value::Int(j as i64)],
+        )?);
+    }
+    Ok(())
+}
+
 /// A BFS loop (see `try_bfs_loop`), with the queue at lexical
 /// index `q`. Every direct call in the shape joins `sites`, so a
 /// rebound core op falls back.
@@ -8407,6 +9785,191 @@ mod tests {
                 .last(),
             Some(&Value::Int(6)),
         );
+    }
+
+    #[test]
+    fn some_compare_searches_without_calls() {
+        // `(some (fn [[a ...]] bool) coll)` with boolean
+        // combinations of comparisons evaluates directly; the rest
+        // falls back.
+        let mut eval = crate::boot();
+        let before = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (some (fn [[a b]] (and (= a 1) (= b 2))) [[0 0] [1 2] [3 4]]) true)",
+            "(= (some (fn [[a b]] (and (= a 1) (= b 2))) [[0 0] [3 4]]) nil)",
+            "(= (some (fn [[a b]] (or (= a 1) (= b 2))) [[0 0] [0 2]]) true)",
+            "(= (some (fn [[a b]] (not (= a 1))) [[1 1] [0 0]]) true)",
+            "(= (some (fn [[a b]] (and (> a 0) (< b 3))) [[0 0] [1 2]]) true)",
+            "(= (some (fn [[a b]] (and (>= a 1) (<= b 2))) [[0 0] [1 2]]) true)",
+            "(= (some (fn [[a b]] (and (not= a 0) (= b 2))) [[0 0] [1 2]]) true)",
+            "(= (let [x 1] (some (fn [[a b]] (= a x)) [[0 0] [1 2]])) true)",
+            "(= (let [ys [7 8]] (some (fn [[a b]] (= a (nth ys 0))) [[0 0] [7 2]])) true)",
+            "(= (let [ys [7 8] j 0] (some (fn [[a b]] (= b (nth ys (inc j)))) [[0 0] [1 8]])) true)",
+            "(= (let [ys [7 8] j 1] (some (fn [[a b]] (= a (nth ys j))) [[0 0]])) nil)",
+            "(= (some (fn [[a b]] (= a (nth [7 8] 1))) [[0 0] [8 2]]) true)",
+            "(= (some (fn [[a b]] (and (= a 1) (= b 2))) []) nil)",
+            "(= (some (fn [[a b c d]] (and (or (= a 1) (= c 1)) (<= b 2))) [[0 9 0 9] [9 1 1 9]]) true)",
+            "(= (some (fn [[a b]] (= a :x)) {:x [1 2]}) true)",
+            "(= (some (fn [x] (= x 1)) [0 1]) true)",
+            "(= (some (fn [[a b]] (+ a b)) [[1 2]]) 3)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "some-compare never fused");
+    }
+
+    #[test]
+    fn some_compare_matches_inc_key() {
+        let mut eval = crate::boot();
+        let before = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let src = "(= (let [ys [7 8] j 0] (some (fn [[a b]] (= b (nth ys (inc j)))) [[0 0] [1 8]])) true)";
+        assert_eq!(
+            eval.eval_source(src).unwrap().last(),
+            Some(&Value::Bool(true)),
+            "{src}"
+        );
+        let after = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "inc-key shape never fused");
+    }
+
+    #[test]
+    fn some_compare_matches_three_and() {
+        let mut eval = crate::boot();
+        let before = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let src = "(= (some (fn [[a b]] (and (= a 1) (= b 2) (> a 0))) [[0 0] [1 2]]) true)";
+        assert_eq!(
+            eval.eval_source(src).unwrap().last(),
+            Some(&Value::Bool(true)),
+            "{src}"
+        );
+        let after = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "three-and shape never fused");
+    }
+
+    #[test]
+    fn some_compare_matches_motion_rays() {
+        let mut eval = crate::boot();
+        let before = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let src = "(= (let [x 1 ys [0 5] j 0] (some (fn [[ex lo hi]] (and (= ex x) (<= lo (nth ys j)) (<= (nth ys (inc j)) hi))) [[9 9 9] [1 0 9]])) true)";
+        assert_eq!(
+            eval.eval_source(src).unwrap().last(),
+            Some(&Value::Bool(true)),
+            "{src}"
+        );
+        let after = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "motion rays shape never fused");
+    }
+
+    #[test]
+    fn some_compare_matches_motion_hsealed() {
+        let mut eval = crate::boot();
+        let before = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let src = "(= (let [y 1 xs [0 5] i 0] (some (fn [[rx0 ry0 rx1 ry1]] (and (or (= ry0 y) (= ry1 y)) (<= rx0 (nth xs i)) (<= (nth xs (inc i)) rx1))) [[9 9 9 9] [0 1 9 9]])) true)";
+        assert_eq!(
+            eval.eval_source(src).unwrap().last(),
+            Some(&Value::Bool(true)),
+            "{src}"
+        );
+        let after = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "motion hsealed shape never fused");
+    }
+
+    #[test]
+    fn some_compare_takes_int_road() {
+        let mut eval = crate::boot();
+        let before = super::SOME_COMPARE_INT_ITEMS.load(std::sync::atomic::Ordering::Relaxed);
+        let src = "(some (fn [[a b]] (and (= a 1) (= b 2))) [[0 0] [1 2] [3 4]])";
+        eval.eval_source(src).unwrap();
+        let after = super::SOME_COMPARE_INT_ITEMS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "some-compare never took the int road");
+    }
+
+    #[test]
+    fn some_compare_matches_motion_sealed() {
+        // The motion_planning sealed check, verbatim shape.
+        let mut eval = crate::boot();
+        let before = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let src = "(= (let [x 1 ys [0 5] j 0] (some (fn [[rx0 ry0 rx1 ry1]] (and (or (= rx0 x) (= rx1 x)) (<= ry0 (nth ys j)) (<= (nth ys (inc j)) ry1))) [[9 9 9 9] [1 0 2 9]])) true)";
+        assert_eq!(
+            eval.eval_source(src).unwrap().last(),
+            Some(&Value::Bool(true)),
+            "{src}"
+        );
+        let after = super::SOME_COMPARE_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "motion sealed shape never fused");
+    }
+
+    #[test]
+    fn some_compare_memoizes_repeat_scans() {
+        // Repeat (outer, `nth`) keys over one collection share
+        // the memoized scan; a collection switch re-scans; a
+        // throwing scan stores nothing.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (let [rs [[0 0] [1 2]] f (fn [x] (some (fn [[a b]] (= a x)) rs))] [(f 1) (f 9) (f 1) (f 9)]) [true nil true nil])",
+            "(= (let [r1 [[1 2]] r2 [[9 9]] f (fn [c x] (some (fn [[a b]] (= a x)) c))] [(f r1 1) (f r2 1) (f r1 1)]) [true nil true])",
+            "(= (let [ys [0 5] rs [[1 0] [2 9]] f (fn [j] (some (fn [[a b]] (= a (nth ys j))) rs))] [(f 0) (f 1) (f 0)]) [nil nil nil])",
+            "(= (let [rs [[1 2]]] [(some (fn [[a b]] (= a 1)) rs) (some (fn [[a b]] (= a 1)) [[9 9]])]) [true nil])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        assert!(
+            eval.eval_source("(some (fn [[a b c d]] (= a 1)) [[1 2]])")
+                .is_err()
+        );
+        assert_eq!(
+            eval.eval_source("(some (fn [[a b]] (= a 1)) [[0 0] [1 2]])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        // A rebound `=` over a fused site falls back and stores
+        // nothing; later calls scan fresh.
+        assert_eq!(
+            eval.eval_source("(= (do (with-redefs [= (fn [& xs] :v)] (some (fn [[a b]] (= a 1)) [[1 2]])) (some (fn [[a b]] (= a 1)) [[0 0] [1 2]])) true)")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn face_bounds_fuses_grid_summaries() {
+        // The motion_planning bounds shape, verbatim: one grid
+        // pass replaces the per-face scans.
+        let mut eval = crate::boot();
+        let before = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (let [nx 2 ny 3 face [[0 1 1] [0 0 1]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 1 0 1] 1 [0 1 1 2]})",
+            "(= (let [nx 2 ny 2 face [[0 1] [1 0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [j i]) f)] [j i])] (assoc acc f [(apply max (map second cells)) (apply min (map second cells)) (apply max (map first cells)) (apply min (map first cells))]))) {} (range nf))) {0 [1 0 1 0] 1 [1 0 1 0]})",
+            "(= (let [nx 2 ny 2 face [[0 -1] [1 0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 1 0 1] 1 [1 1 0 0]})",
+            "(= (let [nx 3 ny 2 face [[0 1] [1]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 0 0 0] 1 [0 1 0 1]})",
+            "(= (let [nx 2 ny 2 face [[0 1] [1 0]] nf 0] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {})",
+            "(= (let [nx 2 ny 2 face [[0 1] [1 0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= f (get-in face [i j]))] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 1 0 1] 1 [0 1 0 1]})",
+            "(= (with-redefs [min (fn [& xs] -99)] (let [nx 1 ny 1 face [[0]] nf 1] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf)))) {0 [-99 0 -99 0]})",
+            "(= (let [nx 2 ny 2 face [[0 1] 5] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 0 0 0] 1 [0 0 1 1]})",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // An empty face throws like `(apply min [])`.
+        assert!(eval
+            .eval_source("(let [nx 1 ny 1 face [[0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf)))")
+            .is_err());
+        let after = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "face-bounds shape never fused");
     }
 
     #[test]
