@@ -28,7 +28,7 @@
 //! vector (no allocation).
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use clj_value::{Map, Symbol, ThrowClass, Throwable, Value, Var, Vector};
@@ -173,6 +173,36 @@ pub(crate) struct TopCode {
 struct InlineParam {
     raw: usize,
     bind: Option<Exec>,
+}
+
+/// An inlined call site's scalar tier-up state: the boxed walk
+/// starts fast, and past the native's own hot threshold a primed
+/// scalar program (fused, unboxed) takes over through the native.
+#[derive(Default)]
+struct InlineTier {
+    /// The program check: 0 = unknown, 1 = primed, 2 = walk.
+    ready: AtomicU8,
+    /// Items walked inline so far.
+    items: AtomicU64,
+}
+
+/// Whether the site runs natively: the fn's scalar program primed
+/// and [`HOT`] items already walked inline (the native's own hot
+/// threshold, in items). Priming compiles the native path's own
+/// program (cached in the arity), so tiering up skips its warmup.
+fn tier_native(ev: &Evaluator, tier: &InlineTier, fun: &CompiledFun, argc: usize) -> bool {
+    let mut ready = tier.ready.load(Ordering::Relaxed);
+    if ready == 0 {
+        let primed = fun
+            .arities
+            .first()
+            .and_then(|a| a.scalar.as_ref())
+            .and_then(|s| s.program(ev, fun, argc))
+            .is_some();
+        ready = if primed { 1 } else { 2 };
+        tier.ready.store(ready, Ordering::Relaxed);
+    }
+    ready == 1 && tier.items.load(Ordering::Relaxed) >= u64::from(HOT)
 }
 
 /// Compile one analyzed top-level form.
@@ -1949,6 +1979,12 @@ impl Compiler {
     }
 
     fn compile_fn(&mut self, expr: &Expr, fun: &FunExpr) -> Exec {
+        self.compile_closure(expr, fun).0
+    }
+
+    /// A closure value plus its compiled fn (the scalar tier-up
+    /// primes the fn's program; see [`Self::try_mapv_inline`]).
+    fn compile_closure(&mut self, expr: &Expr, fun: &FunExpr) -> (Exec, Arc<CompiledFun>) {
         let base = self.visible();
         let (compiled, captures) = self.compile_fun(fun, base, Vec::new());
         let scope = self.scope();
@@ -1960,7 +1996,8 @@ impl Compiler {
                 (loc, moved)
             })
             .collect();
-        Box::new(move |ev, f| {
+        let fun = Arc::clone(&compiled);
+        let exec: Exec = Box::new(move |ev, f| {
             let captured = captures
                 .iter()
                 .map(|(loc, moved)| match loc {
@@ -1969,7 +2006,8 @@ impl Compiler {
                 })
                 .collect();
             Ok(make_closure(ev, &compiled, captured, None))
-        })
+        });
+        (exec, fun)
     }
 
     /// `letfn` (and named `fn`s, the analyzer's one-fn `letfn`): the
@@ -2360,11 +2398,13 @@ impl Compiler {
 
     /// Inline `(mapv fn coll)` over a one-arg anonymous fn literal:
     /// the body runs in the caller's frame per item (no call per
-    /// element), collecting into a transient. Captures resolve
-    /// like any enclosing locals; destructured params unpack per
-    /// item; anything else (multi-arity or named fns, bodies with
-    /// their own loops, fns, recur or try, a rebound `mapv`) runs
-    /// the ordinary direct call.
+    /// element), collecting into a transient. Captures freeze up
+    /// front (native closure semantics); destructured params
+    /// unpack per item; past the hot threshold a primed scalar
+    /// program takes over through the native. Anything else
+    /// (multi-arity or named fns, bodies with their own loops,
+    /// fns, recur or try, a rebound `mapv`) runs the ordinary
+    /// direct call.
     fn try_mapv_inline(&mut self, call: &DirectCall) -> Option<Exec> {
         let ([f, coll], Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
         else {
@@ -2438,6 +2478,11 @@ impl Compiler {
         // frame) see frozen values too.
         let saved = std::mem::take(&mut self.scope().last);
         self.freeze_enclosing(&frozen);
+        // The fn value for the tier-up path, compiled under the
+        // freeze and before the params bind (see try_reduce_inline).
+        let (fun_exec, fun) = self.compile_closure(f, fun);
+        let fun_op = Operand::Exec(fun_exec);
+        let tier = Arc::new(InlineTier::default());
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
@@ -2455,6 +2500,17 @@ impl Compiler {
                 f.regs[*dst] = f.regs[*src].clone();
             }
             let cur = input.eval(ev, f)?;
+            // Past the hot threshold with a primed scalar program,
+            // the native (fused, unboxed) beats the boxed walk.
+            if tier_native(ev, &tier, &fun, 1) {
+                let f_val = fun_op.eval(ev, f)?;
+                return ev.with_native_span(span, |ev| {
+                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                    args.push(f_val);
+                    args.push(cur);
+                    crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
+                });
+            }
             ev.with_native_span(span, |ev| {
                 use crate::ns::signal_to_native;
                 use crate::seqs::{Walk, walk_seq};
@@ -2462,7 +2518,9 @@ impl Compiler {
                 // spans, ranges; seqs last): only the per-item call
                 // is inlined.
                 let mut tv = clj_value::TransientVector::new();
+                let mut walked: u64 = 0;
                 walk_seq(ev, cur, |ev, head| {
+                    walked += 1;
                     set_reg(&mut f.regs[raw], head.clone());
                     if let Some(bind) = &bind {
                         bind(ev, f).map_err(signal_to_native)?;
@@ -2475,6 +2533,7 @@ impl Compiler {
                     Ok(Walk::Continue)
                 })
                 .map_err(|e| ev.throw(e))?;
+                tier.items.fetch_add(walked, Ordering::Relaxed);
                 Ok(Value::Vector(
                     tv.persistent().expect("fresh transient is valid at freeze"),
                 ))
@@ -2547,7 +2606,9 @@ impl Compiler {
         // evaluate after the operands moved) and before the params
         // bind (its scope base is the enclosing count, like any
         // nested fn's).
-        let fun_op = self.operand(f, true);
+        let (fun_exec, fun) = self.compile_closure(f, fun);
+        let fun_op = Operand::Exec(fun_exec);
+        let tier = Arc::new(InlineTier::default());
         let acc = self.bind_inline_param(acc_pat);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
@@ -2584,9 +2645,11 @@ impl Compiler {
             // A long range may run the scalar tier (see
             // `try_reduce_long_range`); when it declines, the walk
             // below runs on the evaluated values.
+            let mut ranged = false;
             if let Some((start, step, count)) = crate::seqs::long_range(&cur) {
                 if let Ok(n) = usize::try_from(count) {
                     if n >= 8 {
+                        ranged = true;
                         let f_val = fun_op.eval(ev, f)?;
                         if let Some(v) = reduce_range(ev, &f_val, &acc_val, start, step, n) {
                             return Ok(v);
@@ -2594,11 +2657,25 @@ impl Compiler {
                     }
                 }
             }
+            // Other colls tier up past the hot threshold (see
+            // try_mapv_inline); declined ranges walk inline.
+            if !ranged && tier_native(ev, &tier, &fun, 2) {
+                let f_val = fun_op.eval(ev, f)?;
+                return ev.with_native_span(span, |ev| {
+                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                    args.push(f_val);
+                    args.push(acc_val);
+                    args.push(cur);
+                    crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+                });
+            }
             ev.with_native_span(span, |ev| {
                 use crate::ns::signal_to_native;
                 use crate::seqs::{Walk, walk_seq};
                 set_reg(&mut f.regs[acc_raw], acc_val);
+                let mut walked: u64 = 0;
                 walk_seq(ev, cur, |ev, head| {
+                    walked += 1;
                     if let Some(bind) = &acc_bind {
                         bind(ev, f).map_err(signal_to_native)?;
                     }
@@ -2618,6 +2695,7 @@ impl Compiler {
                     Ok(Walk::Continue)
                 })
                 .map_err(|e| ev.throw(e))?;
+                tier.items.fetch_add(walked, Ordering::Relaxed);
                 Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
             })
         }))
@@ -4324,6 +4402,31 @@ mod tests {
         eval.eval_source("(defn mv2 [c] (mapv (fn [x] (* x 2)) c))")
             .unwrap();
         eval.eval_source("(defn plus1 [x] (+ x 1))").unwrap();
+        // A hot scalar-eligible site tiers up past 64 items (the
+        // third call runs natively); results match either way.
+        eval.eval_source("(defn tiermv [c] (mapv (fn [x] (+ (* x x) 1)) c))")
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                eval.eval_source(
+                    "(= (tiermv (vec (range 40))) (vec (map #(+ (* % %) 1) (range 40))))"
+                )
+                .unwrap()
+                .last(),
+                Some(&Value::Bool(true)),
+            );
+        }
+        // A body the scalar tier declines walks inline at any heat.
+        eval.eval_source("(defn tiermv2 [c] (mapv (fn [x] [x]) c))")
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                eval.eval_source("(= (tiermv2 (vec (range 40))) (vec (map vector (range 40))))")
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+            );
+        }
         for src in [
             "(= (mapv (fn [x] (* x 2)) [1 2 3]) [2 4 6])",
             "(= (let [k 10] (mapv (fn [x] (+ x k)) [1 2])) [11 12])",
@@ -4372,6 +4475,28 @@ mod tests {
         let mut eval = crate::boot();
         eval.eval_source("(defn rd2 [c] (reduce (fn [a x] (+ a x)) 0 c))")
             .unwrap();
+        // A hot scalar-eligible site tiers up past 64 items; a
+        // declined body walks inline at any heat.
+        eval.eval_source("(defn tierrd [c] (reduce (fn [a x] (+ a (* x x))) 0 c))")
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                eval.eval_source("(= (tierrd (vec (range 40))) 20540)")
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+            );
+        }
+        eval.eval_source("(defn tierrd2 [c] (reduce (fn [a x] (conj a x)) [] c))")
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                eval.eval_source("(= (tierrd2 (vec (range 40))) (vec (range 40)))")
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+            );
+        }
         for src in [
             "(= (reduce (fn [a x] (+ a x)) 0 [1 2 3]) 6)",
             "(= (reduce (fn bar [a x] (+ a x)) 0 [1 2]) 3)",
