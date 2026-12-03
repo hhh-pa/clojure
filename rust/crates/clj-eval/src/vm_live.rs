@@ -112,6 +112,62 @@ pub(crate) fn last_uses(body: &[Expr], base: usize, visible: usize) -> LastUses 
     w.last
 }
 
+/// The enclosing locals (indexes below `base`) an inlined fn body
+/// may read, for bodies whose params take `base..base + total`
+/// (the `fn_free` inner walk's setup): conservative — every form
+/// the analysis does not model reads every visible local. The
+/// params' `:or` defaults read the visible frame per bind, outside
+/// the body, so they join the walk. Callers freeze exactly these
+/// before the operands evaluate (native closure semantics) and
+/// move everything else.
+pub(crate) fn free_enclosing(
+    body: &[Expr],
+    pats: &[&Pattern],
+    total: usize,
+    base: usize,
+) -> Vec<usize> {
+    let mut w = Walk {
+        base: 0,
+        visible: base + total,
+        recur_after: Live::default(),
+        record: false,
+        last: LastUses::default(),
+        free_memo: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+        collecting: true,
+    };
+    let mut live = Live::default();
+    w.seq(body, &mut live);
+    // Defaults walk apart (their binds must not kill body reads).
+    let mut defaults = Vec::new();
+    for pat in pats {
+        pattern_defaults(pat, &mut defaults);
+    }
+    for d in &defaults {
+        let mut grown = live.clone();
+        w.walk(d, &mut grown);
+        live.union(&grown);
+    }
+    live.iter().filter(|r| *r < base).collect()
+}
+
+/// Every `:or` default expression under `pat` (see [`has_defaults`]).
+fn pattern_defaults<'a>(pat: &'a Pattern, out: &mut Vec<&'a Expr>) {
+    match pat {
+        Pattern::Symbol(_) => {}
+        Pattern::Vec(v) => {
+            for p in v.fixed.iter().chain(v.rest.as_deref()) {
+                pattern_defaults(p, out);
+            }
+        }
+        Pattern::Map(m) => {
+            out.extend(m.or.iter().map(|(_, d)| d));
+            for (p, ..) in &m.entries {
+                pattern_defaults(p, out);
+            }
+        }
+    }
+}
+
 /// Whether evaluating `expr` may read lexical local `local` (at or
 /// past `base`, with `visible` locals in scope): conservative —
 /// every form the analysis does not model reads every visible local.

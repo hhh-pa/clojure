@@ -2314,22 +2314,24 @@ impl Compiler {
         }))
     }
 
-    /// Point the enclosing direct locals at their frozen clones
+    /// Point the body's enclosing reads at their frozen clones
     /// (see [`Self::try_mapv_inline`]), and back after the body.
-    /// Only the enclosing range swaps; params bound since stay.
-    fn freeze_enclosing(&mut self, frozen: &[(usize, usize)]) {
-        let locals = &mut self.scope().locals;
-        for (i, (_, dst)) in frozen.iter().enumerate() {
-            locals[i] = *dst;
+    /// Entries are `(lexical, live, frozen)`; params bound since
+    /// stay.
+    fn freeze_enclosing(&mut self, frozen: &[(usize, usize, usize)]) {
+        let scope = self.scope();
+        let base = scope.base;
+        for (lex, _, dst) in frozen {
+            scope.locals[lex - base] = *dst;
         }
     }
 
-    /// Restore the enclosing direct locals after
-    /// [`Self::freeze_enclosing`].
-    fn unfreeze_enclosing(&mut self, frozen: &[(usize, usize)]) {
-        let locals = &mut self.scope().locals;
-        for (i, (src, _)) in frozen.iter().enumerate() {
-            locals[i] = *src;
+    /// Restore the enclosing reads after [`Self::freeze_enclosing`].
+    fn unfreeze_enclosing(&mut self, frozen: &[(usize, usize, usize)]) {
+        let scope = self.scope();
+        let base = scope.base;
+        for (lex, src, _) in frozen {
+            scope.locals[lex - base] = *src;
         }
     }
 
@@ -2397,15 +2399,26 @@ impl Compiler {
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
         // Capture regs first (below the operands' temps, so the
-        // operands never clobber them): one per enclosing direct
-        // local. The body reads these frozen clones, never the
-        // live registers the operands may move out of (native
-        // closure semantics: captures freeze at creation, before
-        // the operands evaluate). Locals below the scope's base
-        // are captures, which never move.
-        let frozen: Vec<(usize, usize)> = {
-            let regs: Vec<usize> = self.scope().locals.clone();
-            regs.into_iter().map(|r| (r, self.alloc())).collect()
+        // operands never clobber them): one per enclosing local
+        // the body may read. The body reads these frozen clones,
+        // never the live registers the operands may move out of
+        // (native closure semantics: captures freeze at creation,
+        // before the operands evaluate). Locals the body never
+        // reads stay unfrozen, so operands can still move them
+        // (freezing everything would pin accumulators shared and
+        // force per-step path copies); locals below the scope's
+        // base are captures, which never move.
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let total = pattern_count(elem_pat);
+            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
+                .into_iter()
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
         };
         // Operands compile under the enclosing liveness (moves on,
         // exactly like the native call's): the init may move an
@@ -2437,7 +2450,7 @@ impl Compiler {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (src, dst) in &frozen {
+            for (_, src, dst) in &frozen {
                 f.regs[*dst] = f.regs[*src].clone();
             }
             let cur = input.eval(ev, f)?;
@@ -2506,9 +2519,17 @@ impl Compiler {
         // Capture regs first, operands under the enclosing
         // liveness (moves on), params at the fn's base, body
         // over the frozen clones (see try_mapv_inline).
-        let frozen: Vec<(usize, usize)> = {
-            let regs: Vec<usize> = self.scope().locals.clone();
-            regs.into_iter().map(|r| (r, self.alloc())).collect()
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let total = pattern_count(acc_pat) + pattern_count(elem_pat);
+            crate::vm_live::free_enclosing(&arity.body, &[acc_pat, elem_pat], total, base)
+                .into_iter()
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
         };
         let om = self.mark();
         let acc_op = self.operand(init, true);
@@ -2541,7 +2562,7 @@ impl Compiler {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (src, dst) in &frozen {
+            for (_, src, dst) in &frozen {
                 f.regs[*dst] = f.regs[*src].clone();
             }
             let acc_val = acc_op.eval(ev, f)?;
