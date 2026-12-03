@@ -1533,7 +1533,7 @@ fn compare_vectors(
     Ok(Ordering::Equal)
 }
 
-fn compare_f64_slices(xs: &[f64], ys: &[f64]) -> std::cmp::Ordering {
+pub(crate) fn compare_f64_slices(xs: &[f64], ys: &[f64]) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     for (&x, &y) in xs.iter().zip(ys.iter()) {
         if x < y {

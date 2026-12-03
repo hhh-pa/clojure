@@ -2801,7 +2801,24 @@ pub(crate) struct CompareNum;
 impl Op2 for CompareNum {
     #[inline(always)]
     fn apply(a: &Value, b: &Value) -> Option<Value> {
-        crate::core::compare_long_double(a, b).map(|o| Value::Int(o as i64))
+        if let Some(o) = crate::core::compare_long_double(a, b) {
+            return Some(Value::Int(o as i64));
+        }
+        // Vectors compare length-first, then packed slices, like
+        // `compare_vectors` (anything else runs the native).
+        let (Value::Vector(x), Value::Vector(y)) = (a, b) else {
+            return None;
+        };
+        if x.len() != y.len() {
+            return Some(Value::Int(x.len().cmp(&y.len()) as i64));
+        }
+        if let (Some(xs), Some(ys)) = (x.as_flat_ints(), y.as_flat_ints()) {
+            return Some(Value::Int(xs.cmp(ys) as i64));
+        }
+        if let (Some(xs), Some(ys)) = (x.as_flat_doubles(), y.as_flat_doubles()) {
+            return Some(Value::Int(crate::core::compare_f64_slices(xs, ys) as i64));
+        }
+        None
     }
 }
 
