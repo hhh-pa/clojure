@@ -2440,9 +2440,15 @@ impl Compiler {
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        if !mapv_inlineable(&arity.body) {
+        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        if !inlineable {
             return None;
         }
+        // Tiering exists for bodies whose general calls the scalar
+        // tier may fuse and unbox; anything else walks inline at
+        // zero marginal cost (the tier needs symbol params, like
+        // the scalar arity itself).
+        let tiered = has_call && matches!(elem_pat, Pattern::Symbol(_));
         if mapv_static_parse_shape(arity) {
             // The native answers static numeric parses in one Rust
             // loop (see `try_mapv_static_parse`): per-item inlined
@@ -2493,11 +2499,17 @@ impl Compiler {
         // frame) see frozen values too.
         let saved = std::mem::take(&mut self.scope().last);
         self.freeze_enclosing(&frozen);
-        // The fn value for the tier-up path, compiled under the
-        // freeze and before the params bind (see try_reduce_inline).
-        let (fun_exec, fun) = self.compile_closure(f, fun);
-        let fun_op = Operand::Exec(fun_exec);
-        let tier = Arc::new(InlineTier::default());
+        // The tier-up kit (fn value plus tier state), compiled
+        // under the freeze and before the params bind when the body
+        // may tier (see try_reduce_inline).
+        let tier_kit: Option<(Operand, Arc<CompiledFun>, Arc<InlineTier>)> = tiered.then(|| {
+            let (fun_exec, fun) = self.compile_closure(f, fun);
+            (
+                Operand::Exec(fun_exec),
+                fun,
+                Arc::new(InlineTier::default()),
+            )
+        });
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
@@ -2519,15 +2531,17 @@ impl Compiler {
             // forcing): past the hot threshold with a primed scalar
             // program, the native (fused, unboxed) beats the boxed
             // walk.
-            tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
-            if tier_native(ev, &tier, &fun, 1) {
-                let f_val = fun_op.eval(ev, f)?;
-                return ev.with_native_span(span, |ev| {
-                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                    args.push(f_val);
-                    args.push(cur);
-                    crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
-                });
+            if let Some((fun_op, fun, tier)) = &tier_kit {
+                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
+                if tier_native(ev, tier, fun, 1) {
+                    let f_val = fun_op.eval(ev, f)?;
+                    return ev.with_native_span(span, |ev| {
+                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                        args.push(f_val);
+                        args.push(cur);
+                        crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
+                    });
+                }
             }
             ev.with_native_span(span, |ev| {
                 use crate::ns::signal_to_native;
@@ -2584,9 +2598,13 @@ impl Compiler {
         let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        if !mapv_inlineable(&arity.body) {
+        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        if !inlineable {
             return None;
         }
+        let tiered = has_call
+            && matches!(acc_pat, Pattern::Symbol(_))
+            && matches!(elem_pat, Pattern::Symbol(_));
         let site = crate::vm_ops::Site::new(site_of(call));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
@@ -2620,10 +2638,12 @@ impl Compiler {
         // the freeze (its captures read the frozen regs, so it may
         // evaluate after the operands moved) and before the params
         // bind (its scope base is the enclosing count, like any
-        // nested fn's).
+        // nested fn's). The tier state joins it only when the body
+        // may tier (see try_mapv_inline).
         let (fun_exec, fun) = self.compile_closure(f, fun);
         let fun_op = Operand::Exec(fun_exec);
-        let tier = Arc::new(InlineTier::default());
+        let tier_kit: Option<(Arc<CompiledFun>, Arc<InlineTier>)> =
+            tiered.then(|| (fun, Arc::new(InlineTier::default())));
         let acc = self.bind_inline_param(acc_pat);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
@@ -2675,16 +2695,18 @@ impl Compiler {
             // Other colls tier up past the hot threshold (see
             // try_mapv_inline); declined ranges walk inline.
             if !ranged {
-                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
-                if tier_native(ev, &tier, &fun, 2) {
-                    let f_val = fun_op.eval(ev, f)?;
-                    return ev.with_native_span(span, |ev| {
-                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                        args.push(f_val);
-                        args.push(acc_val);
-                        args.push(cur);
-                        crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
-                    });
+                if let Some((fun, tier)) = &tier_kit {
+                    tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
+                    if tier_native(ev, tier, fun, 2) {
+                        let f_val = fun_op.eval(ev, f)?;
+                        return ev.with_native_span(span, |ev| {
+                            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                            args.push(f_val);
+                            args.push(acc_val);
+                            args.push(cur);
+                            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+                        });
+                    }
                 }
             }
             ev.with_native_span(span, |ev| {
@@ -4136,12 +4158,25 @@ fn mapv_static_parse_shape(arity: &Arity) -> bool {
 /// and friends rebind locals the inline scope does not model),
 /// no `recur` (it would target the wrong loop) and no `try`
 /// (unwinding through the fused loop is untested). Anything
-/// unlisted falls back rather than risk a miscompile.
-fn mapv_inlineable(body: &[Expr]) -> bool {
-    body.iter().all(mapv_inlineable_one)
+/// unlisted falls back rather than risk a miscompile. Also
+/// reports a call anywhere under the body — a general `Invoke`
+/// or an analyzer-inlined `InlineCall` (the scalar tier-up
+/// signal: only fused callees beat the boxed walk).
+fn mapv_inlineable(body: &[Expr]) -> (bool, bool) {
+    body.iter().map(mapv_inlineable_one).fold(ok(), both)
 }
 
-fn mapv_inlineable_one(e: &Expr) -> bool {
+/// Combine two [`mapv_inlineable`] answers.
+fn both((a_ok, a_inv): (bool, bool), (b_ok, b_inv): (bool, bool)) -> (bool, bool) {
+    (a_ok && b_ok, a_inv || b_inv)
+}
+
+/// [`mapv_inlineable`]'s identity.
+fn ok() -> (bool, bool) {
+    (true, false)
+}
+
+fn mapv_inlineable_one(e: &Expr) -> (bool, bool) {
     match e {
         Expr::Recur(_)
         | Expr::Loop { .. }
@@ -4152,56 +4187,81 @@ fn mapv_inlineable_one(e: &Expr) -> bool {
         | Expr::Def { .. }
         | Expr::DefMacro { .. }
         | Expr::Ns { .. }
-        | Expr::Declare { .. } => false,
+        | Expr::Declare { .. } => (false, false),
         Expr::Literal(_)
         | Expr::Quote(_)
         | Expr::VarRef(_)
         | Expr::Global(_)
         | Expr::Local(_)
-        | Expr::NewThrowable { .. } => true,
-        Expr::If { test, then, els } => {
-            mapv_inlineable_one(test) && mapv_inlineable_one(then) && mapv_inlineable_one(els)
-        }
+        | Expr::NewThrowable { .. } => ok(),
+        Expr::If { test, then, els } => both(
+            mapv_inlineable_one(test),
+            both(mapv_inlineable_one(then), mapv_inlineable_one(els)),
+        ),
         Expr::Do(body) => mapv_inlineable(body),
-        Expr::Let { bindings, body } => {
-            bindings.iter().all(|(_, init)| mapv_inlineable_one(init)) && mapv_inlineable(body)
-        }
+        Expr::Let { bindings, body } => both(
+            bindings
+                .iter()
+                .map(|(_, init)| mapv_inlineable_one(init))
+                .fold(ok(), both),
+            mapv_inlineable(body),
+        ),
         Expr::Throw(inner) => mapv_inlineable_one(inner),
         Expr::Set { val, .. } => mapv_inlineable_one(val),
-        Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => {
-            pairs.iter().all(|(_, init)| mapv_inlineable_one(init)) && mapv_inlineable(body)
-        }
-        Expr::WithBindings { map, body } => mapv_inlineable_one(map) && mapv_inlineable(body),
-        Expr::Assert { test, message, .. } => {
-            mapv_inlineable_one(test) && message.as_ref().is_none_or(|m| mapv_inlineable_one(m))
-        }
+        Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => both(
+            pairs
+                .iter()
+                .map(|(_, init)| mapv_inlineable_one(init))
+                .fold(ok(), both),
+            mapv_inlineable(body),
+        ),
+        Expr::WithBindings { map, body } => both(mapv_inlineable_one(map), mapv_inlineable(body)),
+        Expr::Assert { test, message, .. } => both(
+            mapv_inlineable_one(test),
+            message
+                .as_ref()
+                .map(|m| mapv_inlineable_one(m))
+                .unwrap_or_else(ok),
+        ),
         Expr::Time { expr } => mapv_inlineable_one(expr),
         Expr::WithOutStr { body, .. } => mapv_inlineable(body),
-        Expr::WithInStr { s, body, .. } => mapv_inlineable_one(s) && mapv_inlineable(body),
+        Expr::WithInStr { s, body, .. } => both(mapv_inlineable_one(s), mapv_inlineable(body)),
         Expr::LazySeqStar { body } => mapv_inlineable(body),
         Expr::DelayStar { body, .. } => mapv_inlineable(body),
-        Expr::Locking { lockee, body } => mapv_inlineable_one(lockee) && mapv_inlineable(body),
+        Expr::Locking { lockee, body } => both(mapv_inlineable_one(lockee), mapv_inlineable(body)),
         Expr::Sync { body } | Expr::Io { body } => mapv_inlineable(body),
         Expr::CaseStar {
             expr,
             default,
             cases,
             ..
-        } => {
-            mapv_inlineable_one(expr)
-                && mapv_inlineable_one(default)
-                && cases
+        } => both(
+            mapv_inlineable_one(expr),
+            both(
+                mapv_inlineable_one(default),
+                cases
                     .iter()
-                    .all(|(_, test, then)| mapv_inlineable_one(test) && mapv_inlineable_one(then))
+                    .map(|(_, test, then)| {
+                        both(mapv_inlineable_one(test), mapv_inlineable_one(then))
+                    })
+                    .fold(ok(), both),
+            ),
+        ),
+        Expr::Invoke { head, args, .. } => {
+            let (kids_ok, _) = both(mapv_inlineable_one(head), mapv_inlineable(args));
+            (kids_ok, true)
         }
-        Expr::Invoke { head, args, .. } => mapv_inlineable_one(head) && mapv_inlineable(args),
         Expr::DirectNative(call) => mapv_inlineable(&call.args),
-        Expr::InlineCall(inner) => mapv_inlineable(&inner.args) && mapv_inlineable(&inner.body),
+        Expr::InlineCall(inner) => {
+            let (kids_ok, _) = both(mapv_inlineable(&inner.args), mapv_inlineable(&inner.body));
+            (kids_ok, true)
+        }
         Expr::VecLit(items, _) => mapv_inlineable(items),
         Expr::SetLit(items, _) => mapv_inlineable(items),
         Expr::MapLit(pairs, _) => pairs
             .iter()
-            .all(|(k, v)| mapv_inlineable_one(k) && mapv_inlineable_one(v)),
+            .map(|(k, v)| both(mapv_inlineable_one(k), mapv_inlineable_one(v)))
+            .fold(ok(), both),
     }
 }
 
@@ -4417,9 +4477,9 @@ mod tests {
         eval.eval_source("(defn mv2 [c] (mapv (fn [x] (* x 2)) c))")
             .unwrap();
         eval.eval_source("(defn plus1 [x] (+ x 1))").unwrap();
-        // A hot scalar-eligible site tiers up past 64 items (the
-        // third call runs natively); results match either way.
-        eval.eval_source("(defn tiermv [c] (mapv (fn [x] (+ (* x x) 1)) c))")
+        // A hot call-bearing site tiers up past 64 items (the
+        // later calls run natively); results match either way.
+        eval.eval_source("(defn tiermv [c] (mapv (fn [x] (plus1 (* x x))) c))")
             .unwrap();
         for _ in 0..3 {
             assert_eq!(
@@ -4431,14 +4491,17 @@ mod tests {
                 Some(&Value::Bool(true)),
             );
         }
-        // A body the scalar tier declines walks inline at any heat.
-        eval.eval_source("(defn tiermv2 [c] (mapv (fn [x] [x]) c))")
+        // A call-bearing body the scalar tier declines walks
+        // inline at any heat.
+        eval.eval_source("(defn tiermv2 [c] (mapv (fn [x] [(plus1 x)]) c))")
             .unwrap();
         for _ in 0..3 {
             assert_eq!(
-                eval.eval_source("(= (tiermv2 (vec (range 40))) (vec (map vector (range 40))))")
-                    .unwrap()
-                    .last(),
+                eval.eval_source(
+                    "(= (tiermv2 (vec (range 40))) (vec (map #(vector (plus1 %)) (range 40))))"
+                )
+                .unwrap()
+                .last(),
                 Some(&Value::Bool(true)),
             );
         }
@@ -4492,23 +4555,24 @@ mod tests {
         let mut eval = crate::boot();
         eval.eval_source("(defn rd2 [c] (reduce (fn [a x] (+ a x)) 0 c))")
             .unwrap();
-        // A hot scalar-eligible site tiers up past 64 items; a
+        // A hot call-bearing site tiers up past 64 items; a
         // declined body walks inline at any heat.
-        eval.eval_source("(defn tierrd [c] (reduce (fn [a x] (+ a (* x x))) 0 c))")
+        eval.eval_source("(defn rplus1 [x] (+ x 1))").unwrap();
+        eval.eval_source("(defn tierrd [c] (reduce (fn [a x] (+ a (rplus1 x))) 0 c))")
             .unwrap();
         for _ in 0..3 {
             assert_eq!(
-                eval.eval_source("(= (tierrd (vec (range 40))) 20540)")
+                eval.eval_source("(= (tierrd (vec (range 40))) 820)")
                     .unwrap()
                     .last(),
                 Some(&Value::Bool(true)),
             );
         }
-        eval.eval_source("(defn tierrd2 [c] (reduce (fn [a x] (conj a x)) [] c))")
+        eval.eval_source("(defn tierrd2 [c] (reduce (fn [a x] (conj a (rplus1 x))) [] c))")
             .unwrap();
         for _ in 0..3 {
             assert_eq!(
-                eval.eval_source("(= (tierrd2 (vec (range 40))) (vec (range 40)))")
+                eval.eval_source("(= (tierrd2 (vec (range 40))) (vec (range 1 41)))")
                     .unwrap()
                     .last(),
                 Some(&Value::Bool(true)),
@@ -4580,56 +4644,59 @@ mod tests {
             sym: clj_value::Symbol::new(None, "x"),
         };
         let sym = clj_value::Symbol::new(None, "s");
-        assert!(super::mapv_inlineable(&[
-            Expr::Set {
-                var: var.clone(),
-                val: Box::new(local.clone()),
-            },
-            Expr::WithBindings {
-                map: Box::new(local.clone()),
-                body: vec![local.clone()],
-            },
-            Expr::Assert {
-                test: Box::new(local.clone()),
-                message: Some(Box::new(local.clone())),
-                form: String::new(),
-            },
-            Expr::Assert {
-                test: Box::new(local.clone()),
-                message: None,
-                form: String::new(),
-            },
-            Expr::Time {
-                expr: Box::new(local.clone()),
-            },
-            Expr::WithOutStr {
-                out: sym.clone(),
-                body: vec![local.clone()],
-            },
-            Expr::WithInStr {
-                input: sym.clone(),
-                s: Box::new(local.clone()),
-                body: vec![local.clone()],
-            },
-            Expr::LazySeqStar {
-                body: std::sync::Arc::new(vec![local.clone()]),
-            },
-            Expr::DelayStar {
-                display: String::new(),
-                body: vec![local.clone()],
-            },
-            Expr::Locking {
-                lockee: Box::new(local.clone()),
-                body: vec![local.clone()],
-            },
-            Expr::Sync {
-                body: vec![local.clone()],
-            },
-            Expr::Io {
-                body: vec![local.clone()],
-            },
-        ]));
-        assert!(!super::mapv_inlineable(&[Expr::Recur(vec![local])]));
+        assert!(
+            super::mapv_inlineable(&[
+                Expr::Set {
+                    var: var.clone(),
+                    val: Box::new(local.clone()),
+                },
+                Expr::WithBindings {
+                    map: Box::new(local.clone()),
+                    body: vec![local.clone()],
+                },
+                Expr::Assert {
+                    test: Box::new(local.clone()),
+                    message: Some(Box::new(local.clone())),
+                    form: String::new(),
+                },
+                Expr::Assert {
+                    test: Box::new(local.clone()),
+                    message: None,
+                    form: String::new(),
+                },
+                Expr::Time {
+                    expr: Box::new(local.clone()),
+                },
+                Expr::WithOutStr {
+                    out: sym.clone(),
+                    body: vec![local.clone()],
+                },
+                Expr::WithInStr {
+                    input: sym.clone(),
+                    s: Box::new(local.clone()),
+                    body: vec![local.clone()],
+                },
+                Expr::LazySeqStar {
+                    body: std::sync::Arc::new(vec![local.clone()]),
+                },
+                Expr::DelayStar {
+                    display: String::new(),
+                    body: vec![local.clone()],
+                },
+                Expr::Locking {
+                    lockee: Box::new(local.clone()),
+                    body: vec![local.clone()],
+                },
+                Expr::Sync {
+                    body: vec![local.clone()],
+                },
+                Expr::Io {
+                    body: vec![local.clone()],
+                },
+            ])
+            .0
+        );
+        assert!(!super::mapv_inlineable(&[Expr::Recur(vec![local])]).0);
     }
 
     #[test]
