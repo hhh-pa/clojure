@@ -2398,23 +2398,26 @@ impl Compiler {
             ev.with_native_span(span, |ev| {
                 use crate::lazy::{StepUnit, step_unit};
                 let mut tv = clj_value::TransientVector::new();
-                loop {
-                    match step_unit(ev, &cur)? {
-                        StepUnit::Empty => break,
-                        StepUnit::One { head, tail } => {
-                            set_reg(&mut f.regs[raw], head);
-                            if let Some(bind) = &bind {
-                                bind(ev, f)?;
-                            }
-                            let mut out = Value::Nil;
-                            for step in &body {
-                                out = step(ev, f)?;
-                            }
-                            tv.conj(out).expect("fresh transient accepts conj");
-                            cur = tail;
+                // Vectors iterate indexed, like `walk_direct`:
+                // stepping them as seqs chunk-copies the trie per
+                // item.
+                if let Value::Vector(v) = &cur {
+                    for head in v.iter() {
+                        set_reg(&mut f.regs[raw], head);
+                        if let Some(bind) = &bind {
+                            bind(ev, f)?;
                         }
-                        StepUnit::Chunk { items, tail } => {
-                            for head in items.iter().cloned() {
+                        let mut out = Value::Nil;
+                        for step in &body {
+                            out = step(ev, f)?;
+                        }
+                        tv.conj(out).expect("fresh transient accepts conj");
+                    }
+                } else {
+                    loop {
+                        match step_unit(ev, &cur)? {
+                            StepUnit::Empty => break,
+                            StepUnit::One { head, tail } => {
                                 set_reg(&mut f.regs[raw], head);
                                 if let Some(bind) = &bind {
                                     bind(ev, f)?;
@@ -2424,8 +2427,22 @@ impl Compiler {
                                     out = step(ev, f)?;
                                 }
                                 tv.conj(out).expect("fresh transient accepts conj");
+                                cur = tail;
                             }
-                            cur = tail;
+                            StepUnit::Chunk { items, tail } => {
+                                for head in items.iter().cloned() {
+                                    set_reg(&mut f.regs[raw], head);
+                                    if let Some(bind) = &bind {
+                                        bind(ev, f)?;
+                                    }
+                                    let mut out = Value::Nil;
+                                    for step in &body {
+                                        out = step(ev, f)?;
+                                    }
+                                    tv.conj(out).expect("fresh transient accepts conj");
+                                }
+                                cur = tail;
+                            }
                         }
                     }
                 }
@@ -2500,30 +2517,32 @@ impl Compiler {
             ev.with_native_span(span, |ev| {
                 use crate::lazy::{StepUnit, step_unit};
                 set_reg(&mut f.regs[acc_raw], acc_val);
-                'outer: loop {
-                    match step_unit(ev, &cur)? {
-                        StepUnit::Empty => break,
-                        StepUnit::One { head, tail } => {
-                            if let Some(bind) = &acc_bind {
-                                bind(ev, f)?;
-                            }
-                            set_reg(&mut f.regs[elem_raw], head);
-                            if let Some(bind) = &elem_bind {
-                                bind(ev, f)?;
-                            }
-                            let mut out = Value::Nil;
-                            for step in &body {
-                                out = step(ev, f)?;
-                            }
-                            if let Some(inner) = crate::core::as_reduced(&out) {
-                                set_reg(&mut f.regs[acc_raw], inner.clone());
-                                break 'outer;
-                            }
-                            set_reg(&mut f.regs[acc_raw], out);
-                            cur = tail;
+                // Vectors iterate indexed, like `walk_direct` (see
+                // try_mapv_inline).
+                if let Value::Vector(v) = &cur {
+                    for head in v.iter() {
+                        if let Some(bind) = &acc_bind {
+                            bind(ev, f)?;
                         }
-                        StepUnit::Chunk { items, tail } => {
-                            for head in items.iter().cloned() {
+                        set_reg(&mut f.regs[elem_raw], head);
+                        if let Some(bind) = &elem_bind {
+                            bind(ev, f)?;
+                        }
+                        let mut out = Value::Nil;
+                        for step in &body {
+                            out = step(ev, f)?;
+                        }
+                        if let Some(inner) = crate::core::as_reduced(&out) {
+                            set_reg(&mut f.regs[acc_raw], inner.clone());
+                            break;
+                        }
+                        set_reg(&mut f.regs[acc_raw], out);
+                    }
+                } else {
+                    'outer: loop {
+                        match step_unit(ev, &cur)? {
+                            StepUnit::Empty => break,
+                            StepUnit::One { head, tail } => {
                                 if let Some(bind) = &acc_bind {
                                     bind(ev, f)?;
                                 }
@@ -2540,8 +2559,29 @@ impl Compiler {
                                     break 'outer;
                                 }
                                 set_reg(&mut f.regs[acc_raw], out);
+                                cur = tail;
                             }
-                            cur = tail;
+                            StepUnit::Chunk { items, tail } => {
+                                for head in items.iter().cloned() {
+                                    if let Some(bind) = &acc_bind {
+                                        bind(ev, f)?;
+                                    }
+                                    set_reg(&mut f.regs[elem_raw], head);
+                                    if let Some(bind) = &elem_bind {
+                                        bind(ev, f)?;
+                                    }
+                                    let mut out = Value::Nil;
+                                    for step in &body {
+                                        out = step(ev, f)?;
+                                    }
+                                    if let Some(inner) = crate::core::as_reduced(&out) {
+                                        set_reg(&mut f.regs[acc_raw], inner.clone());
+                                        break 'outer;
+                                    }
+                                    set_reg(&mut f.regs[acc_raw], out);
+                                }
+                                cur = tail;
+                            }
                         }
                     }
                 }
