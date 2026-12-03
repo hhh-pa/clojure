@@ -2316,6 +2316,9 @@ impl Compiler {
         if let Some(code) = self.try_mapv_inline(call) {
             return code;
         }
+        if let Some(code) = self.try_mapv_multi(call) {
+            return code;
+        }
         if let Some(code) = self.try_reduce_inline(call) {
             return code;
         }
@@ -2575,6 +2578,152 @@ impl Compiler {
                     Ok(Walk::Continue)
                 })
                 .map_err(|e| ev.throw(e))?;
+                Ok(Value::Vector(
+                    tv.persistent().expect("fresh transient is valid at freeze"),
+                ))
+            })
+        }))
+    }
+
+    /// Inline `(mapv f c1 c2 ...)` over a multi-arg anonymous fn
+    /// literal when every coll is a vector or a counted long
+    /// range: the walk indexes them in lockstep to the shortest
+    /// (no lazy map cell between the call and its realization),
+    /// the body runs in the caller's frame per item. Anything
+    /// else runs the ordinary call.
+    fn try_mapv_multi(&mut self, call: &DirectCall) -> Option<Exec> {
+        let (args, Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+            return None;
+        };
+        if args.len() < 3 {
+            return None;
+        }
+        let f = &args[0];
+        let colls = &args[1..];
+        let Expr::Fn(fun) = f else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() || arity.fixed.len() != colls.len() {
+            return None;
+        }
+        let (inlineable, _) = mapv_inlineable(&arity.body);
+        if !inlineable {
+            return None;
+        }
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let pats: Vec<&Pattern> = arity.fixed.iter().collect();
+            let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
+            crate::vm_live::free_enclosing(&arity.body, &pats, total, base)
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let mut ops = Vec::with_capacity(colls.len());
+        for coll in colls {
+            let om = self.mark();
+            ops.push(self.operand(coll, true));
+            self.reset(om);
+        }
+        let base = self.visible();
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let (fun_exec, _) = self.compile_closure(f, fun);
+        let fun_op = Operand::Exec(fun_exec);
+        let mut params = Vec::with_capacity(arity.fixed.len());
+        for pat in &arity.fixed {
+            params.push(self.bind_inline_param(pat));
+        }
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let mut colls: SmallVec<[Value; 4]> = SmallVec::new();
+            for op in &ops {
+                colls.push(op.eval(ev, f)?);
+            }
+            // Every coll a vector or counted range, else the
+            // ordinary call on the evaluated values (no re-eval).
+            enum Input {
+                Vec(Vector, usize),
+                Range(i64, i64, usize),
+            }
+            let direct = colls.iter().all(|coll| {
+                matches!(coll, Value::Vector(_)) || crate::seqs::long_range(coll).is_some()
+            });
+            if !direct {
+                let f_val = fun_op.eval(ev, f)?;
+                return ev.with_native_span(span, |ev| {
+                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                    args.push(f_val);
+                    args.extend(colls);
+                    crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
+                });
+            }
+            let mut inputs: SmallVec<[Input; 4]> = SmallVec::new();
+            for coll in &colls {
+                if let Value::Vector(v) = coll {
+                    inputs.push(Input::Vec(v.clone(), v.len()));
+                } else if let Some((cur, step, n)) = crate::seqs::long_range(coll) {
+                    inputs.push(Input::Range(
+                        cur,
+                        step,
+                        usize::try_from(n).unwrap_or(usize::MAX),
+                    ));
+                }
+            }
+            debug_assert_eq!(inputs.len(), colls.len(), "the direct check is total");
+            ev.with_native_span(span, |ev| {
+                let mut tv = clj_value::TransientVector::new();
+                let bound = inputs
+                    .iter()
+                    .map(|input| match input {
+                        Input::Vec(_, len) => *len,
+                        Input::Range(_, _, n) => *n,
+                    })
+                    .min()
+                    .unwrap_or(0);
+                for k in 0..bound {
+                    for (param, input) in params.iter().zip(&inputs) {
+                        let head = match input {
+                            Input::Vec(v, _) => v.get(k).unwrap_or(Value::Nil),
+                            Input::Range(cur, step, _) => Value::Int(cur + (k as i64) * step),
+                        };
+                        set_reg(&mut f.regs[param.raw], head);
+                        if let Some(bind) = &param.bind {
+                            bind(ev, f)?;
+                        }
+                    }
+                    let mut out = Value::Nil;
+                    for step in body.iter() {
+                        out = step(ev, f)?;
+                    }
+                    tv.conj(out).expect("fresh transient accepts conj");
+                }
                 Ok(Value::Vector(
                     tv.persistent().expect("fresh transient is valid at freeze"),
                 ))
@@ -5260,6 +5409,39 @@ mod tests {
             "(= (let [n (atom 0)] (update [(do (swap! n inc) 1)] 0 + (do (swap! n inc) 10)) @n) 2)",
             "(= (loop [j 0 cp [1 2 3 4 5 6]] (if (>= j 5) cp (recur (inc j) (update cp (inc j) + (nth cp j))))) [1 3 6 10 15 21])",
             "(= (let [n (atom [])] (update (do (swap! n conj :m) [1]) (do (swap! n conj :k) 0) + (do (swap! n conj :x) 10)) @n) [:m :k :x])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn mapv_multi_walks_vectors_and_ranges_in_lockstep() {
+        // `(mapv f c1 c2 ...)` over vectors and ranges indexes
+        // them to the shortest; the rest runs the ordinary call
+        // on the evaluated values.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (mapv (fn [a b] (+ a b)) [1 2] [10 20]) [11 22])",
+            "(= (mapv (fn [a i] (+ a i)) [10 20] (range 2)) [10 21])",
+            "(= (mapv (fn [j g1 g2] (+ j g1 g2)) (range 2) [10 20] [100 200]) [110 221])",
+            "(= (mapv (fn [a b] [a b]) [1 2 3] [10]) [[1 10]])",
+            "(= (mapv (fn [a b] [a b]) [] [1]) [])",
+            "(= (mapv (fn [a b] [a b]) [1] (range 0)) [])",
+            "(= (mapv (fn [[a b] c] (+ a b c)) [[1 2] [3 4]] [10 20]) [13 27])",
+            "(= (let [k 100] (mapv (fn [a b] (+ a b k)) [1] [2])) [103])",
+            "(= (mapv (fn [a b] (+ a b)) [1 2] (map inc [10 20])) [12 23])",
+            "(= (mapv + [1] [2]) [3])",
+            "(= (mapv (fn [a b c d] (+ a b c d)) [1] [2] [3] [4]) [10])",
+            "(= (mapv (fn [a] a) [1]) [1])",
+            "(= (try (mapv (fn [a] a) [1] [2]) (catch clojure.lang.ArityException _ :err)) :err)",
+            "(= (mapv (fn [a & r] [a r]) [1] [2]) [(vector 1 (list 2))])",
+            "(= (mapv (fn nm [a b] (+ a b)) [1] [2]) [3])",
+            "(= (mapv (fn [a b] ((fn [x] x) a)) [1] [2]) [1])",
+            "(= (with-redefs [mapv (fn [& _] :v)] (mapv (fn [a b] a) [1] [2])) :v)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
