@@ -186,11 +186,15 @@ struct InlineTier {
     items: AtomicU64,
 }
 
-/// Whether the site runs natively: the fn's scalar program primed
-/// and [`HOT`] items already walked inline (the native's own hot
-/// threshold, in items). Priming compiles the native path's own
-/// program (cached in the arity), so tiering up skips its warmup.
+/// Whether the site runs natively: [`HOT`] items already walked
+/// inline (the native's own hot threshold, in items) and the fn's
+/// scalar program primed. Priming compiles the native path's own
+/// program (cached in the arity), so tiering up skips its warmup;
+/// cold sites never prime.
 fn tier_native(ev: &Evaluator, tier: &InlineTier, fun: &CompiledFun, argc: usize) -> bool {
+    if tier.items.load(Ordering::Relaxed) < u64::from(HOT) {
+        return false;
+    }
     let mut ready = tier.ready.load(Ordering::Relaxed);
     if ready == 0 {
         let primed = fun
@@ -202,7 +206,7 @@ fn tier_native(ev: &Evaluator, tier: &InlineTier, fun: &CompiledFun, argc: usize
         ready = if primed { 1 } else { 2 };
         tier.ready.store(ready, Ordering::Relaxed);
     }
-    ready == 1 && tier.items.load(Ordering::Relaxed) >= u64::from(HOT)
+    ready == 1
 }
 
 /// Compile one analyzed top-level form.
