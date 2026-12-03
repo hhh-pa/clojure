@@ -1701,6 +1701,86 @@ impl Compiler {
     /// is its own); destructured bindings unpack after every write,
     /// initial and `recur`, in order.
     fn compile_loop(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Exec {
+        if let Some(code) = self.try_fill_row(bindings, body) {
+            return code;
+        }
+        let code = self.compile_loop_code(bindings, body);
+        Box::new(move |ev, f| run_loop(ev, f, &code))
+    }
+
+    /// A DP fill-row loop (see [`fill_row_shape`]): a one-based
+    /// counter filling a vector cell by cell with a `cond` over the
+    /// pattern character runs [`crate::vm_ops::dp_fill_row`] over
+    /// flat buffers instead of stepping the loop. The seed evaluates
+    /// once, as the loop's own init would; any guard miss — rebound
+    /// core ops, a non-`Int` bound, a non-char `t`, or a row the
+    /// kernel declines — runs the ordinary loop, with the seed
+    /// already in its register when evaluated.
+    fn try_fill_row(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = fill_row_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let seed_op = self.operand(shape.seed, true);
+        let m_op = self.operand(shape.m, true);
+        let pat = self.in_place(shape.pat)?;
+        let dp = self.in_place(shape.dp)?;
+        let t = match shape.text {
+            None => FillT::Local(self.in_place(shape.t)?),
+            Some((text, i)) => FillT::Text {
+                text: self.in_place(text)?,
+                i: self.in_place(i)?,
+            },
+        };
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
+            .collect();
+        let group = next_site();
+        let star = shape.star;
+        let q = shape.q;
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+                return run_loop(ev, f, &fallback);
+            }
+            let seed = seed_op.eval(ev, f)?;
+            let Value::Int(m) = m_op.eval(ev, f)? else {
+                return run_loop_seeded(ev, f, &fallback, seed);
+            };
+            let t = match &t {
+                FillT::Local(ip) => match ip.get(f) {
+                    Value::Char(t) => *t,
+                    _ => return run_loop_seeded(ev, f, &fallback, seed),
+                },
+                FillT::Text { text, i } => {
+                    let (Value::Str(text), Value::Int(i)) = (text.get(f), i.get(f)) else {
+                        return run_loop_seeded(ev, f, &fallback, seed);
+                    };
+                    if !text.is_ascii() {
+                        return run_loop_seeded(ev, f, &fallback, seed);
+                    }
+                    let Some(k) = i.checked_sub(1).and_then(|k| usize::try_from(k).ok()) else {
+                        return run_loop_seeded(ev, f, &fallback, seed);
+                    };
+                    let Some(b) = text.as_bytes().get(k) else {
+                        return run_loop_seeded(ev, f, &fallback, seed);
+                    };
+                    *b as char
+                }
+            };
+            match crate::vm_ops::dp_fill_row(pat.get(f), dp.get(f), &seed, m, star, q, t) {
+                Some(v) => Ok(v),
+                None => run_loop_seeded(ev, f, &fallback, seed),
+            }
+        }))
+    }
+
+    /// A loop's runnable code: binding steps plus the fused, flat,
+    /// or plain body (split from [`compile_loop`](Self::compile_loop)
+    /// so [`try_fill_row`](Self::try_fill_row) reuses it as its
+    /// fallback).
+    fn compile_loop_code(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> LoopCode {
         let mark = self.mark();
         let mut steps: Vec<LoopStep> = Vec::with_capacity(bindings.len());
         for (pat, init) in bindings {
@@ -1730,7 +1810,7 @@ impl Compiler {
         let scalar = (!unpacks && !int_fused).then(|| self.lazy_scalar(body));
         self.scope().recur = saved;
         self.reset(mark);
-        let code = LoopCode {
+        LoopCode {
             steps,
             targets,
             body: code,
@@ -1738,8 +1818,7 @@ impl Compiler {
             fused,
             flat,
             scalar,
-        };
-        Box::new(move |ev, f| run_loop(ev, f, &code))
+        }
     }
 
     /// What a loop's scalar program compiles from once the loop runs
@@ -4537,6 +4616,12 @@ fn run_loop(ev: &mut Evaluator, f: &mut Frame<'_>, code: &LoopCode) -> Result<Va
             unpack(ev, f)?;
         }
     }
+    run_loop_body(ev, f, code)
+}
+
+/// A loop's body after its binding steps ran (split from [`run_loop`]
+/// so a fill-row fallback re-enters with its seed already placed).
+fn run_loop_body(ev: &mut Evaluator, f: &mut Frame<'_>, code: &LoopCode) -> Result<Value, Signal> {
     if let Some(lazy) = &code.scalar {
         let prog = match lazy.prog.get() {
             Some(prog) => prog.as_deref(),
@@ -4550,6 +4635,19 @@ fn run_loop(ev: &mut Evaluator, f: &mut Frame<'_>, code: &LoopCode) -> Result<Va
     // Unused by the roads that do not tick.
     let mut fuel = u32::MAX;
     run_boxed::<false>(ev, f, code, &mut fuel)
+}
+
+/// A fill-row fallback whose seed already evaluated: place the
+/// counter (`1`, the shape's init) and the seed, then run the body.
+fn run_loop_seeded(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    code: &LoopCode,
+    seed: Value,
+) -> Result<Value, Signal> {
+    set_reg(&mut f.regs[code.targets[0]], Value::Int(1));
+    set_reg(&mut f.regs[code.targets[1]], seed);
+    run_loop_body(ev, f, code)
 }
 
 /// Run a loop whose scalar program is not compiled yet: boxed,
@@ -4764,6 +4862,405 @@ fn terminal_recur(e: &Expr, arity: usize) -> Option<&Vec<Expr>> {
         Expr::Recur(args) if args.len() == arity => Some(args),
         _ => None,
     }
+}
+
+/// A DP fill-row loop's matched parts (see `try_fill_row`):
+/// `(loop [j 1 v seed] (if (> j m) v (let [c (nth pat (dec j))] ...)))`
+/// filling cells `1..=m` with a `cond` over the pattern char. The
+/// hoisted reads (`m`, `t`) are locals or literals outside the
+/// loop's own locals, so they stay fixed for the row.
+struct FillRow<'e> {
+    seed: &'e Expr,
+    m: &'e Expr,
+    pat: &'e Expr,
+    dp: &'e Expr,
+    t: &'e Expr,
+    text: Option<(&'e Expr, &'e Expr)>,
+    star: char,
+    q: char,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A fill-row loop's head: the seed, the bound, the step branch,
+/// and the accumulator's index.
+struct FillHead<'e> {
+    seed: &'e Expr,
+    m: &'e Expr,
+    step: &'e Expr,
+    v: usize,
+}
+
+/// A fill-row loop's step: the pattern form and the recur's value.
+struct FillStep<'e> {
+    pat: &'e Expr,
+    val: &'e Expr,
+}
+
+/// A fill-row value's `*` arm: the star char, the previous-row form,
+/// the `or` temp's index, and the remaining `cond`.
+struct FillStar<'e> {
+    star: char,
+    dp: &'e Expr,
+    dp_idx: usize,
+    g1: usize,
+    rest: &'e Expr,
+}
+
+/// A fill-row value's tail: the `?` char, the `t` form, and the
+/// second `or` temp's index.
+struct FillTail<'e> {
+    q: char,
+    t: &'e Expr,
+    g2: usize,
+}
+
+/// A fill-row `t`: a local read in place, or `(nth text (dec i))`
+/// resolved from in-place reads (see `try_fill_row`).
+enum FillT {
+    Local(crate::vm_ops::InPlace),
+    Text {
+        text: crate::vm_ops::InPlace,
+        i: crate::vm_ops::InPlace,
+    },
+}
+
+fn fill_local(e: &Expr) -> Option<usize> {
+    match e {
+        Expr::Local(i) => Some(*i),
+        _ => None,
+    }
+}
+
+/// `(inc j)` / `(dec j)` over the loop counter.
+fn fill_step_call<'e>(e: &'e Expr, name: &str, j: usize) -> Option<&'e DirectCall> {
+    let c = core_call(e, name, 1)?;
+    if fill_local(&c.args[0]) == Some(j) {
+        Some(c)
+    } else {
+        None
+    }
+}
+
+/// `(nth LOCAL key)`: the collection form, the key, and the call.
+fn fill_nth_call(e: &Expr) -> Option<(&Expr, &Expr, &DirectCall)> {
+    let c = core_call(e, "nth", 2)?;
+    if matches!(c.args[0], Expr::Local(_)) {
+        Some((&c.args[0], &c.args[1], c))
+    } else {
+        None
+    }
+}
+
+/// `(= c LIT)` or `(= LIT c)`: the char and the call.
+fn fill_eq_char(e: &Expr, c: usize) -> Option<(char, &DirectCall)> {
+    let call = core_call(e, "=", 2)?;
+    let [a, b] = call.args.as_slice() else {
+        return None;
+    };
+    match (a, b) {
+        (Expr::Local(i), Expr::Literal(Value::Char(ch))) if *i == c => Some((*ch, call)),
+        (Expr::Literal(Value::Char(ch)), Expr::Local(i)) if *i == c => Some((*ch, call)),
+        _ => None,
+    }
+}
+
+/// `(= c T)` or `(= T c)`: the other side and the call.
+fn fill_eq_side(e: &Expr, c: usize) -> Option<(&Expr, &DirectCall)> {
+    let call = core_call(e, "=", 2)?;
+    let [a, b] = call.args.as_slice() else {
+        return None;
+    };
+    match (a, b) {
+        (Expr::Local(i), other) if *i == c => Some((other, call)),
+        (other, Expr::Local(i)) if *i == c => Some((other, call)),
+        _ => None,
+    }
+}
+
+/// `(let [g A] (if g g B))` (an `or`'s expansion, or the same shape
+/// written out): the operands and `g`'s index.
+fn fill_or_shape(e: &Expr) -> Option<(&Expr, &Expr, usize)> {
+    let Expr::Let { bindings, body } = e else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), a)] = bindings.as_slice() else {
+        return None;
+    };
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = b else {
+        return None;
+    };
+    let g = fill_local(test)?;
+    if fill_local(then)? != g {
+        return None;
+    }
+    Some((a, els, g))
+}
+
+/// Whether `e` (a hoisted fill-row read: a local, a literal, or an
+/// `nth` over locals) mentions a loop-owned local.
+fn fill_refs_inner(e: &Expr, inner: &[usize]) -> bool {
+    match e {
+        Expr::Local(i) => inner.contains(i),
+        Expr::Literal(_) => false,
+        _ => {
+            let Some((coll, key, _)) = fill_nth_call(e) else {
+                return true;
+            };
+            if !matches!(coll, Expr::Local(_)) {
+                return true;
+            }
+            let Expr::DirectNative(dec) = key else {
+                return fill_refs_inner(key, inner);
+            };
+            if crate::vm_ops::core_name(dec) != Some("dec") || dec.args.len() != 1 {
+                return true;
+            }
+            fill_refs_inner(coll, inner) || fill_refs_inner(&dec.args[0], inner)
+        }
+    }
+}
+
+/// A fill-row loop's head: `(loop [j 1 v seed] (if (> j m) v step))`.
+fn fill_row_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    j: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillHead<'e>> {
+    let v = j + 1;
+    let [(jpat, j_init), (vpat, seed)] = bindings else {
+        return None;
+    };
+    if !matches!(jpat, Pattern::Symbol(_))
+        || !matches!(vpat, Pattern::Symbol(_))
+        || !matches!(j_init, Expr::Literal(Value::Int(1)))
+    {
+        return None;
+    }
+    let [only] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let gt = core_call(test, ">", 2)?;
+    sites.push(site_of(gt));
+    let [jj, m] = gt.args.as_slice() else {
+        return None;
+    };
+    if fill_local(jj)? != j || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(then)? != v {
+        return None;
+    }
+    Some(FillHead {
+        seed,
+        m,
+        step: els,
+        v,
+    })
+}
+
+/// A fill-row loop's step: `(let [c (nth pat (dec j))] (recur (inc j)
+/// (assoc v j val)))` with `c` at `j + 2`.
+fn fill_row_step<'e>(
+    step: &'e Expr,
+    j: usize,
+    v: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillStep<'e>> {
+    let Expr::Let {
+        bindings: lets,
+        body: lbody,
+    } = step
+    else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), c_init)] = lets.as_slice() else {
+        return None;
+    };
+    let [rec] = lbody.as_slice() else {
+        return None;
+    };
+    let (pat, c_key, nth_pat) = fill_nth_call(c_init)?;
+    sites.push(site_of(nth_pat));
+    let dec_pat = fill_step_call(c_key, "dec", j)?;
+    sites.push(site_of(dec_pat));
+    let Expr::Recur(args) = rec else {
+        return None;
+    };
+    let [inc_j, assoc] = args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc_j, "inc", j)?;
+    sites.push(site_of(inc));
+    let assoc_call = core_call(assoc, "assoc", 3)?;
+    sites.push(site_of(assoc_call));
+    let [vv, jjj, val] = assoc_call.args.as_slice() else {
+        return None;
+    };
+    if fill_local(vv)? != v || fill_local(jjj)? != j {
+        return None;
+    }
+    Some(FillStep { pat, val })
+}
+
+/// A fill-row value's `*` arm: `(if (= c star) (or (nth v (dec j))
+/// (nth dp j)) rest)`.
+fn fill_row_star<'e>(
+    val: &'e Expr,
+    j: usize,
+    v: usize,
+    c: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillStar<'e>> {
+    let Expr::If {
+        test: t1,
+        then: a1,
+        els: e1,
+    } = val
+    else {
+        return None;
+    };
+    let (star, eq_star) = fill_eq_char(t1, c)?;
+    sites.push(site_of(eq_star));
+    let (or_a, or_b, g1) = fill_or_shape(a1)?;
+    let (vvv, vk, nth_v) = fill_nth_call(or_a)?;
+    sites.push(site_of(nth_v));
+    let dec_v = fill_step_call(vk, "dec", j)?;
+    sites.push(site_of(dec_v));
+    if fill_local(vvv)? != v {
+        return None;
+    }
+    let (dp, dj, nth_dp) = fill_nth_call(or_b)?;
+    sites.push(site_of(nth_dp));
+    let dp_idx = fill_local(dp)?;
+    if fill_local(dj)? != j {
+        return None;
+    }
+    Some(FillStar {
+        star,
+        dp,
+        dp_idx,
+        g1,
+        rest: e1,
+    })
+}
+
+/// A fill-row value's tail: `(if (or (= c q) (= c t)) (nth dp (dec j))
+/// else)` with a false-yielding `:else`.
+fn fill_row_tail<'e>(
+    rest: &'e Expr,
+    j: usize,
+    dp_idx: usize,
+    c: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillTail<'e>> {
+    let Expr::If {
+        test: t2,
+        then: b2,
+        els: e2,
+    } = rest
+    else {
+        return None;
+    };
+    let (q_test, t_test, g2) = fill_or_shape(t2)?;
+    let (q, eq_q) = fill_eq_char(q_test, c)?;
+    sites.push(site_of(eq_q));
+    let (t, eq_t) = fill_eq_side(t_test, c)?;
+    sites.push(site_of(eq_t));
+    let (dp2, djk, nth_dp2) = fill_nth_call(b2)?;
+    sites.push(site_of(nth_dp2));
+    let dec_dp2 = fill_step_call(djk, "dec", j)?;
+    sites.push(site_of(dec_dp2));
+    if fill_local(dp2)? != dp_idx {
+        return None;
+    }
+    match e2.as_ref() {
+        Expr::Literal(Value::Bool(false)) => {}
+        Expr::If { test, then, els: _ } => {
+            let Expr::Literal(tv) = test.as_ref() else {
+                return None;
+            };
+            if !tv.is_truthy() || !matches!(then.as_ref(), Expr::Literal(Value::Bool(false))) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(FillTail { q, t, g2 })
+}
+
+/// A fill-row `t` over `(nth text (dec i))`: the text and `i` forms.
+fn fill_row_text<'e>(
+    t: &'e Expr,
+    inner: &[usize],
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr)> {
+    let (coll, key, nth_t) = fill_nth_call(t)?;
+    let dec = core_call(key, "dec", 1)?;
+    let [ii] = dec.args.as_slice() else {
+        return None;
+    };
+    if !matches!(ii, Expr::Local(_)) {
+        return None;
+    }
+    sites.push(site_of(nth_t));
+    sites.push(site_of(dec));
+    if fill_refs_inner(t, inner) {
+        return None;
+    }
+    Some((coll, ii))
+}
+
+/// A DP fill-row loop (see `try_fill_row`), with the
+/// loop counter at lexical index `j` (`v` and `c` take the next
+/// two): a one-based counter filling a vector cell by cell with a
+/// `cond` over the pattern character. Every direct call in the
+/// shape joins `sites`, so a rebound core op falls back.
+fn fill_row_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    j: usize,
+) -> Option<FillRow<'e>> {
+    let c = j + 2;
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = fill_row_head(bindings, body, j, &mut sites)?;
+    let step = fill_row_step(head.step, j, head.v, &mut sites)?;
+    let star = fill_row_star(step.val, j, head.v, c, &mut sites)?;
+    let tail = fill_row_tail(star.rest, j, star.dp_idx, c, &mut sites)?;
+    let inner = [j, head.v, c, star.g1, tail.g2];
+    let pat_idx = fill_local(step.pat)?;
+    if inner.contains(&pat_idx) || pat_idx == star.dp_idx || inner.contains(&star.dp_idx) {
+        return None;
+    }
+    if fill_refs_inner(head.m, &inner) {
+        return None;
+    }
+    let text = match tail.t {
+        Expr::Local(_) => {
+            if fill_refs_inner(tail.t, &inner) {
+                return None;
+            }
+            None
+        }
+        _ => Some(fill_row_text(tail.t, &inner, &mut sites)?),
+    };
+    Some(FillRow {
+        seed: head.seed,
+        m: head.m,
+        pat: step.pat,
+        dp: star.dp,
+        t: tail.t,
+        text,
+        star: star.star,
+        q: tail.q,
+        sites,
+    })
 }
 
 /// Evaluate a `recur`'s operands (in order) and write the target
