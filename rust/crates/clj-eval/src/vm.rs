@@ -2836,6 +2836,28 @@ impl Compiler {
             ev.with_native_span(span, |ev| {
                 use crate::ns::signal_to_native;
                 use crate::seqs::{Walk, walk_seq};
+                // Maps walk entries direct, like the native (no seq
+                // between the map and its realization; an early hit
+                // never builds the rest).
+                if let Value::Map(m) = &cur {
+                    let mut found = Value::Nil;
+                    for (key, value) in m.iter() {
+                        let entry = clj_value::map_entry(key.clone(), value.clone());
+                        set_reg(&mut f.regs[raw], entry);
+                        if let Some(bind) = &bind {
+                            bind(ev, f)?;
+                        }
+                        let mut out = Value::Nil;
+                        for step in &body {
+                            out = step(ev, f)?;
+                        }
+                        if out.is_truthy() {
+                            found = out;
+                            break;
+                        }
+                    }
+                    return Ok(found);
+                }
                 let mut found = Value::Nil;
                 walk_seq(ev, cur, |ev, head| {
                     set_reg(&mut f.regs[raw], head.clone());
@@ -4898,6 +4920,8 @@ mod tests {
             "(= (let [seen (atom [])] (some (fn [x] (swap! seen conj x) (= x 2)) [1 2 3]) @seen) [1 2])",
             "(= (some (fn [x] x) {:a 1}) [:a 1])",
             "(= (some (fn [_] :never) {}) nil)",
+            "(= (some (fn [[k v]] (when (= v 2) k)) (sorted-map :a 1 :b 2 :c 3)) :b)",
+            "(= (some (fn [[k v]] (when (= v 9) k)) (sorted-map :a 1)) nil)",
             "(= (some pos? [1]) true)",
             "(= (some (fn bar [x] x) [1]) 1)",
             "(= (some (fn [x] ((fn [y] y) x)) [1]) 1)",
