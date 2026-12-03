@@ -2254,10 +2254,12 @@ impl Compiler {
         self.compile_direct_plain(call)
     }
 
-    /// Fuse `(vec (concat ...))` into one parts-appending pass
-    /// (see [`crate::coll::vec_concat_owned`]): no lazy seq
-    /// between the concat and its realization. Anything else
-    /// (a rebound `vec`/`concat`) runs the ordinary direct call.
+    /// Fuse `(vec (concat ...))` over all-vector parts into one
+    /// parts-appending pass (see [`crate::coll::vec_concat_owned`]):
+    /// no lazy seq between the concat and its realization. Mixed
+    /// parts run the ordinary call (the lazy collector packs
+    /// ranges and windows faster than item-by-item splicing), as
+    /// does anything else (a rebound `vec`/`concat`).
     fn try_vec_concat(&mut self, call: &DirectCall) -> Option<Exec> {
         let ([arg], Some("vec")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
             return None;
@@ -2278,6 +2280,19 @@ impl Compiler {
             }
             let mut values: SmallVec<[Value; 4]> = SmallVec::new();
             eval_operands(ev, f, &parts, &mut values)?;
+            if !values
+                .iter()
+                .all(|p| matches!(p, Value::Vector(_) | Value::Nil))
+            {
+                // Mixed parts: the ordinary natives on the evaluated
+                // values (no re-evaluation, sites already valid).
+                return ev.with_native_span(span, |ev| {
+                    let seq = crate::lazy::concat_thunk(&values);
+                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                    args.push(seq);
+                    crate::coll::native_vec_owned(ev, args).map_err(|e| ev.throw(e))
+                });
+            }
             ev.with_native_span(span, |ev| {
                 crate::coll::vec_concat_owned(ev, values).map_err(|e| ev.throw(e))
             })
@@ -3867,6 +3882,21 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn vec_concat_owned_walks_non_vector_parts() {
+        // Defensive: the fused call filters to vectors first, so
+        // this arm only runs when called directly.
+        let mut eval = crate::boot();
+        let range = eval.eval_source("(range 3)").unwrap().pop().unwrap();
+        let mut parts: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
+        parts.push(Value::Vector(clj_value::Vector::from_ints(vec![9])));
+        parts.push(range);
+        let out = crate::coll::vec_concat_owned(&mut eval, parts).unwrap();
+        let mut eval2 = crate::boot();
+        let want = eval2.eval_source("[9 0 1 2]").unwrap().pop().unwrap();
+        assert_eq!(out, want);
     }
 
     #[test]
