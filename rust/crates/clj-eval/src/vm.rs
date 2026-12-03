@@ -166,6 +166,15 @@ pub(crate) struct TopCode {
     exec: Exec,
 }
 
+/// One inlined HOF parameter (see
+/// [`Compiler::bind_inline_param`]): the register taking the raw
+/// value each iteration plus, for a destructured pattern, the
+/// step unpacking it into the pattern's registers.
+struct InlineParam {
+    raw: usize,
+    bind: Option<Exec>,
+}
+
 /// Compile one analyzed top-level form.
 pub(crate) fn compile_top(expr: &Expr) -> TopCode {
     let mut c = Compiler {
@@ -2305,12 +2314,36 @@ impl Compiler {
         }))
     }
 
+    /// Bind one inlined HOF parameter in the caller's frame: a
+    /// plain symbol takes its register directly (like
+    /// [`Self::compile_arity`]'s raw slot); a destructured
+    /// pattern takes a raw register plus the unpacking step.
+    /// Params bind in order, so body locals number like the
+    /// fn's own (see [`crate::expr::pattern_names`]).
+    fn bind_inline_param(&mut self, pat: &Pattern) -> InlineParam {
+        match pat {
+            Pattern::Symbol(_) => InlineParam {
+                raw: self.push_local(),
+                bind: None,
+            },
+            _ => {
+                let raw = self.alloc();
+                let bind = self.destructure_step(pat, raw);
+                InlineParam {
+                    raw,
+                    bind: Some(bind),
+                }
+            }
+        }
+    }
+
     /// Inline `(mapv fn coll)` over a one-arg anonymous fn literal:
     /// the body runs in the caller's frame per item (no call per
     /// element), collecting into a transient. Captures resolve
-    /// like any enclosing locals; anything else (multi-arity or
-    /// named fns, bodies with their own loops, fns, recur or try,
-    /// a rebound `mapv`) runs the ordinary direct call.
+    /// like any enclosing locals; destructured params unpack per
+    /// item; anything else (multi-arity or named fns, bodies with
+    /// their own loops, fns, recur or try, a rebound `mapv`) runs
+    /// the ordinary direct call.
     fn try_mapv_inline(&mut self, call: &DirectCall) -> Option<Exec> {
         let ([f, coll], Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
         else {
@@ -2328,7 +2361,7 @@ impl Compiler {
         if arity.rest.is_some() {
             return None;
         }
-        let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
         if !mapv_inlineable(&arity.body) {
@@ -2349,11 +2382,14 @@ impl Compiler {
         let input = self.operand(coll, true);
         self.reset(om);
         let base = self.visible();
-        let param = self.push_local();
-        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + 1);
+        let elem = self.bind_inline_param(elem_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
         let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
         self.scope().last = saved;
         self.reset(mark);
+        let bind = elem.bind;
+        let raw = elem.raw;
         Some(Box::new(move |ev, f| {
             if !site.valid(ev) {
                 return fallback(ev, f);
@@ -2366,7 +2402,10 @@ impl Compiler {
                     match step_unit(ev, &cur)? {
                         StepUnit::Empty => break,
                         StepUnit::One { head, tail } => {
-                            set_reg(&mut f.regs[param], head);
+                            set_reg(&mut f.regs[raw], head);
+                            if let Some(bind) = &bind {
+                                bind(ev, f)?;
+                            }
                             let mut out = Value::Nil;
                             for step in &body {
                                 out = step(ev, f)?;
@@ -2376,7 +2415,10 @@ impl Compiler {
                         }
                         StepUnit::Chunk { items, tail } => {
                             for head in items.iter().cloned() {
-                                set_reg(&mut f.regs[param], head);
+                                set_reg(&mut f.regs[raw], head);
+                                if let Some(bind) = &bind {
+                                    bind(ev, f)?;
+                                }
                                 let mut out = Value::Nil;
                                 for step in &body {
                                     out = step(ev, f)?;
@@ -2397,7 +2439,8 @@ impl Compiler {
     /// Inline `(reduce fn init coll)` over a two-arg anonymous fn
     /// literal: the body runs in the caller's frame per item with
     /// the accumulator threaded through registers (no call per
-    /// element). Same shape rules as [`Self::try_mapv_inline`].
+    /// element). Destructured params unpack per item, like the
+    /// fn's own binds. Same shape rules as [`Self::try_mapv_inline`].
     fn try_reduce_inline(&mut self, call: &DirectCall) -> Option<Exec> {
         let ([f, init, coll], Some("reduce")) =
             (call.args.as_slice(), crate::vm_ops::core_name(call))
@@ -2416,7 +2459,7 @@ impl Compiler {
         if arity.rest.is_some() {
             return None;
         }
-        let [Pattern::Symbol(_), Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
         if !mapv_inlineable(&arity.body) {
@@ -2437,12 +2480,17 @@ impl Compiler {
         let coll_op = self.operand(coll, true);
         self.reset(om);
         let base = self.visible();
-        let acc = self.push_local();
-        let param = self.push_local();
-        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + 2);
+        let acc = self.bind_inline_param(acc_pat);
+        let elem = self.bind_inline_param(elem_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
         let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
         self.scope().last = saved;
         self.reset(mark);
+        let acc_raw = acc.raw;
+        let acc_bind = acc.bind;
+        let elem_raw = elem.raw;
+        let elem_bind = elem.bind;
         Some(Box::new(move |ev, f| {
             if !site.valid(ev) {
                 return fallback(ev, f);
@@ -2451,41 +2499,53 @@ impl Compiler {
             let mut cur = coll_op.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
                 use crate::lazy::{StepUnit, step_unit};
-                set_reg(&mut f.regs[acc], acc_val);
+                set_reg(&mut f.regs[acc_raw], acc_val);
                 'outer: loop {
                     match step_unit(ev, &cur)? {
                         StepUnit::Empty => break,
                         StepUnit::One { head, tail } => {
-                            set_reg(&mut f.regs[param], head);
+                            if let Some(bind) = &acc_bind {
+                                bind(ev, f)?;
+                            }
+                            set_reg(&mut f.regs[elem_raw], head);
+                            if let Some(bind) = &elem_bind {
+                                bind(ev, f)?;
+                            }
                             let mut out = Value::Nil;
                             for step in &body {
                                 out = step(ev, f)?;
                             }
                             if let Some(inner) = crate::core::as_reduced(&out) {
-                                set_reg(&mut f.regs[acc], inner.clone());
+                                set_reg(&mut f.regs[acc_raw], inner.clone());
                                 break 'outer;
                             }
-                            set_reg(&mut f.regs[acc], out);
+                            set_reg(&mut f.regs[acc_raw], out);
                             cur = tail;
                         }
                         StepUnit::Chunk { items, tail } => {
                             for head in items.iter().cloned() {
-                                set_reg(&mut f.regs[param], head);
+                                if let Some(bind) = &acc_bind {
+                                    bind(ev, f)?;
+                                }
+                                set_reg(&mut f.regs[elem_raw], head);
+                                if let Some(bind) = &elem_bind {
+                                    bind(ev, f)?;
+                                }
                                 let mut out = Value::Nil;
                                 for step in &body {
                                     out = step(ev, f)?;
                                 }
                                 if let Some(inner) = crate::core::as_reduced(&out) {
-                                    set_reg(&mut f.regs[acc], inner.clone());
+                                    set_reg(&mut f.regs[acc_raw], inner.clone());
                                     break 'outer;
                                 }
-                                set_reg(&mut f.regs[acc], out);
+                                set_reg(&mut f.regs[acc_raw], out);
                             }
                             cur = tail;
                         }
                     }
                 }
-                Ok(std::mem::replace(&mut f.regs[acc], Value::Nil))
+                Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
             })
         }))
     }
@@ -4163,6 +4223,10 @@ mod tests {
             "(= (mapv (fn [x] (if (pos? x) :p :n)) [-1 2]) [:n :p])",
             "(= (mapv (fn [x] x) nil) [])",
             "(= (mapv (fn [[a b]] (+ a b)) [[1 2] [3 4]]) [3 7])",
+            "(= (mapv (fn [[[a b] c]] (+ a b c)) [[[1 2] 3]]) [6])",
+            "(= (mapv (fn [{x :x y :y}] (+ x y)) [{:x 1 :y 2}]) [3])",
+            "(= (mapv (fn [{x :x :or {x 9}}] x) [{:x 1} {}]) [1 9])",
+            "(= (mapv (fn [[x :as v]] [x v]) [[1 2]]) [[1 [1 2]]])",
             "(= (mapv str [1 2]) [\"1\" \"2\"])",
             "(= (mapv (fn ([x] x) ([x y] y)) [1]) [1])",
             "(= (mapv (fn [& xs] xs) [1]) [[1]])",
@@ -4208,6 +4272,11 @@ mod tests {
             "(= (with-redefs [+ (fn [& _] :v)] (reduce + 0 [1])) :v)",
             "(= (reduce (fn ([a x] (+ a x)) ([a x y] x)) 0 [1 2]) 3)",
             "(= (reduce (fn [a [x y]] (+ a x y)) 0 [[1 2]]) 3)",
+            "(= (reduce (fn [[q d] w] (if (neg? w) [(conj q w) d] [q (conj d w)])) [[] []] [1 -2]) [[-2] [1]])",
+            "(= (reduce (fn [[x m] [q e]] [(+ x (* q e)) (inc m)]) [0 0] {1 10, 2 20}) [50 2])",
+            "(= (reduce (fn [[a [b c]] x] [(+ a x) [(+ b x) (+ c x)]]) [0 [0 0]] [1 2]) [3 [3 3]])",
+            "(= (reduce (fn [{a :a} x] (assoc {:a a} :a (+ a x))) {:a 10} [1 2]) {:a 13})",
+            "(= (try (reduce (fn [{a :a} x] (+ a x)) {:a 10} [1 2]) (catch NullPointerException _ :npe)) :npe)",
             "(= (try (reduce (fn [a x] x) 0 5) (catch IllegalArgumentException _ :err)) :err)",
             "(= (with-redefs [reduce (fn [& _] :v)] (reduce (fn [a x] x) 0 [1])) :v)",
         ] {
