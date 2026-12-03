@@ -389,6 +389,47 @@ impl FaceBoundsAcc {
     }
 }
 
+/// A shared nil for borrowed map-kv lookups.
+const MAP_KV_NIL: Value = Value::Nil;
+
+/// A `(:kw v)` one-arg keyword lookup of local `v`: the keyword
+/// (`None` for any other shape, including a fallback arg).
+fn map_kv_target(e: &Expr, v: usize) -> Option<clj_value::Keyword> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let Expr::Literal(Value::Keyword(kw)) = head.as_ref() else {
+        return None;
+    };
+    let [target] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Local(i) = target else {
+        return None;
+    };
+    if *i != v {
+        return None;
+    }
+    Some(kw.clone())
+}
+
+/// Same-variant scalar equality (`None`: look the pair up the
+/// ordinary way — cross-type numerics and exotic values keep
+/// `=`'s semantics, including any user-defined equality).
+fn map_kv_plain_eq(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x == y),
+        (Value::Double(x), Value::Double(y)) => Some(x == y),
+        (Value::Bool(x), Value::Bool(y)) => Some(x == y),
+        (Value::Char(x), Value::Char(y)) => Some(x == y),
+        (Value::Str(x), Value::Str(y)) => Some(x == y),
+        (Value::Keyword(x), Value::Keyword(y)) => Some(x == y),
+        (Value::Symbol(x), Value::Symbol(y)) => Some(x == y),
+        (Value::Nil, Value::Nil) => Some(true),
+        _ => None,
+    }
+}
+
 /// An inlined call site's scalar tier-up state: the boxed walk
 /// starts fast, and past the native's own hot threshold a primed
 /// scalar program (fused, unboxed) takes over through the native.
@@ -3092,6 +3133,9 @@ impl Compiler {
         if let Some(code) = self.try_face_bounds(call) {
             return code;
         }
+        if let Some(code) = self.try_mapv_map_str(call) {
+            return code;
+        }
         if let Some(code) = self.try_mapv_inline(call) {
             return code;
         }
@@ -3111,6 +3155,9 @@ impl Compiler {
             return code;
         }
         if let Some(code) = self.try_some_compare(call) {
+            return code;
+        }
+        if let Some(code) = self.try_some_map_kv(call) {
             return code;
         }
         if let Some(code) = self.try_some_inline(call) {
@@ -4183,6 +4230,243 @@ impl Compiler {
                     crate::coll::PrefixOut::Miss => Ok(Value::Nil),
                     crate::coll::PrefixOut::Decline => fallback(ev, f),
                 }
+            })
+        }))
+    }
+
+    /// Search `(some (fn [[k v]] (when (= (:kw v) x) k))
+    /// coll)` over a map without allocating entries: the walk
+    /// borrows keys and values in map order, looks the keyword up
+    /// inline, and answers the first key whose value equals the
+    /// hoisted local or literal. Anything else runs the ordinary
+    /// call (a non-map collection, a non-map value, or a pair
+    /// `=` would compare across types or through user code).
+    fn try_some_map_kv(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        };
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        };
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let Pattern::Vec(vp) = elem_pat else {
+            return None;
+        };
+        if vp.rest.is_some() || vp.as_sym.is_some() {
+            return None;
+        };
+        if vp.fixed.len() != 2 || !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+            return None;
+        }
+        let [body] = arity.body.as_slice() else {
+            return None;
+        };
+        let Expr::If { test, then, els } = body else {
+            return None;
+        };
+        let Expr::Literal(Value::Nil) = els.as_ref() else {
+            return None;
+        };
+        let base = self.visible();
+        // `when` wraps its body in a `do`.
+        let returned = match then.as_ref() {
+            Expr::Local(i) => i,
+            Expr::Do(body) => match body.as_slice() {
+                [Expr::Local(i)] => i,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if *returned != base {
+            return None;
+        }
+        let Expr::DirectNative(eq) = test.as_ref() else {
+            return None;
+        };
+        if crate::vm_ops::core_name(eq) != Some("=") {
+            return None;
+        };
+        let [a, b] = eq.args.as_slice() else {
+            return None;
+        };
+        let (kw, x_expr) = map_kv_target(a, base + 1)
+            .map(|kw| (kw, b))
+            .or_else(|| map_kv_target(b, base + 1).map(|kw| (kw, a)))?;
+        let x_ip = self.in_place(x_expr)?;
+        let sites: Vec<crate::vm_ops::Site> = [call, eq]
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .into_iter()
+            .collect();
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        self.reset(mark);
+        let kw_val = Value::Keyword(kw);
+        #[cfg(test)]
+        SOME_MAP_KV_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let coll = input.eval(ev, f)?;
+            let Value::Map(m) = &coll else {
+                return fallback(ev, f);
+            };
+            let x = x_ip.get(f).clone();
+            ev.with_native_span(span, |ev| {
+                for (k, v) in m.iter() {
+                    let kv: &Value = match v {
+                        Value::Map(vm) => vm.get(&kw_val).unwrap_or(&MAP_KV_NIL),
+                        Value::Nil => &MAP_KV_NIL,
+                        _ => return fallback(ev, f),
+                    };
+                    match map_kv_plain_eq(kv, &x) {
+                        Some(true) => return Ok(k.clone()),
+                        Some(false) => continue,
+                        None => return fallback(ev, f),
+                    }
+                }
+                Ok(Value::Nil)
+            })
+        }))
+    }
+
+    /// Map `(mapv (fn [[k v]] (str part ...)) coll)` over a map
+    /// without allocating entries: the walk borrows keys and
+    /// values in map order and pushes each part — the key, the
+    /// value, a `(:kw v)` lookup, or a hoisted local or literal —
+    /// through the same `str` builder. Anything else runs the
+    /// ordinary call (a non-map collection or a non-map value
+    /// under a keyword part).
+    fn try_mapv_map_str(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([pred, coll], Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        };
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        };
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let Pattern::Vec(vp) = elem_pat else {
+            return None;
+        };
+        if vp.rest.is_some() || vp.as_sym.is_some() {
+            return None;
+        };
+        if vp.fixed.len() != 2 || !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+            return None;
+        }
+        let [body] = arity.body.as_slice() else {
+            return None;
+        };
+        let Expr::DirectNative(str_call) = body else {
+            return None;
+        };
+        if crate::vm_ops::core_name(str_call) != Some("str") {
+            return None;
+        };
+        if str_call.args.is_empty() {
+            return None;
+        }
+        let base = self.visible();
+        enum Part {
+            Key,
+            Val,
+            Kw(Value),
+            Hoist(usize),
+        }
+        let mut parts: Vec<Part> = Vec::with_capacity(str_call.args.len());
+        let mut hoists: Vec<crate::vm_ops::InPlace> = Vec::new();
+        let mut has_kw = false;
+        for p in &str_call.args {
+            if let Expr::Local(i) = p {
+                if *i == base {
+                    parts.push(Part::Key);
+                    continue;
+                }
+                if *i == base + 1 {
+                    parts.push(Part::Val);
+                    continue;
+                }
+            }
+            if let Some(kw) = map_kv_target(p, base + 1) {
+                has_kw = true;
+                parts.push(Part::Kw(Value::Keyword(kw)));
+                continue;
+            }
+            parts.push(Part::Hoist(hoists.len()));
+            hoists.push(self.in_place(p)?);
+        }
+        let sites: Vec<crate::vm_ops::Site> = [call, str_call]
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .into_iter()
+            .collect();
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        self.reset(mark);
+        #[cfg(test)]
+        MAPV_MAP_STR_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let coll = input.eval(ev, f)?;
+            let Value::Map(m) = &coll else {
+                return fallback(ev, f);
+            };
+            let hoisted: Vec<Value> = hoists.iter().map(|ip| ip.get(f).clone()).collect();
+            ev.with_native_span(span, |ev| {
+                let mut out = Vec::with_capacity(m.iter().size_hint().0);
+                for (k, v) in m.iter() {
+                    if has_kw && !matches!(v, Value::Map(_) | Value::Nil) {
+                        return fallback(ev, f);
+                    }
+                    let mut s = String::new();
+                    for p in &parts {
+                        let pv: &Value = match p {
+                            Part::Key => k,
+                            Part::Val => v,
+                            Part::Kw(kv) => match v {
+                                Value::Map(vm) => vm.get(kv).unwrap_or(&MAP_KV_NIL),
+                                _ => &MAP_KV_NIL,
+                            },
+                            Part::Hoist(i) => &hoisted[*i],
+                        };
+                        crate::core::str_push(&mut s, ev, pv).map_err(|e| ev.throw(e))?;
+                    }
+                    out.push(Value::Str(s.into()));
+                }
+                Ok(Value::Vector(Vector::from_vec(out)))
             })
         }))
     }
@@ -7922,6 +8206,14 @@ static SOME_COMPARE_INT_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 #[cfg(test)]
 static FACE_BOUNDS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Fused map-kv some sites compiled (test-only firing witness).
+#[cfg(test)]
+static SOME_MAP_KV_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused map-str mapv sites compiled (test-only firing witness).
+#[cfg(test)]
+static MAPV_MAP_STR_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Memoized some-compare scans: the test is pure over the
 /// collection plus its per-call outer/`nth` values, and scans
 /// like flood fill re-check each edge twice, so a
@@ -9970,6 +10262,65 @@ mod tests {
             .is_err());
         let after = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "face-bounds shape never fused");
+    }
+
+    #[test]
+    fn some_map_kv_searches_maps_borrowed() {
+        // `(some (fn [[k v]] (when (= (:kw v) x) k)) m)` walks
+        // the map in order without allocating entries.
+        let mut eval = crate::boot();
+        let before = super::SOME_MAP_KV_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) {1 {:state "BG"} 2 {:state "FG"}}) 2)"#,
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) {1 {:state "BG"}}) nil)"#,
+            r#"(= (some (fn [[k v]] (when (= "FG" (:state v)) k)) {1 {:state "FG"}}) 1)"#,
+            r#"(= (let [pid 7] (some (fn [[k v]] (when (= (:pid v) pid) k)) {1 {:pid 5} 2 {:pid 7}})) 2)"#,
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) (sorted-map 2 {:state "FG"} 1 {:state "FG"})) 1)"#,
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) {}) nil)"#,
+            r#"(= (some (fn [[k v]] (when (= (:n v) 1) k)) {1 {:n 1.0}}) nil)"#,
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) {1 {:other 2}}) nil)"#,
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) {1 nil 2 {:state "FG"}}) 2)"#,
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) {1 [1 2] 2 {:state "FG"}}) 2)"#,
+            r#"(= (some (fn [[k v]] (when (= (:state v) "FG") k)) [[1 {:state "FG"}]]) 1)"#,
+            r#"(= (with-redefs [= (fn [& xs] :v)] (some (fn [[k v]] (when (= (:state v) "FG") k)) {1 {:state "FG"}})) 1)"#,
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::SOME_MAP_KV_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "some-map-kv shape never fused");
+    }
+
+    #[test]
+    fn mapv_map_str_builds_rows_borrowed() {
+        // `(mapv (fn [[k v]] (str part ...)) m)` walks the map in
+        // order without allocating entries.
+        let mut eval = crate::boot();
+        let before = super::MAPV_MAP_STR_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            r#"(= (mapv (fn [[k v]] (str k " " (:s v))) {1 {:s "a"}}) ["1 a"])"#,
+            r#"(= (mapv (fn [[k v]] (str k " " (:s v))) (sorted-map 2 {:s "b"} 1 {:s "a"})) ["1 a" "2 b"])"#,
+            r#"(= (mapv (fn [[k v]] (str k v)) {1 2}) ["12"])"#,
+            r#"(= (let [sep ","] (mapv (fn [[k v]] (str k sep v)) {1 2})) ["1,2"])"#,
+            r#"(= (mapv (fn [[k v]] (str k " " (:s v))) {1 {}}) ["1 "])"#,
+            r#"(= (mapv (fn [[k v]] (str k " " (:s v))) {1 nil}) ["1 "])"#,
+            r#"(= (mapv (fn [[k v]] (str k " " (:s v))) {1 [1]}) ["1 "])"#,
+            r#"(= (mapv (fn [[k v]] (str k " " (:s v))) [[1 {:s "a"}]]) ["1 a"])"#,
+            r#"(= (mapv (fn [[k v]] (str k " " (:s v))) {}) [])"#,
+            r#"(= (mapv (fn [[k v]] (str k :a v nil)) {1 2}) ["1:a2"])"#,
+            r#"(= (with-redefs [str (fn [& xs] "R")] (mapv (fn [[k v]] (str k (:s v))) {1 {:s "a"}})) ["R"])"#,
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::MAPV_MAP_STR_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "mapv-map-str shape never fused");
     }
 
     #[test]
