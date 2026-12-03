@@ -682,7 +682,12 @@ fn assoc_maplike(coll: &Value, k: &Value, v: Value) -> Result<Value, NativeError
 
 /// `RT.assoc` one triple (`assoc`/`update`/`merge-with` share this;
 /// sorted maps position by comparator, FT6).
-fn assoc3(eval: &mut Evaluator, coll: Value, k: &Value, v: Value) -> Result<Value, NativeError> {
+pub(crate) fn assoc3(
+    eval: &mut Evaluator,
+    coll: Value,
+    k: &Value,
+    v: Value,
+) -> Result<Value, NativeError> {
     // Owned `coll` (#215): multi-step callers (`assoc`, `replace`,
     // `merge-with`) move their accumulator through, so each step
     // after the first mutates uniquely-owned storage in place
@@ -1029,7 +1034,7 @@ fn merge_with3(eval: &mut Evaluator, f: &Value, x: Value, y: &Value) -> Result<V
     merge_with3_seq_tail(eval, f, x, y)
 }
 
-fn take_lookup(
+pub(crate) fn take_lookup(
     eval: &mut Evaluator,
     coll: &mut Value,
     key: &Value,

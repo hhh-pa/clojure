@@ -2328,6 +2328,9 @@ impl Compiler {
         if let Some(code) = self.try_every_inline(call) {
             return code;
         }
+        if let Some(code) = self.try_update_arith(call) {
+            return code;
+        }
         self.compile_direct_plain(call)
     }
 
@@ -3120,6 +3123,66 @@ impl Compiler {
                 })
                 .map_err(|e| ev.throw(e))?;
                 Ok(Value::Bool(all))
+            })
+        }))
+    }
+
+    /// Fuse `(update coll k f x)` over unboxed arithmetic: take
+    /// the old value once, apply a native arithmetic `f` inline,
+    /// and assoc back — no general call per update. A missing key,
+    /// unboxed-miss operands, or a non-arithmetic `f` runs the
+    /// native's own tail (general call plus assoc) on the
+    /// evaluated values; a rebound `update` runs the ordinary
+    /// call.
+    fn try_update_arith(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([coll, k, f, x], Some("update")) =
+            (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let m_op = self.operand(coll, true);
+        let k_op = self.operand(k, true);
+        let f_op = self.operand(f, true);
+        let x_op = self.operand(x, true);
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) {
+                return fallback(ev, f);
+            }
+            // Like `upd_native`: a computed coll evaluates first,
+            // a local coll moves out last (see `Walk::update`).
+            let computed_first = matches!(m_op, Operand::Exec(_));
+            let mut m = if computed_first {
+                m_op.eval(ev, f)?
+            } else {
+                Value::Nil
+            };
+            let k = k_op.eval(ev, f)?;
+            let fv = f_op.eval(ev, f)?;
+            let x = x_op.eval(ev, f)?;
+            if !computed_first {
+                m = m_op.eval(ev, f)?;
+            }
+            ev.with_native_span(span, |ev| {
+                let old = crate::coll::take_lookup(ev, &mut m, &k).map_err(|e| ev.throw(e))?;
+                let fast = match (&old, crate::ext::as_native(&fv)) {
+                    (Some(o), Some(n)) => fast_arith2(n.fast, o, &x),
+                    _ => None,
+                };
+                let new = match fast {
+                    Some(v) => v,
+                    None => {
+                        let mut cargs: SmallVec<[Value; 4]> = SmallVec::new();
+                        cargs.push(old.unwrap_or(Value::Nil));
+                        cargs.push(x);
+                        ev.call_owned(&fv, cargs)?
+                    }
+                };
+                crate::coll::assoc3(ev, m, &k, new).map_err(|e| ev.throw(e))
             })
         }))
     }
@@ -5152,6 +5215,37 @@ mod tests {
                 .last(),
             Some(&Value::Int(6)),
         );
+    }
+
+    #[test]
+    fn update_arith_fuses_native_adds() {
+        // `(update coll k f x)` over native arithmetic applies
+        // the op inline; the rest runs the native's own tail.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (update [1 2] 0 + 10) [11 2])",
+            "(= (update [1.0] 0 + 2) [3.0])",
+            "(= (update [5] 0 - 2) [3])",
+            "(= (update [5] 0 * 2) [10])",
+            "(= (update [5] 0 / 2) [5/2])",
+            "(= (update {:a 1} :a + 10) {:a 11})",
+            "(= (update [1] 0 (fn [a b] (+ a b 100)) 10) [111])",
+            "(= (update [[]] 0 conj 1) [[1]])",
+            "(= (update [1] 0 inc) [2])",
+            "(= (try (update [1] 5 + 10) (catch NullPointerException _ :err)) :err)",
+            "(= (try (update {:a 1} :b + 10) (catch NullPointerException _ :err)) :err)",
+            "(= (try (update [9223372036854775807] 0 + 1) (catch ArithmeticException _ :err)) :err)",
+            "(= (with-redefs [update (fn [& _] :v)] (update [1] 0 + 1)) :v)",
+            "(= (let [n (atom 0)] (update [(do (swap! n inc) 1)] 0 + (do (swap! n inc) 10)) @n) 2)",
+            "(= (loop [j 0 cp [1 2 3 4 5 6]] (if (>= j 5) cp (recur (inc j) (update cp (inc j) + (nth cp j))))) [1 3 6 10 15 21])",
+            "(= (let [n (atom [])] (update (do (swap! n conj :m) [1]) (do (swap! n conj :k) 0) + (do (swap! n conj :x) 10)) @n) [:m :k :x])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
     }
 
     #[test]
