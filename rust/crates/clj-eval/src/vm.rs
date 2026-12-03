@@ -2314,6 +2314,25 @@ impl Compiler {
         }))
     }
 
+    /// Point the enclosing direct locals at their frozen clones
+    /// (see [`Self::try_mapv_inline`]), and back after the body.
+    /// Only the enclosing range swaps; params bound since stay.
+    fn freeze_enclosing(&mut self, frozen: &[(usize, usize)]) {
+        let locals = &mut self.scope().locals;
+        for (i, (_, dst)) in frozen.iter().enumerate() {
+            locals[i] = *dst;
+        }
+    }
+
+    /// Restore the enclosing direct locals after
+    /// [`Self::freeze_enclosing`].
+    fn unfreeze_enclosing(&mut self, frozen: &[(usize, usize)]) {
+        let locals = &mut self.scope().locals;
+        for (i, (src, _)) in frozen.iter().enumerate() {
+            locals[i] = *src;
+        }
+    }
+
     /// Bind one inlined HOF parameter in the caller's frame: a
     /// plain symbol takes its register directly (like
     /// [`Self::compile_arity`]'s raw slot); a destructured
@@ -2371,21 +2390,39 @@ impl Compiler {
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        // Each operand compiles isolated first (no moves: enclosing
-        // liveness cannot see the inlined body's reads, so a capture
-        // moved by an operand would read nil); temps freed before
-        // params bind, so nested fns inside operands keep their own
-        // bases. Params then bind at the fn's base and the body gets
-        // its own last-uses (params and below stay put, temps move).
-        let saved = std::mem::take(&mut self.scope().last);
+        // Capture regs first (below the operands' temps, so the
+        // operands never clobber them): one per enclosing direct
+        // local. The body reads these frozen clones, never the
+        // live registers the operands may move out of (native
+        // closure semantics: captures freeze at creation, before
+        // the operands evaluate). Locals below the scope's base
+        // are captures, which never move.
+        let frozen: Vec<(usize, usize)> = {
+            let regs: Vec<usize> = self.scope().locals.clone();
+            regs.into_iter().map(|r| (r, self.alloc())).collect()
+        };
+        // Operands compile under the enclosing liveness (moves on,
+        // exactly like the native call's): the init may move an
+        // accumulator out of its register, so later steps update it
+        // in place instead of path-copying per item. Temps freed
+        // before params bind, so nested fns inside operands keep
+        // their own bases.
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
         let base = self.visible();
+        // Params bind at the fn's base and the body gets its own
+        // last-uses (params and below stay put, temps move). The
+        // enclosing locals swap to their frozen clones before the
+        // params bind, so `:or` defaults (which read the visible
+        // frame) see frozen values too.
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
         let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
         let bind = elem.bind;
@@ -2393,6 +2430,9 @@ impl Compiler {
         Some(Box::new(move |ev, f| {
             if !site.valid(ev) {
                 return fallback(ev, f);
+            }
+            for (src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
             }
             let mut cur = input.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
@@ -2486,10 +2526,13 @@ impl Compiler {
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        // Operands isolated first (moves off), then params at the
-        // fn's base and body last-uses over both params (see
-        // try_mapv_inline).
-        let saved = std::mem::take(&mut self.scope().last);
+        // Capture regs first, operands under the enclosing
+        // liveness (moves on), params at the fn's base, body
+        // over the frozen clones (see try_mapv_inline).
+        let frozen: Vec<(usize, usize)> = {
+            let regs: Vec<usize> = self.scope().locals.clone();
+            regs.into_iter().map(|r| (r, self.alloc())).collect()
+        };
         let om = self.mark();
         let acc_op = self.operand(init, true);
         self.reset(om);
@@ -2497,11 +2540,14 @@ impl Compiler {
         let coll_op = self.operand(coll, true);
         self.reset(om);
         let base = self.visible();
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
         let acc = self.bind_inline_param(acc_pat);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
         let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
         let acc_raw = acc.raw;
@@ -2511,6 +2557,9 @@ impl Compiler {
         Some(Box::new(move |ev, f| {
             if !site.valid(ev) {
                 return fallback(ev, f);
+            }
+            for (src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
             }
             let acc_val = acc_op.eval(ev, f)?;
             let mut cur = coll_op.eval(ev, f)?;
@@ -4267,6 +4316,8 @@ mod tests {
             "(= (mapv (fn [{x :x y :y}] (+ x y)) [{:x 1 :y 2}]) [3])",
             "(= (mapv (fn [{x :x :or {x 9}}] x) [{:x 1} {}]) [1 9])",
             "(= (mapv (fn [[x :as v]] [x v]) [[1 2]]) [[1 [1 2]]])",
+            "(= (let [u [1]] (mapv (fn [x] (+ x (first u))) u)) [2])",
+            "(= (let [k 5] (mapv (fn [{x :x :or {x k}}] x) (vector {} k))) [5 5])",
             "(= (mapv str [1 2]) [\"1\" \"2\"])",
             "(= (mapv (fn ([x] x) ([x y] y)) [1]) [1])",
             "(= (mapv (fn [& xs] xs) [1]) [[1]])",
@@ -4317,6 +4368,8 @@ mod tests {
             "(= (reduce (fn [[a [b c]] x] [(+ a x) [(+ b x) (+ c x)]]) [0 [0 0]] [1 2]) [3 [3 3]])",
             "(= (reduce (fn [{a :a} x] (assoc {:a a} :a (+ a x))) {:a 10} [1 2]) {:a 13})",
             "(= (try (reduce (fn [{a :a} x] (+ a x)) {:a 10} [1 2]) (catch NullPointerException _ :npe)) :npe)",
+            "(= (let [d [10 20]] (reduce (fn [a x] (+ a x (first d))) 0 d)) 50)",
+            "(= (let [d 100] (reduce (fn [a x] (+ a x d)) d [1 2])) 303)",
             "(= (try (reduce (fn [a x] x) 0 5) (catch IllegalArgumentException _ :err)) :err)",
             "(= (with-redefs [reduce (fn [& _] :v)] (reduce (fn [a x] x) 0 [1])) :v)",
         ] {
