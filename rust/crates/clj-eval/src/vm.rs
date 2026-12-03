@@ -186,6 +186,17 @@ struct InlineTier {
     items: AtomicU64,
 }
 
+/// A walk's estimated item count (O(1), never forcing): counted
+/// colls report their size, anything else counts one walk.
+fn walk_len(coll: &Value) -> u64 {
+    match coll {
+        Value::Vector(v) => v.len() as u64,
+        Value::Map(m) => m.len_opt().unwrap_or(1) as u64,
+        Value::Str(s) => s.len() as u64,
+        _ => crate::seqs::long_range(coll).map_or(1, |(_, _, n)| n.max(0) as u64),
+    }
+}
+
 /// Whether the site runs natively: [`HOT`] items already walked
 /// inline (the native's own hot threshold, in items) and the fn's
 /// scalar program primed. Priming compiles the native path's own
@@ -2504,8 +2515,11 @@ impl Compiler {
                 f.regs[*dst] = f.regs[*src].clone();
             }
             let cur = input.eval(ev, f)?;
-            // Past the hot threshold with a primed scalar program,
-            // the native (fused, unboxed) beats the boxed walk.
+            // The walk's items count up front (estimates, never
+            // forcing): past the hot threshold with a primed scalar
+            // program, the native (fused, unboxed) beats the boxed
+            // walk.
+            tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
             if tier_native(ev, &tier, &fun, 1) {
                 let f_val = fun_op.eval(ev, f)?;
                 return ev.with_native_span(span, |ev| {
@@ -2522,9 +2536,7 @@ impl Compiler {
                 // spans, ranges; seqs last): only the per-item call
                 // is inlined.
                 let mut tv = clj_value::TransientVector::new();
-                let mut walked: u64 = 0;
                 walk_seq(ev, cur, |ev, head| {
-                    walked += 1;
                     set_reg(&mut f.regs[raw], head.clone());
                     if let Some(bind) = &bind {
                         bind(ev, f).map_err(signal_to_native)?;
@@ -2537,7 +2549,6 @@ impl Compiler {
                     Ok(Walk::Continue)
                 })
                 .map_err(|e| ev.throw(e))?;
-                tier.items.fetch_add(walked, Ordering::Relaxed);
                 Ok(Value::Vector(
                     tv.persistent().expect("fresh transient is valid at freeze"),
                 ))
@@ -2663,23 +2674,24 @@ impl Compiler {
             }
             // Other colls tier up past the hot threshold (see
             // try_mapv_inline); declined ranges walk inline.
-            if !ranged && tier_native(ev, &tier, &fun, 2) {
-                let f_val = fun_op.eval(ev, f)?;
-                return ev.with_native_span(span, |ev| {
-                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                    args.push(f_val);
-                    args.push(acc_val);
-                    args.push(cur);
-                    crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
-                });
+            if !ranged {
+                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
+                if tier_native(ev, &tier, &fun, 2) {
+                    let f_val = fun_op.eval(ev, f)?;
+                    return ev.with_native_span(span, |ev| {
+                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                        args.push(f_val);
+                        args.push(acc_val);
+                        args.push(cur);
+                        crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+                    });
+                }
             }
             ev.with_native_span(span, |ev| {
                 use crate::ns::signal_to_native;
                 use crate::seqs::{Walk, walk_seq};
                 set_reg(&mut f.regs[acc_raw], acc_val);
-                let mut walked: u64 = 0;
                 walk_seq(ev, cur, |ev, head| {
-                    walked += 1;
                     if let Some(bind) = &acc_bind {
                         bind(ev, f).map_err(signal_to_native)?;
                     }
@@ -2699,7 +2711,6 @@ impl Compiler {
                     Ok(Walk::Continue)
                 })
                 .map_err(|e| ev.throw(e))?;
-                tier.items.fetch_add(walked, Ordering::Relaxed);
                 Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
             })
         }))
@@ -4449,6 +4460,8 @@ mod tests {
             "(= (mapv (fn [s] (Long/parseLong s)) [\"4\"]) [4])",
             "(= (mapv (fn [[x]] (Long/parseLong x)) [[\"5\"]]) [5])",
             "(= (mapv (fn [f] (f 1)) [inc]) [2])",
+            "(= (nth (mapv (fn [x] (+ (* x x) 1)) (range 100)) 7) 50)",
+            "(= (mapv (fn [c] c) \"ab\") [\\a \\b])",
             "(= (mapv (fn [x] (plus1 x)) [1]) [2])",
             "(= (mapv (fn [s] (Long/parseLong s 16)) [\"ff\"]) [255])",
             "(= (mapv (fn [x] (Long/bitCount x)) [255]) [8])",
