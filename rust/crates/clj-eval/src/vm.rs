@@ -2319,6 +2319,12 @@ impl Compiler {
         if let Some(code) = self.try_reduce_inline(call) {
             return code;
         }
+        if let Some(code) = self.try_some_inline(call) {
+            return code;
+        }
+        if let Some(code) = self.try_every_inline(call) {
+            return code;
+        }
         self.compile_direct_plain(call)
     }
 
@@ -2734,6 +2740,234 @@ impl Compiler {
                 })
                 .map_err(|e| ev.throw(e))?;
                 Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
+            })
+        }))
+    }
+
+    /// Inline `(some pred coll)` over a one-arg anonymous fn
+    /// literal: the body runs in the caller's frame per item,
+    /// returning the first truthy value (no call per element).
+    /// Same shape rules as [`Self::try_mapv_inline`].
+    fn try_some_inline(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        if !inlineable {
+            return None;
+        }
+        let tiered = has_call && matches!(elem_pat, Pattern::Symbol(_));
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let total = pattern_count(elem_pat);
+            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        let base = self.visible();
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let tier_kit: Option<(Operand, Arc<CompiledFun>, Arc<InlineTier>)> = tiered.then(|| {
+            let (fun_exec, fun) = self.compile_closure(pred, fun);
+            (
+                Operand::Exec(fun_exec),
+                fun,
+                Arc::new(InlineTier::default()),
+            )
+        });
+        let elem = self.bind_inline_param(elem_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        let bind = elem.bind;
+        let raw = elem.raw;
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let cur = input.eval(ev, f)?;
+            if let Some((fun_op, fun, tier)) = &tier_kit {
+                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
+                if tier_native(ev, tier, fun, 1) {
+                    let f_val = fun_op.eval(ev, f)?;
+                    return ev.with_native_span(span, |ev| {
+                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                        args.push(f_val);
+                        args.push(cur);
+                        crate::seqs::native_some_owned(ev, args).map_err(|e| ev.throw(e))
+                    });
+                }
+            }
+            ev.with_native_span(span, |ev| {
+                use crate::ns::signal_to_native;
+                use crate::seqs::{Walk, walk_seq};
+                let mut found = Value::Nil;
+                walk_seq(ev, cur, |ev, head| {
+                    set_reg(&mut f.regs[raw], head.clone());
+                    if let Some(bind) = &bind {
+                        bind(ev, f).map_err(signal_to_native)?;
+                    }
+                    let mut out = Value::Nil;
+                    for step in body.iter() {
+                        out = step(ev, f).map_err(signal_to_native)?;
+                    }
+                    if out.is_truthy() {
+                        found = out;
+                        return Ok(Walk::Stop);
+                    }
+                    Ok(Walk::Continue)
+                })
+                .map_err(|e| ev.throw(e))?;
+                Ok(found)
+            })
+        }))
+    }
+
+    /// Inline `(every? pred coll)` over a one-arg anonymous fn
+    /// literal: the body runs in the caller's frame per item,
+    /// stopping false at the first falsy value. Same shape rules
+    /// as [`Self::try_some_inline`].
+    fn try_every_inline(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([pred, coll], Some("every?")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::Fn(fun) = pred else {
+            return None;
+        };
+        if !fun.display.contains("/fn--") {
+            return None;
+        }
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        if arity.rest.is_some() {
+            return None;
+        }
+        let [elem_pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        if !inlineable {
+            return None;
+        }
+        let tiered = has_call && matches!(elem_pat, Pattern::Symbol(_));
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let frozen: Vec<(usize, usize, usize)> = {
+            let (sbase, regs) = {
+                let scope = self.scope();
+                (scope.base, scope.locals.clone())
+            };
+            let base = sbase + regs.len();
+            let total = pattern_count(elem_pat);
+            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
+                .into_iter()
+                .filter(|lex| *lex >= sbase)
+                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+                .collect()
+        };
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        let base = self.visible();
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let tier_kit: Option<(Operand, Arc<CompiledFun>, Arc<InlineTier>)> = tiered.then(|| {
+            let (fun_exec, fun) = self.compile_closure(pred, fun);
+            (
+                Operand::Exec(fun_exec),
+                fun,
+                Arc::new(InlineTier::default()),
+            )
+        });
+        let elem = self.bind_inline_param(elem_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        let bind = elem.bind;
+        let raw = elem.raw;
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) {
+                return fallback(ev, f);
+            }
+            for (_, src, dst) in &frozen {
+                f.regs[*dst] = f.regs[*src].clone();
+            }
+            let cur = input.eval(ev, f)?;
+            if let Some((fun_op, fun, tier)) = &tier_kit {
+                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
+                if tier_native(ev, tier, fun, 1) {
+                    let f_val = fun_op.eval(ev, f)?;
+                    return ev.with_native_span(span, |ev| {
+                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                        args.push(f_val);
+                        args.push(cur);
+                        crate::seqs::native_every_p_owned(ev, args).map_err(|e| ev.throw(e))
+                    });
+                }
+            }
+            ev.with_native_span(span, |ev| {
+                use crate::ns::signal_to_native;
+                use crate::seqs::{Walk, walk_seq};
+                let mut all = true;
+                walk_seq(ev, cur, |ev, head| {
+                    set_reg(&mut f.regs[raw], head.clone());
+                    if let Some(bind) = &bind {
+                        bind(ev, f).map_err(signal_to_native)?;
+                    }
+                    let mut out = Value::Nil;
+                    for step in body.iter() {
+                        out = step(ev, f).map_err(signal_to_native)?;
+                    }
+                    if !out.is_truthy() {
+                        all = false;
+                        return Ok(Walk::Stop);
+                    }
+                    Ok(Walk::Continue)
+                })
+                .map_err(|e| ev.throw(e))?;
+                Ok(Value::Bool(all))
             })
         }))
     }
@@ -4632,6 +4866,93 @@ mod tests {
         let mut eval2 = crate::boot();
         let want = eval2.eval_source("[9 0 1 2]").unwrap().pop().unwrap();
         assert_eq!(out, want);
+    }
+
+    #[test]
+    fn some_inline_runs_literal_bodies_without_calls() {
+        // `(some (fn [x] ...) coll)` returns the first truthy
+        // value, stopping early; the rest falls back.
+        let mut eval = crate::boot();
+        eval.eval_source("(defn sm2 [c] (some (fn [x] (and (pos? x) x)) c))")
+            .unwrap();
+        eval.eval_source("(defn splus1 [x] (+ x 1))").unwrap();
+        eval.eval_source("(defn tiersm [c] (some (fn [x] (splus1 x)) c))")
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                eval.eval_source("(= (tiersm (vec (range 40))) 1)")
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+            );
+        }
+        for src in [
+            "(= (some (fn [x] (and (pos? x) x)) [-1 0 3]) 3)",
+            "(= (some (fn [x] (and (pos? x) x)) [-1 0]) nil)",
+            "(= (some (fn [x] false) [1 2]) nil)",
+            "(= (some (fn [[a b]] (and (= a 1) b)) [[0 9] [1 7]]) 7)",
+            "(= (some (fn [[rx0 _ rx1 _]] (and (= rx0 1) rx1)) [[0 0 0 0] [1 2 3 4]]) 3)",
+            "(= (let [k 2] (some (fn [x] (and (= x k) :hit)) [1 2 3])) :hit)",
+            "(= (some (fn [x] x) nil) nil)",
+            "(= (some (fn [x] x) []) nil)",
+            "(= (let [seen (atom [])] (some (fn [x] (swap! seen conj x) (= x 2)) [1 2 3]) @seen) [1 2])",
+            "(= (some (fn [x] x) {:a 1}) [:a 1])",
+            "(= (some (fn [_] :never) {}) nil)",
+            "(= (some pos? [1]) true)",
+            "(= (some (fn bar [x] x) [1]) 1)",
+            "(= (some (fn [x] ((fn [y] y) x)) [1]) 1)",
+            "(= (sm2 [-1 4]) 4)",
+            "(= (with-redefs [some (fn [& _] :v)] (sm2 [1])) :v)",
+            "(= (with-redefs [some (fn [& _] :v)] (some (fn [x] x) [1])) :v)",
+            "(= (try (some (fn [x] x) 5) (catch IllegalArgumentException _ :err)) :err)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_inline_runs_literal_bodies_without_calls() {
+        // `(every? (fn [x] ...) coll)` stops false at the first
+        // falsy value; the rest falls back.
+        let mut eval = crate::boot();
+        eval.eval_source("(defn ev2 [c] (every? (fn [x] (pos? x)) c))")
+            .unwrap();
+        eval.eval_source("(defn eplus1 [x] (+ x 1))").unwrap();
+        eval.eval_source("(defn tierev [c] (every? (fn [x] (pos? (eplus1 x))) c))")
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                eval.eval_source("(= (tierev (vec (range 40))) true)")
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+            );
+        }
+        for src in [
+            "(= (every? (fn [x] (pos? x)) [1 2]) true)",
+            "(= (every? (fn [x] (pos? x)) [1 -2]) false)",
+            "(= (every? (fn [x] (pos? x)) []) true)",
+            "(= (every? (fn [x] (pos? x)) nil) true)",
+            "(= (every? (fn [[a b]] (= a b)) [[1 1] [2 2]]) true)",
+            "(= (let [k 0] (every? (fn [x] (> x k)) [1 2])) true)",
+            "(= (let [seen (atom [])] (every? (fn [x] (swap! seen conj x) (pos? x)) [1 -2 3]) @seen) [1 -2])",
+            "(= (every? pos? [1]) true)",
+            "(= (every? (fn bar [x] x) [1]) true)",
+            "(= (ev2 [3]) true)",
+            "(= (with-redefs [every? (fn [& _] :v)] (ev2 [1])) :v)",
+            "(= (with-redefs [every? (fn [& _] :v)] (every? (fn [x] x) [1])) :v)",
+            "(= (try (every? (fn [x] x) 5) (catch IllegalArgumentException _ :err)) :err)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
     }
 
     #[test]
