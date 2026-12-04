@@ -122,7 +122,7 @@ When a three-argument `assoc` is a local collection's last use, the compiler eva
 
 ### Program-specific fusions removed
 
-The Method rule above excludes snippet-specific paths. A batch of VM fusions broke it. Each one recognized a whole algorithm from one snippet program, such as an n-queens search, a kd-tree range visit, a partition-tree build, Baum-Welch accumulation or a tree serializer, and swapped in a hand-written native version. Another automatically memoized pure recursion. These made that one program fast rather than the interpreter, so they are gone, together with their matchers, native kernels and tests. Several `recipes` cases they had cleared lose to CPython again. Those cases need generic fixes.
+The Method rule above excludes snippet-specific paths. A batch of VM fusions broke it. Each one recognized a whole algorithm from one snippet program, such as an n-queens search, a kd-tree range visit, a partition-tree build, Baum-Welch accumulation or a tree serializer, and swapped in a hand-written native version. Another automatically memoized pure recursion. These made that one program fast rather than the interpreter, so they are gone, together with their matchers, native kernels and tests. The `some`-compare fusion also lost its cross-call result cache (`CmpMemo`), which skipped repeat scans of the same vector; that is auto-memoization too. Several `recipes` cases they had cleared lose to CPython again. Those cases need generic fixes.
 
 A fusion stays when it matches a single core idiom with the same meaning in any program. The kept fusions are:
 

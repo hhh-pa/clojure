@@ -29,7 +29,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use clj_value::{Map, Symbol, ThrowClass, Throwable, Value, Var, Vector};
 use smallvec::SmallVec;
@@ -4712,8 +4712,6 @@ impl Compiler {
         let mut nths = Vec::new();
         let resolved = cmp_resolve(&test, &mut outers, &mut nths, self)?;
         let flat_static = some_cmp_flat(&resolved, parts);
-        let memo_keys = outers.len() + nths.len() <= 6;
-        let memo = Mutex::new(CmpMemo::new());
         let (fun_op, _) = self.compile_closure(&call.args[0], fun);
         self.reset(mark);
         #[cfg(test)]
@@ -4750,8 +4748,7 @@ impl Compiler {
                 None => (SmallVec::new(), SmallVec::new(), None),
             };
             some_cmp_walk(
-                ev, f, span, cur, ops, parts, &resolved, &outers, &rows, &ovals, &nvals, &memo,
-                memo_keys,
+                ev, f, span, cur, ops, parts, &resolved, &outers, &rows, &ovals, &nvals,
             )
         }))
     }
@@ -6374,100 +6371,6 @@ static MAPV_MAP_STR_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 #[cfg(test)]
 static DOSEQ_PRINT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Memoized some-compare scans: the test is pure over the
-/// collection plus its per-call outer/`nth` values, and scans
-/// like flood fill re-check each edge twice, so a
-/// direct-mapped cache of recent keys skips repeat walks. The
-/// epoch pins the cached collection (same allocation means
-/// same contents, so address reuse cannot alias); any other
-/// collection clears the slots. Only completed scans store —
-/// a throwing walk propagates and stores nothing.
-/// Memo slots per site (direct-mapped; collisions evict).
-/// 64 × 56 B = 3.5 KB: hot keys hit, the rest just rescan.
-const CMP_MEMO_SLOTS: usize = 64;
-
-struct CmpMemo {
-    epoch: Option<Vector>,
-    slots: Option<Box<[CmpMemoSlot; CMP_MEMO_SLOTS]>>,
-}
-
-/// One memo slot: a memoized (outer, `nth`) key and its result.
-#[derive(Clone, Copy)]
-struct CmpMemoSlot {
-    occupied: bool,
-    result: bool,
-    len: u8,
-    key: [i64; 6],
-}
-
-impl CmpMemo {
-    fn new() -> Self {
-        // Slots allocate on first store (each table is 224KB;
-        // fused sites that never scan must not reserve it).
-        CmpMemo {
-            epoch: None,
-            slots: None,
-        }
-    }
-
-    /// A memoized result for (`coll`, `key`) (`None`: miss —
-    /// the caller scans, then [`CmpMemo::store`]s).
-    fn lookup(&mut self, coll: &Vector, key: &[i64]) -> Option<bool> {
-        match &self.epoch {
-            Some(v) if v.same_storage(coll) => {}
-            _ => {
-                self.epoch = Some(coll.clone());
-                if let Some(slots) = self.slots.as_mut() {
-                    for s in slots.iter_mut() {
-                        s.occupied = false;
-                    }
-                }
-                return None;
-            }
-        }
-        let slots = self.slots.as_ref()?;
-        let s = &slots[cmp_memo_hash(key) as usize & (CMP_MEMO_SLOTS - 1)];
-        if s.occupied && s.len as usize == key.len() && s.key[..key.len()] == key[..] {
-            Some(s.result)
-        } else {
-            None
-        }
-    }
-
-    /// Store a completed scan's result (a collection switch
-    /// under us skips the store rather than mixing epochs).
-    fn store(&mut self, coll: &Vector, key: &[i64], result: bool) -> Option<()> {
-        self.epoch.as_ref().filter(|v| v.same_storage(coll))?;
-        let slots = self.slots.get_or_insert_with(|| {
-            Box::new(
-                [CmpMemoSlot {
-                    occupied: false,
-                    result: false,
-                    len: 0,
-                    key: [0; 6],
-                }; CMP_MEMO_SLOTS],
-            )
-        });
-        let s = &mut slots[cmp_memo_hash(key) as usize & (CMP_MEMO_SLOTS - 1)];
-        s.occupied = true;
-        s.result = result;
-        s.len = key.len() as u8;
-        s.key[..key.len()].copy_from_slice(key);
-        Some(())
-    }
-}
-
-/// FNV-1a over a memo key (cache indexing only; slots compare
-/// full keys).
-fn cmp_memo_hash(key: &[i64]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &w in key {
-        h ^= w as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
-}
-
 /// A some-compare `and`'s expansion: `(let [g a] (if g b g))` in
 /// either branch order is handled by the caller chaining; this
 /// matches one level.
@@ -6961,30 +6864,8 @@ fn some_cmp_map(
     Ok(false)
 }
 
-/// A `try_some_compare` memoized lookup: a repeat (outer,
-/// `nth`) key over the same collection skips the walk.
-fn some_cmp_memo_lookup(
-    memo: &Mutex<CmpMemo>,
-    v: &Vector,
-    ovals: &[i64],
-    nvals: &[i64],
-    memo_keys: bool,
-    ops_on: bool,
-    key: &mut [i64; 6],
-) -> (bool, usize, Option<bool>) {
-    let memo_on = ops_on && memo_keys && v.len() <= 65536;
-    if !memo_on {
-        return (false, 0, None);
-    }
-    let klen = ovals.len() + nvals.len();
-    key[..ovals.len()].copy_from_slice(ovals);
-    key[ovals.len()..klen].copy_from_slice(nvals);
-    let remembered = memo.lock().ok().and_then(|mut m| m.lookup(v, &key[..klen]));
-    (true, klen, remembered)
-}
-
 /// A `try_some_compare` vector walk: entries borrow in place
-/// (no iterator clones), memoized by key.
+/// (no iterator clones).
 #[allow(clippy::too_many_arguments)]
 fn some_cmp_vec(
     ev: &mut Evaluator,
@@ -6999,15 +6880,7 @@ fn some_cmp_vec(
     resolved: &CmpT,
     outers: &[crate::vm_ops::InPlace],
     rows: &[CmpNth],
-    memo: &Mutex<CmpMemo>,
-    memo_keys: bool,
 ) -> Result<bool, Signal> {
-    let mut key = [0i64; 6];
-    let (memo_on, klen, remembered) =
-        some_cmp_memo_lookup(memo, v, ovals, nvals, memo_keys, ops.is_some(), &mut key);
-    if let Some(h) = remembered {
-        return Ok(h);
-    }
     let mut found = false;
     let len = v.len();
     let mut i = 0;
@@ -7027,13 +6900,6 @@ fn some_cmp_vec(
         .map(|r| r.map_err(|e| ev.throw(e)))
         .transpose()?;
         i += 1;
-    }
-    if memo_on {
-        // A poisoned memo just stops remembering (like the lookup).
-        let _ = memo
-            .lock()
-            .ok()
-            .and_then(|mut m| m.store(v, &key[..klen], found));
     }
     Ok(found)
 }
@@ -7078,8 +6944,8 @@ fn some_cmp_seq(
     Ok(found)
 }
 
-/// One `try_some_compare` walk: maps direct, vectors indexed
-/// (memoized), seqs stepped.
+/// One `try_some_compare` walk: maps direct, vectors indexed,
+/// seqs stepped.
 #[allow(clippy::too_many_arguments)]
 fn some_cmp_walk(
     ev: &mut Evaluator,
@@ -7093,8 +6959,6 @@ fn some_cmp_walk(
     rows: &[CmpNth],
     ovals: &[i64],
     nvals: &[i64],
-    memo: &Mutex<CmpMemo>,
-    memo_keys: bool,
 ) -> Result<Value, Signal> {
     ev.with_native_span(span, |ev| {
         let mut ps = Vec::with_capacity(parts);
@@ -7106,7 +6970,6 @@ fn some_cmp_walk(
         } else if let Value::Vector(v) = cur {
             some_cmp_vec(
                 ev, f, v, ops, parts, &mut pmemo, ovals, nvals, &mut ps, resolved, outers, rows,
-                memo, memo_keys,
             )?
         } else {
             let owned = cur.clone();
