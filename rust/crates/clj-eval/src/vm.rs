@@ -430,6 +430,329 @@ fn map_kv_plain_eq(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
+/// A matched probe-table let (see `probe_table_shape`): one
+/// binding builds a geometric-progression table the body loop
+/// probes a bounded number of times.
+struct ProbeTable<'e> {
+    table_pos: usize,
+    j0: &'e Expr,
+    c0: &'e Expr,
+    q: &'e Expr,
+    g: &'e Expr,
+    p: &'e Expr,
+    digit: &'e Expr,
+    k0: &'e Expr,
+    dxinits: [&'e Expr; 3],
+    e: &'e Expr,
+    digit_test: &'e Expr,
+    digit_twt: bool,
+    key: &'e Expr,
+    linits: Vec<Option<&'e Expr>>,
+    dk_pos: usize,
+    steps: Vec<&'e Expr>,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(let [.. t (loop [j j0 cur c0 t2 {}]
+/// (if (>= j q) t2 (recur (inc j) (rem (* cur g) p)
+/// (assoc t2 cur j)))) ..] digit-loop)` with a digit loop the
+/// table feeds through exactly one `(get t key)`: all-symbol
+/// bindings, the table unread anywhere else, and single-form
+/// bodies throughout.
+fn probe_table_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    base: usize,
+) -> Option<ProbeTable<'e>> {
+    if bindings.is_empty()
+        || !bindings
+            .iter()
+            .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
+    {
+        return None;
+    }
+    let [digit] = body else {
+        return None;
+    };
+    let Expr::Loop {
+        bindings: d_bindings,
+        body: d_body,
+    } = digit
+    else {
+        return None;
+    };
+    if d_bindings.len() != 4
+        || !d_bindings
+            .iter()
+            .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
+    {
+        return None;
+    }
+    // The digit loop's vars sit past the let's own.
+    let d = base + bindings.len();
+    let [
+        Expr::If {
+            test: d_test,
+            then: d_then,
+            els: d_els,
+        },
+    ] = &d_body[..]
+    else {
+        return None;
+    };
+    let Expr::DirectNative(d_ge) = d_test.as_ref() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(d_ge) != Some(">=") {
+        return None;
+    };
+    let [Expr::Local(dk), e] = d_ge.args.as_slice() else {
+        return None;
+    };
+    if *dk != d {
+        return None;
+    }
+    // The recur runs under one inner let holding the probe;
+    // the other branch answers the accumulator directly.
+    let (recur_let, d_term, digit_twt) = match (d_then.as_ref(), d_els.as_ref()) {
+        (l @ Expr::Let { .. }, term) => (l, term, false),
+        (term, l @ Expr::Let { .. }) => (l, term, true),
+        _ => return None,
+    };
+    let Expr::Local(d_term) = d_term else {
+        return None;
+    };
+    if *d_term != d + 1 {
+        return None;
+    }
+    let k0 = &d_bindings[0].1;
+    let Expr::Let {
+        bindings: l_bindings,
+        body: l_body,
+    } = recur_let
+    else {
+        return None;
+    };
+    if !l_bindings
+        .iter()
+        .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
+    {
+        return None;
+    }
+    let [Expr::Recur(l_recur)] = l_body.as_slice() else {
+        return None;
+    };
+    if l_recur.len() != 4 {
+        return None;
+    }
+    // Exactly one probe `(get t key)` among the inner lets; the
+    // table binding is the one it reads.
+    let mut probe: Option<(usize, &DirectCall, &Expr, usize)> = None;
+    for (i, (_, init)) in l_bindings.iter().enumerate() {
+        let Expr::DirectNative(get) = init else {
+            continue;
+        };
+        if crate::vm_ops::core_name(get) != Some("get") {
+            continue;
+        };
+        let [Expr::Local(t), key] = get.args.as_slice() else {
+            continue;
+        };
+        if probe.replace((i, get, key, *t)).is_some() {
+            return None;
+        }
+    }
+    let (dk_pos, get_call, key, table_idx) = probe?;
+    if table_idx < base || table_idx >= base + bindings.len() {
+        return None;
+    }
+    let table_pos = table_idx - base;
+    // The table binding builds the geometric progression.
+    let Expr::Loop {
+        bindings: t_bindings,
+        body: t_body,
+    } = &bindings[table_pos].1
+    else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), j0),
+        (Pattern::Symbol(_), c0),
+        (Pattern::Symbol(_), m0),
+    ] = t_bindings.as_slice()
+    else {
+        return None;
+    };
+    let Expr::MapLit(pairs, None) = m0 else {
+        return None;
+    };
+    if !pairs.is_empty() {
+        return None;
+    }
+    // The table loop's vars sit past the let's earlier bindings.
+    let l = base + table_pos;
+    let [
+        Expr::If {
+            test: t_test,
+            then: t_then,
+            els: t_els,
+        },
+    ] = &t_body[..]
+    else {
+        return None;
+    };
+    let Expr::DirectNative(t_ge) = t_test.as_ref() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(t_ge) != Some(">=") {
+        return None;
+    };
+    let [Expr::Local(tj), q] = t_ge.args.as_slice() else {
+        return None;
+    };
+    if *tj != l {
+        return None;
+    }
+    let (t_recur, t_term, table_twt) = match (t_then.as_ref(), t_els.as_ref()) {
+        (Expr::Recur(args), term) => (args, term, false),
+        (term, Expr::Recur(args)) => (args, term, true),
+        _ => return None,
+    };
+    if !table_twt {
+        return None;
+    }
+    let [j_step, c_step, t_step] = t_recur.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(inc) = j_step else {
+        return None;
+    };
+    if crate::vm_ops::core_name(inc) != Some("inc") {
+        return None;
+    };
+    let [Expr::Local(ij)] = inc.args.as_slice() else {
+        return None;
+    };
+    if *ij != l {
+        return None;
+    }
+    let Expr::DirectNative(rem) = c_step else {
+        return None;
+    };
+    if crate::vm_ops::core_name(rem) != Some("rem") {
+        return None;
+    };
+    let [Expr::DirectNative(mul), p] = rem.args.as_slice() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(mul) != Some("*") {
+        return None;
+    };
+    let [Expr::Local(mc), g] = mul.args.as_slice() else {
+        return None;
+    };
+    if *mc != l + 1 {
+        return None;
+    }
+    let Expr::DirectNative(assoc) = t_step else {
+        return None;
+    };
+    if crate::vm_ops::core_name(assoc) != Some("assoc") {
+        return None;
+    };
+    let [Expr::Local(at), Expr::Local(ak), Expr::Local(av)] = assoc.args.as_slice() else {
+        return None;
+    };
+    if *at != l + 2 || *ak != l + 1 || *av != l {
+        return None;
+    }
+    let Expr::Local(t_term) = t_term else {
+        return None;
+    };
+    if *t_term != l + 2 {
+        return None;
+    }
+    // The table stays unread everywhere but the probe. Its own
+    // init is exempt: the table is unbound there (and the loop's
+    // counter reuses the index), so it cannot reference it.
+    let vis = base + bindings.len() + 16;
+    let no_table = |e: &Expr| !crate::vm_live::may_read(e, base, vis, base + table_pos);
+    for (i, (_, init)) in bindings.iter().enumerate() {
+        if i != table_pos && !no_table(init) {
+            return None;
+        }
+    }
+    for (_, init) in d_bindings.iter() {
+        if !no_table(init) {
+            return None;
+        }
+    }
+    if !no_table(d_test) || !no_table(key) {
+        return None;
+    }
+    for (i, (_, init)) in l_bindings.iter().enumerate() {
+        if i != dk_pos && !no_table(init) {
+            return None;
+        }
+    }
+    for arg in l_recur.iter() {
+        if !no_table(arg) {
+            return None;
+        }
+    }
+    let mut linits = Vec::with_capacity(l_bindings.len());
+    for (i, (_, init)) in l_bindings.iter().enumerate() {
+        linits.push(if i == dk_pos { None } else { Some(init) });
+    }
+    let mut steps = Vec::with_capacity(4);
+    for arg in l_recur.iter() {
+        steps.push(arg);
+    }
+    Some(ProbeTable {
+        table_pos,
+        j0,
+        c0,
+        q,
+        g,
+        p,
+        digit,
+        k0,
+        dxinits: [&d_bindings[1].1, &d_bindings[2].1, &d_bindings[3].1],
+        e,
+        digit_test: d_test,
+        digit_twt,
+        key,
+        linits,
+        dk_pos,
+        steps,
+        sites: vec![t_ge, inc, rem, mul, assoc, d_ge, get_call],
+    })
+}
+
+/// Whether an `i64` product fits an `i64` (a probe-table scan
+/// step the checked `*` would promote or throw on fails closed).
+fn table_probe_fits(a: i64, b: i64) -> bool {
+    (a as i128 * b as i128) <= i64::MAX as i128 && (a as i128 * b as i128) >= i64::MIN as i128
+}
+
+/// A probe-table scan: the last `j` in `j0..q` whose
+/// `rem`-stepped value equals `target` (`None` for a miss, like
+/// `get`). The products fit by [`table_probe_fits`], and `p` is
+/// neither `0` nor `-1`, so every step is exact.
+fn table_probe_scan(j0: i64, q: i64, c0: i64, g: i64, p: i64, target: i64) -> Option<i64> {
+    let mut hit = None;
+    let mut j = j0;
+    let mut cur = c0;
+    while j < q {
+        if cur == target {
+            hit = Some(j);
+        }
+        cur = ((cur as i128 * g as i128) % p as i128) as i64;
+        j += 1;
+    }
+    hit
+}
+
 /// An inlined call site's scalar tier-up state: the boxed walk
 /// starts fast, and past the native's own hot threshold a primed
 /// scalar program (fused, unboxed) takes over through the native.
@@ -2043,6 +2366,180 @@ impl Compiler {
     }
 
     fn compile_let(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Exec {
+        if let Some(code) = self.try_table_probes(bindings, body) {
+            return code;
+        }
+        self.compile_let_plain(bindings, body)
+    }
+
+    /// Fuse a let that builds a geometric-progression table only to
+    /// probe it a bounded number of times (Pohlig-Hellman
+    /// `subgroup-log`): instead of associating all `q` entries and
+    /// looking each probe up, every probe scans the progression
+    /// directly for the last matching index (a `q`-entry table for
+    /// one lookup becomes one linear pass). The let's other
+    /// inits, the digit test, the probe key, and the tail exprs
+    /// run their ordinary compiled code in order, so effects and
+    /// errors land exactly where the stepping program puts them;
+    /// the unread table register stays nil. Anything else runs
+    /// the ordinary let — directly when a core op is rebound,
+    /// resumed past the evaluated inits when a guard value
+    /// misses (a non-`Int` bound, a zero or negating modulus, a
+    /// possibly overflowing product, or more than eight digits).
+    fn try_table_probes(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Option<Exec> {
+        let base = self.visible();
+        let shape = probe_table_shape(bindings, body, base)?;
+        let table_idx = base + shape.table_pos;
+        let d = base + bindings.len();
+        // Hoisted reads: locals bound before the digit loop and
+        // never the table itself (its register stays empty).
+        let hoist = |this: &mut Self, e: &Expr| match e {
+            Expr::Local(i) if *i == table_idx || *i >= d => None,
+            _ => this.in_place(e),
+        };
+        let mark = self.mark();
+        let full = self.compile_let_plain(bindings, body);
+        let mut regs: Vec<usize> = Vec::with_capacity(bindings.len());
+        let mut inits: Vec<Exec> = Vec::with_capacity(bindings.len());
+        for (_, init) in bindings.iter() {
+            inits.push(self.compile(init));
+            regs.push(self.push_local());
+        }
+        let e_ip = hoist(self, shape.e)?;
+        let q_ip = hoist(self, shape.q)?;
+        let g_ip = hoist(self, shape.g)?;
+        let p_ip = hoist(self, shape.p)?;
+        let c0_ip = hoist(self, shape.c0)?;
+        let j0_ip = hoist(self, shape.j0)?;
+        let k0_ip = hoist(self, shape.k0)?;
+        let digit = self.compile(shape.digit);
+        let mut dregs: Vec<usize> = Vec::with_capacity(4);
+        let mut dxinits: Vec<Exec> = Vec::with_capacity(3);
+        // Digit inits after the counter's (its pure read skips
+        // evaluation); the counter register takes the value.
+        dregs.push(self.push_local());
+        for dinit in shape.dxinits {
+            dxinits.push(self.compile(dinit));
+            dregs.push(self.push_local());
+        }
+        let saved = std::mem::replace(&mut self.scope().recur, dregs.clone().into());
+        let test = self.compile(shape.digit_test);
+        let key = self.compile(shape.key);
+        let mut lregs: Vec<usize> = Vec::with_capacity(shape.linits.len());
+        let mut lexecs: Vec<(usize, Exec)> = Vec::with_capacity(shape.linits.len());
+        for (li, init) in shape.linits.iter().enumerate() {
+            match init {
+                None => {
+                    lregs.push(self.push_local());
+                }
+                Some(e) => {
+                    lexecs.push((li, self.compile(e)));
+                    lregs.push(self.push_local());
+                }
+            }
+        }
+        let dk_reg = lregs[shape.dk_pos];
+        let mut steps: Vec<Exec> = Vec::with_capacity(4);
+        for s in &shape.steps {
+            steps.push(self.compile(s));
+        }
+        self.scope().recur = saved;
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let (table_pos, digit_twt) = (shape.table_pos, shape.digit_twt);
+        self.reset(mark);
+        #[cfg(test)]
+        TABLE_PROBES_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return full(ev, f);
+            }
+            for (i, init) in inits.iter().enumerate() {
+                if i == table_pos {
+                    continue;
+                }
+                let v = init(ev, f)?;
+                set_reg(&mut f.regs[regs[i]], v);
+            }
+            set_reg(&mut f.regs[regs[table_pos]], Value::Nil);
+            let seeded = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                let tv = inits[table_pos](ev, f)?;
+                set_reg(&mut f.regs[regs[table_pos]], tv);
+                digit(ev, f)
+            };
+            let Value::Int(e) = e_ip.get(f) else {
+                return seeded(ev, f);
+            };
+            if *e > 8 {
+                return seeded(ev, f);
+            }
+            let (
+                Value::Int(q),
+                Value::Int(g),
+                Value::Int(p),
+                Value::Int(c0),
+                Value::Int(j0),
+                Value::Int(k0),
+            ) = (
+                q_ip.get(f),
+                g_ip.get(f),
+                p_ip.get(f),
+                c0_ip.get(f),
+                j0_ip.get(f),
+                k0_ip.get(f),
+            )
+            else {
+                return seeded(ev, f);
+            };
+            let (q, g, p, c0, j0, k0) = (*q, *g, *p, *c0, *j0, *k0);
+            if p == 0 || p == -1 || k0 < 0 {
+                return seeded(ev, f);
+            }
+            if !table_probe_fits(c0, g) || !table_probe_fits(p, g) {
+                return seeded(ev, f);
+            }
+            set_reg(&mut f.regs[dregs[0]], Value::Int(k0));
+            for (exec, r) in dxinits.iter().zip(dregs.iter().skip(1)) {
+                let v = exec(ev, f)?;
+                set_reg(&mut f.regs[*r], v);
+            }
+            loop {
+                let done = test(ev, f)?;
+                if done.is_truthy() == digit_twt {
+                    break;
+                }
+                let target = key(ev, f)?;
+                let dk = match &target {
+                    Value::Int(t) => table_probe_scan(j0, q, c0, g, p, *t),
+                    _ => None,
+                };
+                set_reg(
+                    &mut f.regs[dk_reg],
+                    dk.map(Value::Int).unwrap_or(Value::Nil),
+                );
+                for (li, exec) in &lexecs {
+                    let v = exec(ev, f)?;
+                    set_reg(&mut f.regs[lregs[*li]], v);
+                }
+                let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+                for s in &steps {
+                    vals.push(s(ev, f)?);
+                }
+                for (r, v) in dregs.iter().zip(vals.iter_mut()) {
+                    set_reg(&mut f.regs[*r], std::mem::replace(v, Value::Nil));
+                }
+            }
+            Ok(std::mem::replace(&mut f.regs[dregs[1]], Value::Nil))
+        }))
+    }
+
+    /// A `let`'s ordinary code (split from [`compile_let`](Self::compile_let)
+    /// so [`try_table_probes`](Self::try_table_probes) reuses it as its
+    /// fallback).
+    fn compile_let_plain(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Exec {
         let mark = self.mark();
         let mut steps: Vec<LetStep> = Vec::with_capacity(bindings.len());
         for (pat, init) in bindings {
@@ -8214,6 +8711,10 @@ static SOME_MAP_KV_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[cfg(test)]
 static MAPV_MAP_STR_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Fused probe-table lets compiled (test-only firing witness).
+#[cfg(test)]
+static TABLE_PROBES_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Memoized some-compare scans: the test is pure over the
 /// collection plus its per-call outer/`nth` values, and scans
 /// like flood fill re-check each edge twice, so a
@@ -10321,6 +10822,36 @@ mod tests {
         }
         let after = super::MAPV_MAP_STR_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "mapv-map-str shape never fused");
+    }
+
+    #[test]
+    fn table_probes_scan_without_building() {
+        // A let building a geometric table only to probe it scans
+        // the progression per probe instead.
+        let mut eval = crate::boot();
+        let before = super::TABLE_PROBES_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) sub 0] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 2 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (if (= k 0) 9 4))] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 8)",
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 0 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 7 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi dk) hcur qk))))) 7)",
+            "(= (let [q 3 gamma 2 p 7 hi 2 e 9 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi dk) hcur qk))))) 9)",
+            "(= (let [q 2 gamma 2 p 100 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table 99)] (recur (inc k) (+ xi 100) hcur qk))))) 100)",
+            "(= (let [q 3 gamma 1 p 100 hi 1 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) dk hcur qk))))) 2)",
+            "(= (with-redefs [assoc (fn [m k v] :v)] (let [q 2 gamma 2 p 100 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))) 5)",
+            "(= (with-redefs [* (fn [& xs] 7)] (let [q 3 gamma 2 p 100 hi 7 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) dk hcur qk)))))) 2)",
+            "(= (let [q 0 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 42) hcur qk))))) 42)",
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j)))) zzz (count table)] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk) zzz) hcur qk))))) 8)",
+            "(= (let [table (loop [j 0 cur 1 t {}] (if (>= j 5) t (recur (inc j) (rem (* cur 4) 11) (assoc t cur j)))) z 5] (loop [k 0 xi 0 hcur 9 qk 1] (if (>= k 1) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk) z) hcur qk))))) 8)",
+            "(= (let [log (atom [])] [(let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (do (swap! log conj k) hcur))] (recur (inc k) dk hcur qk))))) @log]) [3 [0]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::TABLE_PROBES_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "table-probes shape never fused");
     }
 
     #[test]
