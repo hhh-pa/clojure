@@ -356,16 +356,10 @@ pub(crate) enum Thunk {
         cursor: JdkCursor,
         chunked: bool,
     },
-    /// A fused backtracking search (n-queens): each step advances
-    /// the shared generator to the next solution. The state is an
-    /// `Arc` (cheap per-force clone, like the other shared tails).
-    Generate {
-        state: std::sync::Arc<std::sync::Mutex<crate::vm::QueenGen>>,
-    },
 }
 
 /// A forced step: empty, or a chunk plus its tail value.
-pub(crate) enum Forced {
+enum Forced {
     Empty,
     Chunk { items: Arc<[Value]>, tail: Value },
 }
@@ -526,7 +520,6 @@ fn drop_thunk_link(thunk: Thunk) -> Option<Value> {
         | Thunk::Seque { .. }
         | Thunk::FileSeq { .. }
         | Thunk::JdkPull { .. }
-        | Thunk::Generate { .. }
         | Thunk::Iteration { .. } => None,
         Thunk::Interleave { queue, inputs } => {
             let mut links = queue;
@@ -1476,7 +1469,6 @@ fn step_thunk_s12(eval: &mut Evaluator, thunk: Thunk) -> Result<Forced, Signal> 
         } => step_iteration_cell(eval, &step, &somef, &vf, &kf, &k),
         Thunk::FileSeq { stack } => Ok(step_fileseq(&stack)),
         Thunk::ChunkHead { chunk, tail } => Ok(step_chunk_head(&chunk, &tail)),
-        Thunk::Generate { state } => crate::vm::queen_step(eval, state),
         // All other variants are handled by
         // `step_thunk`/`step_thunk_mid`/`step_thunk_rest` (the
         // single caller partitions the variants).
@@ -1585,7 +1577,7 @@ fn step_chain(eval: &mut Evaluator, head: Vec<Value>, tail: Value) -> Result<For
 }
 
 /// Step a value into a forced chunk (for chain tails).
-pub(crate) fn step_value_forced(eval: &mut Evaluator, v: &Value) -> Result<Forced, Signal> {
+fn step_value_forced(eval: &mut Evaluator, v: &Value) -> Result<Forced, Signal> {
     match step_unit(eval, v)? {
         StepUnit::Empty => Ok(Forced::Empty),
         StepUnit::One { head, tail } => Ok(Forced::Chunk {
@@ -3224,10 +3216,7 @@ fn splice_first(eval: &mut Evaluator, s: &Value, cont: Value) -> Result<Forced, 
 
 /// Step one unit into an item vector plus its tail (empty inputs
 /// end the step).
-pub(crate) fn step_items(
-    eval: &mut Evaluator,
-    input: &Value,
-) -> Result<Option<(Vec<Value>, Value)>, Signal> {
+fn step_items(eval: &mut Evaluator, input: &Value) -> Result<Option<(Vec<Value>, Value)>, Signal> {
     match step_unit(eval, input)? {
         StepUnit::Empty => Ok(None),
         StepUnit::One { head, tail } => Ok(Some((vec![head], tail))),
@@ -6101,25 +6090,6 @@ pub(crate) fn thunk0_value(body: Arc<Vec<Expr>>, env: Env) -> Value {
 /// The VM's `lazy-seq*` value over a zero-arity body closure.
 pub(crate) fn call0_value(f: Value) -> Value {
     pending_value(Thunk::Call0 { f })
-}
-
-/// A fused backtracking search over shared generator state.
-pub(crate) fn generate_thunk(state: crate::vm::QueenGen) -> Value {
-    generate_thunk_shared(std::sync::Arc::new(std::sync::Mutex::new(state)))
-}
-
-/// A tail sharing an in-progress generator's state (each force
-/// advances the same search; `Thunk::Generate` clones cheaply).
-pub(crate) fn generate_thunk_shared(
-    state: std::sync::Arc<std::sync::Mutex<crate::vm::QueenGen>>,
-) -> Value {
-    pending_value(Thunk::Generate { state })
-}
-
-/// A lazy `(concat first second)`: the first input splices
-/// before the second (empty inputs skip, like `concat`).
-pub(crate) fn concat2(first: Value, second: Value) -> Value {
-    concat_cont(first, ConcatTail::one(second), 0, None)
 }
 
 /// A `repeat` value: non-positive counts answer `()` (like

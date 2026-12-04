@@ -700,7 +700,7 @@ fn reduce_add_vector(f: &Value, init: Option<&Value>, coll: &Value) -> Option<Va
 
 /// One `reduce` step over the moved accumulator: through the
 /// prepared callee, else the checked general call.
-pub(crate) fn reduce_step(
+fn reduce_step(
     eval: &mut Evaluator,
     f: &Value,
     prepared: Option<&crate::vm::Prepared<'_>>,
