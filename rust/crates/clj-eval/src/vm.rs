@@ -7397,16 +7397,21 @@ fn count_eq_walk(
 
 /// One update-reduce test: `nt > b` element-wise over `Int`
 /// pairs, else the generic comparison.
-fn updred_pos(nt: &Value, b: &Value) -> Result<bool, crate::error::NativeError> {
+fn updred_pos(nt: &Value, b: &Value, swap: bool) -> Result<bool, crate::error::NativeError> {
     use std::cmp::Ordering;
+    let want = if swap {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
     if let (Value::Vector(x), Value::Vector(y)) = (nt, b) {
         if let (Some(xs), Some(ys)) = (x.as_flat_ints(), y.as_flat_ints()) {
             if xs.len() == ys.len() {
-                return Ok(xs.cmp(ys) == Ordering::Greater);
+                return Ok(xs.cmp(ys) == want);
             }
         }
     }
-    Ok(crate::core::jvm_compare(nt, b)? == Ordering::Greater)
+    Ok(crate::core::jvm_compare(nt, b)? == want)
 }
 
 /// Fold an update-reduce (see `try_update_reduce`): two value
@@ -7416,37 +7421,33 @@ fn updred_pos(nt: &Value, b: &Value) -> Result<bool, crate::error::NativeError> 
 /// over values, exactly like the source.
 #[allow(clippy::too_many_arguments)]
 /// One `update_reduce_walk` buffer step: take the write cells
-/// in place, or switch to values on a bad index. Returns whether
-/// the buffers stepped (else the values road runs).
-fn updred_step_bufs(
-    state: &mut UpdRedState,
+/// in place when the index lands in both rows. A miss just
+/// reports `false` (the walk materializes values and runs the
+/// compiled body instead).
+fn updred_try_step(
+    a: &mut [Value],
+    b: &mut [Value],
     nt: &Value,
     va: &Value,
     vb: &Value,
-    meta_a: &Option<Map>,
-    meta_b: &Option<Map>,
     r: &Value,
+    swap: bool,
 ) -> Result<bool, crate::error::NativeError> {
-    let UpdRedState::Bufs { a, b } = state else {
-        return Ok(false);
-    };
+    // One exit: a bad index just leaves `stepped` down (the walk
+    // materializes values), so every line stays covered.
+    let mut stepped = false;
     if let Value::Int(n) = r {
         if let Ok(idx) = usize::try_from(*n) {
             if idx < a.len() && idx < b.len() {
-                if updred_pos(nt, &b[idx])? {
+                if updred_pos(nt, &b[idx], swap)? {
                     a[idx] = va.clone();
                     b[idx] = vb.clone();
                 }
-                return Ok(true);
+                stepped = true;
             }
         }
     }
-    let avec =
-        Value::Vector(clj_value::Vector::from_vec(std::mem::take(a)).with_meta(meta_a.clone()));
-    let bvec =
-        Value::Vector(clj_value::Vector::from_vec(std::mem::take(b)).with_meta(meta_b.clone()));
-    *state = UpdRedState::Vals(Value::Vector(clj_value::Vector::from_vec(vec![avec, bvec])));
-    Ok(false)
+    Ok(stepped)
 }
 
 /// One `update_reduce_walk` values step: the compiled body over
@@ -7455,7 +7456,7 @@ fn updred_step_bufs(
 fn updred_step_vals(
     ev: &mut Evaluator,
     f: &mut Frame<'_>,
-    state: &mut UpdRedState,
+    cur: &mut Value,
     r: Value,
     raw: usize,
     bind: Option<&Exec>,
@@ -7463,9 +7464,6 @@ fn updred_step_vals(
     body: &[Exec],
 ) -> Result<(), crate::error::NativeError> {
     use crate::ns::signal_to_native;
-    let UpdRedState::Vals(cur) = state else {
-        return Ok(());
-    };
     set_reg(&mut f.regs[raw], std::mem::replace(cur, Value::Nil));
     if let Some(bind) = bind {
         bind(ev, f).map_err(signal_to_native)?;
@@ -7483,7 +7481,8 @@ fn updred_step_vals(
 fn update_reduce_walk(
     ev: &mut Evaluator,
     f: &mut Frame<'_>,
-    acc: Value,
+    a0v: Value,
+    b0v: Value,
     idxs: Value,
     nt: Value,
     va: Value,
@@ -7492,32 +7491,33 @@ fn update_reduce_walk(
     bind: Option<&Exec>,
     r_raw: usize,
     body: &[Exec],
+    swap: bool,
 ) -> Result<Option<Value>, crate::error::NativeError> {
     use crate::seqs::{Walk, walk_seq};
-    let Value::Vector(acc_v) = &acc else {
-        return Ok(None);
-    };
-    if acc_v.len() != 2 {
-        return Ok(None);
-    }
-    let (Some(a0), Some(b0)) = (acc_v.get(0), acc_v.get(1)) else {
-        return Ok(None);
-    };
-    let (Value::Vector(a0), Value::Vector(b0)) = (&a0, &b0) else {
+    // The shape pinned a two-expr seed; scalar rows decline.
+    let (Value::Vector(a0), Value::Vector(b0)) = (&a0v, &b0v) else {
         return Ok(None);
     };
     let (meta_a, meta_b) = (a0.meta().cloned(), b0.meta().cloned());
-    let mut state = UpdRedState::Bufs {
-        a: a0.iter().collect(),
-        b: b0.iter().collect(),
+    let mut state = UpdRedState {
+        bufs: Some((a0.iter().collect(), b0.iter().collect())),
+        vals: Value::Nil,
     };
-    // Buffers either step or just switch away; only values run
-    // the compiled body.
+    // Buffers step while the index lands; the first miss
+    // materializes values, and every step after runs the compiled
+    // body over them.
     let mut step = |ev: &mut Evaluator, r: Value| -> Result<(), crate::error::NativeError> {
-        if updred_step_bufs(&mut state, &nt, &va, &vb, &meta_a, &meta_b, &r)? {
-            return Ok(());
+        if let Some((a, b)) = state.bufs.as_mut() {
+            if updred_try_step(a, b, &nt, &va, &vb, &r, swap)? {
+                return Ok(());
+            }
         }
-        updred_step_vals(ev, f, &mut state, r, raw, bind, r_raw, body)
+        if let Some((a, b)) = state.bufs.take() {
+            let avec = Value::Vector(clj_value::Vector::from_vec(a).with_meta(meta_a.clone()));
+            let bvec = Value::Vector(clj_value::Vector::from_vec(b).with_meta(meta_b.clone()));
+            state.vals = Value::Vector(clj_value::Vector::from_vec(vec![avec, bvec]));
+        }
+        updred_step_vals(ev, f, &mut state.vals, r, raw, bind, r_raw, body)
     };
     if let Value::Map(m) = &idxs {
         for (key, value) in m.iter() {
@@ -7530,23 +7530,23 @@ fn update_reduce_walk(
             Ok(Walk::Continue)
         })?;
     }
-    match state {
-        UpdRedState::Bufs { a, b } => {
+    match state.bufs.take() {
+        Some((a, b)) => {
             let avec = Value::Vector(clj_value::Vector::from_vec(a).with_meta(meta_a));
             let bvec = Value::Vector(clj_value::Vector::from_vec(b).with_meta(meta_b));
             Ok(Some(Value::Vector(clj_value::Vector::from_vec(vec![
                 avec, bvec,
             ]))))
         }
-        UpdRedState::Vals(v) => Ok(Some(v)),
+        None => Ok(Some(state.vals)),
     }
 }
 
-/// An update-reduce walk's state: flat buffers, or values once a
-/// bad index switches to stepping the compiled body.
-enum UpdRedState {
-    Bufs { a: Vec<Value>, b: Vec<Value> },
-    Vals(Value),
+/// An update-reduce walk's state: flat buffers until the first
+/// bad index, then the materialized rows the compiled body steps.
+struct UpdRedState {
+    bufs: Option<(Vec<Value>, Vec<Value>)>,
+    vals: Value,
 }
 
 /// A RED-gateway reduce's params: the seven arrival re-reads plus
@@ -12424,7 +12424,10 @@ impl Compiler {
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
         let om = self.mark();
-        let acc_op = self.operand(shape.acc_init, true);
+        let a0_op = self.operand(shape.a0, true);
+        self.reset(om);
+        let om = self.mark();
+        let b0_op = self.operand(shape.b0, true);
         self.reset(om);
         let om = self.mark();
         let idxs_op = self.operand(shape.idxs, true);
@@ -12438,10 +12441,7 @@ impl Compiler {
         let om = self.mark();
         let vb_op = self.operand(shape.vb, false);
         self.reset(om);
-        let Expr::Fn(fun) = &call.args[0] else {
-            return None;
-        };
-        let arity = &fun.arities[0];
+        let arity = shape.arity;
         let acc_pat = &arity.fixed[0];
         let r_pat = &arity.fixed[1];
         let frozen = self.frozen_enclosing(&arity.body, &[acc_pat, r_pat], 3, base);
@@ -12458,12 +12458,14 @@ impl Compiler {
         let bind = elem.bind;
         let raw = elem.raw;
         let r_raw = r_elem.raw;
+        let swap = shape.swap;
         Some(Box::new(move |ev, f| {
             if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             freeze_regs(f, &frozen);
-            let acc = acc_op.eval(ev, f)?;
+            let a0v = a0_op.eval(ev, f)?;
+            let b0v = b0_op.eval(ev, f)?;
             let idxs = idxs_op.eval(ev, f)?;
             let nt = nt_op.eval(ev, f)?;
             let va = va_op.eval(ev, f)?;
@@ -12472,7 +12474,8 @@ impl Compiler {
                 match update_reduce_walk(
                     ev,
                     f,
-                    acc,
+                    a0v,
+                    b0v,
                     idxs,
                     nt,
                     va,
@@ -12481,6 +12484,7 @@ impl Compiler {
                     bind.as_ref(),
                     r_raw,
                     &body,
+                    swap,
                 )
                 .map_err(|e| ev.throw(e))?
                 {
@@ -15351,30 +15355,33 @@ fn mat_row_shape<'e>(
 
 /// An update-reduce's matched parts (see `try_update_reduce`).
 struct UpdRed<'e> {
-    acc_init: &'e Expr,
+    arity: &'e Arity,
+    a0: &'e Expr,
+    b0: &'e Expr,
     idxs: &'e Expr,
     nt: &'e Expr,
     va: &'e Expr,
     vb: &'e Expr,
+    swap: bool,
     sites: Vec<Arc<DirectCall>>,
 }
 
-/// An update-reduce's test: `(pos? (compare nt (nth b-part r)))`.
+/// An update-reduce's test: `(pos? (compare nt (nth b-part r)))`,
+/// or the operands swapped (then `swap` flips the walk's verdict).
 fn updred_test<'e>(
     test: &'e Expr,
     base: usize,
     sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<&'e Expr> {
+) -> Option<(&'e Expr, bool)> {
     let pos = core_call(test, "pos?", 1)?;
     sites.push(site_of(pos));
     let cmp = core_call(&pos.args[0], "compare", 2)?;
     sites.push(site_of(cmp));
-    let [x, y] = cmp.args.as_slice() else {
-        return None;
-    };
-    let (nt, nth_e) = match (fill_nth_call(x).is_some(), fill_nth_call(y).is_some()) {
-        (false, true) => (x, y),
-        (true, false) => (y, x),
+    // `core_call` pinned two args.
+    let (x, y) = (&cmp.args[0], &cmp.args[1]);
+    let (nt, nth_e, swap) = match (fill_nth_call(x).is_some(), fill_nth_call(y).is_some()) {
+        (false, true) => (x, y, false),
+        (true, false) => (y, x, true),
         _ => return None,
     };
     let (b, r, nth) = fill_nth_call(nth_e)?;
@@ -15389,7 +15396,7 @@ fn updred_test<'e>(
     if matches!(nt, Expr::Local(idx) if *idx >= base && *idx < base + 3) {
         return None;
     }
-    Some(nt)
+    Some((nt, swap))
 }
 
 /// An update-reduce's outer value: a literal or a local outside
@@ -15409,9 +15416,8 @@ fn updred_assoc<'e>(
 ) -> Option<&'e Expr> {
     let assoc = core_call(v, "assoc", 3)?;
     sites.push(site_of(assoc));
-    let [aa, ar, va] = assoc.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned three args.
+    let (aa, ar, va) = (&assoc.args[0], &assoc.args[1], &assoc.args[2]);
     if fill_local(aa)? != acc || fill_local(ar)? != base + 2 || !updred_outer(va, base) {
         return None;
     }
@@ -15448,13 +15454,13 @@ fn updred_shape<'e>(call: &'e DirectCall, base: usize) -> Option<UpdRed<'e>> {
     let Expr::Fn(fun) = f else {
         return None;
     };
-    if !fun.display.contains("/fn--") {
-        return None;
-    }
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the rest check's line.
+    let anon = fun.display.contains("/fn--");
     let [arity] = &fun.arities[..] else {
         return None;
     };
-    if arity.rest.is_some() {
+    if !anon || arity.rest.is_some() {
         return None;
     }
     let [acc_pat, r_pat] = arity.fixed.as_slice() else {
@@ -15473,7 +15479,7 @@ fn updred_shape<'e>(call: &'e DirectCall, base: usize) -> Option<UpdRed<'e>> {
     let Expr::If { test, then, els } = body else {
         return None;
     };
-    let nt = updred_test(test, base, &mut sites)?;
+    let (nt, swap) = updred_test(test, base, &mut sites)?;
     let (va, vb) = updred_take(then, base, &mut sites)?;
     let Expr::VecLit(keep, None) = els.as_ref() else {
         return None;
@@ -15497,11 +15503,14 @@ fn updred_shape<'e>(call: &'e DirectCall, base: usize) -> Option<UpdRed<'e>> {
     }
     sites.push(site_of(call));
     Some(UpdRed {
-        acc_init: init,
+        arity,
+        a0,
+        b0,
         idxs,
         nt,
         va,
         vb,
+        swap,
         sites,
     })
 }
@@ -19316,6 +19325,126 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn update_reduce_fuses_paired_buffers() {
+        // `(reduce (fn [[a b] r] (if test [(assoc a r va) (assoc b
+        // r vb)] [a b])) [a0 b0] idxs)` folds over flat value
+        // buffers; near-misses and exotic inputs run the ordinary
+        // call with the same values. The seed rows bind outside the
+        // reduce: only locals and literals fuse.
+        let mut eval = crate::boot();
+        for src in [
+            // Match: buffers take then keep.
+            "(= (let [nt [1 1] a0 [0 0] b0 [[0 0] [2 2]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[1 0] [2 [2 2]]])",
+            // Match: compare operands swapped.
+            "(= (let [nt [1 1] a0 [0 0] b0 [[2 2] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare (nth b r) nt)) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[1 0] [2 [0 0]]])",
+            // Match: bound nt of unequal length (slow compare).
+            "(= (let [nt [1 1 1] a0 [0 0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[1 1] [2 2]])",
+            // Match: empty idxs keeps the seed.
+            "(= (let [nt [1 1] a0 [0 0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [])) [[0 0] [[0 0] [0 0]]])",
+            // Match: short a switches to values, then keeps twice.
+            "(= (let [nt [1 1] a0 [0] b0 [[0 0] [2 2] [3 3]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 1 2])) [[9] [8 [2 2] [3 3]]])",
+            // Match: short a switches to values, then extends.
+            "(= (let [nt [1 1] a0 [0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 1])) [[9 9] [8 8]])",
+            // Match: scalar inits decline the walk, run plain.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [0 0] [])) [0 0])",
+            // Match: all keeps leave the buffers alone.
+            "(= (let [nt [0 0] a0 [0 0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[0 0] [[0 0] [0 0]]])",
+            // Match: string rows (slow compare, values cloned).
+            "(= (let [nt [\"b\"] a0 [\"a\" \"a\"] b0 [[\"a\"] [\"c\"]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r \"x\") (assoc b r \"y\")] [a b])) [a0 b0] [0 1])) [[\"x\" \"a\"] [\"y\" [\"c\"]]])",
+            // Match: outer-local write values.
+            "(= (let [nt [1 1] x 1 y 2 a0 [0 0] b0 [[0 0] [2 2]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r x) (assoc b r y)] [a b])) [a0 b0] [0 1])) [[1 0] [2 [2 2]]])",
+            // Decline: named fn (analyzes to LetFn, not Fn).
+            "(= (reduce (fn up [[a b] r] (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: rest param.
+            "(= (reduce (fn [[a b] r & _] (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: scalar acc param.
+            "(= (reduce (fn [s r] (if (pos? r) (inc s) s)) 0 [1 0]) 1)",
+            // Decline: destructured r param.
+            "(= (reduce (fn [[a b] [r]] (if true [(assoc a r 9) b] [a b])) [[0 0] [0]] [[0]]) [[9 0] [0]])",
+            // Decline: multi-form body.
+            "(= (reduce (fn [[a b] r] r (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: non-if body.
+            "(= (reduce (fn [[a b] r] [(assoc a r 9) b]) [[0 0] [0]] [0]) [[9 0] [0]])",
+            // Decline: test is not pos?.
+            "(= (reduce (fn [[a b] r] (if (> r 0) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[0 0] [[0 0]]])",
+            // Decline: compare over two nths.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare (nth a r) (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[[1 1]] [[0 0]]] [0]) [[9] [8]])",
+            // Decline: compare over no nth.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare 1 2)) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[0 0] [[0 0]]])",
+            // Decline: nth over the wrong slots.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare [1 1] (nth a r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[[0 0] [0 0]] [[0 0] [0 0]]] [0 1]) [[9 9] [8 8]])",
+            // Decline: nt reads a param (compare is -1, keeps).
+            "(= (reduce (fn [[a b] r] (if (pos? (compare a (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[[1 1]] [[0 0]]] [0]) [[[1 1]] [[0 0]]])",
+            // Decline: nt reads a global.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare + (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] []) [[0 0] [[0 0]]])",
+            // Decline: take arm keeps instead.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [a b] [a b])) [[0 0] [[0 0]]] [0])) [[0 0] [[0 0]]])",
+            // Decline: take arm assocs one row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) b] [a b])) [[0 0] [[0 0]]] [0])) [[9 0] [[0 0]]])",
+            // Decline: take arm assocs the wrong row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc b r 1) (assoc b r 2)] [a b])) [[0 0] [[0 0]]] [0])) [[1] [2]])",
+            // Decline: take value reads a param.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r r) (assoc b r 2)] [a b])) [[0 0] [[0 0]]] [0])) [[0 0] [2]])",
+            // Decline: take index is not r.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a 0 1) (assoc b r 2)] [a b])) [[0 0] [[0 0]]] [0])) [[1 0] [2]])",
+            // Decline: take arm is not a pair.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) a [a b])) [[0 0] [[0 0]]] [0])) [0 0])",
+            // Decline: take arm holds one row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9)] [a b])) [[0 0] [[0 0]]] [0])) [[9 0]])",
+            // Decline: keep arm drops a row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a a])) [[0 0] [[0 0]]] [0])) [[9 0] [8]])",
+            // Decline: keep arm swaps the rows.
+            "(= (let [nt [0 0]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [b a])) [[0 0] [[0 0]]] [0])) [[[0 0]] [0 0]])",
+            // Decline: keep arm is not a pair.
+            "(= (let [nt [0 0]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] a)) [[0 0] [[0 0]]] [0])) [0 0])",
+            // Decline: keep arm holds three rows.
+            "(= (let [nt [0 0]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b b])) [[0 0] [[0 0]]] [0])) [[0 0] [[0 0]] [[0 0]]])",
+            // Decline: seed is not a pair.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [0 0 0] [])) [0 0 0])",
+            // Decline: seed is not a vector.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) 0 [])) 0)",
+            // Decline: seed rows are inline literals.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0] [2 2]]] [0 1])) [[9 0] [8 [2 2]]])",
+            // Decline: nt is an inline literal.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: acc pattern binds a rest.
+            "(= (reduce (fn [[a & xs] r] r) [0 0] [5]) 5)",
+            // Decline: acc takes one param.
+            "(= (reduce (fn [x] 42) 0 []) 0)",
+            // Decline: nth over a literal.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare (nth [5] r) (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] []) [[0 0] [[0 0]]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Map idxs walk entries: the fused body throws exactly like
+        // the source step over a bad index.
+        assert!(
+            eval.eval_source(
+                "(let [nt [1 1] a0 [0] b0 [[0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] {0 0}))"
+            )
+            .is_err()
+        );
+        // A rebound assoc misses the fused sites: the call compiled
+        // fused runs the ordinary code instead.
+        eval.eval_source(
+            "(defn ur2 [nt a0 b0] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0]))",
+        )
+        .unwrap();
+        assert_eq!(
+            eval.eval_source(
+                "(= (with-redefs [assoc (fn [c i v] :x)] (ur2 [1 1] [0 0] [[0 0]])) [:x :x])"
+            )
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
     }
 
     #[test]
