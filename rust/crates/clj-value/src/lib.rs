@@ -12,6 +12,7 @@
 //! [`value`](crate::value)); printing lives in [`print`](crate::print).
 
 mod agent;
+pub mod alloc;
 mod array;
 mod atom;
 mod channel;
