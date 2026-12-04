@@ -11924,7 +11924,7 @@ impl Compiler {
     /// Anything declined runs the ordinary call.
     fn try_some_compare(&mut self, call: &DirectCall) -> Option<Exec> {
         let base = self.visible();
-        let (coll, test, sites, parts) = some_compare_shape(call, base)?;
+        let (fun, coll, test, sites, parts) = some_compare_shape(call, base)?;
         let sites = shape_sites(&sites);
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
@@ -11938,13 +11938,7 @@ impl Compiler {
         let flat_static = some_cmp_flat(&resolved, parts);
         let memo_keys = outers.len() + nths.len() <= 6;
         let memo = Mutex::new(CmpMemo::new());
-        let (fun_op, _) = self.compile_closure(
-            &call.args[0],
-            match &call.args[0] {
-                Expr::Fn(fun) => fun,
-                _ => return None,
-            },
-        );
+        let (fun_op, _) = self.compile_closure(&call.args[0], fun);
         self.reset(mark);
         #[cfg(test)]
         SOME_COMPARE_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -16447,9 +16441,7 @@ fn cmp_operand<'e>(e: &'e Expr, base: usize, parts: usize) -> Option<CmpOperand<
         return Some(CmpOperand::Lit(v.clone()));
     }
     let (v, k, _) = fill_nth_call(e)?;
-    if !matches!(v, Expr::Local(_)) {
-        return None;
-    }
+    // `v` is a local: `fill_nth_call` only matches those.
     if matches!(v, Expr::Local(idx) if *idx >= base && *idx < base + parts) {
         return None;
     }
@@ -16704,9 +16696,8 @@ fn cmp_test<'e>(
 ) -> Option<CmpTest<'e>> {
     if let Some(call) = core_call(e, "not", 1) {
         sites.push(site_of(call));
-        let [x] = call.args.as_slice() else {
-            return None;
-        };
+        // `core_call` pinned one arg.
+        let x = &call.args[0];
         return Some(CmpTest::Not(Box::new(cmp_test(x, base, parts, sites)?)));
     }
     if let Some((a, b, g)) = fill_or_shape(e) {
@@ -16732,9 +16723,8 @@ fn cmp_test<'e>(
         .or_else(|| core_call(e, "<=", 2))
         .or_else(|| core_call(e, ">=", 2))?;
     sites.push(site_of(call));
-    let [a, b] = call.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (a, b) = (&call.args[0], &call.args[1]);
     let op = crate::vm_ops::core_name(call)?;
     Some(CmpTest::Cmp {
         op,
@@ -16944,10 +16934,17 @@ struct CmpNth<'f> {
 /// (fn [[a ...]] test) coll)` with a vector pattern and a
 /// resolvable test. Returns the collection, the test, the
 /// sites, and the part count.
+#[allow(clippy::type_complexity)]
 fn some_compare_shape<'e>(
     call: &'e DirectCall,
     base: usize,
-) -> Option<(&'e Expr, CmpTest<'e>, Vec<Arc<DirectCall>>, usize)> {
+) -> Option<(
+    &'e FunExpr,
+    &'e Expr,
+    CmpTest<'e>,
+    Vec<Arc<DirectCall>>,
+    usize,
+)> {
     let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
     else {
         return None;
@@ -16955,13 +16952,13 @@ fn some_compare_shape<'e>(
     let Expr::Fn(fun) = pred else {
         return None;
     };
-    if !fun.display.contains("/fn--") {
-        return None;
-    }
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the rest check's line.
+    let anon = fun.display.contains("/fn--");
     let [arity] = &fun.arities[..] else {
         return None;
     };
-    if arity.rest.is_some() {
+    if !anon || arity.rest.is_some() {
         return None;
     }
     let [elem_pat] = arity.fixed.as_slice() else {
@@ -16986,7 +16983,7 @@ fn some_compare_shape<'e>(
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
     let test = cmp_test(body, base, parts, &mut sites)?;
     sites.push(site_of(call));
-    Some((coll, test, sites, parts))
+    Some((fun, coll, test, sites, parts))
 }
 
 /// One `try_some_compare` nth-key set: the keys, a plain
@@ -19649,6 +19646,117 @@ mod tests {
                 .unwrap()
                 .last(),
             Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn some_compare_covers_roads() {
+        // Near-miss shapes decline; wide tests, string operands,
+        // seq colls, and failing keys run the general, closure,
+        // and fallback roads with the same values.
+        let mut eval = crate::boot();
+        for src in [
+            // Shape: multi-arity fn.
+            "(= (some (fn ([x] x) ([x y] [x y])) [1 2]) 1)",
+            // Shape: rest param.
+            "(= (some (fn [x & _] (= x 1)) [0 1]) true)",
+            // Shape: vector rest.
+            "(= (some (fn [[a & r]] (= a 1)) [[1 2]]) true)",
+            // Shape: nested pattern.
+            "(= (some (fn [[a [b]]] (= a 1)) [[1 [2]]]) true)",
+            // Shape: empty pattern.
+            "(= (some (fn [[]] true) [[]]) true)",
+            // Shape: two-form body.
+            "(= (some (fn [[a b]] (= a 1) (= b 2)) [[0 2]]) true)",
+            // Shape: nth over a part.
+            "(= (some (fn [[a b]] (= (nth a 0) 1)) [[[1] 2] [[0] 0]]) true)",
+            // Shape: computed key.
+            "(= (let [ys [7 8] j 0] (some (fn [[a b]] (= a (nth ys (+ j 1)))) [[0 0] [8 2]])) true)",
+            // Shape: two-binding and-let.
+            "(= (some (fn [[a b]] (let [x 1 y 2] (= a x))) [[1 0]]) true)",
+            // Shape: two-form and-let.
+            "(= (some (fn [[a b]] (let [x 1] x (= a x))) [[1 0]]) true)",
+            // Shape: non-if and-let.
+            "(= (some (fn [[a b]] (let [x 1] (= a x))) [[1 0]]) true)",
+            // Shape: and-let answering a part.
+            "(= (some (fn [[a b]] (let [g (= a 1)] (if g true b))) [[1 0]]) true)",
+            // Shape: or-let answering its temp.
+            "(= (some (fn [[a b]] (let [g (= a 1)] (if g g g))) [[1 0]]) true)",
+            // Road: nine parts skip the flat skeleton.
+            "(= (some (fn [[a b c d e f g h i]] (= a 999)) [[1 2 3 4 5 6 7 8 9]]) nil)",
+            // Road: string operands per operator.
+            "(= (let [s \"b\"] (some (fn [[a b]] (not= a s)) [[\"a\" 0] [\"b\" 1]])) true)",
+            "(= (let [s \"b\"] (some (fn [[a b]] (< a s)) [[\"a\" 0]])) true)",
+            "(= (let [s \"b\"] (some (fn [[a b]] (> a s)) [[\"c\" 0]])) true)",
+            "(= (let [s \"b\"] (some (fn [[a b]] (<= a s)) [[\"b\" 0]])) true)",
+            "(= (let [s \"b\"] (some (fn [[a b]] (>= a s)) [[\"b\" 0]])) true)",
+            // Road: nth over rows off the int road.
+            "(= (let [s \"b\" ys [7 8]] (some (fn [[a b]] (and (= a s) (= b (nth ys 0)))) [[\"b\" 7]])) true)",
+            "(= (let [s \"xyz\"] (some (fn [[a b]] (= a (nth s 0))) [[\\x 1]])) true)",
+            "(= (let [ys '(7 8)] (some (fn [[a b]] (= a (nth ys 0))) [[7 0]])) true)",
+            // Road: seq colls step statically and generally.
+            "(= (some (fn [[a b]] (= a 2)) '([1 1] [2 2])) true)",
+            "(= (some (fn [[a b]] (= a 2)) '((1 1) (2 2))) true)",
+            "(= (some (fn [[a b]] (= a \"x\")) '((\"a\" 1) (\"x\" 2))) true)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Failing keys replay ordinarily (closure) or throw like
+        // the source (fallback); bad arities error.
+        for src in [
+            "(let [v [1] s \"x\"] (some (fn [[a b]] (= a (nth v (inc s)))) [[0 0]]))",
+            "(let [v [1] k \"x\"] (some (fn [[a b]] (= a (nth v k))) [[0 0]]))",
+            "(let [s \"b\" ys [7 8]] (some (fn [[a b]] (and (= a s) (= b (nth ys 5)))) [[\"b\" 7]]))",
+            "(some (fn [x y] (= x 1)) [0 1])",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A rebound `=` over a fused site falls back.
+        eval.eval_source("(def redop2 =)").unwrap();
+        eval.eval_source("(defn scmp [c] (some (fn [[a b]] (= a 1)) c))")
+            .unwrap();
+        assert_eq!(
+            eval.eval_source(
+                "(= (with-redefs [= (fn [a b] (redop2 a b))] (scmp [[0 0] [1 2]])) true)"
+            )
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn some_compare_dead_arms_hold() {
+        // Unreachable guards answer safely when poked directly.
+        use super::{CmpFlat, CmpKind, CmpOpnd, CmpT, Expr, Pattern};
+        assert!(super::cmp_kind("foo").is_none());
+        // The static road never sees nine parts (the skeleton
+        // refuses them first).
+        let flat = CmpFlat { ops: Vec::new() };
+        assert!(super::cmp_entry_static(&flat, &Value::Nil, 9, &mut [None; 8], &[], &[]).is_none());
+        let cmp = CmpT::Cmp {
+            op: CmpKind::Eq,
+            a: CmpOpnd::Part(0),
+            b: CmpOpnd::Part(1),
+        };
+        assert!(super::cmp_flatten(&cmp, &mut Vec::new(), 33).is_none());
+        let local = Expr::Local(0);
+        let g = Expr::Local(1);
+        // `(let [g A] (if g g B))` is the or shape, never `and`.
+        assert!(
+            super::cmp_and_shape(&Expr::Let {
+                bindings: vec![(Pattern::Symbol("g".to_string()), local.clone())],
+                body: vec![Expr::If {
+                    test: Box::new(g.clone()),
+                    then: Box::new(g.clone()),
+                    els: Box::new(local.clone()),
+                }],
+            })
+            .is_none()
         );
     }
 
