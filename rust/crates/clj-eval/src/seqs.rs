@@ -1408,6 +1408,29 @@ pub(crate) fn native_sort_by_owned(
 /// `(sort-by keyfn [comp] coll)` as sorted items (projection,
 /// then cached keys, then per-comparison — shared by the seq
 /// and vector returns).
+/// `sort_by_items_owned` fast paths under the default comparator:
+/// projected integer keys, else cached keys for longer runs with a
+/// pure keyfn (one call per item beats per-comparison calls from
+/// about eight items up; below that the key vector costs more than
+/// the comparisons it saves). `Some` (hit or error) finishes the
+/// sort.
+fn sort_default_fast(
+    eval: &mut Evaluator,
+    keyfn: &Value,
+    default_compare: bool,
+    items: &mut [Value],
+) -> Option<Result<(), NativeError>> {
+    if default_compare && sort_integer_keys(eval, keyfn, items).is_some() {
+        return Some(Ok(()));
+    }
+    if default_compare && items.len() >= 8 && pure_keyfn(keyfn) {
+        if let Some(result) = cached_sort_by_items(eval, keyfn, items) {
+            return Some(result);
+        }
+    }
+    None
+}
+
 fn sort_by_items_owned(
     eval: &mut Evaluator,
     mut args: SmallVec<[Value; 4]>,
@@ -1427,17 +1450,9 @@ fn sort_by_items_owned(
     // call, three per comparison).
     let key = crate::vm::Prepared::of(&keyfn, 1);
     let default_compare = is_core_fn(&comp, "clojure.core/compare");
-    if default_compare && sort_integer_keys(eval, &keyfn, &mut items).is_some() {
+    if let Some(result) = sort_default_fast(eval, &keyfn, default_compare, &mut items) {
+        result?;
         return Ok(items);
-    }
-    // Cached keys (one call per item) beat per-comparison calls
-    // from about eight items up (below that the key vector costs
-    // more than the comparisons it saves).
-    if default_compare && items.len() >= 8 && pure_keyfn(&keyfn) {
-        if let Some(result) = cached_sort_by_items(eval, &keyfn, &mut items) {
-            result?;
-            return Ok(items);
-        }
     }
     let cmp = crate::vm::Prepared::of(&comp, 2);
     sort_by_checked(&mut items, |a, b| {

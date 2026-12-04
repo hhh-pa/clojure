@@ -3041,42 +3041,39 @@ fn prefix_subvecable(v: &Value) -> bool {
 /// One entry's prefix against `v2`'s first `n` items: full match
 /// or a differing pair; an error on the bounds/type failures
 /// `subvec` reports.
+/// Compare one `prefix_hit` side element-wise through `get`.
+fn prefix_cmp<F>(ev: &mut Evaluator, v2: &[Value], n: usize, get: F) -> Result<bool, NativeError>
+where
+    F: Fn(usize) -> Result<Value, NativeError>,
+{
+    for (j, b) in v2.iter().enumerate().take(n) {
+        if !prefix_eq(ev, &get(j)?, b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn prefix_hit(ev: &mut Evaluator, e0: &Value, v2: &[Value], n: usize) -> Result<bool, NativeError> {
     if let Value::Vector(x) = e0 {
         if x.len() < n {
             return Err(ioobe());
         }
-        for (j, b) in v2.iter().enumerate().take(n) {
-            let a = x.get(j).ok_or_else(ioobe)?;
-            if !prefix_eq(ev, &a, b)? {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
+        return prefix_cmp(ev, v2, n, |j| x.get(j).ok_or_else(ioobe));
     }
     if let Some(sv) = as_subvector(e0) {
         if sv.len() < n {
             return Err(ioobe());
         }
-        for (j, b) in v2.iter().enumerate().take(n) {
-            let a = sv.nth(j).ok_or_else(ioobe)?;
-            if !prefix_eq(ev, &a, b)? {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
+        return prefix_cmp(ev, v2, n, |j| sv.nth(j).ok_or_else(ioobe));
     }
     if !prefix_subvecable(e0) {
         return Err(cce_err(e0, "clojure.lang.IPersistentVector"));
     }
-    for (j, b) in v2.iter().enumerate().take(n) {
+    prefix_cmp(ev, v2, n, |j| {
         let idx = i32::try_from(j).map_err(|_| ioobe())?;
-        let a = nth_indexed(e0, idx, None)?;
-        if !prefix_eq(ev, &a, b)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+        nth_indexed(e0, idx, None)
+    })
 }
 
 /// One prefix pair: `Int`s compare directly, anything else runs
@@ -3086,6 +3083,25 @@ fn prefix_eq(ev: &mut Evaluator, a: &Value, b: &Value) -> Result<bool, NativeErr
         return Ok(x == y);
     }
     crate::lazy::equiv_vals(ev, a, b).map_err(signal_to_native)
+}
+
+/// A `some_prefix_search` compared row: the first `n` items
+/// (`None` declines to the generic `some`).
+fn prefix_row(v2: &Value, n: usize) -> Option<Vec<Value>> {
+    match v2 {
+        Value::Vector(v) => {
+            if v.len() < n {
+                return None;
+            }
+            Some((0..n).map(|j| v.get(j).unwrap_or(Value::Nil)).collect())
+        }
+        _ => match as_subvector(v2) {
+            Some(sv) if sv.len() >= n => {
+                Some((0..n).map(|j| sv.nth(j).unwrap_or(Value::Nil)).collect())
+            }
+            _ => None,
+        },
+    }
 }
 
 /// A `(some (fn [[a ...]] (= (subvec a-part 0 n) (subvec v2 0 n)))
@@ -3101,17 +3117,8 @@ pub(crate) fn some_prefix_search(
     v2: &Value,
     n: usize,
 ) -> Result<PrefixOut, NativeError> {
-    let row: Vec<Value> = match v2 {
-        Value::Vector(v) => {
-            if v.len() < n {
-                return Ok(PrefixOut::Decline);
-            }
-            (0..n).map(|j| v.get(j).unwrap_or(Value::Nil)).collect()
-        }
-        _ => match as_subvector(v2) {
-            Some(sv) if sv.len() >= n => (0..n).map(|j| sv.nth(j).unwrap_or(Value::Nil)).collect(),
-            _ => return Ok(PrefixOut::Decline),
-        },
+    let Some(row) = prefix_row(v2, n) else {
+        return Ok(PrefixOut::Decline);
     };
     if let Value::Map(m) = &coll {
         for (key, value) in m.iter() {

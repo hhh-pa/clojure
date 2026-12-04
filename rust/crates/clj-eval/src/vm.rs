@@ -31,14 +31,15 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use clj_value::{Map, Symbol, ThrowClass, Throwable, Value, Var, Vector};
+use clj_value::{Map, Set, Symbol, ThrowClass, Throwable, Value, Var, Vector};
 use smallvec::SmallVec;
 
 use crate::env::{Env, SharedRegistry};
 use crate::error::{NativeError, Signal};
 use crate::eval::Evaluator;
 use crate::expr::{
-    Arity, CaseTest, Catch, DirectCall, Expr, FunExpr, InlineCall, Pattern, pattern_count,
+    Arity, CaseTest, Catch, DirectCall, Expr, FunExpr, InlineCall, Pattern, VecPattern,
+    pattern_count,
 };
 use crate::ext::{Closure, FastArith};
 use clj_reader::Span;
@@ -97,6 +98,20 @@ impl std::fmt::Debug for CompiledFun {
         f.debug_struct("CompiledFun")
             .field("display", &self.display)
             .finish_non_exhaustive()
+    }
+}
+
+/// An arity's binding preamble as one exec (destructuring steps
+/// run before the body).
+fn arity_bind(binds: Vec<Exec>) -> Option<Exec> {
+    match binds.len() {
+        0 => None,
+        _ => Some(Box::new(move |ev, f| {
+            for b in &binds {
+                b(ev, f)?;
+            }
+            Ok(Value::Nil)
+        })),
     }
 }
 
@@ -228,6 +243,378 @@ struct ForNest<'e> {
     skip: Option<&'e Expr>,
 }
 
+/// Snapshot a for-nest's three call sites (a rebound op falls
+/// back).
+fn nest_sites(calls: [&DirectCall; 3]) -> [crate::vm_ops::Site; 3] {
+    calls.map(|c| crate::vm_ops::Site::new(site_of(c)))
+}
+
+/// A for-nest's liveness body: the inner body plus trailing
+/// synthetic uses keeping the outer params live (they rebind
+/// per outer item, not per inner one, so the inner body must
+/// never move them).
+fn nest_live_body(inner_body: &[Expr], outer_pat: &Pattern, base: usize) -> Vec<Expr> {
+    let mut live_body = inner_body.to_vec();
+    live_body.extend((0..pattern_count(outer_pat)).map(|k| Expr::Local(base + k)));
+    live_body
+}
+
+/// One `try_for_count` item: bind it, run the body, and answer
+/// whether it counts (not dropped by the skip identity).
+fn for_count_item(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    head: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+) -> Result<bool, Signal> {
+    set_reg(&mut f.regs[raw], head);
+    if let Some(bind) = bind {
+        bind(ev, f)?;
+    }
+    let mut out = Value::Nil;
+    for step in body.iter() {
+        out = step(ev, f)?;
+    }
+    let dropped = match skip_val {
+        Some(skip) => crate::lazy::keep_dropped(&out, Some(skip)),
+        None => false,
+    };
+    Ok(!dropped)
+}
+
+/// A `try_for_count` direct inner walk: index and count.
+#[allow(clippy::too_many_arguments)]
+fn for_count_direct(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    inner_walk: &ForInput,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+    n: &mut usize,
+) -> Result<(), Signal> {
+    for k in 0..inner_walk.len() {
+        let head = inner_walk.at(k);
+        if for_count_item(ev, f, head, raw, bind, body, skip_val)? {
+            *n += 1;
+        }
+    }
+    Ok(())
+}
+
+/// A `try_for_count` seq inner walk: step and count.
+#[allow(clippy::too_many_arguments)]
+fn for_count_seq(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    inner_coll: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+    n: &mut usize,
+) -> Result<(), Signal> {
+    use crate::ns::signal_to_native;
+    use crate::seqs::{Walk, walk_seq};
+    walk_seq(ev, inner_coll, |ev, head| {
+        if for_count_item(ev, f, head.clone(), raw, bind, body, skip_val)
+            .map_err(signal_to_native)?
+        {
+            *n += 1;
+        }
+        Ok(Walk::Continue)
+    })
+    .map_err(|e| ev.throw(e))?;
+    Ok(())
+}
+
+/// A `try_for_count` walk: the outer level direct, each inner
+/// coll direct or stepped.
+#[allow(clippy::too_many_arguments)]
+fn for_count_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    outer_walk: &ForInput,
+    outer_raw: usize,
+    outer_bind: &Option<Exec>,
+    inner_coll_op: &Operand,
+    inner_raw: usize,
+    inner_bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut n: usize = 0;
+        for oi in 0..outer_walk.len() {
+            let outer_head = outer_walk.at(oi);
+            set_reg(&mut f.regs[outer_raw], outer_head);
+            if let Some(bind) = outer_bind {
+                bind(ev, f)?;
+            }
+            let inner_coll = inner_coll_op.eval(ev, f)?;
+            match for_input(&inner_coll) {
+                Some(inner_walk) => {
+                    for_count_direct(
+                        ev,
+                        f,
+                        &inner_walk,
+                        inner_raw,
+                        inner_bind,
+                        body,
+                        skip_val,
+                        &mut n,
+                    )?;
+                }
+                None => {
+                    for_count_seq(
+                        ev, f, inner_coll, inner_raw, inner_bind, body, skip_val, &mut n,
+                    )?;
+                }
+            }
+        }
+        Ok(Value::Int(n as i64))
+    })
+}
+
+/// Evaluate an optional operand.
+fn eval_opt_operand(
+    op: &Option<Operand>,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<Option<Value>, Signal> {
+    match op {
+        Some(op) => Ok(Some(op.eval(ev, f)?)),
+        None => Ok(None),
+    }
+}
+
+/// A foldable for-reduce (see `try_for_reduce`): `(reduce f
+/// [init] for-form)` over a two-level nest. Returns `f`, the
+/// init, the form, and the nest.
+fn for_reduce_shape<'e>(
+    call: &'e DirectCall,
+) -> Option<(&'e Expr, Option<&'e Expr>, &'e Expr, ForNest<'e>)> {
+    let (args, Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+        return None;
+    };
+    let (f, init, for_form) = match args {
+        [f, init, for_form] => (f, Some(init), for_form),
+        [f, for_form] => (f, None, for_form),
+        _ => return None,
+    };
+    let nest = for_nest_shape(for_form)?;
+    Some((f, init, for_form, nest))
+}
+
+/// One `try_for_reduce` native fallback: the ordinary reduce on
+/// the evaluated values.
+fn for_reduce_native(
+    ev: &mut Evaluator,
+    span: Span,
+    f_val: Value,
+    acc_val: Option<Value>,
+    for_val: Value,
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+        args.push(f_val);
+        if let Some(init) = acc_val {
+            args.push(init);
+        }
+        args.push(for_val);
+        crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+    })
+}
+
+/// One `try_for_reduce` fold step: combine `out` into the
+/// accumulator (a `reduced` output stops the walk with its
+/// value, like the native).
+fn for_reduce_fold(
+    ev: &mut Evaluator,
+    out: Value,
+    acc: &mut Option<Value>,
+    prep: &Option<Prepared<'_>>,
+    f_val: &Value,
+) -> Result<bool, Signal> {
+    match acc.take() {
+        Some(taken) => {
+            let stepped = match prep {
+                Some(p) => p.call2(ev, taken, out)?,
+                None => {
+                    let mut step_args: SmallVec<[Value; 4]> = SmallVec::new();
+                    step_args.push(taken);
+                    step_args.push(out);
+                    crate::seqs::call_checked_owned(ev, f_val, step_args)
+                        .map_err(|e| ev.throw(e))?
+                }
+            };
+            if let Some(inner) = crate::core::as_reduced(&stepped) {
+                *acc = Some(inner.clone());
+                return Ok(true);
+            }
+            *acc = Some(stepped);
+        }
+        None => *acc = Some(out),
+    }
+    Ok(false)
+}
+
+/// One `try_for_reduce` item: bind it, run the body, and
+/// answer the output unless the skip identity drops it.
+fn for_reduce_item(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    head: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+) -> Result<Option<Value>, Signal> {
+    set_reg(&mut f.regs[raw], head);
+    if let Some(bind) = bind {
+        bind(ev, f)?;
+    }
+    let mut out = Value::Nil;
+    for step in body.iter() {
+        out = step(ev, f)?;
+    }
+    if let Some(skip) = skip_val {
+        if crate::lazy::keep_dropped(&out, Some(skip)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A `try_for_reduce` direct inner walk: fold indexed items
+/// (answers whether a `reduced` stopped the walk).
+#[allow(clippy::too_many_arguments)]
+fn for_reduce_direct(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    inner_walk: &ForInput,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+    acc: &mut Option<Value>,
+    prep: &Option<Prepared<'_>>,
+    f_val: &Value,
+) -> Result<bool, Signal> {
+    for k in 0..inner_walk.len() {
+        let head = inner_walk.at(k);
+        let Some(out) = for_reduce_item(ev, f, head, raw, bind, body, skip_val)? else {
+            continue;
+        };
+        if for_reduce_fold(ev, out, acc, prep, f_val)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A `try_for_reduce` seq inner walk: fold stepped items
+/// (answers whether a `reduced` stopped the walk).
+#[allow(clippy::too_many_arguments)]
+fn for_reduce_seq(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    inner_coll: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+    acc: &mut Option<Value>,
+    prep: &Option<Prepared<'_>>,
+    f_val: &Value,
+) -> Result<bool, Signal> {
+    use crate::ns::signal_to_native;
+    use crate::seqs::{Walk, walk_seq};
+    let mut stopped = false;
+    walk_seq(ev, inner_coll, |ev, head| {
+        let Some(out) = for_reduce_item(ev, f, head.clone(), raw, bind, body, skip_val)
+            .map_err(signal_to_native)?
+        else {
+            return Ok(Walk::Continue);
+        };
+        if for_reduce_fold(ev, out, acc, prep, f_val).map_err(signal_to_native)? {
+            stopped = true;
+            return Ok(Walk::Stop);
+        }
+        Ok(Walk::Continue)
+    })
+    .map_err(|e| ev.throw(e))?;
+    Ok(stopped)
+}
+
+/// A `try_for_reduce` walk: the outer level direct, each inner
+/// coll direct or stepped, folding through `f` (the two-arg
+/// form seeds from the first item, like the native).
+#[allow(clippy::too_many_arguments)]
+fn for_reduce_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    outer_walk: &ForInput,
+    outer_raw: usize,
+    outer_bind: &Option<Exec>,
+    inner_coll_op: &Operand,
+    inner_raw: usize,
+    inner_bind: &Option<Exec>,
+    body: &[Exec],
+    skip_val: &Option<Value>,
+    acc_val: Option<Value>,
+    prep: &Option<Prepared<'_>>,
+    f_val: &Value,
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut acc = acc_val;
+        'outer: for oi in 0..outer_walk.len() {
+            let outer_head = outer_walk.at(oi);
+            set_reg(&mut f.regs[outer_raw], outer_head);
+            if let Some(bind) = outer_bind {
+                bind(ev, f)?;
+            }
+            let inner_coll = inner_coll_op.eval(ev, f)?;
+            match for_input(&inner_coll) {
+                Some(inner_walk) => {
+                    if for_reduce_direct(
+                        ev,
+                        f,
+                        &inner_walk,
+                        inner_raw,
+                        inner_bind,
+                        body,
+                        skip_val,
+                        &mut acc,
+                        prep,
+                        f_val,
+                    )? {
+                        break 'outer;
+                    }
+                }
+                None => {
+                    if for_reduce_seq(
+                        ev, f, inner_coll, inner_raw, inner_bind, body, skip_val, &mut acc, prep,
+                        f_val,
+                    )? {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        match acc {
+            Some(v) => Ok(v),
+            None => crate::seqs::call_checked(ev, f_val, &[]).map_err(|e| ev.throw(e)),
+        }
+    })
+}
+
 /// A one-param anonymous fn literal's arity: single arity, no
 /// rest (see [`Compiler::try_mapv_inline`]'s shape rules).
 fn fn_arity_shape(f: &Expr) -> Option<&Arity> {
@@ -244,6 +631,25 @@ fn fn_arity_shape(f: &Expr) -> Option<&Arity> {
         return None;
     }
     Some(arity)
+}
+
+/// A one-arg anonymous fn's vector element pattern: the fn body
+/// plus the fixed symbol count (`None` for any other shape).
+fn anon_vec_body(pred: &Expr) -> Option<(&[Expr], usize)> {
+    let arity = fn_arity_shape(pred)?;
+    let [elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = elem_pat else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() {
+        return None;
+    }
+    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    Some((&arity.body, vp.fixed.len()))
 }
 
 /// Match `(mapcat (fn [i] INNER) r1)` with `INNER` a single map
@@ -389,8 +795,750 @@ impl FaceBoundsAcc {
     }
 }
 
+/// A face-bounds reduce head: `(reduce rfn {} (range nf))`.
+/// Returns the step fn and the bound form.
+fn face_bounds_head(call: &DirectCall) -> Option<(&Expr, &DirectCall, &Expr)> {
+    let ([rfn, init, coll], Some("reduce")) =
+        (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::MapLit(pairs, None) = init else {
+        return None;
+    };
+    if !pairs.is_empty() {
+        return None;
+    }
+    let Expr::DirectNative(range_nf) = coll else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range_nf) != Some("range") {
+        return None;
+    }
+    let [nf_expr] = range_nf.args.as_slice() else {
+        return None;
+    };
+    Some((rfn, range_nf, nf_expr))
+}
+
+/// A face-bounds step: `(fn [acc f] (let [cells for] (assoc
+/// acc f [s0 s1 s2 s3])))`. Returns the comprehension, the
+/// summaries, and the assoc call.
+fn face_bounds_step(rfn: &Expr, base: usize) -> Option<(&Expr, &[Expr], &DirectCall)> {
+    let arity = fn_arity_shape(rfn)?;
+    let [acc_pat, f_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    if !matches!(acc_pat, Pattern::Symbol(_)) || !matches!(f_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let {
+        bindings,
+        body: let_body,
+    } = body
+    else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), for_form)] = bindings.as_slice() else {
+        return None;
+    };
+    let [assoc_form] = let_body.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(assoc_call) = assoc_form else {
+        return None;
+    };
+    if crate::vm_ops::core_name(assoc_call) != Some("assoc") {
+        return None;
+    };
+    let [acc_use, f_use, Expr::VecLit(specs, None)] = assoc_call.args.as_slice() else {
+        return None;
+    };
+    if specs.len() != 4 {
+        return None;
+    }
+    let (Expr::Local(acc_i), Expr::Local(f_i)) = (acc_use, f_use) else {
+        return None;
+    };
+    if *acc_i != base || *f_i != base + 1 {
+        return None;
+    }
+    Some((for_form, specs, assoc_call))
+}
+
+/// One face-bounds summary: `(apply min|max (map first|second
+/// cells))`. Returns `(is_min, is_first)`, the cells slot, the
+/// calls, and the checked fn forms.
+#[allow(clippy::type_complexity)]
+fn face_bounds_spec(
+    s: &Expr,
+) -> Option<((bool, bool), usize, &DirectCall, &DirectCall, &Expr, &Expr)> {
+    let Expr::DirectNative(apply) = s else {
+        return None;
+    };
+    if crate::vm_ops::core_name(apply) != Some("apply") {
+        return None;
+    }
+    let [mm, Expr::DirectNative(map)] = apply.args.as_slice() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(map) != Some("map") {
+        return None;
+    }
+    let [fs, cells_use] = map.args.as_slice() else {
+        return None;
+    };
+    let Expr::Local(c) = cells_use else {
+        return None;
+    };
+    let is_min = match face_bounds_core_name(mm)? {
+        "min" => true,
+        "max" => false,
+        _ => return None,
+    };
+    let is_first = match face_bounds_core_name(fs)? {
+        "first" => true,
+        "second" => false,
+        _ => return None,
+    };
+    Some(((is_min, is_first), *c, apply, map, mm, fs))
+}
+
+/// Face-bounds summaries over one shared `cells` local.
+/// Returns the kinds, the cells slot, the calls, and the
+/// checked fn forms with their displays.
+#[allow(clippy::type_complexity)]
+fn face_bounds_specs(
+    specs: &[Expr],
+) -> Option<(
+    [(bool, bool); 4],
+    usize,
+    Vec<&DirectCall>,
+    Vec<&DirectCall>,
+    Vec<(&Expr, &'static str)>,
+)> {
+    let mut kinds: [(bool, bool); 4] = [(false, false); 4];
+    let mut cells_i: Option<usize> = None;
+    let mut apply_calls: Vec<&DirectCall> = Vec::with_capacity(4);
+    let mut map_calls: Vec<&DirectCall> = Vec::with_capacity(4);
+    let mut fn_exprs: Vec<(&Expr, &'static str)> = Vec::with_capacity(8);
+    for (k, s) in specs.iter().enumerate() {
+        let ((is_min, is_first), c, apply, map, mm, fs) = face_bounds_spec(s)?;
+        if cells_i.replace(c).is_some_and(|prev| prev != c) {
+            return None;
+        }
+        kinds[k] = (is_min, is_first);
+        apply_calls.push(apply);
+        map_calls.push(map);
+        fn_exprs.push((
+            mm,
+            if is_min {
+                "clojure.core/min"
+            } else {
+                "clojure.core/max"
+            },
+        ));
+        fn_exprs.push((
+            fs,
+            if is_first {
+                "clojure.core/first"
+            } else {
+                "clojure.core/second"
+            },
+        ));
+    }
+    Some((kinds, cells_i?, apply_calls, map_calls, fn_exprs))
+}
+
+/// A face-bounds grid nest: the comprehension over `(range
+/// nx)`/`(range ny)` with a two-item emit. Returns the nest,
+/// the range calls and bound forms, the emit pair, the test,
+/// and the else branch.
+#[allow(clippy::type_complexity)]
+fn face_bounds_nest<'e>(
+    for_form: &'e Expr,
+) -> Option<(
+    ForNest<'e>,
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+)> {
+    let nest = for_nest_shape(for_form)?;
+    if !matches!(nest.outer_pat, Pattern::Symbol(_))
+        || !matches!(nest.inner_pat, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    let [_, outer_coll] = nest.mapcat.args.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(range_nx) = outer_coll else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range_nx) != Some("range") {
+        return None;
+    }
+    let [nx_expr] = range_nx.args.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(range_ny) = nest.inner_coll else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range_ny) != Some("range") {
+        return None;
+    }
+    let [ny_expr] = range_ny.args.as_slice() else {
+        return None;
+    };
+    let [inner_one] = nest.inner_body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = inner_one else {
+        return None;
+    };
+    let Expr::VecLit(emit, None) = then.as_ref() else {
+        return None;
+    };
+    let [e1, e2] = emit.as_slice() else {
+        return None;
+    };
+    Some((
+        nest,
+        range_nx,
+        range_ny,
+        nx_expr,
+        ny_expr,
+        e1,
+        e2,
+        test.as_ref(),
+        els.as_ref(),
+    ))
+}
+
+/// A face-bounds emit guard: `(= (get-in face [k1 k2]) f)`
+/// with the skip sentinel on else. Returns the `=` and
+/// get-in calls.
+fn face_bounds_guard<'e>(
+    test: &'e Expr,
+    els: &'e Expr,
+    skip: &'e Expr,
+    base: usize,
+) -> Option<(&'e DirectCall, &'e DirectCall)> {
+    if !face_bounds_same_sentinel(els, skip) {
+        return None;
+    }
+    let Expr::DirectNative(eq) = test else {
+        return None;
+    };
+    if crate::vm_ops::core_name(eq) != Some("=") {
+        return None;
+    }
+    let [a, b] = eq.args.as_slice() else {
+        return None;
+    };
+    let getin_expr = match (a, b) {
+        (Expr::Local(i), g) if *i == base + 1 => g,
+        (g, Expr::Local(i)) if *i == base + 1 => g,
+        _ => return None,
+    };
+    let Expr::DirectNative(getin) = getin_expr else {
+        return None;
+    };
+    if crate::vm_ops::core_name(getin) != Some("get-in") {
+        return None;
+    }
+    Some((eq, getin))
+}
+
+/// Face-bounds roles by scope position: the analyzer pops
+/// each stage, so the stages bind i at base+2 and j at base+3
+/// inside the `for`, while `cells` reuses base+2 after the
+/// init. The get-in path and the emit pair name the two loop
+/// vars (either order). Returns the face form, the path's
+/// outer flags, and whether first emits outer.
+fn face_bounds_roles<'e>(
+    getin: &'e DirectCall,
+    e1: &'e Expr,
+    e2: &'e Expr,
+    base: usize,
+    cells_i: usize,
+) -> Option<(&'e Expr, [bool; 2], bool)> {
+    let [face_expr, Expr::VecLit(path, None)] = getin.args.as_slice() else {
+        return None;
+    };
+    let [k1, k2] = path.as_slice() else {
+        return None;
+    };
+    let (Expr::Local(k1i), Expr::Local(k2i)) = (k1, k2) else {
+        return None;
+    };
+    let (Expr::Local(e1i), Expr::Local(e2i)) = (e1, e2) else {
+        return None;
+    };
+    if k1i == k2i {
+        return None;
+    }
+    if !((e1i == k1i && e2i == k2i) || (e1i == k2i && e2i == k1i)) {
+        return None;
+    }
+    if cells_i != base + 2 {
+        return None;
+    }
+    if !(*k1i == base + 2 && *k2i == base + 3 || *k1i == base + 3 && *k2i == base + 2) {
+        return None;
+    }
+    let path_outer = [*k1i == base + 2, *k2i == base + 2];
+    let first_is_outer = *e1i == base + 2;
+    Some((face_expr, path_outer, first_is_outer))
+}
+
+/// Snapshot face-bounds sites: the fixed calls plus the
+/// summary apply/map calls.
+fn face_bounds_sites(
+    fixed: [&DirectCall; 9],
+    apply_calls: &[&DirectCall],
+    map_calls: &[&DirectCall],
+) -> Vec<crate::vm_ops::Site> {
+    let mut sites: Vec<Arc<DirectCall>> = fixed.iter().map(|c| site_of(c)).collect();
+    sites.extend(apply_calls.iter().map(|c| site_of(c)));
+    sites.extend(map_calls.iter().map(|c| site_of(c)));
+    sites.into_iter().map(crate::vm_ops::Site::new).collect()
+}
+
+/// A face-bounds loop's compiled operands (see
+/// `try_face_bounds`).
+struct FaceBoundsOps {
+    fallback: Exec,
+    nf_ip: crate::vm_ops::InPlace,
+    nx_ip: crate::vm_ops::InPlace,
+    ny_ip: crate::vm_ops::InPlace,
+    face_ip: crate::vm_ops::InPlace,
+    fn_ops: Vec<Operand>,
+    fn_names: Vec<&'static str>,
+    skip_op: Operand,
+    kinds: [(bool, bool); 4],
+    path_outer: [bool; 2],
+    first_is_outer: bool,
+}
+
+/// Face-bounds dimensions: `(nf, nx, ny)` (empty faces answer
+/// the empty map; anything else declines).
+enum FaceDims {
+    Empty,
+    Dims(usize, usize, usize),
+    Decline,
+}
+
+/// Unpack face-bounds dimensions.
+fn face_bounds_dims(ops: &FaceBoundsOps, f: &Frame<'_>) -> FaceDims {
+    let nf = match ops.nf_ip.get(f) {
+        Value::Int(n) => *n,
+        _ => return FaceDims::Decline,
+    };
+    if nf <= 0 {
+        return FaceDims::Empty;
+    }
+    let (Ok(nf), Ok(nx), Ok(ny)) = (
+        usize::try_from(nf),
+        usize::try_from(match ops.nx_ip.get(f) {
+            Value::Int(n) => *n,
+            _ => return FaceDims::Decline,
+        }),
+        usize::try_from(match ops.ny_ip.get(f) {
+            Value::Int(n) => *n,
+            _ => return FaceDims::Decline,
+        }),
+    ) else {
+        return FaceDims::Decline;
+    };
+    if nf > 1_000_000 {
+        return FaceDims::Decline;
+    }
+    if nx == 0 || ny == 0 {
+        // Empty cells throw per face, like `(apply min [])`.
+        return FaceDims::Decline;
+    }
+    FaceDims::Dims(nf, nx, ny)
+}
+
+/// Whether face-bounds bypassed fns still hold their pristine
+/// core roots.
+fn face_bounds_fns(
+    ops: &FaceBoundsOps,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<bool, Signal> {
+    for (op, name) in ops.fn_ops.iter().zip(ops.fn_names.iter()) {
+        if !face_bounds_is_core(op.eval(ev, f)?, name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A face-bounds grid: the vector with vector rows (missing
+/// rows read nil, like `get-in`).
+fn face_bounds_grid<'v>(ops: &'v FaceBoundsOps, f: &'v Frame<'_>, nx: usize) -> Option<&'v Vector> {
+    let Value::Vector(grid) = ops.face_ip.get(f) else {
+        return None;
+    };
+    for i in 0..nx.min(grid.len()) {
+        if !matches!(grid.get_ref(i), Some(Value::Vector(_))) {
+            return None;
+        }
+    }
+    Some(grid)
+}
+
+/// Fold one face-bounds cell into its face's ranges.
+fn face_bounds_cell(
+    grid: &Vector,
+    oi: usize,
+    ii: usize,
+    nf: usize,
+    path_outer: [bool; 2],
+    first_is_outer: bool,
+    acc: &mut [FaceBoundsAcc],
+) {
+    let rk = if path_outer[0] { oi } else { ii };
+    let ck = if path_outer[1] { oi } else { ii };
+    let row = match grid.get_ref(rk) {
+        Some(Value::Vector(r)) => r,
+        _ => return,
+    };
+    let Some(id) = row.get_int(ck) else {
+        return;
+    };
+    let Ok(k) = usize::try_from(id) else {
+        return;
+    };
+    if k >= nf {
+        return;
+    }
+    let (fv, sv) = if first_is_outer {
+        (oi as i64, ii as i64)
+    } else {
+        (ii as i64, oi as i64)
+    };
+    acc[k].add(fv, sv);
+}
+
+/// Scan one face-bounds grid pass over borrowed rows (no
+/// allocation but the table).
+fn face_bounds_scan(
+    grid: &Vector,
+    nx: usize,
+    ny: usize,
+    nf: usize,
+    path_outer: [bool; 2],
+    first_is_outer: bool,
+) -> Vec<FaceBoundsAcc> {
+    let mut acc = vec![FaceBoundsAcc::EMPTY; nf];
+    for oi in 0..nx {
+        for ii in 0..ny {
+            face_bounds_cell(grid, oi, ii, nf, path_outer, first_is_outer, &mut acc);
+        }
+    }
+    acc
+}
+
+/// Emit face-bounds boxes in ascending face order.
+fn face_bounds_emit(
+    ev: &mut Evaluator,
+    span: Span,
+    acc: &[FaceBoundsAcc],
+    kinds: &[(bool, bool); 4],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut out = Value::Map(clj_value::new_map());
+        for (f, a) in acc.iter().enumerate() {
+            let mut items = Vec::with_capacity(4);
+            for (is_min, is_first) in kinds {
+                items.push(Value::Int(match (is_min, is_first) {
+                    (true, true) => a.fmin,
+                    (true, false) => a.smin,
+                    (false, true) => a.fmax,
+                    (false, false) => a.smax,
+                }));
+            }
+            let key = Value::Int(f as i64);
+            out = crate::coll::assoc3(ev, out, &key, Value::Vector(Vector::from_vec(items)))
+                .map_err(|e| ev.throw(e))?;
+        }
+        Ok(out)
+    })
+}
+
+/// Run one face-bounds reduce (see `try_face_bounds`).
+fn face_bounds_run(
+    ops: &FaceBoundsOps,
+    sites: &[crate::vm_ops::Site],
+    span: Span,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<Value, Signal> {
+    if !sites_ok(sites, ev) {
+        return (ops.fallback)(ev, f);
+    }
+    let (nf, nx, ny) = match face_bounds_dims(ops, f) {
+        FaceDims::Empty => return Ok(Value::Map(clj_value::new_map())),
+        FaceDims::Dims(nf, nx, ny) => (nf, nx, ny),
+        FaceDims::Decline => return (ops.fallback)(ev, f),
+    };
+    if !face_bounds_fns(ops, ev, f)? {
+        return (ops.fallback)(ev, f);
+    }
+    if !matches!(ops.skip_op.eval(ev, f)?, Value::Extension(_)) {
+        return (ops.fallback)(ev, f);
+    }
+    let Some(grid) = face_bounds_grid(ops, f, nx) else {
+        return (ops.fallback)(ev, f);
+    };
+    let acc = face_bounds_scan(grid, nx, ny, nf, ops.path_outer, ops.first_is_outer);
+    // Every face needs a cell, else the ordinary `(apply
+    // min [])` throws.
+    if acc.iter().any(|a| a.n == 0) {
+        return (ops.fallback)(ev, f);
+    }
+    face_bounds_emit(ev, span, &acc, &ops.kinds)
+}
+
 /// A shared nil for borrowed map-kv lookups.
 const MAP_KV_NIL: Value = Value::Nil;
+
+/// One `try_mapv_map_str` part: the key, the value, a `(:kw
+/// v)` lookup, or a hoisted read.
+enum MapvStrPart {
+    Key,
+    Val,
+    Kw(Value),
+    Hoist(usize),
+}
+
+/// A mappable map-str (see `try_mapv_map_str`): `(mapv (fn
+/// [[k v]] (str ...)) coll)`. Returns the collection and the
+/// `str` call.
+fn mapv_map_str_shape(call: &DirectCall) -> Option<(&Expr, &DirectCall)> {
+    let ([pred, coll], Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::Fn(fun) = pred else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    };
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = elem_pat else {
+        return None;
+    };
+    pat_vec_syms(vp, 2)?;
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(str_call) = body else {
+        return None;
+    };
+    if crate::vm_ops::core_name(str_call) != Some("str") {
+        return None;
+    }
+    if str_call.args.is_empty() {
+        return None;
+    }
+    Some((coll, str_call))
+}
+
+/// `try_mapv_map_str` parts over the pair params: keys, values,
+/// keyword lookups, and hoisted reads. Returns the parts, the
+/// hoisted operands, and whether any keyword part reads values.
+fn mapv_map_str_parts(
+    compiler: &mut Compiler,
+    args: &[Expr],
+    base: usize,
+) -> Option<(Vec<MapvStrPart>, Vec<crate::vm_ops::InPlace>, bool)> {
+    let mut parts: Vec<MapvStrPart> = Vec::with_capacity(args.len());
+    let mut hoists: Vec<crate::vm_ops::InPlace> = Vec::new();
+    let mut has_kw = false;
+    for p in args {
+        if let Expr::Local(i) = p {
+            if *i == base {
+                parts.push(MapvStrPart::Key);
+                continue;
+            }
+            if *i == base + 1 {
+                parts.push(MapvStrPart::Val);
+                continue;
+            }
+        }
+        if let Some(kw) = map_kv_target(p, base + 1) {
+            has_kw = true;
+            parts.push(MapvStrPart::Kw(Value::Keyword(kw)));
+            continue;
+        }
+        parts.push(MapvStrPart::Hoist(hoists.len()));
+        hoists.push(compiler.in_place(p)?);
+    }
+    Some((parts, hoists, has_kw))
+}
+
+/// One `try_mapv_map_str` walk: each entry's parts through the
+/// same `str` builder.
+#[allow(clippy::too_many_arguments)]
+fn mapv_map_str_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    fallback: &Exec,
+    m: &Map,
+    parts: &[MapvStrPart],
+    hoisted: &[Value],
+    has_kw: bool,
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut out = Vec::with_capacity(m.iter().size_hint().0);
+        for (k, v) in m.iter() {
+            if has_kw && !matches!(v, Value::Map(_) | Value::Nil) {
+                return fallback(ev, f);
+            }
+            let mut s = String::new();
+            for p in parts {
+                let pv: &Value = match p {
+                    MapvStrPart::Key => k,
+                    MapvStrPart::Val => v,
+                    MapvStrPart::Kw(kv) => match v {
+                        Value::Map(vm) => vm.get(kv).unwrap_or(&MAP_KV_NIL),
+                        _ => &MAP_KV_NIL,
+                    },
+                    MapvStrPart::Hoist(i) => &hoisted[*i],
+                };
+                crate::core::str_push(&mut s, ev, pv).map_err(|e| ev.throw(e))?;
+            }
+            out.push(Value::Str(s.into()));
+        }
+        Ok(Value::Vector(Vector::from_vec(out)))
+    })
+}
+
+/// One `try_some_map_kv` walk outcome: a hit key, a miss, or a
+/// decline (the ordinary call).
+enum KvOut {
+    Hit(Value),
+    Miss,
+    Decline,
+}
+
+/// Walk one `try_some_map_kv` map: the first key whose value
+/// equals `x` under the keyword.
+fn some_map_kv_walk(m: &Map, kw: &Value, x: &Value) -> KvOut {
+    for (k, v) in m.iter() {
+        let kv: &Value = match v {
+            Value::Map(vm) => vm.get(kw).unwrap_or(&MAP_KV_NIL),
+            Value::Nil => &MAP_KV_NIL,
+            _ => return KvOut::Decline,
+        };
+        match map_kv_plain_eq(kv, x) {
+            Some(true) => return KvOut::Hit(k.clone()),
+            Some(false) => continue,
+            None => return KvOut::Decline,
+        }
+    }
+    KvOut::Miss
+}
+
+/// A `try_some_map_kv` returned local: the key param, allowing a
+/// one-form `do` around it.
+fn some_map_kv_ret(then: &Expr, base: usize) -> Option<()> {
+    let returned = match then {
+        Expr::Local(i) => i,
+        Expr::Do(body) => match body.as_slice() {
+            [Expr::Local(i)] => i,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if *returned != base {
+        return None;
+    }
+    Some(())
+}
+
+/// A searchable map-kv (see `try_some_map_kv`): `(some (fn [[k
+/// v]] (when (= (:kw v) x) k)) coll)`. Returns the collection,
+/// the `=` call, the keyword, and the compared form.
+fn some_map_kv_shape(
+    call: &DirectCall,
+    base: usize,
+) -> Option<(&Expr, &DirectCall, clj_value::Keyword, &Expr)> {
+    let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::Fn(fun) = pred else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = elem_pat else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() {
+        return None;
+    }
+    if vp.fixed.len() != 2 || !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let Expr::Literal(Value::Nil) = els.as_ref() else {
+        return None;
+    };
+    // `when` wraps its body in a `do`.
+    some_map_kv_ret(then.as_ref(), base)?;
+    let Expr::DirectNative(eq) = test.as_ref() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(eq) != Some("=") {
+        return None;
+    }
+    let [a, b] = eq.args.as_slice() else {
+        return None;
+    };
+    let (kw, x_expr) = map_kv_target(a, base + 1)
+        .map(|kw| (kw, b))
+        .or_else(|| map_kv_target(b, base + 1).map(|kw| (kw, a)))?;
+    Some((coll, eq, kw, x_expr))
+}
 
 /// A `(:kw v)` one-arg keyword lookup of local `v`: the keyword
 /// (`None` for any other shape, including a fallback arg).
@@ -453,17 +1601,197 @@ struct ProbeTable<'e> {
     sites: Vec<&'e DirectCall>,
 }
 
+/// A table-probe loop's compiled operands (see
+/// `try_table_probes`).
+struct TableProbeOps {
+    full: Exec,
+    inits: Vec<Exec>,
+    regs: Vec<usize>,
+    table_pos: usize,
+    e_ip: crate::vm_ops::InPlace,
+    q_ip: crate::vm_ops::InPlace,
+    g_ip: crate::vm_ops::InPlace,
+    p_ip: crate::vm_ops::InPlace,
+    c0_ip: crate::vm_ops::InPlace,
+    j0_ip: crate::vm_ops::InPlace,
+    k0_ip: crate::vm_ops::InPlace,
+    digit: Exec,
+    dregs: Vec<usize>,
+    dxinits: Vec<Exec>,
+    test: Exec,
+    key: Exec,
+    dk_reg: usize,
+    lexecs: Vec<(usize, Exec)>,
+    lregs: Vec<usize>,
+    steps: Vec<Exec>,
+    digit_twt: bool,
+}
+
+/// A table-probe digit loop (see `try_table_probes`): while the
+/// test misses, scan the table for the key and step the digit
+/// registers.
+#[allow(clippy::too_many_arguments)]
+fn table_probe_loop(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    test: &Exec,
+    key: &Exec,
+    digit_twt: bool,
+    j0: i64,
+    q: i64,
+    c0: i64,
+    g: i64,
+    p: i64,
+    dk_reg: usize,
+    lexecs: &[(usize, Exec)],
+    lregs: &[usize],
+    steps: &[Exec],
+    dregs: &[usize],
+) -> Result<(), Signal> {
+    loop {
+        let done = test(ev, f)?;
+        if done.is_truthy() == digit_twt {
+            break;
+        }
+        let target = key(ev, f)?;
+        let dk = match &target {
+            Value::Int(t) => table_probe_scan(j0, q, c0, g, p, *t),
+            _ => None,
+        };
+        set_reg(
+            &mut f.regs[dk_reg],
+            dk.map(Value::Int).unwrap_or(Value::Nil),
+        );
+        for (li, exec) in lexecs {
+            let v = exec(ev, f)?;
+            set_reg(&mut f.regs[lregs[*li]], v);
+        }
+        let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+        for s in steps {
+            vals.push(s(ev, f)?);
+        }
+        for (r, v) in dregs.iter().zip(vals.iter_mut()) {
+            set_reg(&mut f.regs[*r], std::mem::replace(v, Value::Nil));
+        }
+    }
+    Ok(())
+}
+
+/// A table-probe seeded fallback: evaluate the table init
+/// into its register, then run the digit road.
+fn table_probe_seeded(
+    ops: &TableProbeOps,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<Value, Signal> {
+    let tv = ops.inits[ops.table_pos](ev, f)?;
+    set_reg(&mut f.regs[ops.regs[ops.table_pos]], tv);
+    (ops.digit)(ev, f)
+}
+
+/// Unpack table-probe hoisted integers: `(e, q, g, p, c0, j0,
+/// k0)` (`None` runs the seeded road).
+#[allow(clippy::type_complexity)]
+fn table_probe_ints(
+    ops: &TableProbeOps,
+    f: &Frame<'_>,
+) -> Option<(i64, i64, i64, i64, i64, i64, i64)> {
+    let Value::Int(e) = ops.e_ip.get(f) else {
+        return None;
+    };
+    if *e > 8 {
+        return None;
+    }
+    let (
+        Value::Int(q),
+        Value::Int(g),
+        Value::Int(p),
+        Value::Int(c0),
+        Value::Int(j0),
+        Value::Int(k0),
+    ) = (
+        ops.q_ip.get(f),
+        ops.g_ip.get(f),
+        ops.p_ip.get(f),
+        ops.c0_ip.get(f),
+        ops.j0_ip.get(f),
+        ops.k0_ip.get(f),
+    )
+    else {
+        return None;
+    };
+    let (q, g, p, c0, j0, k0) = (*q, *g, *p, *c0, *j0, *k0);
+    if p == 0 || p == -1 || k0 < 0 {
+        return None;
+    }
+    if !table_probe_fits(c0, g) || !table_probe_fits(p, g) {
+        return None;
+    }
+    Some((*e, q, g, p, c0, j0, k0))
+}
+
+/// Run one table-probe loop (see `try_table_probes`): seed the
+/// bindings, unpack the hoisted integers, and run the digit
+/// loop — anything exotic runs the seeded ordinary road.
+fn table_probe_run(
+    ops: &TableProbeOps,
+    sites: &[crate::vm_ops::Site],
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<Value, Signal> {
+    if !sites_ok(sites, ev) {
+        return (ops.full)(ev, f);
+    }
+    for (i, init) in ops.inits.iter().enumerate() {
+        if i == ops.table_pos {
+            continue;
+        }
+        let v = init(ev, f)?;
+        set_reg(&mut f.regs[ops.regs[i]], v);
+    }
+    set_reg(&mut f.regs[ops.regs[ops.table_pos]], Value::Nil);
+    let Some((_, q, g, p, c0, j0, k0)) = table_probe_ints(ops, f) else {
+        return table_probe_seeded(ops, ev, f);
+    };
+    set_reg(&mut f.regs[ops.dregs[0]], Value::Int(k0));
+    for (exec, r) in ops.dxinits.iter().zip(ops.dregs.iter().skip(1)) {
+        let v = exec(ev, f)?;
+        set_reg(&mut f.regs[*r], v);
+    }
+    table_probe_loop(
+        ev,
+        f,
+        &ops.test,
+        &ops.key,
+        ops.digit_twt,
+        j0,
+        q,
+        c0,
+        g,
+        p,
+        ops.dk_reg,
+        &ops.lexecs,
+        &ops.lregs,
+        &ops.steps,
+        &ops.dregs,
+    )?;
+    Ok(std::mem::replace(&mut f.regs[ops.dregs[1]], Value::Nil))
+}
+
 /// Match `(let [.. t (loop [j j0 cur c0 t2 {}]
 /// (if (>= j q) t2 (recur (inc j) (rem (* cur g) p)
 /// (assoc t2 cur j)))) ..] digit-loop)` with a digit loop the
 /// table feeds through exactly one `(get t key)`: all-symbol
 /// bindings, the table unread anywhere else, and single-form
 /// bodies throughout.
-fn probe_table_shape<'e>(
+/// A probe-table let's head: symbol bindings plus a digit
+/// loop over four symbol bindings. Returns the digit loop, its
+/// bindings, and its body.
+#[allow(clippy::type_complexity)]
+fn probe_let_head<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
-    base: usize,
-) -> Option<ProbeTable<'e>> {
+) -> Option<(&'e Expr, &'e [(Pattern, Expr)], &'e [Expr])> {
     if bindings.is_empty()
         || !bindings
             .iter()
@@ -488,15 +1816,22 @@ fn probe_table_shape<'e>(
     {
         return None;
     }
-    // The digit loop's vars sit past the let's own.
-    let d = base + bindings.len();
+    Some((digit, d_bindings, d_body))
+}
+
+/// A probe-table digit test: `(if (>= dk e) ...)`. Returns
+/// the test, the call, the bound, and the branches.
+fn probe_digit_test(
+    d_body: &[Expr],
+    d: usize,
+) -> Option<(&Expr, &DirectCall, &Expr, &Expr, &Expr)> {
     let [
         Expr::If {
             test: d_test,
             then: d_then,
             els: d_els,
         },
-    ] = &d_body[..]
+    ] = d_body
     else {
         return None;
     };
@@ -505,27 +1840,43 @@ fn probe_table_shape<'e>(
     };
     if crate::vm_ops::core_name(d_ge) != Some(">=") {
         return None;
-    };
+    }
     let [Expr::Local(dk), e] = d_ge.args.as_slice() else {
         return None;
     };
     if *dk != d {
         return None;
     }
-    // The recur runs under one inner let holding the probe;
-    // the other branch answers the accumulator directly.
-    let (recur_let, d_term, digit_twt) = match (d_then.as_ref(), d_els.as_ref()) {
-        (l @ Expr::Let { .. }, term) => (l, term, false),
-        (term, l @ Expr::Let { .. }) => (l, term, true),
-        _ => return None,
-    };
-    let Expr::Local(d_term) = d_term else {
-        return None;
-    };
-    if *d_term != d + 1 {
-        return None;
+    Some((d_test.as_ref(), d_ge, e, d_then.as_ref(), d_els.as_ref()))
+}
+
+/// Split a probe-table's recur/term branches: the recur runs
+/// under one inner let, the other branch answers directly.
+/// Returns the recur form, the term, and whether the test was
+/// flipped.
+fn probe_term_split<'e>(d_then: &'e Expr, d_els: &'e Expr) -> Option<(&'e Expr, &'e Expr, bool)> {
+    match (d_then, d_els) {
+        (l @ Expr::Let { .. }, term) => Some((l, term, false)),
+        (term, l @ Expr::Let { .. }) => Some((l, term, true)),
+        _ => None,
     }
-    let k0 = &d_bindings[0].1;
+}
+
+/// A probe-table recur-let: symbol bindings, a 4-arg recur, and
+/// exactly one `(get t key)` probe. Returns the probe
+/// position, call, key, and table slot plus the bindings and
+/// recur args.
+#[allow(clippy::type_complexity)]
+fn probe_recur_scan(
+    recur_let: &Expr,
+) -> Option<(
+    usize,
+    &DirectCall,
+    &Expr,
+    usize,
+    &[(Pattern, Expr)],
+    &[Expr],
+)> {
     let Expr::Let {
         bindings: l_bindings,
         body: l_body,
@@ -554,7 +1905,7 @@ fn probe_table_shape<'e>(
         };
         if crate::vm_ops::core_name(get) != Some("get") {
             continue;
-        };
+        }
         let [Expr::Local(t), key] = get.args.as_slice() else {
             continue;
         };
@@ -563,15 +1914,16 @@ fn probe_table_shape<'e>(
         }
     }
     let (dk_pos, get_call, key, table_idx) = probe?;
-    if table_idx < base || table_idx >= base + bindings.len() {
-        return None;
-    }
-    let table_pos = table_idx - base;
-    // The table binding builds the geometric progression.
+    Some((dk_pos, get_call, key, table_idx, l_bindings, l_recur))
+}
+
+/// A probe-table builder head: a `j0`/`c0`/empty-map loop.
+/// Returns the inits and the loop body.
+fn probe_table_head(table_init: &Expr) -> Option<(&Expr, &Expr, &[Expr])> {
     let Expr::Loop {
         bindings: t_bindings,
         body: t_body,
-    } = &bindings[table_pos].1
+    } = table_init
     else {
         return None;
     };
@@ -589,15 +1941,20 @@ fn probe_table_shape<'e>(
     if !pairs.is_empty() {
         return None;
     }
-    // The table loop's vars sit past the let's earlier bindings.
-    let l = base + table_pos;
+    Some((j0, c0, t_body))
+}
+
+/// A probe-table builder test: `(if (>= j q) acc (recur ...))`
+/// (test flipped). Returns the call, the bound, the recur
+/// args, and the term.
+fn probe_table_test(t_body: &[Expr], l: usize) -> Option<(&DirectCall, &Expr, &[Expr], &Expr)> {
     let [
         Expr::If {
             test: t_test,
             then: t_then,
             els: t_els,
         },
-    ] = &t_body[..]
+    ] = t_body
     else {
         return None;
     };
@@ -606,7 +1963,7 @@ fn probe_table_shape<'e>(
     };
     if crate::vm_ops::core_name(t_ge) != Some(">=") {
         return None;
-    };
+    }
     let [Expr::Local(tj), q] = t_ge.args.as_slice() else {
         return None;
     };
@@ -621,7 +1978,24 @@ fn probe_table_shape<'e>(
     if !table_twt {
         return None;
     }
-    let [j_step, c_step, t_step] = t_recur.as_slice() else {
+    Some((t_ge, q, t_recur, t_term))
+}
+
+/// Probe-table builder steps: `(inc j)`, `(rem (* c g) p)`,
+/// and `(assoc t c j)`. Returns the calls plus `g` and `p`.
+fn probe_table_steps<'e>(
+    t_recur: &'e [Expr],
+    t_term: &'e Expr,
+    l: usize,
+) -> Option<(
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e Expr,
+    &'e Expr,
+)> {
+    let [j_step, c_step, t_step] = t_recur else {
         return None;
     };
     let Expr::DirectNative(inc) = j_step else {
@@ -629,7 +2003,7 @@ fn probe_table_shape<'e>(
     };
     if crate::vm_ops::core_name(inc) != Some("inc") {
         return None;
-    };
+    }
     let [Expr::Local(ij)] = inc.args.as_slice() else {
         return None;
     };
@@ -641,13 +2015,13 @@ fn probe_table_shape<'e>(
     };
     if crate::vm_ops::core_name(rem) != Some("rem") {
         return None;
-    };
+    }
     let [Expr::DirectNative(mul), p] = rem.args.as_slice() else {
         return None;
     };
     if crate::vm_ops::core_name(mul) != Some("*") {
         return None;
-    };
+    }
     let [Expr::Local(mc), g] = mul.args.as_slice() else {
         return None;
     };
@@ -659,7 +2033,7 @@ fn probe_table_shape<'e>(
     };
     if crate::vm_ops::core_name(assoc) != Some("assoc") {
         return None;
-    };
+    }
     let [Expr::Local(at), Expr::Local(ak), Expr::Local(av)] = assoc.args.as_slice() else {
         return None;
     };
@@ -672,9 +2046,25 @@ fn probe_table_shape<'e>(
     if *t_term != l + 2 {
         return None;
     }
-    // The table stays unread everywhere but the probe. Its own
-    // init is exempt: the table is unbound there (and the loop's
-    // counter reuses the index), so it cannot reference it.
+    Some((inc, rem, mul, assoc, g, p))
+}
+
+/// Whether the table stays unread everywhere but the probe
+/// (its own init is exempt: the table is unbound there, and
+/// the loop's counter reuses the index, so it cannot reference
+/// it).
+#[allow(clippy::too_many_arguments)]
+fn probe_no_table(
+    bindings: &[(Pattern, Expr)],
+    table_pos: usize,
+    d_bindings: &[(Pattern, Expr)],
+    d_test: &Expr,
+    key: &Expr,
+    l_bindings: &[(Pattern, Expr)],
+    dk_pos: usize,
+    l_recur: &[Expr],
+    base: usize,
+) -> Option<()> {
     let vis = base + bindings.len() + 16;
     let no_table = |e: &Expr| !crate::vm_live::may_read(e, base, vis, base + table_pos);
     for (i, (_, init)) in bindings.iter().enumerate() {
@@ -700,6 +2090,42 @@ fn probe_table_shape<'e>(
             return None;
         }
     }
+    Some(())
+}
+
+fn probe_table_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    base: usize,
+) -> Option<ProbeTable<'e>> {
+    let (digit, d_bindings, d_body) = probe_let_head(bindings, body)?;
+    // The digit loop's vars sit past the let's own.
+    let d = base + bindings.len();
+    let (d_test, d_ge, e, d_then, d_els) = probe_digit_test(d_body, d)?;
+    // The recur runs under one inner let holding the probe;
+    // the other branch answers the accumulator directly.
+    let (recur_let, d_term, digit_twt) = probe_term_split(d_then, d_els)?;
+    let Expr::Local(d_term) = d_term else {
+        return None;
+    };
+    if *d_term != d + 1 {
+        return None;
+    }
+    let k0 = &d_bindings[0].1;
+    let (dk_pos, get_call, key, table_idx, l_bindings, l_recur) = probe_recur_scan(recur_let)?;
+    if table_idx < base || table_idx >= base + bindings.len() {
+        return None;
+    }
+    let table_pos = table_idx - base;
+    // The table binding builds the geometric progression.
+    let (j0, c0, t_body) = probe_table_head(&bindings[table_pos].1)?;
+    // The table loop's vars sit past the let's earlier bindings.
+    let l = base + table_pos;
+    let (t_ge, q, t_recur, t_term) = probe_table_test(t_body, l)?;
+    let (inc, rem, mul, assoc, g, p) = probe_table_steps(t_recur, t_term, l)?;
+    probe_no_table(
+        bindings, table_pos, d_bindings, d_test, key, l_bindings, dk_pos, l_recur, base,
+    )?;
     let mut linits = Vec::with_capacity(l_bindings.len());
     for (i, (_, init)) in l_bindings.iter().enumerate() {
         linits.push(if i == dk_pos { None } else { Some(init) });
@@ -866,58 +2292,96 @@ fn memo_pure_op(name: &str) -> bool {
 /// two call sites (branching recursion recomputes). Anything
 /// else — host calls, higher-order natives, closed-over fns,
 /// mutation, IO, time, randomness, bindings, traps — declines.
-fn memo_rec_shape<'e>(body: &'e [Expr]) -> Option<MemoRec<'e>> {
-    struct Walk<'e> {
-        sites: Vec<&'e DirectCall>,
-        var: Option<&'e clj_value::Var>,
-        calls: usize,
-    }
-    fn walk<'e>(e: &'e Expr, w: &mut Walk<'e>) -> bool {
-        match e {
-            Expr::Local(_) | Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) => true,
-            Expr::If { test, then, els } => walk(test, w) && walk(then, w) && walk(els, w),
-            Expr::Do(body) => body.iter().all(|e| walk(e, w)),
-            Expr::Let { bindings, body } => {
-                bindings.iter().all(|(_, init)| walk(init, w)) && body.iter().all(|e| walk(e, w))
-            }
-            Expr::Loop { bindings, body } => {
-                bindings.iter().all(|(_, init)| walk(init, w)) && body.iter().all(|e| walk(e, w))
-            }
-            Expr::Recur(args) => args.iter().all(|e| walk(e, w)),
-            Expr::VecLit(items, None) => items.iter().all(|e| walk(e, w)),
-            Expr::SetLit(items, None) => items.iter().all(|e| walk(e, w)),
-            Expr::MapLit(pairs, None) => pairs.iter().all(|(k, v)| walk(k, w) && walk(v, w)),
-            Expr::DirectNative(call) => {
-                let Some(name) = crate::vm_ops::core_name(call) else {
-                    return false;
-                };
-                if !memo_pure_op(name) {
-                    return false;
-                }
-                w.sites.push(call);
-                call.args.iter().all(|e| walk(e, w))
-            }
-            Expr::Invoke { head, args, .. } => {
-                let Expr::Global(v) = head.as_ref() else {
-                    return false;
-                };
-                match w.var {
-                    None => w.var = Some(v),
-                    Some(u) if u.id == v.id => {}
-                    Some(_) => return false,
-                }
-                w.calls += 1;
-                args.iter().all(|e| walk(e, w))
-            }
-            _ => false,
+/// A `memo_rec_shape` walk: bypassed op sites, the single
+/// self var, and the self-call count.
+struct MemoWalk<'e> {
+    sites: Vec<&'e DirectCall>,
+    var: Option<&'e clj_value::Var>,
+    calls: usize,
+}
+
+/// Whether every form walks memo-clean (see `memo_walk`).
+fn memo_all<'e>(items: &'e [Expr], w: &mut MemoWalk<'e>) -> bool {
+    items.iter().all(|e| memo_walk(e, w))
+}
+
+/// Whether every binding init walks memo-clean.
+fn memo_all_inits<'e>(bindings: &'e [(Pattern, Expr)], w: &mut MemoWalk<'e>) -> bool {
+    bindings.iter().all(|(_, init)| memo_walk(init, w))
+}
+
+/// Whether every map pair walks memo-clean.
+fn memo_all_pairs<'e>(pairs: &'e [(Expr, Expr)], w: &mut MemoWalk<'e>) -> bool {
+    pairs
+        .iter()
+        .all(|(k, v)| memo_walk(k, w) && memo_walk(v, w))
+}
+
+/// One `memo_walk` branching form: `None` for any other form.
+fn memo_walk_branch<'e>(e: &'e Expr, w: &mut MemoWalk<'e>) -> Option<bool> {
+    match e {
+        Expr::If { test, then, els } => {
+            Some(memo_walk(test, w) && memo_walk(then, w) && memo_walk(els, w))
         }
+        Expr::Do(body) => Some(memo_all(body, w)),
+        Expr::Let { bindings, body } => Some(memo_all_inits(bindings, w) && memo_all(body, w)),
+        Expr::Loop { bindings, body } => Some(memo_all_inits(bindings, w) && memo_all(body, w)),
+        _ => None,
     }
-    let mut w = Walk {
+}
+
+/// One `memo_walk` direct call: a pure core op over clean args.
+fn memo_walk_native<'e>(call: &'e DirectCall, w: &mut MemoWalk<'e>) -> bool {
+    let Some(name) = crate::vm_ops::core_name(call) else {
+        return false;
+    };
+    if !memo_pure_op(name) {
+        return false;
+    }
+    w.sites.push(call);
+    memo_all(&call.args, w)
+}
+
+/// One `memo_walk` invoke: the single self var over clean args.
+fn memo_walk_invoke<'e>(head: &'e Expr, args: &'e [Expr], w: &mut MemoWalk<'e>) -> bool {
+    let Expr::Global(v) = head else {
+        return false;
+    };
+    match w.var {
+        None => w.var = Some(v),
+        Some(u) if u.id == v.id => {}
+        Some(_) => return false,
+    }
+    w.calls += 1;
+    memo_all(args, w)
+}
+
+/// Whether `e` is memo-clean: atoms, branches, plain literals,
+/// pure core ops, and invokes of the single self var (anything
+/// else declines).
+fn memo_walk<'e>(e: &'e Expr, w: &mut MemoWalk<'e>) -> bool {
+    if let Some(out) = memo_walk_branch(e, w) {
+        return out;
+    }
+    match e {
+        Expr::Local(_) | Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) => true,
+        Expr::Recur(args) => memo_all(args, w),
+        Expr::VecLit(items, None) => memo_all(items, w),
+        Expr::SetLit(items, None) => memo_all(items, w),
+        Expr::MapLit(pairs, None) => memo_all_pairs(pairs, w),
+        Expr::DirectNative(call) => memo_walk_native(call, w),
+        Expr::Invoke { head, args, .. } => memo_walk_invoke(head, args, w),
+        _ => false,
+    }
+}
+
+fn memo_rec_shape<'e>(body: &'e [Expr]) -> Option<MemoRec<'e>> {
+    let mut w = MemoWalk {
         sites: Vec::new(),
         var: None,
         calls: 0,
     };
-    if !body.iter().all(|e| walk(e, &mut w)) {
+    if !memo_all(body, &mut w) {
         return None;
     }
     if w.calls < 2 {
@@ -984,74 +2448,87 @@ enum QueenOp {
 
 /// Match a guard key over row `r` and column `c` (`inc`/`dec`
 /// normalize; anything else declines).
+/// One `queen_key_match` operator name as a checked op.
+fn queen_op(op: &str) -> Option<QueenOp> {
+    match op {
+        "+" => Some(QueenOp::Add),
+        "-" => Some(QueenOp::Sub),
+        "*" => Some(QueenOp::Mul),
+        "quot" => Some(QueenOp::Quot),
+        "rem" => Some(QueenOp::Rem),
+        _ => None,
+    }
+}
+
+/// One `queen_key_match` arithmetic call: `inc`/`dec` or a
+/// two-arg checked op over matched keys.
+fn queen_key_call(call: &DirectCall, r: usize, c: usize) -> Option<QueenKey> {
+    let name = crate::vm_ops::core_name(call)?;
+    match (name, call.args.as_slice()) {
+        ("inc", [x]) => Some(QueenKey::Arith(
+            QueenOp::Add,
+            Box::new(queen_key_match(x, r, c)?),
+            Box::new(QueenKey::Lit(1)),
+        )),
+        ("dec", [x]) => Some(QueenKey::Arith(
+            QueenOp::Sub,
+            Box::new(queen_key_match(x, r, c)?),
+            Box::new(QueenKey::Lit(1)),
+        )),
+        (op, [a, b]) => Some(QueenKey::Arith(
+            queen_op(op)?,
+            Box::new(queen_key_match(a, r, c)?),
+            Box::new(queen_key_match(b, r, c)?),
+        )),
+        _ => None,
+    }
+}
+
 fn queen_key_match(e: &Expr, r: usize, c: usize) -> Option<QueenKey> {
     match e {
         Expr::Local(i) if *i == c => Some(QueenKey::Col),
         Expr::Local(i) if *i == r => Some(QueenKey::Row),
         Expr::Literal(Value::Int(n)) => Some(QueenKey::Lit(*n)),
-        Expr::DirectNative(call) => {
-            let name = crate::vm_ops::core_name(call)?;
-            match (name, call.args.as_slice()) {
-                ("inc", [x]) => Some(QueenKey::Arith(
-                    QueenOp::Add,
-                    Box::new(queen_key_match(x, r, c)?),
-                    Box::new(QueenKey::Lit(1)),
-                )),
-                ("dec", [x]) => Some(QueenKey::Arith(
-                    QueenOp::Sub,
-                    Box::new(queen_key_match(x, r, c)?),
-                    Box::new(QueenKey::Lit(1)),
-                )),
-                (op, [a, b]) => {
-                    let op = match op {
-                        "+" => QueenOp::Add,
-                        "-" => QueenOp::Sub,
-                        "*" => QueenOp::Mul,
-                        "quot" => QueenOp::Quot,
-                        "rem" => QueenOp::Rem,
-                        _ => return None,
-                    };
-                    Some(QueenKey::Arith(
-                        op,
-                        Box::new(queen_key_match(a, r, c)?),
-                        Box::new(queen_key_match(b, r, c)?),
-                    ))
-                }
-                _ => None,
-            }
-        }
+        Expr::DirectNative(call) => queen_key_call(call, r, c),
         _ => None,
+    }
+}
+
+/// One `queen_key_eval` arithmetic step, with Clojure's overflow
+/// and divide-by-zero errors.
+#[inline]
+fn queen_arith(op: &QueenOp, x: i64, y: i64) -> Result<i64, NativeError> {
+    let over = || NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned());
+    let div0 = || NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned());
+    match op {
+        QueenOp::Add => x.checked_add(y).ok_or_else(over),
+        QueenOp::Sub => x.checked_sub(y).ok_or_else(over),
+        QueenOp::Mul => x.checked_mul(y).ok_or_else(over),
+        QueenOp::Quot => {
+            if y == 0 {
+                return Err(div0());
+            }
+            x.checked_div(y).ok_or_else(over)
+        }
+        QueenOp::Rem => {
+            if y == 0 {
+                return Err(div0());
+            }
+            x.checked_rem(y).ok_or_else(over)
+        }
     }
 }
 
 /// Evaluate a guard key with checked arithmetic, throwing exactly
 /// like the ordinary ops (`long overflow`, `/ by zero`).
 fn queen_key_eval(k: &QueenKey, r: i64, c: i64) -> Result<i64, NativeError> {
-    let over = || NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned());
-    let div0 = || NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned());
     match k {
         QueenKey::Col => Ok(c),
         QueenKey::Row => Ok(r),
         QueenKey::Lit(n) => Ok(*n),
         QueenKey::Arith(op, a, b) => {
             let (x, y) = (queen_key_eval(a, r, c)?, queen_key_eval(b, r, c)?);
-            match op {
-                QueenOp::Add => x.checked_add(y).ok_or_else(over),
-                QueenOp::Sub => x.checked_sub(y).ok_or_else(over),
-                QueenOp::Mul => x.checked_mul(y).ok_or_else(over),
-                QueenOp::Quot => {
-                    if y == 0 {
-                        return Err(div0());
-                    }
-                    x.checked_div(y).ok_or_else(over)
-                }
-                QueenOp::Rem => {
-                    if y == 0 {
-                        return Err(div0());
-                    }
-                    x.checked_rem(y).ok_or_else(over)
-                }
-            }
+            queen_arith(op, x, y)
         }
     }
 }
@@ -1171,6 +2648,58 @@ fn kd_axis_tests(e: &Expr, base: usize, orred: bool) -> Option<Var> {
 /// Match the point leaf `(let [[x y] (:pt node)] (if (and
 /// (<= q0 (* 2 x) q1) (<= q2 (* 2 y) q3)) [[x y]] []))`: the
 /// destructure binds two fresh locals, used consistently.
+/// One `kd_leaf_shape` axis check: `(<= lo (* 2 v) hi)` over
+/// the query slots, returning the point slot.
+fn kd_leaf_axis<'e>(
+    le: &'e Expr,
+    qi: usize,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<usize> {
+    let le_call = core_call(le, "<=", 3)?;
+    let [lo, mid, hi] = le_call.args.as_slice() else {
+        return None;
+    };
+    if fill_local(lo)? != base + 1 + 2 * qi || fill_local(hi)? != base + 2 + 2 * qi {
+        return None;
+    }
+    let mul = core_call(mid, "*", 2)?;
+    sites.push(mul);
+    let var = match mul.args.as_slice() {
+        [Expr::Literal(Value::Int(2)), v] | [v, Expr::Literal(Value::Int(2))] => v,
+        _ => return None,
+    };
+    let v = fill_local(var)?;
+    if v < base + 9 {
+        return None;
+    }
+    sites.push(le_call);
+    Some(v)
+}
+
+/// A `kd_leaf_shape` emit: `[[x y]]` on hit, `[]` on miss.
+fn kd_leaf_emit(then: &Expr, els: &Expr, x: usize, y: usize) -> Option<()> {
+    let Expr::VecLit(items, None) = then else {
+        return None;
+    };
+    let [Expr::VecLit(pair, None)] = items.as_slice() else {
+        return None;
+    };
+    let [Expr::Local(px), Expr::Local(py)] = pair.as_slice() else {
+        return None;
+    };
+    if (*px, *py) != (x, y) {
+        return None;
+    }
+    let Expr::VecLit(items, None) = els else {
+        return None;
+    };
+    if !items.is_empty() {
+        return None;
+    }
+    Some(())
+}
+
 fn kd_leaf_shape<'e>(
     e: &'e Expr,
     base: usize,
@@ -1199,52 +2728,18 @@ fn kd_leaf_shape<'e>(
     let (le0, le1) = cmp_and_shape(test)?;
     let mut xy: Option<(usize, usize)> = None;
     for (le, qi) in [(le0, 0), (le1, 1)] {
-        let le_call = core_call(le, "<=", 3)?;
-        let [lo, mid, hi] = le_call.args.as_slice() else {
-            return None;
-        };
-        if fill_local(lo)? != base + 1 + 2 * qi || fill_local(hi)? != base + 2 + 2 * qi {
-            return None;
-        }
-        let mul = core_call(mid, "*", 2)?;
-        sites.push(mul);
-        let var = match mul.args.as_slice() {
-            [Expr::Literal(Value::Int(2)), v] | [v, Expr::Literal(Value::Int(2))] => v,
-            _ => return None,
-        };
-        let v = fill_local(var)?;
-        if v < base + 9 {
-            return None;
-        }
+        let v = kd_leaf_axis(le, qi, base, sites)?;
         xy = match (xy, qi) {
             (None, 0) => Some((v, usize::MAX)),
             (Some((x, _)), 1) if v != x => Some((x, v)),
             _ => return None,
         };
-        sites.push(le_call);
     }
     let (x, y) = xy?;
     if y == usize::MAX {
         return None;
     }
-    let Expr::VecLit(items, None) = then.as_ref() else {
-        return None;
-    };
-    let [Expr::VecLit(pair, None)] = items.as_slice() else {
-        return None;
-    };
-    let [Expr::Local(px), Expr::Local(py)] = pair.as_slice() else {
-        return None;
-    };
-    if (*px, *py) != (x, y) {
-        return None;
-    }
-    let Expr::VecLit(items, None) = els.as_ref() else {
-        return None;
-    };
-    if !items.is_empty() {
-        return None;
-    }
+    kd_leaf_emit(then.as_ref(), els.as_ref(), x, y)?;
     Some(pt_kw)
 }
 
@@ -1327,6 +2822,53 @@ fn kd_arm_shape<'e>(
 
 /// Match the split visit `(let [s2 (* 2 (:split node))] (if
 /// (zero? (:axis node)) arm0 arm1))`.
+/// One `kd_else_shape` bound arg: an `(inc s)` or a fresh
+/// local agrees with the `s2` slot (the fresh local the arms
+/// read).
+fn kd_else_slot(b: &Expr, base: usize, s2_slot: &mut Option<usize>) -> Option<()> {
+    if let Some(inc) = core_call(b, "inc", 1) {
+        let [Expr::Local(s)] = inc.args.as_slice() else {
+            return None;
+        };
+        match *s2_slot {
+            None => *s2_slot = Some(*s),
+            Some(t) if t == *s => {}
+            Some(_) => return None,
+        }
+    } else if let Some(s) = fill_local(b) {
+        if s >= base + 9 {
+            match *s2_slot {
+                None => *s2_slot = Some(s),
+                Some(t) if t == s => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    Some(())
+}
+
+/// A `kd_else_shape` `s2` slot: the fresh local both arms' bound
+/// updates read.
+fn kd_else_s2(then: &Expr, els: &Expr, base: usize) -> Option<usize> {
+    let mut s2_slot: Option<usize> = None;
+    for arm_e in [then, els] {
+        let vec = core_call(arm_e, "vec", 1)?;
+        let [arg] = vec.args.as_slice() else {
+            return None;
+        };
+        let concat = core_call(arg, "concat", 2)?;
+        for call in concat.args.as_slice() {
+            let Expr::Invoke { args, .. } = call else {
+                return None;
+            };
+            for b in args.iter().skip(5) {
+                kd_else_slot(b, base, &mut s2_slot)?;
+            }
+        }
+    }
+    s2_slot
+}
+
 fn kd_else_shape<'e>(
     e: &'e Expr,
     base: usize,
@@ -1359,41 +2901,7 @@ fn kd_else_shape<'e>(
     };
     let axis_kw = kd_field(ax, node)?;
     sites.push(zero);
-    // The `s2` slot is the fresh local the arms read.
-    let mut s2_slot: Option<usize> = None;
-    for arm_e in [then.as_ref(), els.as_ref()] {
-        let vec = core_call(arm_e, "vec", 1)?;
-        let [arg] = vec.args.as_slice() else {
-            return None;
-        };
-        let concat = core_call(arg, "concat", 2)?;
-        for call in concat.args.as_slice() {
-            let Expr::Invoke { args, .. } = call else {
-                return None;
-            };
-            for b in args.iter().skip(5) {
-                if let Some(inc) = core_call(b, "inc", 1) {
-                    let [Expr::Local(s)] = inc.args.as_slice() else {
-                        return None;
-                    };
-                    match s2_slot {
-                        None => s2_slot = Some(*s),
-                        Some(t) if t == *s => {}
-                        Some(_) => return None,
-                    }
-                } else if let Some(s) = fill_local(b) {
-                    if s >= base + 9 {
-                        match s2_slot {
-                            None => s2_slot = Some(s),
-                            Some(t) if t == s => {}
-                            Some(_) => return None,
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let s2 = s2_slot?;
+    let s2 = kd_else_s2(then.as_ref(), els.as_ref(), base)?;
     let arms = [
         kd_arm_shape(then.as_ref(), base, node, self_id, s2, sites)?,
         kd_arm_shape(els.as_ref(), base, node, self_id, s2, sites)?,
@@ -1561,31 +3069,41 @@ fn kd_disj_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
     let (a0a, a0b) = cmp_and_shape(a0)?;
     let (a1a, a1b) = cmp_and_shape(els)?;
     let mut sites: Vec<&DirectCall> = Vec::new();
-    let sp = core_call(a0a, "some?", 1)?;
-    if fill_local(&sp.args[0])? != 1 {
-        return None;
-    }
-    sites.push(sp);
-    let lt = core_call(a0b, "<", 2)?;
-    if fill_local(&lt.args[0])? != 1 || fill_local(&lt.args[1])? != 2 {
-        return None;
-    }
-    sites.push(lt);
-    let sp = core_call(a1a, "some?", 1)?;
-    if fill_local(&sp.args[0])? != 0 {
-        return None;
-    }
-    sites.push(sp);
-    let gt = core_call(a1b, ">", 2)?;
-    if fill_local(&gt.args[0])? != 0 || fill_local(&gt.args[1])? != 3 {
-        return None;
-    }
-    sites.push(gt);
+    kd_some_slot(a0a, 1, &mut sites)?;
+    kd_cmp_slots(a0b, "<", 1, 2, &mut sites)?;
+    kd_some_slot(a1a, 0, &mut sites)?;
+    kd_cmp_slots(a1b, ">", 0, 3, &mut sites)?;
     Some(sites)
 }
 
 /// Match `(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))`
 /// over `[lo hi rl rh]`: the bypassed op sites.
+/// Match `(some? v)` over the `slot` local, recording the site.
+fn kd_some_slot<'e>(e: &'e Expr, slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let sp = core_call(e, "some?", 1)?;
+    if fill_local(&sp.args[0])? != slot {
+        return None;
+    }
+    sites.push(sp);
+    Some(())
+}
+
+/// Match `(op x y)` over the `s0`/`s1` locals, recording the site.
+fn kd_cmp_slots<'e>(
+    e: &'e Expr,
+    op: &str,
+    s0: usize,
+    s1: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let cmp = core_call(e, op, 2)?;
+    if fill_local(&cmp.args[0])? != s0 || fill_local(&cmp.args[1])? != s1 {
+        return None;
+    }
+    sites.push(cmp);
+    Some(())
+}
+
 fn kd_ins_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
     let body = kd_helper_body(arity, 4)?;
     let mut arms: Vec<&Expr> = Vec::new();
@@ -1602,43 +3120,17 @@ fn kd_ins_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
         return None;
     };
     let mut sites: Vec<&DirectCall> = Vec::new();
-    let sp = core_call(a, "some?", 1)?;
-    if fill_local(&sp.args[0])? != 0 {
-        return None;
-    }
-    sites.push(sp);
-    let sp = core_call(b, "some?", 1)?;
-    if fill_local(&sp.args[0])? != 1 {
-        return None;
-    }
-    sites.push(sp);
-    let ge = core_call(c, ">=", 2)?;
-    if fill_local(&ge.args[0])? != 0 || fill_local(&ge.args[1])? != 2 {
-        return None;
-    }
-    sites.push(ge);
-    let le = core_call(d, "<=", 2)?;
-    if fill_local(&le.args[0])? != 1 || fill_local(&le.args[1])? != 3 {
-        return None;
-    }
-    sites.push(le);
+    kd_some_slot(a, 0, &mut sites)?;
+    kd_some_slot(b, 1, &mut sites)?;
+    kd_cmp_slots(c, ">=", 0, 2, &mut sites)?;
+    kd_cmp_slots(d, "<=", 1, 3, &mut sites)?;
     Some(sites)
 }
 
 /// Match `(nth (nth pts i) k)` with exact slots (either `k`
-/// shape: a local or `(- 1 local)`).
-fn pt_nth2(e: &Expr, pts: usize, i: usize, k: PtKey) -> Option<()> {
-    let nth = core_call(e, "nth", 2)?;
-    let [coll, key] = nth.args.as_slice() else {
-        return None;
-    };
-    let inner = core_call(coll, "nth", 2)?;
-    let [pts_e, i_e] = inner.args.as_slice() else {
-        return None;
-    };
-    if fill_local(pts_e)? != pts || fill_local(i_e)? != i {
-        return None;
-    }
+/// A projected index key: the axis param, one-minus it, or a
+/// literal index.
+fn pt_nth2_key(key: &Expr, k: PtKey) -> Option<()> {
     match k {
         PtKey::Axis(a) => {
             if fill_local(key)? != a {
@@ -1663,6 +3155,22 @@ fn pt_nth2(e: &Expr, pts: usize, i: usize, k: PtKey) -> Option<()> {
     Some(())
 }
 
+/// shape: a local or `(- 1 local)`).
+fn pt_nth2(e: &Expr, pts: usize, i: usize, k: PtKey) -> Option<()> {
+    let nth = core_call(e, "nth", 2)?;
+    let [coll, key] = nth.args.as_slice() else {
+        return None;
+    };
+    let inner = core_call(coll, "nth", 2)?;
+    let [pts_e, i_e] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(pts_e)? != pts || fill_local(i_e)? != i {
+        return None;
+    }
+    pt_nth2_key(key, k)
+}
+
 /// A projected coordinate: the axis param, one-minus it, or a
 /// literal index.
 #[derive(Clone, Copy)]
@@ -1682,12 +3190,13 @@ struct PtBisect<'e> {
 /// (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i)
 /// (- 1 ax)) i]) idx)) mid (quot (+ (count srt) 1) 2)]
 /// [(subvec srt 0 mid) (subvec srt mid)]))` over slots 0..3.
-fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
-    let body = kd_helper_body(arity, 3)?;
-    let Expr::If { test, then, els } = body else {
-        return None;
-    };
-    let mut sites: Vec<&DirectCall> = Vec::new();
+/// A `pt_bisect_shape` guard: `(if (<= (count idx) 1) [idx]
+/// ...)`.
+fn pt_bisect_test<'e>(
+    test: &'e Expr,
+    then: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
     let le = core_call(test, "<=", 2)?;
     let [cnt, one] = le.args.as_slice() else {
         return None;
@@ -1701,7 +3210,7 @@ fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
     }
     sites.push(le);
     sites.push(count);
-    let Expr::VecLit(items, None) = then.as_ref() else {
+    let Expr::VecLit(items, None) = then else {
         return None;
     };
     let [Expr::Local(n)] = items.as_slice() else {
@@ -1710,16 +3219,12 @@ fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
     if *n != 1 {
         return None;
     }
-    let Expr::Let { bindings, body } = els.as_ref() else {
-        return None;
-    };
-    let [
-        (Pattern::Symbol(_), srt_init),
-        (Pattern::Symbol(_), mid_init),
-    ] = bindings.as_slice()
-    else {
-        return None;
-    };
+    Some(())
+}
+
+/// A `pt_bisect_shape` sort: `(vec (sort-by keyfn idx))` with a
+/// projected-coordinate keyfn.
+fn pt_bisect_sort<'e>(srt_init: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let srt_vec = core_call(srt_init, "vec", 1)?;
     let [srt_arg] = srt_vec.args.as_slice() else {
         return None;
@@ -1769,6 +3274,11 @@ fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
     let sub = core_call(k1, "nth", 2)?;
     let sub = core_call(&sub.args[1], "-", 2)?;
     sites.push(sub);
+    Some(())
+}
+
+/// A `pt_bisect_shape` midpoint: `(quot (+ (count srt) 1) 2)`.
+fn pt_bisect_mid<'e>(mid_init: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let quot = core_call(mid_init, "quot", 2)?;
     let [plus, two] = quot.args.as_slice() else {
         return None;
@@ -1790,9 +3300,12 @@ fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
     sites.push(quot);
     sites.push(plus);
     sites.push(count);
-    let [b] = body.as_slice() else {
-        return None;
-    };
+    Some(())
+}
+
+/// `pt_bisect_shape` splits: `[(subvec srt 0 mid) (subvec srt
+/// mid)]`.
+fn pt_bisect_splits<'e>(b: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let Expr::VecLit(splits, None) = b else {
         return None;
     };
@@ -1815,6 +3328,32 @@ fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
         return None;
     }
     sites.push(sub);
+    Some(())
+}
+
+fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
+    let body = kd_helper_body(arity, 3)?;
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    pt_bisect_test(test, then.as_ref(), &mut sites)?;
+    let Expr::Let { bindings, body } = els.as_ref() else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), srt_init),
+        (Pattern::Symbol(_), mid_init),
+    ] = bindings.as_slice()
+    else {
+        return None;
+    };
+    pt_bisect_sort(srt_init, &mut sites)?;
+    pt_bisect_mid(mid_init, &mut sites)?;
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    pt_bisect_splits(b, &mut sites)?;
     Some(PtBisect { sites })
 }
 
@@ -1870,11 +3409,12 @@ fn pt_map_of<'e>(
 /// a xs) xmax (apply b xs) ymin (apply c ys) ymax (apply d
 /// ys) w (- xmax xmin) h (- ymax ymin)] [xmin ymin (+ xmax h
 /// 1) ymin xmin (+ ymax w 1)])` over slots 0..10.
-fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
-    let body = kd_helper_body(arity, 2)?;
-    let Expr::Let { bindings, body } = body else {
-        return None;
-    };
+/// A `pt_triangle_shape` bounds let: the map/apply inits plus
+/// the `w`/`h` forms. Returns the minmax vars and the forms.
+fn pt_tri_bounds<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<([Var; 4], &'e Expr, &'e Expr)> {
     let [
         (Pattern::Symbol(_), xs),
         (Pattern::Symbol(_), ys),
@@ -1884,36 +3424,62 @@ fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
         (Pattern::Symbol(_), ymax),
         (Pattern::Symbol(_), w),
         (Pattern::Symbol(_), h),
-    ] = bindings.as_slice()
+    ] = bindings
     else {
         return None;
     };
-    let mut sites: Vec<&DirectCall> = Vec::new();
-    pt_map_of(xs, 0, 2, &mut sites)?;
-    pt_map_of(ys, 1, 3, &mut sites)?;
+    pt_map_of(xs, 0, 2, sites)?;
+    pt_map_of(ys, 1, 3, sites)?;
     let minmax = [
-        pt_apply_of(xmin, 2, &mut sites)?,
-        pt_apply_of(xmax, 2, &mut sites)?,
-        pt_apply_of(ymin, 3, &mut sites)?,
-        pt_apply_of(ymax, 3, &mut sites)?,
+        pt_apply_of(xmin, 2, sites)?,
+        pt_apply_of(xmax, 2, sites)?,
+        pt_apply_of(ymin, 3, sites)?,
+        pt_apply_of(ymax, 3, sites)?,
     ];
-    let w_sub = core_call(w, "-", 2)?;
-    let [a, b] = w_sub.args.as_slice() else {
+    Some((minmax, w, h))
+}
+
+/// One `pt_triangle_shape` extent: `(- s0 s1)`.
+fn pt_tri_sub<'e>(
+    e: &'e Expr,
+    s0: usize,
+    s1: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let sub = core_call(e, "-", 2)?;
+    let [a, b] = sub.args.as_slice() else {
         return None;
     };
-    if fill_local(a)? != 5 || fill_local(b)? != 4 {
+    if fill_local(a)? != s0 || fill_local(b)? != s1 {
         return None;
     }
-    sites.push(w_sub);
-    let h_sub = core_call(h, "-", 2)?;
-    let [a, b] = h_sub.args.as_slice() else {
+    sites.push(sub);
+    Some(())
+}
+
+/// One `pt_triangle_shape` corner: `(+ s0 s1 1)`.
+fn pt_tri_plus<'e>(
+    e: &'e Expr,
+    s0: usize,
+    s1: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let plus = core_call(e, "+", 3)?;
+    let [a, x, one] = plus.args.as_slice() else {
         return None;
     };
-    if fill_local(a)? != 7 || fill_local(b)? != 6 {
+    if fill_local(a)? != s0 || fill_local(x)? != s1 || !matches!(one, Expr::Literal(Value::Int(1)))
+    {
         return None;
     }
-    sites.push(h_sub);
-    let [b] = body.as_slice() else {
+    sites.push(plus);
+    Some(())
+}
+
+/// A `pt_triangle_shape` emit: `[xmin ymin (+ xmax h 1) ymin
+/// xmin (+ ymax w 1)]`.
+fn pt_tri_items<'e>(body: &'e [Expr], sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let [b] = body else {
         return None;
     };
     let Expr::VecLit(items, None) = b else {
@@ -1922,29 +3488,26 @@ fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
     let [v0, v1, v2, v3, v4, v5] = items.as_slice() else {
         return None;
     };
-    // `[xmin ymin (+ xmax h 1) ymin xmin (+ ymax w 1)]`.
     if fill_local(v0)? != 4 || fill_local(v1)? != 6 {
         return None;
     }
-    let plus = core_call(v2, "+", 3)?;
-    let [a, hh, one] = plus.args.as_slice() else {
-        return None;
-    };
-    if fill_local(a)? != 5 || fill_local(hh)? != 9 || !matches!(one, Expr::Literal(Value::Int(1))) {
-        return None;
-    }
-    sites.push(plus);
+    pt_tri_plus(v2, 5, 9, sites)?;
     if fill_local(v3)? != 6 || fill_local(v4)? != 4 {
         return None;
     }
-    let plus = core_call(v5, "+", 3)?;
-    let [a, w_, one] = plus.args.as_slice() else {
+    pt_tri_plus(v5, 7, 8, sites)
+}
+
+fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
+    let body = kd_helper_body(arity, 2)?;
+    let Expr::Let { bindings, body } = body else {
         return None;
     };
-    if fill_local(a)? != 7 || fill_local(w_)? != 8 || !matches!(one, Expr::Literal(Value::Int(1))) {
-        return None;
-    }
-    sites.push(plus);
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let (minmax, w, h) = pt_tri_bounds(bindings, &mut sites)?;
+    pt_tri_sub(w, 5, 4, &mut sites)?;
+    pt_tri_sub(h, 7, 6, &mut sites)?;
+    pt_tri_items(body, &mut sites)?;
     Some(PtTriangle { minmax, sites })
 }
 
@@ -2105,20 +3668,10 @@ fn pt_self_var(kids_init: &Expr) -> Option<Var> {
 /// Match `(mapv (fn [c] (let [u (self pts c)] [(if (:leaf
 /// u) nil (tri pts c)) u])) classes)`: built kids with
 /// reported triangles.
-fn pt_kids_shape<'e>(
-    e: &'e Expr,
-    base: usize,
-    self_id: u64,
-    sites: &mut Vec<&'e DirectCall>,
-) -> Option<(Var, Value)> {
-    let mapv = core_call(e, "mapv", 2)?;
-    let [kfn_e, coll_e] = mapv.args.as_slice() else {
-        return None;
-    };
-    if fill_local(coll_e)? != base + 2 {
-        return None;
-    }
-    sites.push(mapv);
+/// A `pt_kids_shape` self call: `(let [u (self p c)] b)`
+/// with `c` in the kids init (visible base+3). Returns the
+/// let's body.
+fn pt_kids_call(kfn_e: &Expr, base: usize, self_id: u64) -> Option<&Expr> {
     let Expr::Fn(kfn) = kfn_e else {
         return None;
     };
@@ -2159,15 +3712,13 @@ fn pt_kids_shape<'e>(
     let [b] = body.as_slice() else {
         return None;
     };
-    let Expr::VecLit(items, None) = b else {
-        return None;
-    };
-    let [tri, u] = items.as_slice() else {
-        return None;
-    };
-    if fill_local(u)? != base + 4 {
-        return None;
-    }
+    Some(b)
+}
+
+/// A `pt_kids_shape` triangle: `(if wleaf nil (tri p c))`
+/// (allowing a one-form `do` around the call). Returns the
+/// wleaf keyword and the triangle var.
+fn pt_kids_tri(tri: &Expr, base: usize) -> Option<(clj_value::Keyword, Var)> {
     let Expr::If { test, then, els } = tri else {
         return None;
     };
@@ -2194,7 +3745,35 @@ fn pt_kids_shape<'e>(
     if fill_local(p)? != base || fill_local(c)? != base + 3 {
         return None;
     }
-    Some((t.clone(), Value::Keyword(wleaf)))
+    Some((wleaf, t.clone()))
+}
+
+fn pt_kids_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    self_id: u64,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(Var, Value)> {
+    let mapv = core_call(e, "mapv", 2)?;
+    let [kfn_e, coll_e] = mapv.args.as_slice() else {
+        return None;
+    };
+    if fill_local(coll_e)? != base + 2 {
+        return None;
+    }
+    sites.push(mapv);
+    let b = pt_kids_call(kfn_e, base, self_id)?;
+    let Expr::VecLit(items, None) = b else {
+        return None;
+    };
+    let [tri, u] = items.as_slice() else {
+        return None;
+    };
+    if fill_local(u)? != base + 4 {
+        return None;
+    }
+    let (wleaf, t) = pt_kids_tri(tri, base)?;
+    Some((t, Value::Keyword(wleaf)))
 }
 
 /// Match `{:leaf bool :kids kids :count (count idx)}` (keys
@@ -2313,6 +3892,32 @@ fn pt_is_core(f: &Value, display: &str) -> bool {
     crate::ext::as_native(f).is_some_and(|n| &*n.display == display)
 }
 
+/// Whether two optional arity tables are the same tables (a
+/// `pt_helpers` cache hit compares both pairs).
+fn same_code_tables<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Whether the cached `pt_helpers` minmax vars still resolve to the
+/// core min/max pair.
+fn pt_minmax_ok(ev: &mut Evaluator, minmax: &[Var; 4]) -> bool {
+    for (v, want) in minmax.iter().zip([
+        "clojure.core/min",
+        "clojure.core/max",
+        "clojure.core/min",
+        "clojure.core/max",
+    ]) {
+        let root = ev.deref_var_cached(v.id, &v.sym);
+        if !pt_is_core(&root, want) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolve and shape-match the bisect/triangle helpers (cached
 /// by code identity) and check the extremum vars still hold
 /// core min/max in role order. Anything else declines.
@@ -2329,13 +3934,7 @@ fn pt_helpers(
     let Ok(mut h) = cache.lock() else {
         return None;
     };
-    let hit = [&h.bisect, &h.tri]
-        .into_iter()
-        .zip([&bcode, &tcode])
-        .all(|(a, b)| match (a, b) {
-            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-            _ => false,
-        });
+    let hit = same_code_tables(&h.bisect, &bcode) && same_code_tables(&h.tri, &tcode);
     if !hit {
         let bsites = pt_bisect_shape(kd_find_arity(&bcode, 3)?)?;
         let tsites = pt_triangle_shape(kd_find_arity(&tcode, 2)?)?;
@@ -2349,20 +3948,12 @@ fn pt_helpers(
             .map(|c| crate::vm_ops::Site::new(site_of(c)))
             .collect();
     }
-    if !h.sites.iter().all(|s| s.valid(ev)) {
+    if !sites_ok(&h.sites, ev) {
         return None;
     }
     let minmax = h.minmax.clone()?;
-    for (v, want) in minmax.iter().zip([
-        "clojure.core/min",
-        "clojure.core/max",
-        "clojure.core/min",
-        "clojure.core/max",
-    ]) {
-        let root = ev.deref_var_cached(v.id, &v.sym);
-        if !pt_is_core(&root, want) {
-            return None;
-        }
+    if !pt_minmax_ok(ev, &minmax) {
+        return None;
     }
     Some(())
 }
@@ -2441,41 +4032,52 @@ fn pt_items(idx: &Value) -> Option<Vec<Value>> {
 
 /// One native triangle over materialized index items: a single
 /// min/max pass plus the seven-element box vector.
-fn pt_triangle_native(pts: &Vector, items: &[Value]) -> Option<Value> {
-    // Strict wins from the first point, like the `min`/`max`
-    // left fold (ties keep the incumbent).
-    let mut bounds: Option<(i64, i64, i64, i64)> = None;
-    for v in items {
-        let Value::Int(i) = v else {
-            return None;
-        };
-        let Ok(j) = usize::try_from(*i) else {
-            return None;
-        };
-        let pt = pts.get(j)?;
-        let Value::Vector(ptv) = &pt else {
-            return None;
-        };
-        let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
-            return None;
-        };
-        match &mut bounds {
-            None => bounds = Some((x, x, y, y)),
-            Some((xmin, xmax, ymin, ymax)) => {
-                if x < *xmin {
-                    *xmin = x;
-                }
-                if x > *xmax {
-                    *xmax = x;
-                }
-                if y < *ymin {
-                    *ymin = y;
-                }
-                if y > *ymax {
-                    *ymax = y;
-                }
+/// One `pt_triangle_native` point's coordinates.
+fn pt_native_pt(pts: &Vector, v: &Value) -> Option<(i64, i64)> {
+    let Value::Int(i) = v else {
+        return None;
+    };
+    let Ok(j) = usize::try_from(*i) else {
+        return None;
+    };
+    let pt = pts.get(j)?;
+    let Value::Vector(ptv) = &pt else {
+        return None;
+    };
+    let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
+        return None;
+    };
+    Some((x, y))
+}
+
+/// Fold one point into `pt_triangle_native` bounds (strict wins
+/// from the first point, like the `min`/`max` left fold: ties
+/// keep the incumbent).
+fn pt_native_fold(bounds: &mut Option<(i64, i64, i64, i64)>, x: i64, y: i64) {
+    match bounds {
+        None => *bounds = Some((x, x, y, y)),
+        Some((xmin, xmax, ymin, ymax)) => {
+            if x < *xmin {
+                *xmin = x;
+            }
+            if x > *xmax {
+                *xmax = x;
+            }
+            if y < *ymin {
+                *ymin = y;
+            }
+            if y > *ymax {
+                *ymax = y;
             }
         }
+    }
+}
+
+fn pt_triangle_native(pts: &Vector, items: &[Value]) -> Option<Value> {
+    let mut bounds: Option<(i64, i64, i64, i64)> = None;
+    for v in items {
+        let (x, y) = pt_native_pt(pts, v)?;
+        pt_native_fold(&mut bounds, x, y);
     }
     let (xmin, xmax, ymin, ymax) = bounds?;
     let w = xmax.checked_sub(xmin)?;
@@ -2498,6 +4100,48 @@ fn pt_build(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signa
     ev.guarded_call(|ev| pt_build_inner(ev, ctx, idx))
 }
 
+/// One `pt_build_inner` leaf: the point map for a singleton.
+fn pt_build_leaf(
+    ev: &mut Evaluator,
+    ctx: &PtCtx,
+    ptsv: &Vector,
+    items: &[Value],
+    idx: &Value,
+) -> Result<Value, Signal> {
+    let Value::Int(j) = items[0] else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    let Ok(j) = usize::try_from(j) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    let Some(pt) = ptsv.get(j) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    pt_map3(ev, &ctx.leaf_keys, [&ctx.leaf_flag, &pt, &ctx.leaf_count])
+}
+
+/// `pt_build_inner` classes in mapcat order: bisect-0, then
+/// bisect-1 per half. (`items` is never a singleton here (the
+/// leaf took it), so bisect-0 always splits; empty regresses
+/// like ordinary.)
+fn pt_build_classes(ptsv: &Vector, items: &[Value], idx: &Value) -> Option<Vec<Value>> {
+    let mut classes: Vec<Value> = Vec::new();
+    if items.is_empty() {
+        classes.push(idx.clone());
+    } else {
+        let halves = pt_bisect_native(ptsv, items, 0)?;
+        for half in &halves {
+            let half_items = pt_items(half)?;
+            if half_items.len() <= 1 {
+                classes.push(half.clone());
+                continue;
+            }
+            classes.extend(pt_bisect_native(ptsv, &half_items, 1)?);
+        }
+    }
+    Some(classes)
+}
+
 fn pt_build_inner(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
     let Value::Vector(ptsv) = &ctx.pts else {
         return pt_body_fallback(ev, ctx, idx);
@@ -2506,42 +4150,11 @@ fn pt_build_inner(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value,
         return pt_body_fallback(ev, ctx, idx);
     };
     if items.len() == 1 {
-        let Value::Int(j) = items[0] else {
-            return pt_body_fallback(ev, ctx, idx);
-        };
-        let Ok(j) = usize::try_from(j) else {
-            return pt_body_fallback(ev, ctx, idx);
-        };
-        let Some(pt) = ptsv.get(j) else {
-            return pt_body_fallback(ev, ctx, idx);
-        };
-        return pt_map3(ev, &ctx.leaf_keys, [&ctx.leaf_flag, &pt, &ctx.leaf_count]);
+        return pt_build_leaf(ev, ctx, ptsv, &items, idx);
     }
-    // Classes in mapcat order: bisect-0, then bisect-1 per half.
-    // (`items` is never a singleton here (the leaf took it), so
-    // bisect-0 always splits; empty regresses like ordinary.)
-    let mut classes: Vec<Value> = Vec::new();
-    if items.is_empty() {
-        classes.push(idx.clone());
-    } else {
-        let halves = match pt_bisect_native(ptsv, &items, 0) {
-            Some(h) => h,
-            None => return pt_body_fallback(ev, ctx, idx),
-        };
-        for half in &halves {
-            let Some(half_items) = pt_items(half) else {
-                return pt_body_fallback(ev, ctx, idx);
-            };
-            if half_items.len() <= 1 {
-                classes.push(half.clone());
-                continue;
-            }
-            match pt_bisect_native(ptsv, &half_items, 1) {
-                Some(qs) => classes.extend(qs),
-                None => return pt_body_fallback(ev, ctx, idx),
-            }
-        }
-    }
+    let Some(classes) = pt_build_classes(ptsv, &items, idx) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
     let mut kids: Vec<Value> = Vec::with_capacity(classes.len());
     for c in &classes {
         let u = pt_build(ev, ctx, c)?;
@@ -2622,47 +4235,53 @@ fn bw_reduce<'e>(
 
 /// Match `(nth (nth gam tt) i)` (`j` none) / `(nth (nth
 /// (nth xi tt) i) j)` over known slots.
+/// One `bw_gamut` single index: `(nth gam-coll i)` with coll
+/// `(nth gam tt)`.
+fn bw_gamut_1(coll: &Expr, last: &Expr, base: usize, tt: usize, i: usize) -> Option<()> {
+    if fill_local(last)? != i {
+        return None;
+    }
+    let inner = core_call(coll, "nth", 2)?;
+    let [g, t] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(g)? != base + 3 || fill_local(t)? != tt {
+        return None;
+    }
+    Some(())
+}
+
+/// One `bw_gamut` double index: `(nth xi-coll j)` with coll
+/// `(nth (nth xi tt) i)`.
+fn bw_gamut_2(coll: &Expr, last: &Expr, base: usize, tt: usize, i: usize, j: usize) -> Option<()> {
+    if fill_local(last)? != j {
+        return None;
+    }
+    let mid = core_call(coll, "nth", 2)?;
+    let [coll2, ii] = mid.args.as_slice() else {
+        return None;
+    };
+    if fill_local(ii)? != i {
+        return None;
+    }
+    let inner = core_call(coll2, "nth", 2)?;
+    let [x, t] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(x)? != base + 4 || fill_local(t)? != tt {
+        return None;
+    }
+    Some(())
+}
+
 fn bw_gamut(e: &Expr, base: usize, tt: usize, i: usize, j: Option<usize>) -> Option<()> {
     let nth = core_call(e, "nth", 2)?;
     let [coll, last] = nth.args.as_slice() else {
         return None;
     };
     match j {
-        None => {
-            // `(nth gam-coll i)`: coll must be `(nth gam tt)`.
-            if fill_local(last)? != i {
-                return None;
-            }
-            let inner = core_call(coll, "nth", 2)?;
-            let [g, t] = inner.args.as_slice() else {
-                return None;
-            };
-            if fill_local(g)? != base + 3 || fill_local(t)? != tt {
-                return None;
-            }
-            Some(())
-        }
-        Some(j) => {
-            // `(nth xi-coll j)`: coll must be `(nth (nth xi tt) i)`.
-            if fill_local(last)? != j {
-                return None;
-            }
-            let mid = core_call(coll, "nth", 2)?;
-            let [coll2, ii] = mid.args.as_slice() else {
-                return None;
-            };
-            if fill_local(ii)? != i {
-                return None;
-            }
-            let inner = core_call(coll2, "nth", 2)?;
-            let [x, t] = inner.args.as_slice() else {
-                return None;
-            };
-            if fill_local(x)? != base + 4 || fill_local(t)? != tt {
-                return None;
-            }
-            Some(())
-        }
+        None => bw_gamut_1(coll, last, base, tt, i),
+        Some(j) => bw_gamut_2(coll, last, base, tt, i, j),
     }
 }
 
@@ -2759,7 +4378,15 @@ fn bw_update_in<'e>(
 
 /// Match the accumulate triple nest plus b nest (see
 /// `bw_accumulate_shape` for slots): keys and plus vars.
-fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
+/// A `bw_accumulate_shape` head: five symbol params, `(count
+/// a)` plus the pi update. Returns the pi key, the a-nest,
+/// and the let's body.
+fn bw_acc_head<'e>(
+    arity: &'e Arity,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<(Value, &'e Expr, &'e [Expr])> {
     if arity.rest.is_some() {
         return None;
     }
@@ -2784,30 +4411,48 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
     else {
         return None;
     };
-    let mut sites: Vec<&DirectCall> = Vec::new();
-    let mut plus_vars: Vec<Var> = Vec::new();
     let count = core_call(t_init, "count", 1)?;
     if fill_local(&count.args[0])? != base + 2 {
         return None;
     }
     sites.push(count);
-    let (k_pi, p_pi) = bw_pi_update(ac1_init, base, base, base + 3, &mut sites)?;
+    let (k_pi, p_pi) = bw_pi_update(ac1_init, base, base, base + 3, sites)?;
     plus_vars.push(p_pi);
-    // a-outer: RFN [ac tt] at base+7 over `(range (dec t))`.
-    let (abody, ainit, acoll) = bw_reduce(ac2_init, &mut sites)?;
+    Some((k_pi, ac2_init, lbody))
+}
+
+/// A `bw_accumulate_shape` a-outer: RFN [ac tt] at base+7 over
+/// `(range (dec t))`. Returns the nest body.
+fn bw_acc_a_outer<'e>(
+    ac2_init: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<&'e Expr> {
+    let (abody, ainit, acoll) = bw_reduce(ac2_init, sites)?;
     if fill_local(ainit)? != base + 6 {
         return None;
     }
-    let (bslot, dec) = bw_range(acoll, &mut sites)?;
+    let (bslot, dec) = bw_range(acoll, sites)?;
     if bslot != base + 5 || !dec {
         return None;
     }
-    // a-mid: RFN2 [ac2 i] at base+9 over `(range s)`.
-    let (mbody, minit, mcoll) = bw_reduce(abody, &mut sites)?;
+    Some(abody)
+}
+
+/// A `bw_accumulate_shape` a-mid: RFN2 [ac2 i] at base+9 over
+/// `(range s)` plus the aden update. Returns the key and the
+/// inner nest.
+fn bw_acc_a_mid<'e>(
+    abody: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<(&'e Value, &'e Expr)> {
+    let (mbody, minit, mcoll) = bw_reduce(abody, sites)?;
     if fill_local(minit)? != base + 7 {
         return None;
     }
-    let (bslot, dec) = bw_range(mcoll, &mut sites)?;
+    let (bslot, dec) = bw_range(mcoll, sites)?;
     if bslot != base + 1 || dec {
         return None;
     }
@@ -2820,7 +4465,7 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
     let [inner] = body.as_slice() else {
         return None;
     };
-    let (who, k_aden, idx, val, p_aden) = bw_update_in(upd1, &mut sites)?;
+    let (who, k_aden, idx, val, p_aden) = bw_update_in(upd1, sites)?;
     plus_vars.push(p_aden);
     if fill_local(who)? != base + 9 {
         return None;
@@ -2832,16 +4477,26 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
         return None;
     }
     bw_gamut(val, base, base + 8, base + 10, None)?;
-    // a-inner: RFN3 [mm j] at base+12 over `(range s)`.
-    let (nbody, ninit, ncoll) = bw_reduce(inner, &mut sites)?;
+    Some((k_aden, inner))
+}
+
+/// A `bw_accumulate_shape` a-inner: RFN3 [mm j] at base+12 over
+/// `(range s)` plus the anum update. Returns the key.
+fn bw_acc_a_inner<'e>(
+    inner: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<&'e Value> {
+    let (nbody, ninit, ncoll) = bw_reduce(inner, sites)?;
     if fill_local(ninit)? != base + 11 {
         return None;
-    };
-    let (bslot, dec) = bw_range(ncoll, &mut sites)?;
+    }
+    let (bslot, dec) = bw_range(ncoll, sites)?;
     if bslot != base + 1 || dec {
         return None;
     }
-    let (who, k_anum, idx, val, p_anum) = bw_update_in(nbody, &mut sites)?;
+    let (who, k_anum, idx, val, p_anum) = bw_update_in(nbody, sites)?;
     plus_vars.push(p_anum);
     if fill_local(who)? != base + 12 {
         return None;
@@ -2853,35 +4508,32 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
         return None;
     }
     bw_gamut(val, base, base + 8, base + 10, Some(base + 13))?;
-    // b-outer: BFN [ac tt] at base+8 over `(range t)`.
-    let [b] = lbody.as_slice() else {
+    Some(k_anum)
+}
+
+/// A `bw_accumulate_shape` b-outer: BFN [ac tt] at base+8 over
+/// `(range t)`. Returns the nest body.
+fn bw_acc_b_outer<'e>(
+    lbody: &'e [Expr],
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<&'e Expr> {
+    let [b] = lbody else {
         return None;
     };
-    let (bbody, binit, bcoll) = bw_reduce(b, &mut sites)?;
+    let (bbody, binit, bcoll) = bw_reduce(b, sites)?;
     if fill_local(binit)? != base + 7 {
         return None;
     }
-    let (bslot, dec) = bw_range(bcoll, &mut sites)?;
+    let (bslot, dec) = bw_range(bcoll, sites)?;
     if bslot != base + 5 || dec {
         return None;
     }
-    // b-mid: BFN2 [ac2 j] at base+10 over `(range s)`.
-    let (mbody, minit, mcoll) = bw_reduce(bbody, &mut sites)?;
-    if fill_local(minit)? != base + 8 {
-        return None;
-    }
-    let (bslot, dec) = bw_range(mcoll, &mut sites)?;
-    if bslot != base + 1 || dec {
-        return None;
-    }
-    let (who, k_bnum, idx, val, p_bnum) = bw_update_in(mbody, &mut sites)?;
-    plus_vars.push(p_bnum);
-    let [j_e, o_e] = idx else {
-        return None;
-    };
-    if fill_local(j_e)? != base + 11 {
-        return None;
-    }
+    Some(bbody)
+}
+
+/// A `bw_accumulate_shape` obs index: `(nth obs tt)`.
+fn bw_acc_obs<'e>(o_e: &'e Expr, base: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let nth = core_call(o_e, "nth", 2)?;
     let [oo, tt_e] = nth.args.as_slice() else {
         return None;
@@ -2890,8 +4542,48 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
         return None;
     }
     sites.push(nth);
+    Some(())
+}
+
+/// A `bw_accumulate_shape` b-mid: BFN2 [ac2 j] at base+10 over
+/// `(range s)` plus the bnum update. Returns the key and the
+/// bden form.
+fn bw_acc_b_mid<'e>(
+    bbody: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<(&'e Value, &'e Expr)> {
+    let (mbody, minit, mcoll) = bw_reduce(bbody, sites)?;
+    if fill_local(minit)? != base + 8 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(mcoll, sites)?;
+    if bslot != base + 1 || dec {
+        return None;
+    }
+    let (who, k_bnum, idx, val, p_bnum) = bw_update_in(mbody, sites)?;
+    plus_vars.push(p_bnum);
+    let [j_e, o_e] = idx else {
+        return None;
+    };
+    if fill_local(j_e)? != base + 11 {
+        return None;
+    }
+    bw_acc_obs(o_e, base, sites)?;
     bw_gamut(val, base, base + 9, base + 11, None)?;
-    let (who, k_bden, idx, val, p_bden) = bw_update_in(who, &mut sites)?;
+    Some((k_bnum, who))
+}
+
+/// A `bw_accumulate_shape` b-den: the bden update over the b-mid
+/// form. Returns the key.
+fn bw_acc_b_den<'e>(
+    who: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<&'e Value> {
+    let (who, k_bden, idx, val, p_bden) = bw_update_in(who, sites)?;
     plus_vars.push(p_bden);
     if fill_local(who)? != base + 10 {
         return None;
@@ -2903,6 +4595,19 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
         return None;
     }
     bw_gamut(val, base, base + 9, base + 11, None)?;
+    Some(k_bden)
+}
+
+fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let mut plus_vars: Vec<Var> = Vec::new();
+    let (k_pi, ac2_init, lbody) = bw_acc_head(arity, base, &mut sites, &mut plus_vars)?;
+    let abody = bw_acc_a_outer(ac2_init, base, &mut sites)?;
+    let (k_aden, inner) = bw_acc_a_mid(abody, base, &mut sites, &mut plus_vars)?;
+    let k_anum = bw_acc_a_inner(inner, base, &mut sites, &mut plus_vars)?;
+    let bbody = bw_acc_b_outer(lbody, base, &mut sites)?;
+    let (k_bnum, who) = bw_acc_b_mid(bbody, base, &mut sites, &mut plus_vars)?;
+    let k_bden = bw_acc_b_den(who, base, &mut sites, &mut plus_vars)?;
     Some(BwAccumulate {
         keys: [
             k_pi.clone(),
@@ -2977,101 +4682,80 @@ fn bw_matrix(v: &Value) -> Option<Vec<Vec<f64>>> {
 
 /// One native accumulate: validated buffers, direct writes,
 /// and an ordinary-shaped acc map back.
-fn bw_accumulate_run(
-    ev: &mut Evaluator,
-    ctx: &BwAccCtx,
-    ac: &Value,
-    s: &Value,
-    obs: &Value,
-    gam: &Value,
-    xi: &Value,
-) -> Result<Value, Signal> {
-    macro_rules! ordinary {
-        () => {
-            bw_body_fallback(ev, ctx, ac, s, obs, gam, xi)
-        };
-    }
-    let Value::Int(s) = s else {
-        return ordinary!();
-    };
-    let Ok(s) = usize::try_from(*s) else {
-        return ordinary!();
-    };
-    let Value::Vector(obsv) = obs else {
-        return ordinary!();
-    };
-    let t = obsv.len();
-    let mut obs_idx: Vec<usize> = Vec::with_capacity(t);
-    for o in obsv.iter() {
-        let Value::Int(i) = o else {
-            return ordinary!();
-        };
-        let Ok(j) = usize::try_from(i) else {
-            return ordinary!();
-        };
-        obs_idx.push(j);
-    }
-    let Value::Map(acm) = ac else {
-        return ordinary!();
-    };
+/// `bw_accumulate_run` accumulator rows: `(pi, aden, anum,
+/// bden, bnum)` buffers (`None` declines to ordinary).
+#[allow(clippy::type_complexity)]
+fn bw_acc_rows(
+    acm: &Map,
+    keys: &[Value; 5],
+    s: usize,
+    obs_idx: &[usize],
+) -> Option<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>)> {
     let get = |k: &Value| acm.get(k).cloned();
     let (Some(pi0), Some(aden0), Some(anum0), Some(bden0), Some(bnum0)) = (
-        get(&ctx.keys[0]),
-        get(&ctx.keys[1]),
-        get(&ctx.keys[2]),
-        get(&ctx.keys[3]),
-        get(&ctx.keys[4]),
+        get(&keys[0]),
+        get(&keys[1]),
+        get(&keys[2]),
+        get(&keys[3]),
+        get(&keys[4]),
     ) else {
-        return ordinary!();
+        return None;
     };
-    let (Some(mut pi), Some(mut aden), Some(mut bden)) =
-        (bw_row(&pi0), bw_row(&aden0), bw_row(&bden0))
-    else {
-        return ordinary!();
+    let (Some(pi), Some(aden), Some(bden)) = (bw_row(&pi0), bw_row(&aden0), bw_row(&bden0)) else {
+        return None;
     };
     if aden.len() < s || bden.len() < s {
-        return ordinary!();
+        return None;
     }
-    let Some(mut anum) = bw_matrix(&anum0) else {
-        return ordinary!();
-    };
-    let Some(mut bnum) = bw_matrix(&bnum0) else {
-        return ordinary!();
-    };
+    let anum = bw_matrix(&anum0)?;
+    let bnum = bw_matrix(&bnum0)?;
     if anum.len() < s || bnum.len() < s {
-        return ordinary!();
+        return None;
     }
     if anum.iter().any(|r| r.len() < s) {
-        return ordinary!();
+        return None;
     }
     if bnum
         .iter()
         .any(|r| r.len() <= obs_idx.iter().copied().max().unwrap_or(0))
     {
-        return ordinary!();
+        return None;
     }
-    let Some(gam_m) = bw_matrix(gam) else {
-        return ordinary!();
-    };
-    if gam_m.len() < t.max(1) || gam_m.iter().any(|r| r.len() < s) {
-        return ordinary!();
-    }
-    let Value::Vector(xi_v) = xi else {
-        return ordinary!();
-    };
+    Some((pi, aden, anum, bden, bnum))
+}
+
+/// `bw_accumulate_run` xi slices as matrices (`None` declines to
+/// ordinary).
+fn bw_acc_xi(xi_v: &Vector, t: usize, s: usize) -> Option<Vec<Vec<Vec<f64>>>> {
     if t >= 2 && xi_v.len() < t - 1 {
-        return ordinary!();
+        return None;
     }
     let mut xi_m: Vec<Vec<Vec<f64>>> = Vec::with_capacity(xi_v.len());
     for tt in xi_v.iter() {
-        let Some(m) = bw_matrix(&tt) else {
-            return ordinary!();
-        };
+        let m = bw_matrix(&tt)?;
         if m.len() < s || m.iter().any(|r| r.len() < s) {
-            return ordinary!();
+            return None;
         }
         xi_m.push(m);
     }
+    Some(xi_m)
+}
+
+/// `bw_accumulate_run` phases: pi (mapv-2 shortest), a (triple
+/// loop), b (double loop).
+#[allow(clippy::too_many_arguments)]
+fn bw_acc_phases(
+    pi: &mut Vec<f64>,
+    aden: &mut [f64],
+    anum: &mut [Vec<f64>],
+    bden: &mut [f64],
+    bnum: &mut [Vec<f64>],
+    gam_m: &[Vec<f64>],
+    xi_m: &[Vec<Vec<f64>>],
+    obs_idx: &[usize],
+    s: usize,
+    t: usize,
+) {
     // pi phase (mapv-2 shortest).
     let n = pi.len().min(gam_m.first().map_or(0, Vec::len));
     pi.truncate(n);
@@ -3096,6 +4780,22 @@ fn bw_accumulate_run(
             bnum[j][o] += g;
         }
     }
+}
+
+/// `bw_accumulate_run` rebuild: the map with the five keys
+/// replaced (every other entry kept; assoc3 carries full maplike
+/// semantics).
+#[allow(clippy::too_many_arguments)]
+fn bw_acc_rebuild(
+    ev: &mut Evaluator,
+    ctx: &BwAccCtx,
+    acm: &Map,
+    pi: Vec<f64>,
+    aden: Vec<f64>,
+    anum: Vec<Vec<f64>>,
+    bden: Vec<f64>,
+    bnum: Vec<Vec<f64>>,
+) -> Result<Value, Signal> {
     let pi_v = Value::Vector(Vector::from_vec(
         pi.into_iter().map(Value::Double).collect(),
     ));
@@ -3115,8 +4815,6 @@ fn bw_accumulate_run(
             .map(|r| Value::Vector(Vector::from_vec(r.into_iter().map(Value::Double).collect())))
             .collect(),
     ));
-    // The map keeps every other entry (update only touches the
-    // five keys); assoc3 carries full maplike semantics.
     let mut out = Value::Map(acm.clone());
     for (k, v) in [
         (&ctx.keys[0], pi_v),
@@ -3128,6 +4826,59 @@ fn bw_accumulate_run(
         out = crate::coll::assoc3(ev, out, k, v).map_err(|e| ev.throw(e))?;
     }
     Ok(out)
+}
+
+fn bw_accumulate_run(
+    ev: &mut Evaluator,
+    ctx: &BwAccCtx,
+    ac: &Value,
+    s: &Value,
+    obs: &Value,
+    gam: &Value,
+    xi: &Value,
+) -> Result<Value, Signal> {
+    macro_rules! ordinary {
+        () => {
+            bw_body_fallback(ev, ctx, ac, s, obs, gam, xi)
+        };
+    }
+    let Value::Int(s) = s else {
+        return ordinary!();
+    };
+    let Ok(s) = usize::try_from(*s) else {
+        return ordinary!();
+    };
+    let Value::Vector(obsv) = obs else {
+        return ordinary!();
+    };
+    let t = obsv.len();
+    let Some(obs_idx) = bw_obs_idx(obsv) else {
+        return ordinary!();
+    };
+    let Value::Map(acm) = ac else {
+        return ordinary!();
+    };
+    let Some((mut pi, mut aden, mut anum, mut bden, mut bnum)) =
+        bw_acc_rows(acm, &ctx.keys, s, &obs_idx)
+    else {
+        return ordinary!();
+    };
+    let Some(gam_m) = bw_matrix(gam) else {
+        return ordinary!();
+    };
+    if gam_m.len() < t.max(1) || gam_m.iter().any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    let Value::Vector(xi_v) = xi else {
+        return ordinary!();
+    };
+    let Some(xi_m) = bw_acc_xi(xi_v, t, s) else {
+        return ordinary!();
+    };
+    bw_acc_phases(
+        &mut pi, &mut aden, &mut anum, &mut bden, &mut bnum, &gam_m, &xi_m, &obs_idx, s, t,
+    );
+    bw_acc_rebuild(ev, ctx, acm, pi, aden, anum, bden, bnum)
 }
 
 /// Match `(range e)` / `(range (dec e))` bounds.
@@ -3168,9 +4919,12 @@ struct BwXiProd<'e> {
 
 /// Match `(* (* (* A B) C) D)` with A/B/C/D the four matrix
 /// reads over `[al be a b obs tt i j]` (slots 0..8).
-fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
-    let body = kd_helper_body(arity, 8)?;
-    let mut sites: Vec<&DirectCall> = Vec::new();
+/// A `bw_xiprod_shape` spine: `(* (* (* A B) C) D)`.
+/// Returns the operands.
+fn bw_xiprod_spine<'e>(
+    body: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e Expr, &'e Expr, &'e Expr, &'e Expr)> {
     let m3 = core_call(body, "*", 2)?;
     let [m2e, d] = m3.args.as_slice() else {
         return None;
@@ -3186,26 +4940,38 @@ fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
         return None;
     };
     sites.push(m1);
-    // A=(nth (nth al tt) i), B=(nth (nth a i) j).
-    for (e, m, x, y) in [(a, 0, 5, 6), (b, 2, 6, 7)] {
-        let nth = core_call(e, "nth", 2)?;
-        let [coll, jj] = nth.args.as_slice() else {
-            return None;
-        };
-        if fill_local(jj)? != y {
-            return None;
-        }
-        let inner = core_call(coll, "nth", 2)?;
-        let [mm, ii] = inner.args.as_slice() else {
-            return None;
-        };
-        if fill_local(mm)? != m || fill_local(ii)? != x {
-            return None;
-        }
-        sites.push(nth);
-        sites.push(inner);
+    Some((a, b, c, d))
+}
+
+/// One `bw_xiprod_shape` double-nth: `(nth (nth m x) y)`.
+fn bw_xiprod_nth2<'e>(
+    e: &'e Expr,
+    m: usize,
+    x: usize,
+    y: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let nth = core_call(e, "nth", 2)?;
+    let [coll, jj] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(jj)? != y {
+        return None;
     }
-    // C=(nth (nth b j) (nth obs (inc tt))).
+    let inner = core_call(coll, "nth", 2)?;
+    let [mm, ii] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(mm)? != m || fill_local(ii)? != x {
+        return None;
+    }
+    sites.push(nth);
+    sites.push(inner);
+    Some(())
+}
+
+/// `bw_xiprod_shape` C: `(nth (nth b j) (nth obs (inc tt)))`.
+fn bw_xiprod_c<'e>(c: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let couter = core_call(c, "nth", 2)?;
     let [coll, o_e] = couter.args.as_slice() else {
         return None;
@@ -3232,7 +4998,11 @@ fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
     sites.push(nth);
     sites.push(inner);
     sites.push(inc);
-    // D=(nth (nth be (inc tt)) j).
+    Some(())
+}
+
+/// `bw_xiprod_shape` D: `(nth (nth be (inc tt)) j)`.
+fn bw_xiprod_d<'e>(d: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let nth = core_call(d, "nth", 2)?;
     let [coll, jj] = nth.args.as_slice() else {
         return None;
@@ -3254,6 +5024,19 @@ fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
     sites.push(nth);
     sites.push(inner);
     sites.push(inc);
+    Some(())
+}
+
+fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
+    let body = kd_helper_body(arity, 8)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let (a, b, c, d) = bw_xiprod_spine(body, &mut sites)?;
+    // A=(nth (nth al tt) i), B=(nth (nth a i) j).
+    for (e, m, x, y) in [(a, 0, 5, 6), (b, 2, 6, 7)] {
+        bw_xiprod_nth2(e, m, x, y, &mut sites)?;
+    }
+    bw_xiprod_c(c, &mut sites)?;
+    bw_xiprod_d(d, &mut sites)?;
     Some(BwXiProd { sites })
 }
 
@@ -3263,6 +5046,48 @@ struct BwXis<'e> {
     xiprod_var: Var,
     plus_var: Var,
     sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(range s)` over the `s` slot, recording the site.
+fn bw_range_slot<'e>(r: &'e Expr, s_slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let range = core_call(r, "range", 1)?;
+    if fill_local(&range.args[0])? != s_slot {
+        return None;
+    }
+    sites.push(range);
+    Some(())
+}
+
+/// Match an 8-arg xi-prod call's slots: the five `xis` params,
+/// `tt`, and the `i`/`j` nest slots.
+fn bw_prod_slots(
+    args: &[Expr],
+    base: usize,
+    tt: usize,
+    i_slot: usize,
+    j_slot: usize,
+) -> Option<()> {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = args else {
+        return None;
+    };
+    let slots: Vec<Option<usize>> = [a0, a1, a2, a3, a4, a5, a6, a7]
+        .iter()
+        .map(|a| fill_local(a))
+        .collect();
+    let expected = [
+        Some(base),
+        Some(base + 1),
+        Some(base + 2),
+        Some(base + 3),
+        Some(base + 4),
+        Some(tt),
+        Some(i_slot),
+        Some(j_slot),
+    ];
+    if slots.as_slice() != expected.as_slice() {
+        return None;
+    }
+    Some(())
 }
 
 /// Match `(reduce + (for [i (range s) j (range s)] (prod al
@@ -3291,11 +5116,7 @@ fn bw_xis_total<'e>(
         return None;
     };
     sites.push(mapcat);
-    let orange = core_call(r1, "range", 1)?;
-    if fill_local(&orange.args[0])? != s_slot {
-        return None;
-    }
-    sites.push(orange);
+    bw_range_slot(r1, s_slot, sites)?;
     let oarity = fn_arity_shape(ofn_e)?;
     let [Pattern::Symbol(_)] = oarity.fixed.as_slice() else {
         return None;
@@ -3308,11 +5129,7 @@ fn bw_xis_total<'e>(
         return None;
     };
     sites.push(map);
-    let irange = core_call(r2, "range", 1)?;
-    if fill_local(&irange.args[0])? != s_slot {
-        return None;
-    }
-    sites.push(irange);
+    bw_range_slot(r2, s_slot, sites)?;
     let iarity = fn_arity_shape(ifn_e)?;
     let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
         return None;
@@ -3328,26 +5145,7 @@ fn bw_xis_total<'e>(
     let Expr::Global(v) = head.as_ref() else {
         return None;
     };
-    let [a0, a1, a2, a3, a4, a5, a6, a7] = args.as_slice() else {
-        return None;
-    };
-    let slots: Vec<Option<usize>> = [a0, a1, a2, a3, a4, a5, a6, a7]
-        .iter()
-        .map(|a| fill_local(a))
-        .collect();
-    let expected = [
-        Some(base),
-        Some(base + 1),
-        Some(base + 2),
-        Some(base + 3),
-        Some(base + 4),
-        Some(tt),
-        Some(base + 8),
-        Some(base + 9),
-    ];
-    if slots.as_slice() != expected.as_slice() {
-        return None;
-    }
+    bw_prod_slots(args.as_slice(), base, tt, base + 8, base + 9)?;
     Some((v.clone(), plus_var))
 }
 
@@ -3367,11 +5165,7 @@ fn bw_xis_mat<'e>(
         return None;
     };
     sites.push(mapv);
-    let orange = core_call(r1, "range", 1)?;
-    if fill_local(&orange.args[0])? != s_slot {
-        return None;
-    }
-    sites.push(orange);
+    bw_range_slot(r1, s_slot, sites)?;
     let iarity = fn_arity_shape(ifn_e)?;
     let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
         return None;
@@ -3384,11 +5178,7 @@ fn bw_xis_mat<'e>(
         return None;
     };
     sites.push(mapv);
-    let irange = core_call(r2, "range", 1)?;
-    if fill_local(&irange.args[0])? != s_slot {
-        return None;
-    }
-    sites.push(irange);
+    bw_range_slot(r2, s_slot, sites)?;
     let iarity = fn_arity_shape(jfn_e)?;
     let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
         return None;
@@ -3413,30 +5203,20 @@ fn bw_xis_mat<'e>(
     if v.id != prod_id {
         return None;
     }
-    let [a0, a1, a2, a3, a4, a5, a6, a7] = args.as_slice() else {
-        return None;
-    };
-    let slots: Vec<Option<usize>> = [a0, a1, a2, a3, a4, a5, a6, a7]
-        .iter()
-        .map(|a| fill_local(a))
-        .collect();
-    let expected = [
-        Some(base),
-        Some(base + 1),
-        Some(base + 2),
-        Some(base + 3),
-        Some(base + 4),
-        Some(tt),
-        Some(base + 9),
-        Some(base + 10),
-    ];
-    if slots.as_slice() != expected.as_slice() {
-        return None;
-    }
-    Some(())
+    bw_prod_slots(args.as_slice(), base, tt, base + 9, base + 10)
 }
 
 /// Match `(let [s (count a) t (count obs)] (mapv (fn [tt]
+/// Match `(count v)` over the `slot` local, recording the site.
+fn bw_count_slot<'e>(init: &'e Expr, slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let count = core_call(init, "count", 1)?;
+    if fill_local(&count.args[0])? != slot {
+        return None;
+    }
+    sites.push(count);
+    Some(())
+}
+
 /// (let [tot TOTAL] MAT)) (range (dec t))))`.
 fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
     if arity.rest.is_some() {
@@ -3455,16 +5235,8 @@ fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
         return None;
     };
     let mut sites: Vec<&DirectCall> = Vec::new();
-    let count = core_call(s_init, "count", 1)?;
-    if fill_local(&count.args[0])? != base + 2 {
-        return None;
-    }
-    sites.push(count);
-    let count = core_call(t_init, "count", 1)?;
-    if fill_local(&count.args[0])? != base + 4 {
-        return None;
-    }
-    sites.push(count);
+    bw_count_slot(s_init, base + 2, &mut sites)?;
+    bw_count_slot(t_init, base + 4, &mut sites)?;
     let [b] = body.as_slice() else {
         return None;
     };
@@ -3543,7 +5315,7 @@ fn bw_xis_helper(ev: &mut Evaluator, cache: &Mutex<BwXisHelpers>, xiprod_var: &V
             .map(|c| crate::vm_ops::Site::new(site_of(c)))
             .collect();
     }
-    if !h.sites.iter().all(|s| s.valid(ev)) {
+    if !sites_ok(&h.sites, ev) {
         return None;
     }
     Some(())
@@ -3551,6 +5323,53 @@ fn bw_xis_helper(ev: &mut Evaluator, cache: &Mutex<BwXisHelpers>, xiprod_var: &V
 
 /// One native xis: validated matrices, per-row totals plus
 /// normalized matrices, ordinary-shaped vectors back.
+/// One `bw_xis_run` observation row as indices.
+fn bw_obs_idx(obs_v: &Vector) -> Option<Vec<usize>> {
+    let mut obs_idx: Vec<usize> = Vec::with_capacity(obs_v.len());
+    for o in obs_v.iter() {
+        let Value::Int(i) = o else {
+            return None;
+        };
+        let Ok(j) = usize::try_from(i) else {
+            return None;
+        };
+        obs_idx.push(j);
+    }
+    Some(obs_idx)
+}
+
+/// One `bw_xis_run` `tt` slice: the total (folded from the first,
+/// in row-major for order) plus the normalized matrix over the
+/// xi-prod calls.
+#[allow(clippy::too_many_arguments)]
+fn bw_xis_slice(
+    al_m: &[Vec<f64>],
+    a_m: &[Vec<f64>],
+    b_m: &[Vec<f64>],
+    be_m: &[Vec<f64>],
+    obs_idx: &[usize],
+    s: usize,
+    tt: usize,
+) -> Value {
+    let mut tot: Option<f64> = None;
+    for i in 0..s {
+        for j in 0..s {
+            let p = bw_prod(al_m, a_m, b_m, be_m, obs_idx, tt, i, j);
+            tot = Some(tot.map_or(p, |t| t + p));
+        }
+    }
+    let mut mat: Vec<Value> = Vec::with_capacity(s);
+    for i in 0..s {
+        let mut row: Vec<Value> = Vec::with_capacity(s);
+        for j in 0..s {
+            let p = bw_prod(al_m, a_m, b_m, be_m, obs_idx, tt, i, j);
+            row.push(Value::Double(p / tot.unwrap_or(0.0)));
+        }
+        mat.push(Value::Vector(Vector::from_vec(row)));
+    }
+    Value::Vector(Vector::from_vec(mat))
+}
+
 fn bw_xis_run(
     ev: &mut Evaluator,
     ctx: &BwXisCtx,
@@ -3573,16 +5392,9 @@ fn bw_xis_run(
         return ordinary!();
     };
     let t = obs_v.len();
-    let mut obs_idx: Vec<usize> = Vec::with_capacity(t);
-    for o in obs_v.iter() {
-        let Value::Int(i) = o else {
-            return ordinary!();
-        };
-        let Ok(j) = usize::try_from(i) else {
-            return ordinary!();
-        };
-        obs_idx.push(j);
-    }
+    let Some(obs_idx) = bw_obs_idx(obs_v) else {
+        return ordinary!();
+    };
     let Some(a_m) = bw_matrix(a) else {
         return ordinary!();
     };
@@ -3615,24 +5427,7 @@ fn bw_xis_run(
     }
     let mut out: Vec<Value> = Vec::with_capacity(t.saturating_sub(1));
     for tt in 0..t.saturating_sub(1) {
-        // Total in for order (row-major), folded from the first.
-        let mut tot: Option<f64> = None;
-        for i in 0..s {
-            for j in 0..s {
-                let p = bw_prod(&al_m, &a_m, &b_m, &be_m, &obs_idx, tt, i, j);
-                tot = Some(tot.map_or(p, |t| t + p));
-            }
-        }
-        let mut mat: Vec<Value> = Vec::with_capacity(s);
-        for i in 0..s {
-            let mut row: Vec<Value> = Vec::with_capacity(s);
-            for j in 0..s {
-                let p = bw_prod(&al_m, &a_m, &b_m, &be_m, &obs_idx, tt, i, j);
-                row.push(Value::Double(p / tot.unwrap_or(0.0)));
-            }
-            mat.push(Value::Vector(Vector::from_vec(row)));
-        }
-        out.push(Value::Vector(Vector::from_vec(mat)));
+        out.push(bw_xis_slice(&al_m, &a_m, &b_m, &be_m, &obs_idx, s, tt));
     }
     Ok(Value::Vector(Vector::from_vec(out)))
 }
@@ -3702,6 +5497,31 @@ struct KdHelpers {
 /// Resolve and shape-match the three helpers (cached by code
 /// identity): the report root and keywords on success. A site
 /// miss, a lock miss, or an unmatched helper declines.
+/// Refill the `kd_helpers` cache: shape-match the disjoint,
+/// inside, and report helpers and their op sites.
+fn kd_helpers_refill(
+    h: &mut KdHelpers,
+    dcode: &Option<Arc<[Arity]>>,
+    icode: &Option<Arc<[Arity]>>,
+    rcode: &Option<Arc<[Arity]>>,
+    rep_id: u64,
+) -> Option<()> {
+    let dsites = kd_disj_shape(kd_find_arity(dcode, 4)?)?;
+    let isites = kd_ins_shape(kd_find_arity(icode, 4)?)?;
+    let (rep_kws, rsites) = kd_rep_shape(kd_find_arity(rcode, 1)?, rep_id)?;
+    h.disj = dcode.clone();
+    h.ins = icode.clone();
+    h.rep = rcode.clone();
+    h.rep_kws = Some(rep_kws);
+    h.sites = dsites
+        .iter()
+        .chain(isites.iter())
+        .chain(rsites.iter())
+        .map(|c| crate::vm_ops::Site::new(site_of(c)))
+        .collect();
+    Some(())
+}
+
 fn kd_helpers(
     ev: &mut Evaluator,
     cache: &Mutex<KdHelpers>,
@@ -3718,29 +5538,13 @@ fn kd_helpers(
     let Ok(mut h) = cache.lock() else {
         return None;
     };
-    let hit = [&h.disj, &h.ins, &h.rep]
-        .into_iter()
-        .zip([&dcode, &icode, &rcode])
-        .all(|(a, b)| match (a, b) {
-            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-            _ => false,
-        });
+    let hit = same_code_tables(&h.disj, &dcode)
+        && same_code_tables(&h.ins, &icode)
+        && same_code_tables(&h.rep, &rcode);
     if !hit {
-        let dsites = kd_disj_shape(kd_find_arity(&dcode, 4)?)?;
-        let isites = kd_ins_shape(kd_find_arity(&icode, 4)?)?;
-        let (rep_kws, rsites) = kd_rep_shape(kd_find_arity(&rcode, 1)?, rep_var.id)?;
-        h.disj = dcode.clone();
-        h.ins = icode.clone();
-        h.rep = rcode.clone();
-        h.rep_kws = Some(rep_kws);
-        h.sites = dsites
-            .iter()
-            .chain(isites.iter())
-            .chain(rsites.iter())
-            .map(|c| crate::vm_ops::Site::new(site_of(c)))
-            .collect();
+        kd_helpers_refill(&mut h, &dcode, &icode, &rcode, rep_var.id)?;
     }
-    if !h.sites.iter().all(|s| s.valid(ev)) {
+    if !sites_ok(&h.sites, ev) {
         return None;
     }
     Some((rroot, h.rep_kws.clone()?))
@@ -3873,6 +5677,28 @@ fn kd_body_fallback(
     };
     out.extend(v.iter());
     Ok(())
+}
+
+/// Unpack `try_kd_exec` regs: the node plus four `Int` query
+/// bounds and four `Int`-or-`nil` box bounds.
+fn kd_exec_regs(regs: &[Value]) -> Option<(Value, [i64; 4], [Option<i64>; 4])> {
+    let node = regs[0].clone();
+    let mut q = [0i64; 4];
+    for (i, slot) in q.iter_mut().enumerate() {
+        let Value::Int(v) = regs[1 + i].clone() else {
+            return None;
+        };
+        *slot = v;
+    }
+    let mut b = [None; 4];
+    for (i, slot) in b.iter_mut().enumerate() {
+        match regs[5 + i].clone() {
+            Value::Int(v) => *slot = Some(v),
+            Value::Nil => {}
+            _ => return None,
+        }
+    }
+    Some((node, q, b))
 }
 
 /// One native visit level (guarded, like an ordinary call):
@@ -4097,7 +5923,9 @@ struct NqStep<'e> {
 }
 
 /// Match `(mapcat (fn [c] (if guard [] (self ...))) (range n))`.
-fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
+/// An `nq_step_shape` head: `(mapcat (fn [c] body)
+/// (range n))`. Returns the calls and the unwrapped body.
+fn nq_step_head(e: &Expr, base: usize) -> Option<(&DirectCall, &DirectCall, &Expr)> {
     let Expr::DirectNative(mapcat) = e else {
         return None;
     };
@@ -4141,15 +5969,20 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
         },
         other => other,
     };
-    let Expr::If { test, then, els } = fbody else {
-        return None;
-    };
-    // The column binds past the six params (calls bind nothing).
-    let c = base + 6;
-    let r = base + 1;
-    // Unroll the `or` (or take the lone guard).
+    Some((mapcat, range, fbody))
+}
+
+/// `nq_step_shape` guards: the unrolled `or` (or lone guard) of
+/// `(contains? set key)` over the sets.
+fn nq_step_guards<'e>(
+    test: &'e Expr,
+    r: usize,
+    c: usize,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<Vec<(usize, QueenKey)>> {
     let mut arms: Vec<&Expr> = Vec::new();
-    let mut cur = test.as_ref();
+    let mut cur = test;
     loop {
         match fill_or_shape(cur) {
             Some((a, els, _)) => {
@@ -4163,7 +5996,6 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
         }
     }
     let mut guards: Vec<(usize, QueenKey)> = Vec::with_capacity(arms.len());
-    let mut sites: Vec<&DirectCall> = vec![mapcat, range];
     for arm in arms {
         let Expr::DirectNative(contains) = arm else {
             return None;
@@ -4180,14 +6012,18 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
         guards.push((*s, queen_key_match(key, r, c)?));
         sites.push(contains);
     }
-    // Prune branch `[]` (either side) versus the recursive call:
-    // `[]` on `then` prunes on a guard hit, on `else` on a miss.
-    let (call_e, hit_prunes) = match (then.as_ref(), els.as_ref()) {
-        (call, Expr::VecLit(items, None)) if items.is_empty() => (call, false),
-        (Expr::VecLit(items, None), call) if items.is_empty() => (call, true),
-        _ => return None,
-    };
-    // The recursive call (a general invoke through one var).
+    Some(guards)
+}
+
+/// An `nq_step_shape` recursive call: `(self n (inc r) (conj
+/// cur c) a3 a4 a5)`. Returns the var and the set args.
+fn nq_step_recur<'e>(
+    call_e: &'e Expr,
+    base: usize,
+    r: usize,
+    c: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e clj_value::Var, [&'e Expr; 3])> {
     let Expr::Invoke { head, args, .. } = call_e else {
         return None;
     };
@@ -4221,7 +6057,7 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
     };
     if crate::vm_ops::core_name(conj) != Some("conj") {
         return None;
-    };
+    }
     let [Expr::Local(cc), Expr::Local(ck)] = conj.args.as_slice() else {
         return None;
     };
@@ -4229,8 +6065,22 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
         return None;
     }
     sites.push(conj);
+    Some((var, [a3, a4, a5]))
+}
+
+/// `nq_step_shape` set conjs: each repeats some guard key over
+/// its set (it is what the driver places — guards only check).
+/// Returns the three placed keys.
+fn nq_step_conjs<'e>(
+    args: [&'e Expr; 3],
+    guards: &[(usize, QueenKey)],
+    base: usize,
+    r: usize,
+    c: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<[QueenKey; 3]> {
     let mut conjs: Vec<QueenKey> = Vec::with_capacity(3);
-    for (i, a) in [a3, a4, a5].iter().enumerate() {
+    for (i, a) in args.iter().enumerate() {
         let Expr::DirectNative(conj) = *a else {
             return None;
         };
@@ -4243,8 +6093,6 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
         if *cs != base + 3 + i {
             return None;
         }
-        // The conjoined key repeats some guard key over this set
-        // (it is what the driver places — guards only check).
         let want = queen_key_match(ck, r, c)?;
         if !guards.iter().any(|(s, k)| *s == *cs && *k == want) {
             return None;
@@ -4255,6 +6103,29 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
     let Ok(conj) = conjs.try_into() else {
         unreachable!("three set conjs");
     };
+    Some(conj)
+}
+
+fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
+    let (mapcat, range, fbody) = nq_step_head(e, base)?;
+    let Expr::If { test, then, els } = fbody else {
+        return None;
+    };
+    // The column binds past the six params (calls bind nothing).
+    let c = base + 6;
+    let r = base + 1;
+    let mut sites: Vec<&DirectCall> = vec![mapcat, range];
+    let guards = nq_step_guards(test.as_ref(), r, c, base, &mut sites)?;
+    // Prune branch `[]` (either side) versus the recursive call:
+    // `[]` on `then` prunes on a guard hit, on `else` on a miss.
+    let (call_e, hit_prunes) = match (then.as_ref(), els.as_ref()) {
+        (call, Expr::VecLit(items, None)) if items.is_empty() => (call, false),
+        (Expr::VecLit(items, None), call) if items.is_empty() => (call, true),
+        _ => return None,
+    };
+    // The recursive call (a general invoke through one var).
+    let (var, set_args) = nq_step_recur(call_e, base, r, c, &mut sites)?;
+    let conj = nq_step_conjs(set_args, &guards, base, r, c, &mut sites)?;
     Some(NqStep {
         var: var.clone(),
         guards: guards
@@ -4267,27 +6138,49 @@ fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
     })
 }
 
+/// One `nq_base_walk` compound form (`if`, `do`, and plain
+/// collection literals): `None` for any other form.
+fn nq_base_form(e: &Expr, cur: usize) -> Option<bool> {
+    match e {
+        Expr::If { test, then, els } => {
+            Some(nq_base_walk(test, cur) && nq_base_walk(then, cur) && nq_base_walk(els, cur))
+        }
+        Expr::Do(body) => Some(body.iter().all(|e| nq_base_walk(e, cur))),
+        Expr::VecLit(items, None) => Some(items.iter().all(|e| nq_base_walk(e, cur))),
+        Expr::SetLit(items, None) => Some(items.iter().all(|e| nq_base_walk(e, cur))),
+        Expr::MapLit(pairs, None) => Some(
+            pairs
+                .iter()
+                .all(|(k, v)| nq_base_walk(k, cur) && nq_base_walk(v, cur)),
+        ),
+        _ => None,
+    }
+}
+
+/// Whether `e` reads only the `cur` local (direct calls and
+/// invokes recurse; anything effectful or out-of-range fails).
+fn nq_base_walk(e: &Expr, cur: usize) -> bool {
+    if let Some(ok) = nq_base_form(e, cur) {
+        return ok;
+    }
+    match e {
+        Expr::Local(i) => *i == cur,
+        Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) | Expr::Global(_) => true,
+        Expr::DirectNative(call) => call.args.iter().all(|e| nq_base_walk(e, cur)),
+        Expr::Invoke { head, args, .. } => {
+            nq_base_walk(head, cur) && args.iter().all(|e| nq_base_walk(e, cur))
+        }
+        Expr::Throw(inner) => nq_base_walk(inner, cur),
+        _ => false,
+    }
+}
+
 /// Whether a base expr is driver-clean: no binders (the
 /// stepping frame binds only `cur`) and no reads outside
 /// literals and that `cur` (anything else — other params,
 /// enclosing state, exotic forms — declines).
 fn nq_base_clean(e: &Expr, base: usize) -> bool {
-    fn walk(e: &Expr, cur: usize) -> bool {
-        match e {
-            Expr::Local(i) => *i == cur,
-            Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) | Expr::Global(_) => true,
-            Expr::If { test, then, els } => walk(test, cur) && walk(then, cur) && walk(els, cur),
-            Expr::Do(body) => body.iter().all(|e| walk(e, cur)),
-            Expr::VecLit(items, None) => items.iter().all(|e| walk(e, cur)),
-            Expr::SetLit(items, None) => items.iter().all(|e| walk(e, cur)),
-            Expr::MapLit(pairs, None) => pairs.iter().all(|(k, v)| walk(k, cur) && walk(v, cur)),
-            Expr::DirectNative(call) => call.args.iter().all(|e| walk(e, cur)),
-            Expr::Invoke { head, args, .. } => walk(head, cur) && args.iter().all(|e| walk(e, cur)),
-            Expr::Throw(inner) => walk(inner, cur),
-            _ => false,
-        }
-    }
-    walk(e, base + 2)
+    nq_base_walk(e, base + 2)
 }
 
 /// One DFS row in the fused n-queens search: the row, the next
@@ -4334,6 +6227,42 @@ impl std::fmt::Debug for QueenGen {
             .field("guards", &self.guards)
             .field("stack", &self.stack)
             .finish_non_exhaustive()
+    }
+}
+
+/// Unpack `try_nq_exec` regs: `n`, the start row, the path,
+/// and the three seed sets.
+fn nq_exec_regs(regs: &[Value]) -> Option<(i64, i64, Vector, Set, Set, Set)> {
+    let Value::Int(n) = regs[0].clone() else {
+        return None;
+    };
+    let Value::Int(r0) = regs[1].clone() else {
+        return None;
+    };
+    let Value::Vector(cur0) = regs[2].clone() else {
+        return None;
+    };
+    let Value::Set(s1) = regs[3].clone() else {
+        return None;
+    };
+    let Value::Set(s2) = regs[4].clone() else {
+        return None;
+    };
+    let Value::Set(s3) = regs[5].clone() else {
+        return None;
+    };
+    Some((n, r0, cur0, s1, s2, s3))
+}
+
+/// Seed members join the counts (non-int members never match an
+/// int key, like a type-strict `contains?`).
+fn nq_seed_counts(search: &mut QueenGen, seeds: [&Set; 3]) {
+    for (set, seed) in seeds.into_iter().enumerate() {
+        for m in seed.iter() {
+            if let Value::Int(v) = m {
+                queen_insert(search, set, *v);
+            }
+        }
     }
 }
 
@@ -4391,6 +6320,88 @@ fn nq_run_base(ev: &mut Evaluator, base: &NqBase, board: Value) -> Result<Value,
 /// until a solution is ready (via the compiled base closure) or the
 /// search exhausts. Sites and var identity are entry-checked like
 /// every fused loop; a mid-search core rebind keeps baked semantics.
+/// Whether the guards attack `(row, col)`: keys evaluate with
+/// `or` short-circuit (the first attacked key stops evaluation,
+/// exactly like ordinary).
+#[inline]
+fn queen_attacked(eval: &mut Evaluator, g: &QueenGen, row: i64, col: i64) -> Result<bool, Signal> {
+    for (set, key) in &g.guards {
+        let v = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
+        if queen_present(g, *set, v) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Pop an exhausted column frame, unplacing its keys. Returns
+/// whether the frame backtracked (the search continues up).
+#[inline]
+fn queen_backtrack(g: &mut QueenGen, col: i64) -> bool {
+    if col >= g.n {
+        let frame = g.stack.pop().expect("last exists");
+        if let Some(keys) = frame.placed {
+            queen_unplace(g, &keys);
+        }
+        return true;
+    }
+    false
+}
+
+/// Evaluate the conjoined keys in set order (like the call's args)
+/// before anything is placed, so an error retries the same column
+/// with the cursor unadvanced.
+#[inline]
+fn queen_conj_keys(
+    eval: &mut Evaluator,
+    conj: &[QueenKey; 3],
+    row: i64,
+    col: i64,
+) -> Result<[i64; 3], Signal> {
+    let mut keys = [0i64; 3];
+    for (set, key) in conj.iter().enumerate() {
+        keys[set] = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
+    }
+    Ok(keys)
+}
+
+/// Splice one solution (like the leaf `mapcat`): the base value's
+/// first unit yields now, its tail concats ahead of the resumed
+/// search; an empty base contributes nothing (`None` resumes).
+fn queen_splice(
+    eval: &mut Evaluator,
+    g: &mut QueenGen,
+    state: &Arc<Mutex<QueenGen>>,
+    col: i64,
+    keys: &[i64; 3],
+) -> Result<Option<crate::lazy::Forced>, Signal> {
+    let board = Value::Vector(Vector::from_vec(g.path.clone()));
+    let sol = match nq_run_base(eval, &g.base, board) {
+        Ok(v) => v,
+        Err(e) => {
+            queen_unplace(g, keys);
+            return Err(e);
+        }
+    };
+    let step = match crate::lazy::step_items(eval, &sol) {
+        Ok(s) => s,
+        Err(e) => {
+            queen_unplace(g, keys);
+            return Err(e);
+        }
+    };
+    queen_unplace(g, keys);
+    g.stack.last_mut().expect("last exists").next_col = col + 1;
+    let Some((items, rest)) = step else {
+        return Ok(None);
+    };
+    let search = crate::lazy::generate_thunk_shared(Arc::clone(state));
+    Ok(Some(crate::lazy::Forced::Chunk {
+        items: Arc::from(items),
+        tail: crate::lazy::concat2(rest, search),
+    }))
+}
+
 pub(crate) fn queen_step(
     eval: &mut Evaluator,
     state: Arc<Mutex<QueenGen>>,
@@ -4402,65 +6413,22 @@ pub(crate) fn queen_step(
             Some(t) => t,
         };
         let (row, col) = (top.row, top.next_col);
-        if col >= g.n {
-            let frame = g.stack.pop().expect("last exists");
-            if let Some(keys) = frame.placed {
-                queen_unplace(&mut g, &keys);
-            }
+        if queen_backtrack(&mut g, col) {
             continue;
         }
-        // Guard keys evaluate with `or` short-circuit: the first
-        // attacked key stops evaluation, exactly like ordinary.
-        let mut attacked = false;
-        for (set, key) in &g.guards {
-            let v = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
-            if queen_present(&g, *set, v) {
-                attacked = true;
-                break;
-            }
-        }
+        let attacked = queen_attacked(eval, &g, row, col)?;
         let prune = if g.hit_prunes { attacked } else { !attacked };
         if prune {
             g.stack.last_mut().expect("last exists").next_col = col + 1;
             continue;
         }
-        // The conjoined keys evaluate in set order (like the call's
-        // args) before anything is placed, so an error retries the
-        // same column with the cursor unadvanced.
-        let mut keys = [0i64; 3];
-        for (set, key) in g.conj.iter().enumerate() {
-            keys[set] = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
-        }
+        let keys = queen_conj_keys(eval, &g.conj, row, col)?;
         queen_place(&mut g, col, &keys);
         if row + 1 == g.n {
-            let board = Value::Vector(Vector::from_vec(g.path.clone()));
-            let sol = match nq_run_base(eval, &g.base, board) {
-                Ok(v) => v,
-                Err(e) => {
-                    queen_unplace(&mut g, &keys);
-                    return Err(e);
-                }
-            };
-            // The base value splices (like the leaf `mapcat`): its
-            // first unit yields now, its tail concats ahead of the
-            // resumed search; an empty base contributes nothing.
-            let step = match crate::lazy::step_items(eval, &sol) {
-                Ok(s) => s,
-                Err(e) => {
-                    queen_unplace(&mut g, &keys);
-                    return Err(e);
-                }
-            };
-            queen_unplace(&mut g, &keys);
-            g.stack.last_mut().expect("last exists").next_col = col + 1;
-            let Some((items, rest)) = step else {
-                continue;
-            };
-            let search = crate::lazy::generate_thunk_shared(Arc::clone(&state));
-            return Ok(crate::lazy::Forced::Chunk {
-                items: Arc::from(items),
-                tail: crate::lazy::concat2(rest, search),
-            });
+            if let Some(forced) = queen_splice(eval, &mut g, &state, col, &keys)? {
+                return Ok(forced);
+            }
+            continue;
         }
         g.stack.last_mut().expect("last exists").next_col = col + 1;
         g.stack.push(QueenFrame {
@@ -4480,6 +6448,649 @@ struct InlineTier {
     ready: AtomicU8,
     /// Items walked inline so far.
     items: AtomicU64,
+}
+
+/// A tiered inline walk's hot path: past the threshold with a
+/// primed scalar program, the native (fused, unboxed) beats the
+/// boxed walk. `Some` (hit or error) finishes the call.
+fn inline_tier_up(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    tier_kit: &Option<(Operand, Arc<CompiledFun>, Arc<InlineTier>)>,
+    cur: &Value,
+    native: fn(&mut Evaluator, SmallVec<[Value; 4]>) -> Result<Value, crate::error::NativeError>,
+) -> Option<Result<Value, Signal>> {
+    let (fun_op, fun, tier) = tier_kit.as_ref()?;
+    tier.items.fetch_add(walk_len(cur), Ordering::Relaxed);
+    if tier_native(ev, tier, fun, 1) {
+        let f_val = match fun_op.eval(ev, f) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        return Some(ev.with_native_span(span, |ev| {
+            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+            args.push(f_val);
+            args.push(cur.clone());
+            native(ev, args).map_err(|e| ev.throw(e))
+        }));
+    }
+    None
+}
+
+/// A `try_mapv_inline` boxed walk: the body per item into a
+/// transient (the native's own walk; only the per-item call is
+/// inlined).
+fn mapv_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    cur: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        use crate::ns::signal_to_native;
+        use crate::seqs::{Walk, walk_seq};
+        let mut tv = clj_value::TransientVector::new();
+        walk_seq(ev, cur, |ev, head| {
+            set_reg(&mut f.regs[raw], head.clone());
+            if let Some(bind) = bind {
+                bind(ev, f).map_err(signal_to_native)?;
+            }
+            let mut out = Value::Nil;
+            for step in body.iter() {
+                out = step(ev, f).map_err(signal_to_native)?;
+            }
+            tv.conj(out).expect("fresh transient accepts conj");
+            Ok(Walk::Continue)
+        })
+        .map_err(|e| ev.throw(e))?;
+        Ok(Value::Vector(
+            tv.persistent().expect("fresh transient is valid at freeze"),
+        ))
+    })
+}
+
+/// A `try_every_inline` boxed walk: the body per item until
+/// the first falsy (the native's own walk; only the per-item
+/// call is inlined).
+fn every_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    cur: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        use crate::ns::signal_to_native;
+        use crate::seqs::{Walk, walk_seq};
+        let mut all = true;
+        walk_seq(ev, cur, |ev, head| {
+            set_reg(&mut f.regs[raw], head.clone());
+            if let Some(bind) = bind {
+                bind(ev, f).map_err(signal_to_native)?;
+            }
+            let mut out = Value::Nil;
+            for step in body.iter() {
+                out = step(ev, f).map_err(signal_to_native)?;
+            }
+            if !out.is_truthy() {
+                all = false;
+                return Ok(Walk::Stop);
+            }
+            Ok(Walk::Continue)
+        })
+        .map_err(|e| ev.throw(e))?;
+        Ok(Value::Bool(all))
+    })
+}
+
+/// One `try_mapv_multi` direct input: a vector (plus length)
+/// or a counted range.
+enum MultiInput {
+    Vec(Vector, usize),
+    Range(i64, i64, usize),
+}
+
+/// A multi-coll mapv (see `try_mapv_multi`): `(mapv f c1 c2
+/// ...)` over an inlineable multi-arg anonymous fn. Returns
+/// `f`, the colls, and the arity.
+fn mapv_multi_shape(call: &DirectCall) -> Option<(&Expr, &[Expr], &Arity)> {
+    let (args, Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+        return None;
+    };
+    if args.len() < 3 {
+        return None;
+    }
+    let f = &args[0];
+    let colls = &args[1..];
+    let Expr::Fn(fun) = f else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() || arity.fixed.len() != colls.len() {
+        return None;
+    }
+    let (inlineable, _) = mapv_inlineable_nested(&arity.body);
+    if !inlineable {
+        return None;
+    }
+    Some((f, colls, arity))
+}
+
+/// A `try_mapv_multi` native fallback: unless every coll is a
+/// vector or counted range, the ordinary call on the evaluated
+/// values (no re-eval). `Some` (hit or error) finishes the
+/// call.
+fn mapv_multi_native(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    fun_op: &Operand,
+    colls: &SmallVec<[Value; 4]>,
+) -> Option<Result<Value, Signal>> {
+    let direct = colls
+        .iter()
+        .all(|coll| matches!(coll, Value::Vector(_)) || crate::seqs::long_range(coll).is_some());
+    if direct {
+        return None;
+    }
+    let f_val = match fun_op.eval(ev, f) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(ev.with_native_span(span, |ev| {
+        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+        args.push(f_val);
+        args.extend(colls.iter().cloned());
+        crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
+    }))
+}
+
+/// One `try_mapv_multi` item: bind the `k`th heads, run the
+/// body.
+fn mapv_multi_item(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    k: usize,
+    params: &[InlineParam],
+    inputs: &[MultiInput],
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    for (param, input) in params.iter().zip(inputs) {
+        let head = match input {
+            MultiInput::Vec(v, _) => v.get(k).unwrap_or(Value::Nil),
+            MultiInput::Range(cur, step, _) => Value::Int(cur + (k as i64) * step),
+        };
+        set_reg(&mut f.regs[param.raw], head);
+        if let Some(bind) = &param.bind {
+            bind(ev, f)?;
+        }
+    }
+    let mut out = Value::Nil;
+    for step in body.iter() {
+        out = step(ev, f)?;
+    }
+    Ok(out)
+}
+
+/// A `try_mapv_multi` direct walk: index the colls in lockstep
+/// to the shortest, collecting into a transient.
+fn mapv_multi_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    colls: &SmallVec<[Value; 4]>,
+    params: &[InlineParam],
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut inputs: SmallVec<[MultiInput; 4]> = SmallVec::new();
+        for coll in colls {
+            if let Value::Vector(v) = coll {
+                inputs.push(MultiInput::Vec(v.clone(), v.len()));
+            } else if let Some((cur, step, n)) = crate::seqs::long_range(coll) {
+                inputs.push(MultiInput::Range(
+                    cur,
+                    step,
+                    usize::try_from(n).unwrap_or(usize::MAX),
+                ));
+            }
+        }
+        debug_assert_eq!(inputs.len(), colls.len(), "the direct check is total");
+        let mut tv = clj_value::TransientVector::new();
+        let bound = inputs
+            .iter()
+            .map(|input| match input {
+                MultiInput::Vec(_, len) => *len,
+                MultiInput::Range(_, _, n) => *n,
+            })
+            .min()
+            .unwrap_or(0);
+        for k in 0..bound {
+            let out = mapv_multi_item(ev, f, k, params, &inputs, body)?;
+            tv.conj(out).expect("fresh transient accepts conj");
+        }
+        Ok(Value::Vector(
+            tv.persistent().expect("fresh transient is valid at freeze"),
+        ))
+    })
+}
+
+/// A `try_some_inline` map walk: entries direct, like the
+/// native (no seq between the map and its realization; an
+/// early hit never builds the rest).
+fn some_walk_map(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    m: &Map,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    let mut found = Value::Nil;
+    for (key, value) in m.iter() {
+        let entry = clj_value::map_entry(key.clone(), value.clone());
+        set_reg(&mut f.regs[raw], entry);
+        if let Some(bind) = bind {
+            bind(ev, f)?;
+        }
+        let mut out = Value::Nil;
+        for step in body {
+            out = step(ev, f)?;
+        }
+        if out.is_truthy() {
+            found = out;
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// A `try_some_inline` seq walk: the body per item until the
+/// first truthy.
+fn some_walk_seq(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    cur: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    use crate::ns::signal_to_native;
+    use crate::seqs::{Walk, walk_seq};
+    let mut found = Value::Nil;
+    walk_seq(ev, cur, |ev, head| {
+        set_reg(&mut f.regs[raw], head.clone());
+        if let Some(bind) = bind {
+            bind(ev, f).map_err(signal_to_native)?;
+        }
+        let mut out = Value::Nil;
+        for step in body.iter() {
+            out = step(ev, f).map_err(signal_to_native)?;
+        }
+        if out.is_truthy() {
+            found = out;
+            return Ok(Walk::Stop);
+        }
+        Ok(Walk::Continue)
+    })
+    .map_err(|e| ev.throw(e))?;
+    Ok(found)
+}
+
+/// A `try_some_inline` boxed walk: maps direct, seqs stepped
+/// (only the per-item call is inlined).
+fn some_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    cur: Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        if let Value::Map(m) = &cur {
+            return some_walk_map(ev, f, m, raw, bind, body);
+        }
+        some_walk_seq(ev, f, cur, raw, bind, body)
+    })
+}
+
+/// An inlineable reduce (see `try_reduce_inline`): `(reduce
+/// f init coll)` over a two-arg anonymous fn. Returns `f`, the
+/// init, the coll, the arity, and whether the body may tier.
+fn reduce_inline_shape(call: &DirectCall) -> Option<(&Expr, &Expr, &Expr, &Arity, bool)> {
+    let ([f, init, coll], Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::Fn(fun) = f else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let (inlineable, has_call) = mapv_inlineable_strict(&arity.body);
+    if !inlineable {
+        return None;
+    }
+    let tiered =
+        has_call && matches!(acc_pat, Pattern::Symbol(_)) && matches!(elem_pat, Pattern::Symbol(_));
+    Some((f, init, coll, arity, tiered))
+}
+
+/// A `try_reduce_inline` eduction: eductions complete through
+/// the native on the evaluated values. `Some` (hit or error)
+/// finishes the call.
+fn reduce_eduction(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    fun_op: &Operand,
+    acc_val: &Value,
+    cur: &Value,
+) -> Option<Result<Value, Signal>> {
+    if crate::xform::Eduction::parts(cur).is_some() {
+        let f_val = match fun_op.eval(ev, f) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        return Some(ev.with_native_span(span, |ev| {
+            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+            args.push(f_val);
+            args.push(acc_val.clone());
+            args.push(cur.clone());
+            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+        }));
+    }
+    None
+}
+
+/// A `try_reduce_inline` long range: the scalar tier when it
+/// takes, else the inline walk. Returns whether the range road
+/// ran plus a finished call, if any.
+fn reduce_ranged(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    fun_op: &Operand,
+    acc_val: &Value,
+    cur: &Value,
+) -> (bool, Option<Result<Value, Signal>>) {
+    if let Some((start, step, count)) = crate::seqs::long_range(cur) {
+        if let Ok(n) = usize::try_from(count) {
+            if n >= 8 {
+                let f_val = match fun_op.eval(ev, f) {
+                    Ok(v) => v,
+                    Err(e) => return (true, Some(Err(e))),
+                };
+                if let Some(v) = reduce_range(ev, &f_val, acc_val, start, step, n) {
+                    return (true, Some(Ok(v)));
+                }
+                return (true, None);
+            }
+        }
+    }
+    (false, None)
+}
+
+/// A `try_reduce_inline` tier-up: other colls past the hot
+/// threshold run the native (declined ranges walk inline).
+/// `Some` (hit or error) finishes the call.
+#[allow(clippy::too_many_arguments)]
+fn reduce_tier_up(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    tier_kit: &Option<(Arc<CompiledFun>, Arc<InlineTier>)>,
+    fun_op: &Operand,
+    acc_val: &Value,
+    cur: &Value,
+    ranged: bool,
+) -> Option<Result<Value, Signal>> {
+    if ranged {
+        return None;
+    }
+    let (fun, tier) = tier_kit.as_ref()?;
+    tier.items.fetch_add(walk_len(cur), Ordering::Relaxed);
+    if tier_native(ev, tier, fun, 2) {
+        let f_val = match fun_op.eval(ev, f) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        return Some(ev.with_native_span(span, |ev| {
+            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+            args.push(f_val);
+            args.push(acc_val.clone());
+            args.push(cur.clone());
+            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+        }));
+    }
+    None
+}
+
+/// A `try_reduce_inline` boxed walk: the body per item with the
+/// accumulator threaded through registers (a `reduced` step
+/// stops the walk with its value, like the native).
+#[allow(clippy::too_many_arguments)]
+fn reduce_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    acc_val: Value,
+    cur: Value,
+    acc_raw: usize,
+    acc_bind: &Option<Exec>,
+    elem_raw: usize,
+    elem_bind: &Option<Exec>,
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        use crate::ns::signal_to_native;
+        use crate::seqs::{Walk, walk_seq};
+        set_reg(&mut f.regs[acc_raw], acc_val);
+        walk_seq(ev, cur, |ev, head| {
+            if let Some(bind) = acc_bind {
+                bind(ev, f).map_err(signal_to_native)?;
+            }
+            set_reg(&mut f.regs[elem_raw], head.clone());
+            if let Some(bind) = elem_bind {
+                bind(ev, f).map_err(signal_to_native)?;
+            }
+            let mut out = Value::Nil;
+            for step in body.iter() {
+                out = step(ev, f).map_err(signal_to_native)?;
+            }
+            if let Some(inner) = crate::core::as_reduced(&out) {
+                set_reg(&mut f.regs[acc_raw], inner.clone());
+                return Ok(Walk::Stop);
+            }
+            set_reg(&mut f.regs[acc_raw], out);
+            Ok(Walk::Continue)
+        })
+        .map_err(|e| ev.throw(e))?;
+        Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
+    })
+}
+
+/// One `try_doseq_print` part: the row item or a hoisted
+/// read.
+enum DoseqPart {
+    Item,
+    Hoist(crate::vm_ops::InPlace),
+}
+
+/// A printable doseq (see `try_doseq_print`): `(dorun (map
+/// (fn [x] (print arg)) coll))`. Returns the collection, the
+/// print call, and the printed arg.
+fn doseq_print_shape(call: &DirectCall) -> Option<(&Expr, &DirectCall, &DirectCall, &Expr)> {
+    let ([for_form], Some("dorun")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+        return None;
+    };
+    let Expr::DirectNative(map) = for_form else {
+        return None;
+    };
+    if crate::vm_ops::core_name(map) != Some("map") {
+        return None;
+    }
+    let [pred, coll] = map.args.as_slice() else {
+        return None;
+    };
+    let arity = fn_arity_shape(pred)?;
+    let [pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    if !matches!(pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    // The expansion wraps the body in a `do`.
+    let body = match body {
+        Expr::Do(inner) => match inner.as_slice() {
+            [one] => one,
+            _ => return None,
+        },
+        other => other,
+    };
+    let Expr::DirectNative(print) = body else {
+        return None;
+    };
+    if crate::vm_ops::core_name(print) != Some("print") {
+        return None;
+    }
+    let [arg] = print.args.as_slice() else {
+        return None;
+    };
+    Some((coll, map, print, arg))
+}
+
+/// `try_doseq_print` parts: a bare item or `(str ...)` parts
+/// over the item and hoisted reads. Returns the parts and the
+/// `str` call, if any.
+fn doseq_print_parts<'e>(
+    compiler: &mut Compiler,
+    arg: &'e Expr,
+    base: usize,
+) -> Option<(Vec<DoseqPart>, Option<&'e DirectCall>)> {
+    let mut parts: Vec<DoseqPart> = Vec::new();
+    let mut str_call: Option<&DirectCall> = None;
+    if let Expr::DirectNative(scall) = arg {
+        if crate::vm_ops::core_name(scall) != Some("str") {
+            return None;
+        }
+        str_call = Some(scall);
+        for p in &scall.args {
+            if let Expr::Local(i) = p {
+                if *i == base {
+                    parts.push(DoseqPart::Item);
+                    continue;
+                }
+            }
+            parts.push(DoseqPart::Hoist(compiler.in_place(p)?));
+        }
+    } else if let Expr::Local(i) = arg {
+        if *i != base {
+            return None;
+        }
+        parts.push(DoseqPart::Item);
+    } else {
+        return None;
+    }
+    Some((parts, str_call))
+}
+
+/// `try_doseq_print` hoisted values in part order (items
+/// resolve per row).
+fn doseq_hov(f: &Frame<'_>, parts: &[DoseqPart]) -> Vec<Option<Value>> {
+    let mut hov: Vec<Option<Value>> = Vec::with_capacity(parts.len());
+    for p in parts {
+        match p {
+            DoseqPart::Item => hov.push(None),
+            DoseqPart::Hoist(ip) => hov.push(Some(ip.get(f).clone())),
+        }
+    }
+    hov
+}
+
+/// Print one `try_doseq_print` row: the parts through the `str`
+/// builder (an empty part list still walks, printing nothing).
+fn doseq_push_row(
+    ev: &mut Evaluator,
+    line: &mut String,
+    hov: &[Option<Value>],
+    head: &Value,
+    do_print: bool,
+) -> Result<(), Signal> {
+    line.clear();
+    for pv in hov {
+        let v = match pv {
+            None => head,
+            Some(v) => v,
+        };
+        crate::core::str_push(line, ev, v).map_err(|e| ev.throw(e))?;
+    }
+    if do_print {
+        crate::io::print_str(ev, line).map_err(|e| ev.throw(e))?;
+    }
+    Ok(())
+}
+
+/// One `try_doseq_print` walk: each row printed (vectors read
+/// direct, seqs stepped).
+fn doseq_print_walk(
+    ev: &mut Evaluator,
+    span: Span,
+    coll: Value,
+    parts: &[DoseqPart],
+    hov: &[Option<Value>],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        use crate::seqs::{Walk, walk_seq};
+        let mut line = String::new();
+        let do_print = !parts.is_empty();
+        if let Value::Vector(v) = &coll {
+            let len = v.len();
+            let mut i = 0;
+            while i < len {
+                let step = v.read_at(i, |entry| {
+                    Some(doseq_push_row(ev, &mut line, hov, entry, do_print))
+                });
+                if let Some(r) = step {
+                    r?;
+                }
+                i += 1;
+            }
+        } else {
+            use crate::ns::signal_to_native;
+            walk_seq(ev, coll, |ev, head| {
+                doseq_push_row(ev, &mut line, hov, head, do_print).map_err(signal_to_native)?;
+                Ok(Walk::Continue)
+            })
+            .map_err(|e| ev.throw(e))?;
+        }
+        Ok(Value::Nil)
+    })
 }
 
 /// A walk's estimated item count (O(1), never forcing): counted
@@ -4514,6 +7125,40 @@ fn tier_native(ev: &Evaluator, tier: &InlineTier, fun: &CompiledFun, argc: usize
         tier.ready.store(ready, Ordering::Relaxed);
     }
     ready == 1
+}
+
+/// A countable filter (see `try_count_filter`): `(count (filter
+/// pred coll))` over a one-arg anonymous fn with an inlineable
+/// body. Returns the filter call, the element pattern, the
+/// collection, and the predicate body.
+fn count_filter_shape(call: &DirectCall) -> Option<(&DirectCall, &Pattern, &Expr, &[Expr])> {
+    let ([filtered], Some("count")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+        return None;
+    };
+    let filter = core_call(filtered, "filter", 2)?;
+    let [pred, coll] = filter.args.as_slice() else {
+        return None;
+    };
+    let Expr::Fn(fun) = pred else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let (inlineable, _) = mapv_inlineable_strict(&arity.body);
+    if !inlineable {
+        return None;
+    }
+    Some((filter, elem_pat, coll, &arity.body))
 }
 
 /// Count `coll`'s items whose inlined `body` is truthy (see
@@ -4559,6 +7204,24 @@ fn count_filter_walk(
         Ok(Walk::Continue)
     })?;
     Ok(n)
+}
+
+/// A count-eq's compared sides: one element-param read and one
+/// hoistable form, in `(x, e)` order.
+fn count_eq_sides<'e>(
+    a: &'e Expr,
+    b: &'e Expr,
+    base: usize,
+    total: usize,
+) -> Option<(&'e Expr, &'e Expr)> {
+    let in_range = |e: &Expr| matches!(e, Expr::Local(i) if *i >= base && *i < base + total);
+    if in_range(a) && count_eq_hoistable(b, base, total) {
+        Some((a, b))
+    } else if in_range(b) && count_eq_hoistable(a, base, total) {
+        Some((b, a))
+    } else {
+        None
+    }
 }
 
 /// Whether `e` may hoist out of a count-eq body: locals outside
@@ -4644,6 +7307,43 @@ enum EqResolve {
     Other,
 }
 
+/// One `count_eq_walk` item: bind it, resolve `E` on the first
+/// one, and count direct char hits. `false` (a non-char `E`)
+/// stops the walk for the count-filter road.
+#[allow(clippy::too_many_arguments)]
+fn count_eq_item(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    item: Value,
+    raw: usize,
+    bind: Option<&Exec>,
+    x: &crate::vm_ops::InPlace,
+    e_op: &Operand,
+    resolve: &mut EqResolve,
+    n: &mut usize,
+) -> Result<bool, crate::error::NativeError> {
+    use crate::ns::signal_to_native;
+    set_reg(&mut f.regs[raw], item);
+    if let Some(bind) = bind {
+        bind(ev, f).map_err(signal_to_native)?;
+    }
+    if matches!(*resolve, EqResolve::Pending) {
+        match e_op.eval(ev, f).map_err(signal_to_native)? {
+            Value::Char(ch) => *resolve = EqResolve::Char(ch),
+            _ => {
+                *resolve = EqResolve::Other;
+                return Ok(false);
+            }
+        }
+    }
+    if let EqResolve::Char(ch) = *resolve {
+        if matches!(x.get(f), Value::Char(c) if *c == ch) {
+            *n += 1;
+        }
+    }
+    Ok(true)
+}
+
 /// Count `coll`'s items equal to the hoisted `E` (see `try_count_eq`):
 /// `E` evaluates lazily on the first item (an empty coll never
 /// evaluates it), a char `E` counts by direct comparison, and
@@ -4659,42 +7359,30 @@ fn count_eq_walk(
     e_op: &Operand,
     body: &[Exec],
 ) -> Result<usize, crate::error::NativeError> {
-    use crate::ns::signal_to_native;
     use crate::seqs::{Walk, walk_seq};
     let backup = cur.clone();
     let mut resolve = EqResolve::Pending;
     let mut n: usize = 0;
-    let mut step = |ev: &mut Evaluator, item: Value| -> Result<bool, crate::error::NativeError> {
-        set_reg(&mut f.regs[raw], item);
-        if let Some(bind) = bind {
-            bind(ev, f).map_err(signal_to_native)?;
-        }
-        if matches!(resolve, EqResolve::Pending) {
-            match e_op.eval(ev, f).map_err(signal_to_native)? {
-                Value::Char(ch) => resolve = EqResolve::Char(ch),
-                _ => {
-                    resolve = EqResolve::Other;
-                    return Ok(false);
-                }
-            }
-        }
-        if let EqResolve::Char(ch) = resolve {
-            if matches!(x.get(f), Value::Char(c) if *c == ch) {
-                n += 1;
-            }
-        }
-        Ok(true)
-    };
     if let Value::Map(m) = &cur {
         for (key, value) in m.iter() {
             let entry = clj_value::map_entry(key.clone(), value.clone());
-            if !step(ev, entry)? {
+            if !count_eq_item(ev, f, entry, raw, bind, x, e_op, &mut resolve, &mut n)? {
                 break;
             }
         }
     } else {
         walk_seq(ev, cur, |ev, head| {
-            if step(ev, head.clone())? {
+            if count_eq_item(
+                ev,
+                f,
+                head.clone(),
+                raw,
+                bind,
+                x,
+                e_op,
+                &mut resolve,
+                &mut n,
+            )? {
                 Ok(Walk::Continue)
             } else {
                 Ok(Walk::Stop)
@@ -4727,6 +7415,71 @@ fn updred_pos(nt: &Value, b: &Value) -> Result<bool, crate::error::NativeError> 
 /// call; the first bad index switches to stepping the compiled body
 /// over values, exactly like the source.
 #[allow(clippy::too_many_arguments)]
+/// One `update_reduce_walk` buffer step: take the write cells
+/// in place, or switch to values on a bad index. Returns whether
+/// the buffers stepped (else the values road runs).
+fn updred_step_bufs(
+    state: &mut UpdRedState,
+    nt: &Value,
+    va: &Value,
+    vb: &Value,
+    meta_a: &Option<Map>,
+    meta_b: &Option<Map>,
+    r: &Value,
+) -> Result<bool, crate::error::NativeError> {
+    let UpdRedState::Bufs { a, b } = state else {
+        return Ok(false);
+    };
+    if let Value::Int(n) = r {
+        if let Ok(idx) = usize::try_from(*n) {
+            if idx < a.len() && idx < b.len() {
+                if updred_pos(nt, &b[idx])? {
+                    a[idx] = va.clone();
+                    b[idx] = vb.clone();
+                }
+                return Ok(true);
+            }
+        }
+    }
+    let avec =
+        Value::Vector(clj_value::Vector::from_vec(std::mem::take(a)).with_meta(meta_a.clone()));
+    let bvec =
+        Value::Vector(clj_value::Vector::from_vec(std::mem::take(b)).with_meta(meta_b.clone()));
+    *state = UpdRedState::Vals(Value::Vector(clj_value::Vector::from_vec(vec![avec, bvec])));
+    Ok(false)
+}
+
+/// One `update_reduce_walk` values step: the compiled body over
+/// the current rows, exactly like the source step.
+#[allow(clippy::too_many_arguments)]
+fn updred_step_vals(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    state: &mut UpdRedState,
+    r: Value,
+    raw: usize,
+    bind: Option<&Exec>,
+    r_raw: usize,
+    body: &[Exec],
+) -> Result<(), crate::error::NativeError> {
+    use crate::ns::signal_to_native;
+    let UpdRedState::Vals(cur) = state else {
+        return Ok(());
+    };
+    set_reg(&mut f.regs[raw], std::mem::replace(cur, Value::Nil));
+    if let Some(bind) = bind {
+        bind(ev, f).map_err(signal_to_native)?;
+    }
+    set_reg(&mut f.regs[r_raw], r);
+    let mut out = Value::Nil;
+    for step in body.iter() {
+        out = step(ev, f).map_err(signal_to_native)?;
+    }
+    *cur = out;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_reduce_walk(
     ev: &mut Evaluator,
     f: &mut Frame<'_>,
@@ -4740,7 +7493,6 @@ fn update_reduce_walk(
     r_raw: usize,
     body: &[Exec],
 ) -> Result<Option<Value>, crate::error::NativeError> {
-    use crate::ns::signal_to_native;
     use crate::seqs::{Walk, walk_seq};
     let Value::Vector(acc_v) = &acc else {
         return Ok(None);
@@ -4759,42 +7511,13 @@ fn update_reduce_walk(
         a: a0.iter().collect(),
         b: b0.iter().collect(),
     };
+    // Buffers either step or just switch away; only values run
+    // the compiled body.
     let mut step = |ev: &mut Evaluator, r: Value| -> Result<(), crate::error::NativeError> {
-        if let UpdRedState::Bufs { a, b } = &mut state {
-            if let Value::Int(n) = &r {
-                if let Ok(idx) = usize::try_from(*n) {
-                    if idx < a.len() && idx < b.len() {
-                        if updred_pos(&nt, &b[idx])? {
-                            a[idx] = va.clone();
-                            b[idx] = vb.clone();
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            let avec = Value::Vector(
-                clj_value::Vector::from_vec(std::mem::take(a)).with_meta(meta_a.clone()),
-            );
-            let bvec = Value::Vector(
-                clj_value::Vector::from_vec(std::mem::take(b)).with_meta(meta_b.clone()),
-            );
-            state = UpdRedState::Vals(Value::Vector(clj_value::Vector::from_vec(vec![avec, bvec])));
+        if updred_step_bufs(&mut state, &nt, &va, &vb, &meta_a, &meta_b, &r)? {
+            return Ok(());
         }
-        // Buffers either stepped above or just switched away; only
-        // values reach here.
-        if let UpdRedState::Vals(cur) = &mut state {
-            set_reg(&mut f.regs[raw], std::mem::replace(cur, Value::Nil));
-            if let Some(bind) = bind {
-                bind(ev, f).map_err(signal_to_native)?;
-            }
-            set_reg(&mut f.regs[r_raw], r);
-            let mut out = Value::Nil;
-            for step in body.iter() {
-                out = step(ev, f).map_err(signal_to_native)?;
-            }
-            *cur = out;
-        }
-        Ok(())
+        updred_step_vals(ev, f, &mut state, r, raw, bind, r_raw, body)
     };
     if let Value::Map(m) = &idxs {
         for (key, value) in m.iter() {
@@ -5672,6 +8395,34 @@ fn fast_arith1(op: FastArith, a: &Value) -> Option<Value> {
     }
 }
 
+/// Apply one fused `(update coll k f x)` (see
+/// `try_update_arith`): the old value through a native arithmetic
+/// `f` inline, else the native's own tail (general call plus
+/// assoc) on the evaluated values.
+fn update_arith_apply(
+    ev: &mut Evaluator,
+    mut m: Value,
+    k: &Value,
+    fv: &Value,
+    x: Value,
+) -> Result<Value, Signal> {
+    let old = crate::coll::take_lookup(ev, &mut m, k).map_err(|e| ev.throw(e))?;
+    let fast = match (&old, crate::ext::as_native(fv)) {
+        (Some(o), Some(n)) => fast_arith2(n.fast, o, &x),
+        _ => None,
+    };
+    let new = match fast {
+        Some(v) => v,
+        None => {
+            let mut cargs: SmallVec<[Value; 4]> = SmallVec::new();
+            cargs.push(old.unwrap_or(Value::Nil));
+            cargs.push(x);
+            ev.call_owned(fv, cargs)?
+        }
+    };
+    crate::coll::assoc3(ev, m, k, new).map_err(|e| ev.throw(e))
+}
+
 fn fast_arith2(op: FastArith, a: &Value, b: &Value) -> Option<Value> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Evaluator::fast_int2(op, *x, *y),
@@ -6253,7 +9004,7 @@ fn memo_rec_probe(
     if disabled.load(Ordering::Relaxed) {
         return MemoProbe::Ordinary;
     }
-    if !sites.iter().all(|s| s.valid(ev)) {
+    if !sites_ok(sites, ev) {
         if let Ok(mut m) = memo.lock() {
             m.map.clear();
             m.code = None;
@@ -6337,6 +9088,126 @@ fn memo_rec_miss(
         m.map.insert(key.into_vec(), out.clone());
     }
     Ok(out)
+}
+
+/// A foldable reduce-map (see `try_reduce_fold_map`):
+/// `(reduce f [init] (map g coll))` with a global/local `f`
+/// and an inlineable one-arg anonymous `g`. Returns `f`, the
+/// init, the mapped coll, the map call, the element pattern,
+/// and the `g` body.
+#[allow(clippy::type_complexity)]
+fn reduce_fold_map_shape(
+    call: &DirectCall,
+) -> Option<(&Expr, Option<&Expr>, &Expr, &DirectCall, &Pattern, &[Expr])> {
+    let (args, Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+        return None;
+    };
+    let (f, init, mapform) = match args {
+        [f, init, mapform] => (f, Some(init), mapform),
+        [f, mapform] => (f, None, mapform),
+        _ => return None,
+    };
+    if !matches!(f, Expr::Global(_) | Expr::Local(_)) {
+        return None;
+    }
+    let Expr::DirectNative(map) = mapform else {
+        return None;
+    };
+    if crate::vm_ops::core_name(map) != Some("map") {
+        return None;
+    }
+    let [mapfn, mapcoll] = map.args.as_slice() else {
+        return None;
+    };
+    let Expr::Fn(fun) = mapfn else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let (inlineable, _) = mapv_inlineable_strict(&arity.body);
+    if !inlineable {
+        return None;
+    }
+    Some((f, init, mapcoll, map, elem_pat, &arity.body))
+}
+
+/// One `try_reduce_fold_map` item: bind it, run the mapped
+/// body, and fold the output into the accumulator (a `reduced`
+/// output stops the walk with the unwrapped value).
+#[allow(clippy::too_many_arguments)]
+fn reduce_fold_item(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    head: &Value,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    prep: &Prepared<'_>,
+    acc: &mut Option<Value>,
+) -> Result<crate::seqs::Walk, crate::error::NativeError> {
+    use crate::ns::signal_to_native;
+    use crate::seqs::Walk;
+    set_reg(&mut f.regs[raw], head.clone());
+    if let Some(bind) = bind {
+        bind(ev, f).map_err(signal_to_native)?;
+    }
+    let mut out = Value::Nil;
+    for step in body.iter() {
+        out = step(ev, f).map_err(signal_to_native)?;
+    }
+    match acc.take() {
+        Some(taken) => {
+            let stepped = prep.call2(ev, taken, out).map_err(signal_to_native)?;
+            if let Some(unwrapped) = crate::core::as_reduced(&stepped) {
+                *acc = Some(unwrapped.clone());
+                return Ok(Walk::Stop);
+            }
+            *acc = Some(stepped);
+        }
+        None => *acc = Some(out),
+    }
+    Ok(Walk::Continue)
+}
+
+/// One `try_reduce_fold_map` fold: the mapped walk with the
+/// prepared step, or `f` itself on an empty two-arg walk (like
+/// the native).
+#[allow(clippy::too_many_arguments)]
+fn reduce_fold_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    cur: Value,
+    acc_val: Option<Value>,
+    raw: usize,
+    bind: &Option<Exec>,
+    body: &[Exec],
+    prep: &Prepared<'_>,
+    add_val: &Value,
+) -> Result<Value, Signal> {
+    use crate::seqs::walk_seq;
+    ev.with_native_span(span, |ev| {
+        let mut acc = acc_val;
+        walk_seq(ev, cur, |ev, head| {
+            reduce_fold_item(ev, f, head, raw, bind, body, prep, &mut acc)
+        })
+        .map_err(|e| ev.throw(e))?;
+        match acc {
+            Some(v) => Ok(v),
+            // Empty two-arg walk: call `f`, like the native.
+            None => crate::seqs::call_checked(ev, add_val, &[]).map_err(|e| ev.throw(e)),
+        }
+    })
 }
 
 impl Compiler {
@@ -6801,17 +9672,62 @@ impl Compiler {
     /// resumed past the evaluated inits when a guard value
     /// misses (a non-`Int` bound, a zero or negating modulus, a
     /// possibly overflowing product, or more than eight digits).
+    /// A table-probe hoisted read: locals bound before the digit
+    /// loop, never the table itself (its register stays empty).
+    fn probe_hoist(
+        &mut self,
+        e: &Expr,
+        table_idx: usize,
+        d: usize,
+    ) -> Option<crate::vm_ops::InPlace> {
+        match e {
+            Expr::Local(i) if *i == table_idx || *i >= d => None,
+            _ => self.in_place(e),
+        }
+    }
+
+    /// Table-probe hoisted reads: `[e, q, g, p, c0, j0, k0]`.
+    fn probe_hoists(
+        &mut self,
+        shape: &ProbeTable,
+        table_idx: usize,
+        d: usize,
+    ) -> Option<[crate::vm_ops::InPlace; 7]> {
+        Some([
+            self.probe_hoist(shape.e, table_idx, d)?,
+            self.probe_hoist(shape.q, table_idx, d)?,
+            self.probe_hoist(shape.g, table_idx, d)?,
+            self.probe_hoist(shape.p, table_idx, d)?,
+            self.probe_hoist(shape.c0, table_idx, d)?,
+            self.probe_hoist(shape.j0, table_idx, d)?,
+            self.probe_hoist(shape.k0, table_idx, d)?,
+        ])
+    }
+
+    /// Compile table-probe loop inits: registers plus the present
+    /// ones' execs.
+    fn probe_linits(&mut self, linits: &[Option<&Expr>]) -> (Vec<usize>, Vec<(usize, Exec)>) {
+        let mut lregs: Vec<usize> = Vec::with_capacity(linits.len());
+        let mut lexecs: Vec<(usize, Exec)> = Vec::with_capacity(linits.len());
+        for (li, init) in linits.iter().enumerate() {
+            match init {
+                None => {
+                    lregs.push(self.push_local());
+                }
+                Some(e) => {
+                    lexecs.push((li, self.compile(e)));
+                    lregs.push(self.push_local());
+                }
+            }
+        }
+        (lregs, lexecs)
+    }
+
     fn try_table_probes(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Option<Exec> {
         let base = self.visible();
         let shape = probe_table_shape(bindings, body, base)?;
         let table_idx = base + shape.table_pos;
         let d = base + bindings.len();
-        // Hoisted reads: locals bound before the digit loop and
-        // never the table itself (its register stays empty).
-        let hoist = |this: &mut Self, e: &Expr| match e {
-            Expr::Local(i) if *i == table_idx || *i >= d => None,
-            _ => this.in_place(e),
-        };
         let mark = self.mark();
         let full = self.compile_let_plain(bindings, body);
         let mut regs: Vec<usize> = Vec::with_capacity(bindings.len());
@@ -6820,13 +9736,8 @@ impl Compiler {
             inits.push(self.compile(init));
             regs.push(self.push_local());
         }
-        let e_ip = hoist(self, shape.e)?;
-        let q_ip = hoist(self, shape.q)?;
-        let g_ip = hoist(self, shape.g)?;
-        let p_ip = hoist(self, shape.p)?;
-        let c0_ip = hoist(self, shape.c0)?;
-        let j0_ip = hoist(self, shape.j0)?;
-        let k0_ip = hoist(self, shape.k0)?;
+        let [e_ip, q_ip, g_ip, p_ip, c0_ip, j0_ip, k0_ip] =
+            self.probe_hoists(&shape, table_idx, d)?;
         let digit = self.compile(shape.digit);
         let mut dregs: Vec<usize> = Vec::with_capacity(4);
         let mut dxinits: Vec<Exec> = Vec::with_capacity(3);
@@ -6840,115 +9751,41 @@ impl Compiler {
         let saved = std::mem::replace(&mut self.scope().recur, dregs.clone().into());
         let test = self.compile(shape.digit_test);
         let key = self.compile(shape.key);
-        let mut lregs: Vec<usize> = Vec::with_capacity(shape.linits.len());
-        let mut lexecs: Vec<(usize, Exec)> = Vec::with_capacity(shape.linits.len());
-        for (li, init) in shape.linits.iter().enumerate() {
-            match init {
-                None => {
-                    lregs.push(self.push_local());
-                }
-                Some(e) => {
-                    lexecs.push((li, self.compile(e)));
-                    lregs.push(self.push_local());
-                }
-            }
-        }
+        let (lregs, lexecs) = self.probe_linits(&shape.linits);
         let dk_reg = lregs[shape.dk_pos];
         let mut steps: Vec<Exec> = Vec::with_capacity(4);
         for s in &shape.steps {
             steps.push(self.compile(s));
         }
         self.scope().recur = saved;
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(site_of(c)))
-            .collect();
-        let (table_pos, digit_twt) = (shape.table_pos, shape.digit_twt);
+        let sites = shape_sites_ref(&shape.sites);
+        let ops = TableProbeOps {
+            full,
+            inits,
+            regs,
+            table_pos: shape.table_pos,
+            e_ip,
+            q_ip,
+            g_ip,
+            p_ip,
+            c0_ip,
+            j0_ip,
+            k0_ip,
+            digit,
+            dregs,
+            dxinits,
+            test,
+            key,
+            dk_reg,
+            lexecs,
+            lregs,
+            steps,
+            digit_twt: shape.digit_twt,
+        };
         self.reset(mark);
         #[cfg(test)]
         TABLE_PROBES_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
-                return full(ev, f);
-            }
-            for (i, init) in inits.iter().enumerate() {
-                if i == table_pos {
-                    continue;
-                }
-                let v = init(ev, f)?;
-                set_reg(&mut f.regs[regs[i]], v);
-            }
-            set_reg(&mut f.regs[regs[table_pos]], Value::Nil);
-            let seeded = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                let tv = inits[table_pos](ev, f)?;
-                set_reg(&mut f.regs[regs[table_pos]], tv);
-                digit(ev, f)
-            };
-            let Value::Int(e) = e_ip.get(f) else {
-                return seeded(ev, f);
-            };
-            if *e > 8 {
-                return seeded(ev, f);
-            }
-            let (
-                Value::Int(q),
-                Value::Int(g),
-                Value::Int(p),
-                Value::Int(c0),
-                Value::Int(j0),
-                Value::Int(k0),
-            ) = (
-                q_ip.get(f),
-                g_ip.get(f),
-                p_ip.get(f),
-                c0_ip.get(f),
-                j0_ip.get(f),
-                k0_ip.get(f),
-            )
-            else {
-                return seeded(ev, f);
-            };
-            let (q, g, p, c0, j0, k0) = (*q, *g, *p, *c0, *j0, *k0);
-            if p == 0 || p == -1 || k0 < 0 {
-                return seeded(ev, f);
-            }
-            if !table_probe_fits(c0, g) || !table_probe_fits(p, g) {
-                return seeded(ev, f);
-            }
-            set_reg(&mut f.regs[dregs[0]], Value::Int(k0));
-            for (exec, r) in dxinits.iter().zip(dregs.iter().skip(1)) {
-                let v = exec(ev, f)?;
-                set_reg(&mut f.regs[*r], v);
-            }
-            loop {
-                let done = test(ev, f)?;
-                if done.is_truthy() == digit_twt {
-                    break;
-                }
-                let target = key(ev, f)?;
-                let dk = match &target {
-                    Value::Int(t) => table_probe_scan(j0, q, c0, g, p, *t),
-                    _ => None,
-                };
-                set_reg(
-                    &mut f.regs[dk_reg],
-                    dk.map(Value::Int).unwrap_or(Value::Nil),
-                );
-                for (li, exec) in &lexecs {
-                    let v = exec(ev, f)?;
-                    set_reg(&mut f.regs[lregs[*li]], v);
-                }
-                let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
-                for s in &steps {
-                    vals.push(s(ev, f)?);
-                }
-                for (r, v) in dregs.iter().zip(vals.iter_mut()) {
-                    set_reg(&mut f.regs[*r], std::mem::replace(v, Value::Nil));
-                }
-            }
-            Ok(std::mem::replace(&mut f.regs[dregs[1]], Value::Nil))
-        }))
+        Some(Box::new(move |ev, f| table_probe_run(&ops, &sites, ev, f)))
     }
 
     /// A `let`'s ordinary code (split from [`compile_let`](Self::compile_let)
@@ -7074,16 +9911,12 @@ impl Compiler {
         for e in &shape.elem_vecs {
             vecs.push(self.in_place(e)?);
         }
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
-            .collect();
+        let sites = shape_sites(&shape.sites);
         let group = next_site();
         let (i0, b0, k, b_elems) = (shape.i0, shape.b0, shape.k, shape.b_elems);
         self.reset(mark);
         Some(Box::new(move |ev, f| {
-            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
                 return run_loop(ev, f, &fallback);
             }
             let Value::Int(m) = m_op.eval(ev, f)? else {
@@ -7095,6 +9928,18 @@ impl Compiler {
                 None => run_loop(ev, f, &fallback),
             }
         }))
+    }
+
+    /// Compile `try_fill_row`'s `t` operand: a local char or a
+    /// text read.
+    fn fill_row_t_op(&mut self, text: Option<(&Expr, &Expr)>, t: &Expr) -> Option<FillT> {
+        match text {
+            None => Some(FillT::Local(self.in_place(t)?)),
+            Some((text, i)) => Some(FillT::Text {
+                text: self.in_place(text)?,
+                i: self.in_place(i)?,
+            }),
+        }
     }
 
     /// A DP fill-row loop (see [`fill_row_shape`]): a one-based
@@ -7113,50 +9958,22 @@ impl Compiler {
         let m_op = self.operand(shape.m, true);
         let pat = self.in_place(shape.pat)?;
         let dp = self.in_place(shape.dp)?;
-        let t = match shape.text {
-            None => FillT::Local(self.in_place(shape.t)?),
-            Some((text, i)) => FillT::Text {
-                text: self.in_place(text)?,
-                i: self.in_place(i)?,
-            },
-        };
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
-            .collect();
+        let t = self.fill_row_t_op(shape.text, shape.t)?;
+        let sites = shape_sites(&shape.sites);
         let group = next_site();
         let star = shape.star;
         let q = shape.q;
         self.reset(mark);
         Some(Box::new(move |ev, f| {
-            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
                 return run_loop(ev, f, &fallback);
             }
             let seed = seed_op.eval(ev, f)?;
             let Value::Int(m) = m_op.eval(ev, f)? else {
                 return run_loop_seeded(ev, f, &fallback, seed);
             };
-            let t = match &t {
-                FillT::Local(ip) => match ip.get(f) {
-                    Value::Char(t) => *t,
-                    _ => return run_loop_seeded(ev, f, &fallback, seed),
-                },
-                FillT::Text { text, i } => {
-                    let (Value::Str(text), Value::Int(i)) = (text.get(f), i.get(f)) else {
-                        return run_loop_seeded(ev, f, &fallback, seed);
-                    };
-                    if !text.is_ascii() {
-                        return run_loop_seeded(ev, f, &fallback, seed);
-                    }
-                    let Some(k) = i.checked_sub(1).and_then(|k| usize::try_from(k).ok()) else {
-                        return run_loop_seeded(ev, f, &fallback, seed);
-                    };
-                    let Some(b) = text.as_bytes().get(k) else {
-                        return run_loop_seeded(ev, f, &fallback, seed);
-                    };
-                    *b as char
-                }
+            let Some(t) = fill_row_t(f, &t) else {
+                return run_loop_seeded(ev, f, &fallback, seed);
             };
             match crate::vm_ops::dp_fill_row(pat.get(f), dp.get(f), &seed, m, star, q, t) {
                 Some(v) => Ok(v),
@@ -7176,15 +9993,11 @@ impl Compiler {
         let q_op = self.operand(shape.q_init, true);
         let d_op = self.operand(shape.d_init, true);
         let adj = self.in_place(shape.adj)?;
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
-            .collect();
+        let sites = shape_sites(&shape.sites);
         let group = next_site();
         self.reset(mark);
         Some(Box::new(move |ev, f| {
-            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
                 return run_loop(ev, f, &fallback);
             }
             let q0 = q_op.eval(ev, f)?;
@@ -7207,18 +10020,14 @@ impl Compiler {
         let fallback = self.compile_loop_code(bindings, body);
         let q_op = self.operand(shape.q_init, true);
         let acc_op = self.operand(shape.acc_init, true);
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
-            .collect();
+        let sites = shape_sites(&shape.sites);
         let tomb = shape.tomb.clone();
         let group = next_site();
         self.reset(mark);
         #[cfg(test)]
         TSLEVEL_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
-            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
                 return run_loop(ev, f, &fallback);
             }
             let q0 = q_op.eval(ev, f)?;
@@ -7237,68 +10046,25 @@ impl Compiler {
         let r = self.visible() + 1;
         let mark = self.mark();
         let fallback = self.compile_loop_code(bindings, body);
-        let j0_op = self.operand(shape.j_init, true);
-        let seed_op = self.operand(shape.seed, true);
-        let m_op = self.operand(shape.m, true);
-        let i_op = self.operand(shape.i, false);
-        let k_op = self.operand(shape.k, false);
-        let f_op = self.operand(shape.f, false);
-        let r1_seed = fill_local(shape.r1) == Some(r);
-        let r2_seed = fill_local(shape.r2) == Some(r);
-        let r1_op = (!r1_seed).then(|| self.operand(shape.r1, false));
-        let r2_op = (!r2_seed).then(|| self.operand(shape.r2, false));
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
-            .collect();
+        let ops = MatRowOps {
+            j0: self.operand(shape.j_init, true),
+            seed: self.operand(shape.seed, true),
+            m: self.operand(shape.m, true),
+            i: self.operand(shape.i, false),
+            k: self.operand(shape.k, false),
+            f: self.operand(shape.f, false),
+            r1: (fill_local(shape.r1) != Some(r)).then(|| self.operand(shape.r1, false)),
+            r2: (fill_local(shape.r2) != Some(r)).then(|| self.operand(shape.r2, false)),
+        };
+        let sites = shape_sites(&shape.sites);
         let group = next_site();
         let (op, op2, a_first, f_first) = (shape.op, shape.op2, shape.a_first, shape.f_first);
         self.reset(mark);
         Some(Box::new(move |ev, f| {
-            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
                 return run_loop(ev, f, &fallback);
             }
-            let j0 = j0_op.eval(ev, f)?;
-            let seed = seed_op.eval(ev, f)?;
-            let m = m_op.eval(ev, f)?;
-            let i = i_op.eval(ev, f)?;
-            let k = k_op.eval(ev, f)?;
-            let fv = f_op.eval(ev, f)?;
-            let r1v = r1_op.as_ref().map(|op| op.eval(ev, f)).transpose()?;
-            let r2v = r2_op.as_ref().map(|op| op.eval(ev, f)).transpose()?;
-            let j0i = match &j0 {
-                Value::Int(n) => *n,
-                _ => return run_loop_seeded2(ev, f, &fallback, j0, seed),
-            };
-            let (m, row_i, row_k) = match (m, i, k) {
-                (Value::Int(m), Value::Int(i), Value::Int(k)) => (m, i, k),
-                _ => return run_loop_seeded2(ev, f, &fallback, Value::Int(j0i), seed),
-            };
-            let factor = match fv {
-                Value::Double(x) => x,
-                Value::Int(x) => x as f64,
-                _ => return run_loop_seeded2(ev, f, &fallback, Value::Int(j0i), seed),
-            };
-            let j0 = j0i;
-            let inp = crate::vm_ops::MatRowIn {
-                seed: &seed,
-                r1: r1v.as_ref(),
-                r2: r2v.as_ref(),
-                m,
-                j0,
-                row_i,
-                row_k,
-                f: factor,
-                op,
-                op2,
-                a_first,
-                f_first,
-            };
-            match crate::vm_ops::matrix_row_update(&inp) {
-                Some(v) => Ok(v),
-                None => run_loop_seeded2(ev, f, &fallback, Value::Int(j0), seed),
-            }
+            mat_row_run(&ops, op, op2, a_first, f_first, ev, f, &fallback)
         }))
     }
 
@@ -7714,11 +10480,7 @@ impl Compiler {
         bind: Option<Exec>,
         body: Exec,
     ) -> Exec {
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
-            .collect();
+        let sites = shape_sites(&shape.sites);
         let self_var = shape.self_var;
         let static_var = shape.static_var;
         let source = Arc::clone(source);
@@ -7732,7 +10494,7 @@ impl Compiler {
                 }
                 (*body)(ev, f)
             };
-            if !sites.iter().all(|s| s.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
             if !is_native_static(ev, &static_var) {
@@ -7799,6 +10561,25 @@ impl Compiler {
     /// counts, solutions run the compiled base); anything else —
     /// a site miss, a redefined var, a non-int row, a non-vector
     /// board, a non-set guard, or a row past `n` — runs ordinary.
+    /// Compile an n-queens base under the fn's own scope (its
+    /// reads see the params, like the body's); only `cur` is live
+    /// in the synthesized frame, which is all the base may read.
+    fn nq_base_exec(&mut self, base_expr: &Expr, base: usize) -> Arc<NqBase> {
+        let saved = std::mem::take(&mut self.scope().last);
+        self.scope().last =
+            crate::vm_live::last_uses(std::slice::from_ref(base_expr), base, base + 6);
+        let base_exec = self.compile(base_expr);
+        self.scope().last = saved;
+        let Loc::Reg(cur) = self.resolve(base + 2) else {
+            unreachable!("nq cur param");
+        };
+        Arc::new(NqBase {
+            exec: base_exec,
+            nregs: self.scope().nregs,
+            cur,
+        })
+    }
+
     fn try_nq_exec(
         &mut self,
         shape: NqShape,
@@ -7814,22 +10595,7 @@ impl Compiler {
             .collect();
         let var = shape.self_var;
         let source = Arc::clone(source);
-        // The base compiles under the fn's own scope (its reads see
-        // the params, like the body's); only `cur` is live in the
-        // synthesized frame, which is all the base may read.
-        let saved = std::mem::take(&mut self.scope().last);
-        self.scope().last =
-            crate::vm_live::last_uses(std::slice::from_ref(shape.base), base, base + 6);
-        let base_exec = self.compile(shape.base);
-        self.scope().last = saved;
-        let Loc::Reg(cur) = self.resolve(base + 2) else {
-            unreachable!("nq cur param");
-        };
-        let nq_base = Arc::new(NqBase {
-            exec: base_exec,
-            nregs: self.scope().nregs,
-            cur,
-        });
+        let nq_base = self.nq_base_exec(shape.base, base);
         let guards: SmallVec<[(usize, QueenKey); 4]> = shape.guards.into_iter().collect();
         let conj = shape.conj;
         let hit_prunes = shape.hit_prunes;
@@ -7842,7 +10608,7 @@ impl Compiler {
                 }
                 body(ev, f)
             };
-            if !sites.iter().all(|s| s.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
             let root = ev.deref_var_cached(var.id, &var.sym);
@@ -7852,22 +10618,7 @@ impl Compiler {
             if !same {
                 return ordinary(ev, f);
             }
-            let Value::Int(n) = f.regs[0].clone() else {
-                return ordinary(ev, f);
-            };
-            let Value::Int(r0) = f.regs[1].clone() else {
-                return ordinary(ev, f);
-            };
-            let Value::Vector(cur0) = f.regs[2].clone() else {
-                return ordinary(ev, f);
-            };
-            let Value::Set(s1) = f.regs[3].clone() else {
-                return ordinary(ev, f);
-            };
-            let Value::Set(s2) = f.regs[4].clone() else {
-                return ordinary(ev, f);
-            };
-            let Value::Set(s3) = f.regs[5].clone() else {
+            let Some((n, r0, cur0, s1, s2, s3)) = nq_exec_regs(f.regs) else {
                 return ordinary(ev, f);
             };
             // A row of `n` is the base value, eagerly; past `n` the
@@ -7895,15 +10646,7 @@ impl Compiler {
                 path: cur0.iter().collect(),
                 base: Arc::clone(&nq_base),
             };
-            // Seed members join the counts (non-int members never
-            // match an int key, like a type-strict `contains?`).
-            for (set, seed) in [&s1, &s2, &s3].into_iter().enumerate() {
-                for m in seed.iter() {
-                    if let Value::Int(v) = m {
-                        queen_insert(&mut search, set, *v);
-                    }
-                }
-            }
+            nq_seed_counts(&mut search, [&s1, &s2, &s3]);
             Ok(crate::lazy::generate_thunk(search))
         })
     }
@@ -7959,7 +10702,7 @@ impl Compiler {
                 }
                 (*body)(ev, f)
             };
-            if !sites.iter().all(|s| s.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
             let root = ev.deref_var_cached(var.id, &var.sym);
@@ -7973,22 +10716,9 @@ impl Compiler {
             else {
                 return ordinary(ev, f);
             };
-            let node = f.regs[0].clone();
-            let mut q = [0i64; 4];
-            for (i, slot) in q.iter_mut().enumerate() {
-                let Value::Int(v) = f.regs[1 + i].clone() else {
-                    return ordinary(ev, f);
-                };
-                *slot = v;
-            }
-            let mut b = [None; 4];
-            for (i, slot) in b.iter_mut().enumerate() {
-                match f.regs[5 + i].clone() {
-                    Value::Int(v) => *slot = Some(v),
-                    Value::Nil => {}
-                    _ => return ordinary(ev, f),
-                }
-            }
+            let Some((node, q, b)) = kd_exec_regs(f.regs) else {
+                return ordinary(ev, f);
+            };
             let ctx = KdCtx {
                 q,
                 leaf: leaf.clone(),
@@ -8058,7 +10788,7 @@ impl Compiler {
                 }
                 (*body)(ev, f)
             };
-            if !sites.iter().all(|s| s.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
             let root = ev.deref_var_cached(var.id, &var.sym);
@@ -8112,7 +10842,7 @@ impl Compiler {
                 }
                 (*body)(ev, f)
             };
-            if !sites.iter().all(|s| s.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
             for v in &plus_vars {
@@ -8164,7 +10894,7 @@ impl Compiler {
                 }
                 (*body)(ev, f)
             };
-            if !sites.iter().all(|s| s.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
             if bw_xis_helper(ev, &helpers, &xiprod_var).is_none() {
@@ -8215,15 +10945,7 @@ impl Compiler {
         };
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, visible);
         let body = self.compile_body(&arity.body);
-        let bind: Option<Exec> = match binds.len() {
-            0 => None,
-            _ => Some(Box::new(move |ev, f| {
-                for b in &binds {
-                    b(ev, f)?;
-                }
-                Ok(Value::Nil)
-            })),
-        };
+        let bind = arity_bind(binds);
         // The backtracker is more specific than the memo (which
         // would only memoize the ordinary search), so it goes first.
         if let Some(shape) = nq_backtrack_shape(arity, base).filter(|s| s.guards.len() <= 4) {
@@ -8635,90 +11357,105 @@ impl Compiler {
         }
     }
 
+    /// `compile_direct` fusions, first half (in priority order;
+    /// see each `try_*`).
+    fn compile_direct_fused_a(&mut self, call: &DirectCall) -> Option<Exec> {
+        if let Some(code) = self.try_assoc_conj(call, false) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_trim_vector_tail(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_reduce_reversed(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_nth_peek(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_conj_disj(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_vec_concat(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_vec_sort_by(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_for_count(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_for_reduce(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_doseq_print(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_face_bounds(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_mapv_map_str(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_mapv_inline(call) {
+            return Some(code);
+        }
+        None
+    }
+
+    /// `compile_direct` fusions, second half (in priority order;
+    /// see each `try_*`).
+    fn compile_direct_fused_b(&mut self, call: &DirectCall) -> Option<Exec> {
+        if let Some(code) = self.try_mapv_multi(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_redgw_reduce(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_update_reduce(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_reduce_inline(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_reduce_fold_map(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_some_prefix(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_some_compare(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_some_map_kv(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_some_inline(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_every_inline(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_count_eq(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_count_filter(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_update_arith(call) {
+            return Some(code);
+        }
+        None
+    }
+
     /// A direct-threaded native call: validated like the tree
     /// evaluator's `DirectNative`; the hot core ops compile per
     /// operand shape ([`crate::vm_ops`]), the other intrinsics read
     /// registers and literals in place.
     fn compile_direct(&mut self, call: &DirectCall) -> Exec {
-        if let Some(code) = self.try_assoc_conj(call, false) {
+        if let Some(code) = self.compile_direct_fused_a(call) {
             return code;
         }
-        if let Some(code) = self.try_trim_vector_tail(call) {
-            return code;
-        }
-        if let Some(code) = self.try_reduce_reversed(call) {
-            return code;
-        }
-        if let Some(code) = self.try_nth_peek(call) {
-            return code;
-        }
-        if let Some(code) = self.try_conj_disj(call) {
-            return code;
-        }
-        if let Some(code) = self.try_vec_concat(call) {
-            return code;
-        }
-        if let Some(code) = self.try_vec_sort_by(call) {
-            return code;
-        }
-        if let Some(code) = self.try_for_count(call) {
-            return code;
-        }
-        if let Some(code) = self.try_for_count(call) {
-            return code;
-        }
-        if let Some(code) = self.try_for_reduce(call) {
-            return code;
-        }
-        if let Some(code) = self.try_doseq_print(call) {
-            return code;
-        }
-        if let Some(code) = self.try_face_bounds(call) {
-            return code;
-        }
-        if let Some(code) = self.try_mapv_map_str(call) {
-            return code;
-        }
-        if let Some(code) = self.try_mapv_inline(call) {
-            return code;
-        }
-        if let Some(code) = self.try_mapv_multi(call) {
-            return code;
-        }
-        if let Some(code) = self.try_redgw_reduce(call) {
-            return code;
-        }
-        if let Some(code) = self.try_update_reduce(call) {
-            return code;
-        }
-        if let Some(code) = self.try_reduce_inline(call) {
-            return code;
-        }
-        if let Some(code) = self.try_reduce_fold_map(call) {
-            return code;
-        }
-        if let Some(code) = self.try_some_prefix(call) {
-            return code;
-        }
-        if let Some(code) = self.try_some_compare(call) {
-            return code;
-        }
-        if let Some(code) = self.try_some_map_kv(call) {
-            return code;
-        }
-        if let Some(code) = self.try_some_inline(call) {
-            return code;
-        }
-        if let Some(code) = self.try_every_inline(call) {
-            return code;
-        }
-        if let Some(code) = self.try_count_eq(call) {
-            return code;
-        }
-        if let Some(code) = self.try_count_filter(call) {
-            return code;
-        }
-        if let Some(code) = self.try_update_arith(call) {
+        if let Some(code) = self.compile_direct_fused_b(call) {
             return code;
         }
         self.compile_direct_plain(call)
@@ -8745,7 +11482,7 @@ impl Compiler {
         let fallback = self.compile_direct_plain(call);
         let parts: Vec<Operand> = inner.args.iter().map(|a| self.operand(a, true)).collect();
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             let mut values: SmallVec<[Value; 4]> = SmallVec::new();
@@ -8779,7 +11516,7 @@ impl Compiler {
         let fallback = self.compile_direct_plain(call);
         let parts: Vec<Operand> = inner.args.iter().map(|a| self.operand(a, true)).collect();
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             let mut values: SmallVec<[Value; 4]> = SmallVec::new();
@@ -8788,6 +11525,27 @@ impl Compiler {
                 crate::seqs::sort_by_vector(ev, values).map_err(|e| ev.throw(e))
             })
         }))
+    }
+
+    /// Freeze-plan for inlined params: enclosing reads of `body`
+    /// outside `pats`, as `(lexical, live, frozen)` triples (see
+    /// [`Self::try_mapv_inline`]).
+    fn frozen_enclosing(
+        &mut self,
+        body: &[Expr],
+        pats: &[&Pattern],
+        total: usize,
+        base: usize,
+    ) -> Vec<(usize, usize, usize)> {
+        let (sbase, regs) = {
+            let scope = self.scope();
+            (scope.base, scope.locals.clone())
+        };
+        crate::vm_live::free_enclosing(body, pats, total, base)
+            .into_iter()
+            .filter(|lex| *lex >= sbase)
+            .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+            .collect()
     }
 
     /// Point the body's enclosing reads at their frozen clones
@@ -8892,19 +11650,11 @@ impl Compiler {
         // (freezing everything would pin accumulators shared and
         // force per-step path copies); locals below the scope's
         // base are captures, which never move.
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let total = pattern_count(elem_pat);
-            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
+        let (fbase, ftotal) = {
+            let scope = self.scope();
+            (scope.base + scope.locals.len(), pattern_count(elem_pat))
         };
+        let frozen = self.frozen_enclosing(&arity.body, &[elem_pat], ftotal, fbase);
         // Operands compile under the enclosing liveness (moves on,
         // exactly like the native call's): the init may move an
         // accumulator out of its register, so later steps update it
@@ -8937,7 +11687,7 @@ impl Compiler {
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
         let was_inline_body = std::mem::replace(&mut self.in_inline_body, true);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(&arity.body);
         self.in_inline_body = was_inline_body;
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
@@ -8948,50 +11698,14 @@ impl Compiler {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let cur = input.eval(ev, f)?;
-            // The walk's items count up front (estimates, never
-            // forcing): past the hot threshold with a primed scalar
-            // program, the native (fused, unboxed) beats the boxed
-            // walk.
-            if let Some((fun_op, fun, tier)) = &tier_kit {
-                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
-                if tier_native(ev, tier, fun, 1) {
-                    let f_val = fun_op.eval(ev, f)?;
-                    return ev.with_native_span(span, |ev| {
-                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                        args.push(f_val);
-                        args.push(cur);
-                        crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
-                    });
-                }
+            if let Some(out) =
+                inline_tier_up(ev, f, span, &tier_kit, &cur, crate::seqs::native_mapv_owned)
+            {
+                return out;
             }
-            ev.with_native_span(span, |ev| {
-                use crate::ns::signal_to_native;
-                use crate::seqs::{Walk, walk_seq};
-                // The native's own walk (indexed vectors, split
-                // spans, ranges; seqs last): only the per-item call
-                // is inlined.
-                let mut tv = clj_value::TransientVector::new();
-                walk_seq(ev, cur, |ev, head| {
-                    set_reg(&mut f.regs[raw], head.clone());
-                    if let Some(bind) = &bind {
-                        bind(ev, f).map_err(signal_to_native)?;
-                    }
-                    let mut out = Value::Nil;
-                    for step in body.iter() {
-                        out = step(ev, f).map_err(signal_to_native)?;
-                    }
-                    tv.conj(out).expect("fresh transient accepts conj");
-                    Ok(Walk::Continue)
-                })
-                .map_err(|e| ev.throw(e))?;
-                Ok(Value::Vector(
-                    tv.persistent().expect("fresh transient is valid at freeze"),
-                ))
-            })
+            mapv_walk(ev, f, span, cur, raw, &bind, &body)
         }))
     }
 
@@ -9002,48 +11716,22 @@ impl Compiler {
     /// the body runs in the caller's frame per item. Anything
     /// else runs the ordinary call.
     fn try_mapv_multi(&mut self, call: &DirectCall) -> Option<Exec> {
-        let (args, Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
-            return None;
-        };
-        if args.len() < 3 {
-            return None;
-        }
-        let f = &args[0];
-        let colls = &args[1..];
+        let (f, colls, arity) = mapv_multi_shape(call)?;
+        // The shape matched an anonymous fn (see above).
         let Expr::Fn(fun) = f else {
             return None;
         };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() || arity.fixed.len() != colls.len() {
-            return None;
-        }
-        let (inlineable, _) = mapv_inlineable_nested(&arity.body);
-        if !inlineable {
-            return None;
-        }
         let site = crate::vm_ops::Site::new(site_of(call));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let pats: Vec<&Pattern> = arity.fixed.iter().collect();
-            let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
-            crate::vm_live::free_enclosing(&arity.body, &pats, total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
+        let pats: Vec<&Pattern> = arity.fixed.iter().collect();
+        let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
+        let fbase = {
+            let scope = self.scope();
+            scope.base + scope.locals.len()
         };
+        let frozen = self.frozen_enclosing(&arity.body, &pats, total, fbase);
         let mut ops = Vec::with_capacity(colls.len());
         for coll in colls {
             let om = self.mark();
@@ -9062,7 +11750,7 @@ impl Compiler {
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
         let was_inline_body = std::mem::replace(&mut self.in_inline_body, true);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(&arity.body);
         self.in_inline_body = was_inline_body;
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
@@ -9071,75 +11759,15 @@ impl Compiler {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let mut colls: SmallVec<[Value; 4]> = SmallVec::new();
             for op in &ops {
                 colls.push(op.eval(ev, f)?);
             }
-            // Every coll a vector or counted range, else the
-            // ordinary call on the evaluated values (no re-eval).
-            enum Input {
-                Vec(Vector, usize),
-                Range(i64, i64, usize),
+            if let Some(out) = mapv_multi_native(ev, f, span, &fun_op, &colls) {
+                return out;
             }
-            let direct = colls.iter().all(|coll| {
-                matches!(coll, Value::Vector(_)) || crate::seqs::long_range(coll).is_some()
-            });
-            if !direct {
-                let f_val = fun_op.eval(ev, f)?;
-                return ev.with_native_span(span, |ev| {
-                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                    args.push(f_val);
-                    args.extend(colls);
-                    crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
-                });
-            }
-            let mut inputs: SmallVec<[Input; 4]> = SmallVec::new();
-            for coll in &colls {
-                if let Value::Vector(v) = coll {
-                    inputs.push(Input::Vec(v.clone(), v.len()));
-                } else if let Some((cur, step, n)) = crate::seqs::long_range(coll) {
-                    inputs.push(Input::Range(
-                        cur,
-                        step,
-                        usize::try_from(n).unwrap_or(usize::MAX),
-                    ));
-                }
-            }
-            debug_assert_eq!(inputs.len(), colls.len(), "the direct check is total");
-            ev.with_native_span(span, |ev| {
-                let mut tv = clj_value::TransientVector::new();
-                let bound = inputs
-                    .iter()
-                    .map(|input| match input {
-                        Input::Vec(_, len) => *len,
-                        Input::Range(_, _, n) => *n,
-                    })
-                    .min()
-                    .unwrap_or(0);
-                for k in 0..bound {
-                    for (param, input) in params.iter().zip(&inputs) {
-                        let head = match input {
-                            Input::Vec(v, _) => v.get(k).unwrap_or(Value::Nil),
-                            Input::Range(cur, step, _) => Value::Int(cur + (k as i64) * step),
-                        };
-                        set_reg(&mut f.regs[param.raw], head);
-                        if let Some(bind) = &param.bind {
-                            bind(ev, f)?;
-                        }
-                    }
-                    let mut out = Value::Nil;
-                    for step in body.iter() {
-                        out = step(ev, f)?;
-                    }
-                    tv.conj(out).expect("fresh transient accepts conj");
-                }
-                Ok(Value::Vector(
-                    tv.persistent().expect("fresh transient is valid at freeze"),
-                ))
-            })
+            mapv_multi_walk(ev, f, span, &colls, &params, &body)
         }))
     }
 
@@ -9151,33 +11779,11 @@ impl Compiler {
     /// and long ranges try the scalar tier first. Same shape
     /// rules as [`Self::try_mapv_inline`].
     fn try_reduce_inline(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([f, init, coll], Some("reduce")) =
-            (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
+        let (f, init, coll, arity, tiered) = reduce_inline_shape(call)?;
+        // The shape matched an anonymous fn (see above).
         let Expr::Fn(fun) = f else {
             return None;
         };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
-        let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        let (inlineable, has_call) = mapv_inlineable_strict(&arity.body);
-        if !inlineable {
-            return None;
-        }
-        let tiered = has_call
-            && matches!(acc_pat, Pattern::Symbol(_))
-            && matches!(elem_pat, Pattern::Symbol(_));
         let site = crate::vm_ops::Site::new(site_of(call));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
@@ -9185,19 +11791,15 @@ impl Compiler {
         // Capture regs first, operands under the enclosing
         // liveness (moves on), params at the fn's base, body
         // over the frozen clones (see try_mapv_inline).
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let total = pattern_count(acc_pat) + pattern_count(elem_pat);
-            crate::vm_live::free_enclosing(&arity.body, &[acc_pat, elem_pat], total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
+        let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
+            return None;
         };
+        let total = pattern_count(acc_pat) + pattern_count(elem_pat);
+        let fbase = {
+            let scope = self.scope();
+            scope.base + scope.locals.len()
+        };
+        let frozen = self.frozen_enclosing(&arity.body, &[acc_pat, elem_pat], total, fbase);
         let om = self.mark();
         let acc_op = self.operand(init, true);
         self.reset(om);
@@ -9221,7 +11823,7 @@ impl Compiler {
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(&arity.body);
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -9233,81 +11835,24 @@ impl Compiler {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let acc_val = acc_op.eval(ev, f)?;
             let cur = coll_op.eval(ev, f)?;
-            // Eductions complete through the native (see
-            // `reduce_early`): run it on the evaluated values.
-            if crate::xform::Eduction::parts(&cur).is_some() {
-                let f_val = fun_op.eval(ev, f)?;
-                return ev.with_native_span(span, |ev| {
-                    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                    args.push(f_val);
-                    args.push(acc_val);
-                    args.push(cur);
-                    crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
-                });
+            if let Some(out) = reduce_eduction(ev, f, span, &fun_op, &acc_val, &cur) {
+                return out;
             }
-            // A long range may run the scalar tier (see
-            // `try_reduce_long_range`); when it declines, the walk
-            // below runs on the evaluated values.
-            let mut ranged = false;
-            if let Some((start, step, count)) = crate::seqs::long_range(&cur) {
-                if let Ok(n) = usize::try_from(count) {
-                    if n >= 8 {
-                        ranged = true;
-                        let f_val = fun_op.eval(ev, f)?;
-                        if let Some(v) = reduce_range(ev, &f_val, &acc_val, start, step, n) {
-                            return Ok(v);
-                        }
-                    }
-                }
+            let (ranged, out) = reduce_ranged(ev, f, &fun_op, &acc_val, &cur);
+            if let Some(out) = out {
+                return out;
             }
-            // Other colls tier up past the hot threshold (see
-            // try_mapv_inline); declined ranges walk inline.
-            if !ranged {
-                if let Some((fun, tier)) = &tier_kit {
-                    tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
-                    if tier_native(ev, tier, fun, 2) {
-                        let f_val = fun_op.eval(ev, f)?;
-                        return ev.with_native_span(span, |ev| {
-                            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                            args.push(f_val);
-                            args.push(acc_val);
-                            args.push(cur);
-                            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
-                        });
-                    }
-                }
+            if let Some(out) =
+                reduce_tier_up(ev, f, span, &tier_kit, &fun_op, &acc_val, &cur, ranged)
+            {
+                return out;
             }
-            ev.with_native_span(span, |ev| {
-                use crate::ns::signal_to_native;
-                use crate::seqs::{Walk, walk_seq};
-                set_reg(&mut f.regs[acc_raw], acc_val);
-                walk_seq(ev, cur, |ev, head| {
-                    if let Some(bind) = &acc_bind {
-                        bind(ev, f).map_err(signal_to_native)?;
-                    }
-                    set_reg(&mut f.regs[elem_raw], head.clone());
-                    if let Some(bind) = &elem_bind {
-                        bind(ev, f).map_err(signal_to_native)?;
-                    }
-                    let mut out = Value::Nil;
-                    for step in body.iter() {
-                        out = step(ev, f).map_err(signal_to_native)?;
-                    }
-                    if let Some(inner) = crate::core::as_reduced(&out) {
-                        set_reg(&mut f.regs[acc_raw], inner.clone());
-                        return Ok(Walk::Stop);
-                    }
-                    set_reg(&mut f.regs[acc_raw], out);
-                    Ok(Walk::Continue)
-                })
-                .map_err(|e| ev.throw(e))?;
-                Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
-            })
+            reduce_walk(
+                ev, f, span, acc_val, cur, acc_raw, &acc_bind, elem_raw, &elem_bind, &body,
+            )
         }))
     }
 
@@ -9323,63 +11868,17 @@ impl Compiler {
     /// step stops the walk with its value, like the native. Same
     /// fn-shape rules as [`Self::try_mapv_inline`].
     fn try_reduce_fold_map(&mut self, call: &DirectCall) -> Option<Exec> {
-        let (args, Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
-            return None;
-        };
-        let (f, init, mapform) = match args {
-            [f, init, mapform] => (f, Some(init), mapform),
-            [f, mapform] => (f, None, mapform),
-            _ => return None,
-        };
-        if !matches!(f, Expr::Global(_) | Expr::Local(_)) {
-            return None;
-        }
-        let Expr::DirectNative(map) = mapform else {
-            return None;
-        };
-        if crate::vm_ops::core_name(map) != Some("map") {
-            return None;
-        }
-        let [mapfn, mapcoll] = map.args.as_slice() else {
-            return None;
-        };
-        let Expr::Fn(fun) = mapfn else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
-        let [elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        let (inlineable, _) = mapv_inlineable_strict(&arity.body);
-        if !inlineable {
-            return None;
-        }
+        let (f, init, mapcoll, map, elem_pat, arity_body) = reduce_fold_map_shape(call)?;
         let site = crate::vm_ops::Site::new(site_of(call));
         let map_site = crate::vm_ops::Site::new(site_of(map));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let total = pattern_count(elem_pat);
-            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
+        let (fbase, ftotal) = {
+            let scope = self.scope();
+            (scope.base + scope.locals.len(), pattern_count(elem_pat))
         };
+        let frozen = self.frozen_enclosing(arity_body, &[elem_pat], ftotal, fbase);
         let om = self.mark();
         // The `f` read never moves: the fallback re-reads it when
         // the value check fails (a moved local would read nil).
@@ -9396,8 +11895,8 @@ impl Compiler {
         self.freeze_enclosing(&frozen);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
-        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.scope().last = crate::vm_live::last_uses(arity_body, base, base + nlocals);
+        let body = self.compile_all(arity_body);
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -9407,9 +11906,7 @@ impl Compiler {
             if !site.valid(ev) || !map_site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let add_val = add_op.eval(ev, f)?;
             let prep = match Prepared::of(&add_val, 2) {
                 Some(prep) => prep,
@@ -9420,39 +11917,9 @@ impl Compiler {
                 None => None,
             };
             let cur = coll_op.eval(ev, f)?;
-            ev.with_native_span(span, |ev| {
-                use crate::ns::signal_to_native;
-                use crate::seqs::{Walk, walk_seq};
-                let mut acc = acc_val;
-                walk_seq(ev, cur, |ev, head| {
-                    set_reg(&mut f.regs[raw], head.clone());
-                    if let Some(bind) = &bind {
-                        bind(ev, f).map_err(signal_to_native)?;
-                    }
-                    let mut out = Value::Nil;
-                    for step in body.iter() {
-                        out = step(ev, f).map_err(signal_to_native)?;
-                    }
-                    match acc.take() {
-                        Some(taken) => {
-                            let stepped = prep.call2(ev, taken, out).map_err(signal_to_native)?;
-                            if let Some(unwrapped) = crate::core::as_reduced(&stepped) {
-                                acc = Some(unwrapped.clone());
-                                return Ok(Walk::Stop);
-                            }
-                            acc = Some(stepped);
-                        }
-                        None => acc = Some(out),
-                    }
-                    Ok(Walk::Continue)
-                })
-                .map_err(|e| ev.throw(e))?;
-                match acc {
-                    Some(v) => Ok(v),
-                    // Empty two-arg walk: call `f`, like the native.
-                    None => crate::seqs::call_checked(ev, &add_val, &[]).map_err(|e| ev.throw(e)),
-                }
-            })
+            reduce_fold_walk(
+                ev, f, span, cur, acc_val, raw, &bind, &body, &prep, &add_val,
+            )
         }))
     }
 
@@ -9462,47 +11929,9 @@ impl Compiler {
     /// directly and the test evaluates without calls per item.
     /// Anything declined runs the ordinary call.
     fn try_some_compare(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
-        let [elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        let Pattern::Vec(vp) = elem_pat else {
-            return None;
-        };
-        if vp.rest.is_some() || vp.as_sym.is_some() {
-            return None;
-        }
-        if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-            return None;
-        }
-        let parts = vp.fixed.len();
-        if parts == 0 {
-            return None;
-        }
-        let [body] = arity.body.as_slice() else {
-            return None;
-        };
         let base = self.visible();
-        let mut sites: Vec<Arc<DirectCall>> = Vec::new();
-        let test = cmp_test(body, base, parts, &mut sites)?;
-        sites.push(site_of(call));
-        let sites: Vec<crate::vm_ops::Site> =
-            sites.into_iter().map(crate::vm_ops::Site::new).collect();
+        let (coll, test, sites, parts) = some_compare_shape(call, base)?;
+        let sites = shape_sites(&sites);
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
@@ -9512,61 +11941,35 @@ impl Compiler {
         let mut outers = Vec::new();
         let mut nths = Vec::new();
         let resolved = cmp_resolve(&test, &mut outers, &mut nths, self)?;
-        // The `Int`-road skeleton compiles once; each call only
-        // fills its per-call slots (no per-call lowering).
-        let flat_static: Option<CmpFlat> = if parts > 8 {
-            None
-        } else {
-            let mut ops = Vec::new();
-            cmp_flatten(&resolved, &mut ops, 0).map(|()| CmpFlat { ops })
-        };
+        let flat_static = some_cmp_flat(&resolved, parts);
         let memo_keys = outers.len() + nths.len() <= 6;
         let memo = Mutex::new(CmpMemo::new());
-        let (fun_op, _) = self.compile_closure(pred, fun);
+        let (fun_op, _) = self.compile_closure(
+            &call.args[0],
+            match &call.args[0] {
+                Expr::Fn(fun) => fun,
+                _ => return None,
+            },
+        );
         self.reset(mark);
         #[cfg(test)]
         SOME_COMPARE_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             // The collection first (effect order); computed
             // forms evaluate once into `cc`, and the walk below
             // borrows it (or the frame) in place.
             let cc = input.computed(ev, f)?;
-            // Nth keys (effect order: after the collection):
-            // reads and literals borrow, computed keys evaluate
-            // into loop-local temps; a failing key replays the
-            // ordinary call, a failing computed key the closure.
-            let mut kk: SmallVec<[i32; 4]> = SmallVec::new();
-            for (_, key) in &nths {
-                let kv: Value;
-                let kv_ref = match key {
-                    CmpNthKey::Read(ip) => ip.get(f),
-                    CmpNthKey::Lit(v) => v,
-                    CmpNthKey::Exec(op) => match op.eval(ev, f) {
-                        Ok(v) => {
-                            kv = v;
-                            &kv
-                        }
-                        Err(_) => {
-                            let cur_owned = input.read(f, cc.as_ref()).clone();
-                            let f_val = fun_op(ev, f)?;
-                            return ev.with_native_span(span, |ev| {
-                                crate::seqs::native_some_owned(
-                                    ev,
-                                    smallvec::SmallVec::from_vec(vec![f_val, cur_owned]),
-                                )
-                                .map_err(|e| ev.throw(e))
-                            });
-                        }
-                    },
-                };
-                let Ok(k) = crate::core::nth_index(kv_ref) else {
-                    return fallback(ev, f);
-                };
-                kk.push(k);
-            }
+            let kk = match some_cmp_keys(ev, f, &nths)? {
+                CmpKeys::Keys(kk) => kk,
+                CmpKeys::Fallback => return fallback(ev, f),
+                CmpKeys::Closure => {
+                    let cur = input.read(f, cc.as_ref()).clone();
+                    return some_cmp_closure(ev, f, span, &fun_op, cur);
+                }
+            };
             let cur = input.read(f, cc.as_ref());
             // Borrowed nth rows; the vectors stay in the frame.
             let mut rows: SmallVec<[CmpNth<'_>; 4]> = SmallVec::new();
@@ -9578,150 +11981,14 @@ impl Compiler {
             }
             // Per-call `Int` values for the static road (`None`
             // anywhere keeps the general road for every entry).
-            let mut flats = true;
-            let mut ovals: SmallVec<[i64; 8]> = SmallVec::new();
-            for ip in &outers {
-                match ip.get(f) {
-                    Value::Int(n) => ovals.push(*n),
-                    _ => {
-                        flats = false;
-                        break;
-                    }
-                }
-            }
-            let mut nvals: SmallVec<[i64; 8]> = SmallVec::new();
-            if flats {
-                for row in &rows {
-                    match row.v {
-                        Value::Vector(v) => {
-                            match usize::try_from(row.k).ok().and_then(|i| v.get_int(i)) {
-                                Some(n) => nvals.push(n),
-                                None => {
-                                    flats = false;
-                                    break;
-                                }
-                            }
-                        }
-                        _ => {
-                            flats = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            let ops = if flats { flat_static.as_ref() } else { None };
-            ev.with_native_span(span, |ev| {
-                use crate::seqs::{Walk, walk_seq};
-                let mut found = false;
-                let mut ps = Vec::with_capacity(parts);
-                let mut pmemo: [Option<i64>; 8] = [None; 8];
-                if let Value::Map(m) = cur {
-                    for (key, value) in m.iter() {
-                        let entry = clj_value::map_entry(key.clone(), value.clone());
-                        if let Some(t) = ops {
-                            #[cfg(test)]
-                            SOME_COMPARE_INT_ITEMS
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(hit) =
-                                cmp_entry_static(t, &entry, parts, &mut pmemo, &ovals, &nvals)
-                            {
-                                if hit {
-                                    found = true;
-                                    break;
-                                }
-                                continue;
-                            }
-                        }
-                        cmp_parts(ev, &entry, parts, &mut ps).map_err(|e| ev.throw(e))?;
-                        if cmp_test_eval(ev, f, &resolved, &ps, &outers, &rows)
-                            .map_err(|e| ev.throw(e))?
-                        {
-                            found = true;
-                            break;
-                        }
-                    }
-                } else if let Value::Vector(v) = cur {
-                    // Memoized scan: a repeat (outer, `nth`) key
-                    // over the same collection skips the walk.
-                    let memo_on = ops.is_some() && memo_keys && v.len() <= 65536;
-                    let mut key = [0i64; 6];
-                    let mut klen = 0;
-                    let mut remembered = None;
-                    if memo_on {
-                        klen = ovals.len() + nvals.len();
-                        key[..ovals.len()].copy_from_slice(&ovals);
-                        key[ovals.len()..klen].copy_from_slice(&nvals);
-                        if let Ok(mut m) = memo.lock() {
-                            remembered = m.lookup(v, &key[..klen]);
-                        }
-                    }
-                    if let Some(h) = remembered {
-                        found = h;
-                    } else {
-                        // Index walk: entries borrow in place, no
-                        // iterator clones.
-                        let len = v.len();
-                        let mut i = 0;
-                        while i < len && !found {
-                            let step = v.read_at(i, |entry| {
-                                if let Some(t) = ops {
-                                    #[cfg(test)]
-                                    SOME_COMPARE_INT_ITEMS
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if let Some(hit) = cmp_entry_static(
-                                        t, entry, parts, &mut pmemo, &ovals, &nvals,
-                                    ) {
-                                        found = hit;
-                                        return Some(Ok(()));
-                                    }
-                                }
-                                Some((|| {
-                                    cmp_parts(ev, entry, parts, &mut ps)?;
-                                    if cmp_test_eval(ev, f, &resolved, &ps, &outers, &rows)? {
-                                        found = true;
-                                    }
-                                    Ok(())
-                                })())
-                            });
-                            if let Some(r) = step {
-                                r.map_err(|e| ev.throw(e))?;
-                            }
-                            i += 1;
-                        }
-                        if memo_on {
-                            if let Ok(mut m) = memo.lock() {
-                                m.store(v, &key[..klen], found);
-                            }
-                        }
-                    }
-                } else {
-                    let owned = cur.clone();
-                    walk_seq(ev, owned, |ev, head| {
-                        if let Some(t) = ops {
-                            #[cfg(test)]
-                            SOME_COMPARE_INT_ITEMS
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if let Some(hit) =
-                                cmp_entry_static(t, head, parts, &mut pmemo, &ovals, &nvals)
-                            {
-                                if hit {
-                                    found = true;
-                                    return Ok(Walk::Stop);
-                                }
-                                return Ok(Walk::Continue);
-                            }
-                        }
-                        cmp_parts(ev, head, parts, &mut ps)?;
-                        if cmp_test_eval(ev, f, &resolved, &ps, &outers, &rows)? {
-                            found = true;
-                            return Ok(Walk::Stop);
-                        }
-                        Ok(Walk::Continue)
-                    })
-                    .map_err(|e| ev.throw(e))?;
-                }
-                Ok(if found { Value::Bool(true) } else { Value::Nil })
-            })
+            let (ovals, nvals, ops) = match some_cmp_flats(&outers, &rows, f) {
+                Some((ovals, nvals)) => (ovals, nvals, flat_static.as_ref()),
+                None => (SmallVec::new(), SmallVec::new(), None),
+            };
+            some_cmp_walk(
+                ev, f, span, cur, ops, parts, &resolved, &outers, &rows, &ovals, &nvals, &memo,
+                memo_keys,
+            )
         }))
     }
 
@@ -9736,35 +12003,11 @@ impl Compiler {
         else {
             return None;
         };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
-        let [elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        let Pattern::Vec(vp) = elem_pat else {
-            return None;
-        };
-        if vp.rest.is_some() || vp.as_sym.is_some() {
-            return None;
-        }
-        if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-            return None;
-        }
-        let parts = vp.fixed.len();
+        let (body, parts) = anon_vec_body(pred)?;
         if parts == 0 {
             return None;
         }
-        let [eq] = arity.body.as_slice() else {
+        let [eq] = body else {
             return None;
         };
         let base = self.visible();
@@ -9787,7 +12030,7 @@ impl Compiler {
         self.reset(om);
         self.reset(mark);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             let cur = input.eval(ev, f)?;
@@ -9801,15 +12044,7 @@ impl Compiler {
             if n1 < 0 {
                 return fallback(ev, f);
             }
-            ev.with_native_span(span, |ev| {
-                match crate::coll::some_prefix_search(ev, cur, parts, part, &v2, n1 as usize)
-                    .map_err(|e| ev.throw(e))?
-                {
-                    crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
-                    crate::coll::PrefixOut::Miss => Ok(Value::Nil),
-                    crate::coll::PrefixOut::Decline => fallback(ev, f),
-                }
-            })
+            some_prefix_run(ev, f, span, &fallback, cur, parts, part, &v2, n1)
         }))
     }
 
@@ -9821,68 +12056,8 @@ impl Compiler {
     /// call (a non-map collection, a non-map value, or a pair
     /// `=` would compare across types or through user code).
     fn try_some_map_kv(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        };
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        };
-        let [elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        let Pattern::Vec(vp) = elem_pat else {
-            return None;
-        };
-        if vp.rest.is_some() || vp.as_sym.is_some() {
-            return None;
-        };
-        if vp.fixed.len() != 2 || !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-            return None;
-        }
-        let [body] = arity.body.as_slice() else {
-            return None;
-        };
-        let Expr::If { test, then, els } = body else {
-            return None;
-        };
-        let Expr::Literal(Value::Nil) = els.as_ref() else {
-            return None;
-        };
         let base = self.visible();
-        // `when` wraps its body in a `do`.
-        let returned = match then.as_ref() {
-            Expr::Local(i) => i,
-            Expr::Do(body) => match body.as_slice() {
-                [Expr::Local(i)] => i,
-                _ => return None,
-            },
-            _ => return None,
-        };
-        if *returned != base {
-            return None;
-        }
-        let Expr::DirectNative(eq) = test.as_ref() else {
-            return None;
-        };
-        if crate::vm_ops::core_name(eq) != Some("=") {
-            return None;
-        };
-        let [a, b] = eq.args.as_slice() else {
-            return None;
-        };
-        let (kw, x_expr) = map_kv_target(a, base + 1)
-            .map(|kw| (kw, b))
-            .or_else(|| map_kv_target(b, base + 1).map(|kw| (kw, a)))?;
+        let (coll, eq, kw, x_expr) = some_map_kv_shape(call, base)?;
         let x_ip = self.in_place(x_expr)?;
         let sites: Vec<crate::vm_ops::Site> = [call, eq]
             .map(|c| crate::vm_ops::Site::new(site_of(c)))
@@ -9899,7 +12074,7 @@ impl Compiler {
         #[cfg(test)]
         SOME_MAP_KV_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             let coll = input.eval(ev, f)?;
@@ -9907,20 +12082,10 @@ impl Compiler {
                 return fallback(ev, f);
             };
             let x = x_ip.get(f).clone();
-            ev.with_native_span(span, |ev| {
-                for (k, v) in m.iter() {
-                    let kv: &Value = match v {
-                        Value::Map(vm) => vm.get(&kw_val).unwrap_or(&MAP_KV_NIL),
-                        Value::Nil => &MAP_KV_NIL,
-                        _ => return fallback(ev, f),
-                    };
-                    match map_kv_plain_eq(kv, &x) {
-                        Some(true) => return Ok(k.clone()),
-                        Some(false) => continue,
-                        None => return fallback(ev, f),
-                    }
-                }
-                Ok(Value::Nil)
+            ev.with_native_span(span, |ev| match some_map_kv_walk(m, &kw_val, &x) {
+                KvOut::Hit(k) => Ok(k),
+                KvOut::Miss => Ok(Value::Nil),
+                KvOut::Decline => fallback(ev, f),
             })
         }))
     }
@@ -9933,75 +12098,9 @@ impl Compiler {
     /// ordinary call (a non-map collection or a non-map value
     /// under a keyword part).
     fn try_mapv_map_str(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([pred, coll], Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        };
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        };
-        let [elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        let Pattern::Vec(vp) = elem_pat else {
-            return None;
-        };
-        if vp.rest.is_some() || vp.as_sym.is_some() {
-            return None;
-        };
-        if vp.fixed.len() != 2 || !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-            return None;
-        }
-        let [body] = arity.body.as_slice() else {
-            return None;
-        };
-        let Expr::DirectNative(str_call) = body else {
-            return None;
-        };
-        if crate::vm_ops::core_name(str_call) != Some("str") {
-            return None;
-        };
-        if str_call.args.is_empty() {
-            return None;
-        }
+        let (coll, str_call) = mapv_map_str_shape(call)?;
         let base = self.visible();
-        enum Part {
-            Key,
-            Val,
-            Kw(Value),
-            Hoist(usize),
-        }
-        let mut parts: Vec<Part> = Vec::with_capacity(str_call.args.len());
-        let mut hoists: Vec<crate::vm_ops::InPlace> = Vec::new();
-        let mut has_kw = false;
-        for p in &str_call.args {
-            if let Expr::Local(i) = p {
-                if *i == base {
-                    parts.push(Part::Key);
-                    continue;
-                }
-                if *i == base + 1 {
-                    parts.push(Part::Val);
-                    continue;
-                }
-            }
-            if let Some(kw) = map_kv_target(p, base + 1) {
-                has_kw = true;
-                parts.push(Part::Kw(Value::Keyword(kw)));
-                continue;
-            }
-            parts.push(Part::Hoist(hoists.len()));
-            hoists.push(self.in_place(p)?);
-        }
+        let (parts, hoists, has_kw) = mapv_map_str_parts(self, &str_call.args, base)?;
         let sites: Vec<crate::vm_ops::Site> = [call, str_call]
             .map(|c| crate::vm_ops::Site::new(site_of(c)))
             .into_iter()
@@ -10016,7 +12115,7 @@ impl Compiler {
         #[cfg(test)]
         MAPV_MAP_STR_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             let coll = input.eval(ev, f)?;
@@ -10024,29 +12123,7 @@ impl Compiler {
                 return fallback(ev, f);
             };
             let hoisted: Vec<Value> = hoists.iter().map(|ip| ip.get(f).clone()).collect();
-            ev.with_native_span(span, |ev| {
-                let mut out = Vec::with_capacity(m.iter().size_hint().0);
-                for (k, v) in m.iter() {
-                    if has_kw && !matches!(v, Value::Map(_) | Value::Nil) {
-                        return fallback(ev, f);
-                    }
-                    let mut s = String::new();
-                    for p in &parts {
-                        let pv: &Value = match p {
-                            Part::Key => k,
-                            Part::Val => v,
-                            Part::Kw(kv) => match v {
-                                Value::Map(vm) => vm.get(kv).unwrap_or(&MAP_KV_NIL),
-                                _ => &MAP_KV_NIL,
-                            },
-                            Part::Hoist(i) => &hoisted[*i],
-                        };
-                        crate::core::str_push(&mut s, ev, pv).map_err(|e| ev.throw(e))?;
-                    }
-                    out.push(Value::Str(s.into()));
-                }
-                Ok(Value::Vector(Vector::from_vec(out)))
-            })
+            mapv_map_str_walk(ev, f, span, &fallback, m, &parts, &hoisted, has_kw)
         }))
     }
 
@@ -10083,19 +12160,11 @@ impl Compiler {
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let total = pattern_count(elem_pat);
-            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
+        let (fbase, ftotal) = {
+            let scope = self.scope();
+            (scope.base + scope.locals.len(), pattern_count(elem_pat))
         };
+        let frozen = self.frozen_enclosing(&arity.body, &[elem_pat], ftotal, fbase);
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
@@ -10113,7 +12182,7 @@ impl Compiler {
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(&arity.body);
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -10123,66 +12192,14 @@ impl Compiler {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let cur = input.eval(ev, f)?;
-            if let Some((fun_op, fun, tier)) = &tier_kit {
-                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
-                if tier_native(ev, tier, fun, 1) {
-                    let f_val = fun_op.eval(ev, f)?;
-                    return ev.with_native_span(span, |ev| {
-                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                        args.push(f_val);
-                        args.push(cur);
-                        crate::seqs::native_some_owned(ev, args).map_err(|e| ev.throw(e))
-                    });
-                }
+            if let Some(out) =
+                inline_tier_up(ev, f, span, &tier_kit, &cur, crate::seqs::native_some_owned)
+            {
+                return out;
             }
-            ev.with_native_span(span, |ev| {
-                use crate::ns::signal_to_native;
-                use crate::seqs::{Walk, walk_seq};
-                // Maps walk entries direct, like the native (no seq
-                // between the map and its realization; an early hit
-                // never builds the rest).
-                if let Value::Map(m) = &cur {
-                    let mut found = Value::Nil;
-                    for (key, value) in m.iter() {
-                        let entry = clj_value::map_entry(key.clone(), value.clone());
-                        set_reg(&mut f.regs[raw], entry);
-                        if let Some(bind) = &bind {
-                            bind(ev, f)?;
-                        }
-                        let mut out = Value::Nil;
-                        for step in &body {
-                            out = step(ev, f)?;
-                        }
-                        if out.is_truthy() {
-                            found = out;
-                            break;
-                        }
-                    }
-                    return Ok(found);
-                }
-                let mut found = Value::Nil;
-                walk_seq(ev, cur, |ev, head| {
-                    set_reg(&mut f.regs[raw], head.clone());
-                    if let Some(bind) = &bind {
-                        bind(ev, f).map_err(signal_to_native)?;
-                    }
-                    let mut out = Value::Nil;
-                    for step in body.iter() {
-                        out = step(ev, f).map_err(signal_to_native)?;
-                    }
-                    if out.is_truthy() {
-                        found = out;
-                        return Ok(Walk::Stop);
-                    }
-                    Ok(Walk::Continue)
-                })
-                .map_err(|e| ev.throw(e))?;
-                Ok(found)
-            })
+            some_walk(ev, f, span, cur, raw, &bind, &body)
         }))
     }
 
@@ -10219,19 +12236,11 @@ impl Compiler {
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let total = pattern_count(elem_pat);
-            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
+        let (fbase, ftotal) = {
+            let scope = self.scope();
+            (scope.base + scope.locals.len(), pattern_count(elem_pat))
         };
+        let frozen = self.frozen_enclosing(&arity.body, &[elem_pat], ftotal, fbase);
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
@@ -10249,7 +12258,7 @@ impl Compiler {
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(&arity.body);
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -10259,44 +12268,19 @@ impl Compiler {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let cur = input.eval(ev, f)?;
-            if let Some((fun_op, fun, tier)) = &tier_kit {
-                tier.items.fetch_add(walk_len(&cur), Ordering::Relaxed);
-                if tier_native(ev, tier, fun, 1) {
-                    let f_val = fun_op.eval(ev, f)?;
-                    return ev.with_native_span(span, |ev| {
-                        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                        args.push(f_val);
-                        args.push(cur);
-                        crate::seqs::native_every_p_owned(ev, args).map_err(|e| ev.throw(e))
-                    });
-                }
+            if let Some(out) = inline_tier_up(
+                ev,
+                f,
+                span,
+                &tier_kit,
+                &cur,
+                crate::seqs::native_every_p_owned,
+            ) {
+                return out;
             }
-            ev.with_native_span(span, |ev| {
-                use crate::ns::signal_to_native;
-                use crate::seqs::{Walk, walk_seq};
-                let mut all = true;
-                walk_seq(ev, cur, |ev, head| {
-                    set_reg(&mut f.regs[raw], head.clone());
-                    if let Some(bind) = &bind {
-                        bind(ev, f).map_err(signal_to_native)?;
-                    }
-                    let mut out = Value::Nil;
-                    for step in body.iter() {
-                        out = step(ev, f).map_err(signal_to_native)?;
-                    }
-                    if !out.is_truthy() {
-                        all = false;
-                        return Ok(Walk::Stop);
-                    }
-                    Ok(Walk::Continue)
-                })
-                .map_err(|e| ev.throw(e))?;
-                Ok(Value::Bool(all))
-            })
+            every_walk(ev, f, span, cur, raw, &bind, &body)
         }))
     }
 
@@ -10342,25 +12326,12 @@ impl Compiler {
         let [a, b] = eq_call.args.as_slice() else {
             return None;
         };
-        let in_range = |e: &Expr| matches!(e, Expr::Local(i) if *i >= base && *i < base + total);
-        let (x_expr, e_expr) = if in_range(a) && count_eq_hoistable(b, base, total) {
-            (a, b)
-        } else if in_range(b) && count_eq_hoistable(a, base, total) {
-            (b, a)
-        } else {
-            return None;
-        };
+        let (x_expr, e_expr) = count_eq_sides(a, b, base, total)?;
         let sites = [call, filter, eq_call].map(|call| crate::vm_ops::Site::new(site_of(call)));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let frozen: Vec<(usize, usize, usize)> = {
-            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
-        };
+        let frozen = self.frozen_enclosing(&arity.body, &[elem_pat], total, base);
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
@@ -10369,7 +12340,7 @@ impl Compiler {
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(&arity.body);
         let e_op = self.operand(e_expr, false);
         let x_ip = self.in_place(x_expr)?;
         self.unfreeze_enclosing(&frozen);
@@ -10378,12 +12349,10 @@ impl Compiler {
         let bind = elem.bind;
         let raw = elem.raw;
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let cur = input.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
                 let n = count_eq_walk(ev, f, cur, raw, bind.as_ref(), &x_ip, &e_op, &body)
@@ -10399,50 +12368,18 @@ impl Compiler {
     /// rules as [`Self::try_some_inline`]; the native road always
     /// builds the intermediate seq, so no tier-up.
     fn try_count_filter(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([filtered], Some("count")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
-        let filter = core_call(filtered, "filter", 2)?;
-        let [pred, coll] = filter.args.as_slice() else {
-            return None;
-        };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
-        let [elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        let (inlineable, _) = mapv_inlineable_strict(&arity.body);
-        if !inlineable {
-            return None;
-        }
+        let (filter, elem_pat, coll, arity_body) = count_filter_shape(call)?;
         let sites = [call, filter].map(|call| crate::vm_ops::Site::new(site_of(call)));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let total = pattern_count(elem_pat);
-            crate::vm_live::free_enclosing(&arity.body, &[elem_pat], total, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
+        let (sbase, regs) = {
+            let scope = self.scope();
+            (scope.base, scope.locals.clone())
         };
+        let base = sbase + regs.len();
+        let total = pattern_count(elem_pat);
+        let frozen = self.frozen_enclosing(arity_body, &[elem_pat], total, base);
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
@@ -10451,20 +12388,18 @@ impl Compiler {
         self.freeze_enclosing(&frozen);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
-        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.scope().last = crate::vm_live::last_uses(arity_body, base, base + nlocals);
+        let body = self.compile_all(arity_body);
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
         let bind = elem.bind;
         let raw = elem.raw;
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let cur = input.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
                 Ok(Value::Int(
@@ -10484,11 +12419,7 @@ impl Compiler {
     fn try_update_reduce(&mut self, call: &DirectCall) -> Option<Exec> {
         let base = self.visible();
         let shape = updred_shape(call, base)?;
-        let sites: Vec<crate::vm_ops::Site> = shape
-            .sites
-            .iter()
-            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
-            .collect();
+        let sites = shape_sites(&shape.sites);
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
@@ -10513,24 +12444,14 @@ impl Compiler {
         let arity = &fun.arities[0];
         let acc_pat = &arity.fixed[0];
         let r_pat = &arity.fixed[1];
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            crate::vm_live::free_enclosing(&arity.body, &[acc_pat, r_pat], 3, base)
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
-        };
+        let frozen = self.frozen_enclosing(&arity.body, &[acc_pat, r_pat], 3, base);
         let saved = std::mem::take(&mut self.scope().last);
         self.freeze_enclosing(&frozen);
         let elem = self.bind_inline_param(acc_pat);
         let r_elem = self.bind_inline_param(r_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(&arity.body);
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -10538,12 +12459,10 @@ impl Compiler {
         let raw = elem.raw;
         let r_raw = r_elem.raw;
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let acc = acc_op.eval(ev, f)?;
             let idxs = idxs_op.eval(ev, f)?;
             let nt = nt_op.eval(ev, f)?;
@@ -10608,7 +12527,7 @@ impl Compiler {
             let Some(match_) = redgw_match_callees(ev, &advance_var, &arrive_var) else {
                 return fallback(ev, f);
             };
-            if !match_.sites.iter().all(|s| s.valid(ev)) {
+            if !sites_ok(&match_.sites, ev) {
                 return fallback(ev, f);
             }
             let fv = f_op.eval(ev, f)?;
@@ -10658,23 +12577,7 @@ impl Compiler {
             if !computed_first {
                 m = m_op.eval(ev, f)?;
             }
-            ev.with_native_span(span, |ev| {
-                let old = crate::coll::take_lookup(ev, &mut m, &k).map_err(|e| ev.throw(e))?;
-                let fast = match (&old, crate::ext::as_native(&fv)) {
-                    (Some(o), Some(n)) => fast_arith2(n.fast, o, &x),
-                    _ => None,
-                };
-                let new = match fast {
-                    Some(v) => v,
-                    None => {
-                        let mut cargs: SmallVec<[Value; 4]> = SmallVec::new();
-                        cargs.push(old.unwrap_or(Value::Nil));
-                        cargs.push(x);
-                        ev.call_owned(&fv, cargs)?
-                    }
-                };
-                crate::coll::assoc3(ev, m, &k, new).map_err(|e| ev.throw(e))
-            })
+            ev.with_native_span(span, |ev| update_arith_apply(ev, m, &k, &fv, x))
         }))
     }
 
@@ -10684,13 +12587,45 @@ impl Compiler {
     /// inner body runs in the caller's frame per item, and
     /// `:when` stages filter by the skip identity. Anything else
     /// counts the evaluated comprehension normally.
+    /// Freeze-plan for a for-nest's inlined params (see
+    /// `try_for_count`, `try_for_reduce`): enclosing reads of the
+    /// inner body and coll outside both patterns.
+    fn frozen_nest(
+        &mut self,
+        inner_body: &[Expr],
+        outer_pat: &Pattern,
+        inner_pat: &Pattern,
+        inner_coll: &Expr,
+    ) -> Vec<(usize, usize, usize)> {
+        let (sbase, regs) = {
+            let scope = self.scope();
+            (scope.base, scope.locals.clone())
+        };
+        let base = sbase + regs.len();
+        let pats = [outer_pat, inner_pat];
+        let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
+        let mut reads = crate::vm_live::free_enclosing(inner_body, &pats, total, base);
+        reads.extend(crate::vm_live::free_enclosing(
+            std::slice::from_ref(inner_coll),
+            &[],
+            0,
+            base,
+        ));
+        reads.sort_unstable();
+        reads.dedup();
+        reads
+            .into_iter()
+            .filter(|lex| *lex >= sbase)
+            .map(|lex| (lex, regs[lex - sbase], self.alloc()))
+            .collect()
+    }
+
     fn try_for_count(&mut self, call: &DirectCall) -> Option<Exec> {
         let ([coll], Some("count")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
             return None;
         };
         let nest = for_nest_shape(coll)?;
-        let sites =
-            [call, nest.mapcat, nest.inner].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let sites = nest_sites([call, nest.mapcat, nest.inner]);
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
@@ -10698,29 +12633,12 @@ impl Compiler {
         let for_op = self.operand(coll, true);
         self.reset(om);
         let base = self.visible();
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let pats = [nest.outer_pat, nest.inner_pat];
-            let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
-            let mut reads = crate::vm_live::free_enclosing(nest.inner_body, &pats, total, base);
-            reads.extend(crate::vm_live::free_enclosing(
-                std::slice::from_ref(nest.inner_coll),
-                &[],
-                0,
-                base,
-            ));
-            reads.sort_unstable();
-            reads.dedup();
-            reads
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
-        };
+        let frozen = self.frozen_nest(
+            nest.inner_body,
+            nest.outer_pat,
+            nest.inner_pat,
+            nest.inner_coll,
+        );
         let saved = std::mem::take(&mut self.scope().last);
         self.freeze_enclosing(&frozen);
         let outer = self.bind_inline_param(nest.outer_pat);
@@ -10729,24 +12647,18 @@ impl Compiler {
         self.reset(om);
         let inner = self.bind_inline_param(nest.inner_pat);
         let nlocals = self.visible() - base;
-        // Trailing synthetic uses keep the outer params live: they
-        // rebind per outer item, not per inner one, so the inner
-        // body must never move them.
-        let mut live_body = nest.inner_body.to_vec();
-        live_body.extend((0..pattern_count(nest.outer_pat)).map(|k| Expr::Local(base + k)));
+        let live_body = nest_live_body(nest.inner_body, nest.outer_pat, base);
         self.scope().last = crate::vm_live::last_uses(&live_body, base, base + nlocals);
-        let body: Vec<Exec> = nest.inner_body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(nest.inner_body);
         let skip_op = nest.skip.map(|skip| self.operand(skip, true));
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let for_val = for_op.eval(ev, f)?;
             let skip_val = match &skip_op {
                 Some(op) => Some(op.eval(ev, f)?),
@@ -10763,63 +12675,19 @@ impl Compiler {
                         });
                     }
                 };
-            ev.with_native_span(span, |ev| {
-                use crate::ns::signal_to_native;
-                use crate::seqs::{Walk, walk_seq};
-                let mut n: usize = 0;
-                for oi in 0..outer_walk.len() {
-                    let outer_head = outer_walk.at(oi);
-                    set_reg(&mut f.regs[outer.raw], outer_head);
-                    if let Some(bind) = &outer.bind {
-                        bind(ev, f)?;
-                    }
-                    let inner_coll = inner_coll_op.eval(ev, f)?;
-                    match for_input(&inner_coll) {
-                        Some(inner_walk) => {
-                            for k in 0..inner_walk.len() {
-                                let head = inner_walk.at(k);
-                                set_reg(&mut f.regs[inner.raw], head);
-                                if let Some(bind) = &inner.bind {
-                                    bind(ev, f)?;
-                                }
-                                let mut out = Value::Nil;
-                                for step in &body {
-                                    out = step(ev, f)?;
-                                }
-                                let dropped = match &skip_val {
-                                    Some(skip) => crate::lazy::keep_dropped(&out, Some(skip)),
-                                    None => false,
-                                };
-                                if !dropped {
-                                    n += 1;
-                                }
-                            }
-                        }
-                        None => {
-                            walk_seq(ev, inner_coll, |ev, head| {
-                                set_reg(&mut f.regs[inner.raw], head.clone());
-                                if let Some(bind) = &inner.bind {
-                                    bind(ev, f).map_err(signal_to_native)?;
-                                }
-                                let mut out = Value::Nil;
-                                for step in body.iter() {
-                                    out = step(ev, f).map_err(signal_to_native)?;
-                                }
-                                let dropped = match &skip_val {
-                                    Some(skip) => crate::lazy::keep_dropped(&out, Some(skip)),
-                                    None => false,
-                                };
-                                if !dropped {
-                                    n += 1;
-                                }
-                                Ok(Walk::Continue)
-                            })
-                            .map_err(|e| ev.throw(e))?;
-                        }
-                    }
-                }
-                Ok(Value::Int(n as i64))
-            })
+            for_count_walk(
+                ev,
+                f,
+                span,
+                &outer_walk,
+                outer.raw,
+                &outer.bind,
+                &inner_coll_op,
+                inner.raw,
+                &inner.bind,
+                &body,
+                &skip_val,
+            )
         }))
     }
 
@@ -10831,17 +12699,8 @@ impl Compiler {
     /// Anything else reduces the evaluated comprehension
     /// normally.
     fn try_for_reduce(&mut self, call: &DirectCall) -> Option<Exec> {
-        let (args, Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
-            return None;
-        };
-        let (f, init, for_form) = match args {
-            [f, init, for_form] => (f, Some(init), for_form),
-            [f, for_form] => (f, None, for_form),
-            _ => return None,
-        };
-        let nest = for_nest_shape(for_form)?;
-        let sites =
-            [call, nest.mapcat, nest.inner].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let (f, init, for_form, nest) = for_reduce_shape(call)?;
+        let sites = nest_sites([call, nest.mapcat, nest.inner]);
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
@@ -10855,29 +12714,12 @@ impl Compiler {
         let for_op = self.operand(for_form, true);
         self.reset(om);
         let base = self.visible();
-        let frozen: Vec<(usize, usize, usize)> = {
-            let (sbase, regs) = {
-                let scope = self.scope();
-                (scope.base, scope.locals.clone())
-            };
-            let base = sbase + regs.len();
-            let pats = [nest.outer_pat, nest.inner_pat];
-            let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
-            let mut reads = crate::vm_live::free_enclosing(nest.inner_body, &pats, total, base);
-            reads.extend(crate::vm_live::free_enclosing(
-                std::slice::from_ref(nest.inner_coll),
-                &[],
-                0,
-                base,
-            ));
-            reads.sort_unstable();
-            reads.dedup();
-            reads
-                .into_iter()
-                .filter(|lex| *lex >= sbase)
-                .map(|lex| (lex, regs[lex - sbase], self.alloc()))
-                .collect()
-        };
+        let frozen = self.frozen_nest(
+            nest.inner_body,
+            nest.outer_pat,
+            nest.inner_pat,
+            nest.inner_coll,
+        );
         let saved = std::mem::take(&mut self.scope().last);
         self.freeze_enclosing(&frozen);
         let outer = self.bind_inline_param(nest.outer_pat);
@@ -10886,158 +12728,46 @@ impl Compiler {
         self.reset(om);
         let inner = self.bind_inline_param(nest.inner_pat);
         let nlocals = self.visible() - base;
-        // Trailing synthetic uses keep the outer params live: they
-        // rebind per outer item, not per inner one, so the inner
-        // body must never move them.
-        let mut live_body = nest.inner_body.to_vec();
-        live_body.extend((0..pattern_count(nest.outer_pat)).map(|k| Expr::Local(base + k)));
+        let live_body = nest_live_body(nest.inner_body, nest.outer_pat, base);
         self.scope().last = crate::vm_live::last_uses(&live_body, base, base + nlocals);
-        let body: Vec<Exec> = nest.inner_body.iter().map(|e| self.compile(e)).collect();
+        let body = self.compile_all(nest.inner_body);
         let skip_op = nest.skip.map(|skip| self.operand(skip, true));
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
-            for (_, src, dst) in &frozen {
-                f.regs[*dst] = f.regs[*src].clone();
-            }
+            freeze_regs(f, &frozen);
             let f_val = f_op.eval(ev, f)?;
-            let acc_val = match &acc_op {
-                Some(op) => Some(op.eval(ev, f)?),
-                None => None,
-            };
+            let acc_val = eval_opt_operand(&acc_op, ev, f)?;
             let for_val = for_op.eval(ev, f)?;
             let outer_walk =
                 match crate::lazy::for_nest_outer(&for_val).and_then(|r1| for_input(&r1)) {
                     Some(walk) => walk,
                     None => {
-                        return ev.with_native_span(span, |ev| {
-                            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                            args.push(f_val);
-                            if let Some(init) = acc_val {
-                                args.push(init);
-                            }
-                            args.push(for_val);
-                            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
-                        });
+                        return for_reduce_native(ev, span, f_val, acc_val, for_val);
                     }
                 };
-            let skip_val = match &skip_op {
-                Some(op) => Some(op.eval(ev, f)?),
-                None => None,
-            };
+            let skip_val = eval_opt_operand(&skip_op, ev, f)?;
             let prep = Prepared::of(&f_val, 2);
-            ev.with_native_span(span, |ev| {
-                use crate::ns::signal_to_native;
-                use crate::seqs::{Walk, walk_seq};
-                let mut acc = acc_val;
-                'outer: for oi in 0..outer_walk.len() {
-                    let outer_head = outer_walk.at(oi);
-                    set_reg(&mut f.regs[outer.raw], outer_head);
-                    if let Some(bind) = &outer.bind {
-                        bind(ev, f)?;
-                    }
-                    let inner_coll = inner_coll_op.eval(ev, f)?;
-                    match for_input(&inner_coll) {
-                        Some(inner_walk) => {
-                            for k in 0..inner_walk.len() {
-                                let head = inner_walk.at(k);
-                                set_reg(&mut f.regs[inner.raw], head);
-                                if let Some(bind) = &inner.bind {
-                                    bind(ev, f)?;
-                                }
-                                let mut out = Value::Nil;
-                                for step in &body {
-                                    out = step(ev, f)?;
-                                }
-                                if let Some(skip) = &skip_val {
-                                    if crate::lazy::keep_dropped(&out, Some(skip)) {
-                                        continue;
-                                    }
-                                }
-                                match acc.take() {
-                                    Some(taken) => {
-                                        let stepped = match &prep {
-                                            Some(p) => p.call2(ev, taken, out)?,
-                                            None => {
-                                                let mut step_args: SmallVec<[Value; 4]> =
-                                                    SmallVec::new();
-                                                step_args.push(taken);
-                                                step_args.push(out);
-                                                crate::seqs::call_checked_owned(
-                                                    ev, &f_val, step_args,
-                                                )
-                                                .map_err(|e| ev.throw(e))?
-                                            }
-                                        };
-                                        if let Some(inner) = crate::core::as_reduced(&stepped) {
-                                            acc = Some(inner.clone());
-                                            break 'outer;
-                                        }
-                                        acc = Some(stepped);
-                                    }
-                                    None => acc = Some(out),
-                                }
-                            }
-                        }
-                        None => {
-                            let mut stopped = false;
-                            walk_seq(ev, inner_coll, |ev, head| {
-                                set_reg(&mut f.regs[inner.raw], head.clone());
-                                if let Some(bind) = &inner.bind {
-                                    bind(ev, f).map_err(signal_to_native)?;
-                                }
-                                let mut out = Value::Nil;
-                                for step in body.iter() {
-                                    out = step(ev, f).map_err(signal_to_native)?;
-                                }
-                                if let Some(skip) = &skip_val {
-                                    if crate::lazy::keep_dropped(&out, Some(skip)) {
-                                        return Ok(Walk::Continue);
-                                    }
-                                }
-                                match acc.take() {
-                                    Some(taken) => {
-                                        let stepped = match &prep {
-                                            Some(p) => {
-                                                p.call2(ev, taken, out).map_err(signal_to_native)?
-                                            }
-                                            None => {
-                                                let mut step_args: SmallVec<[Value; 4]> =
-                                                    SmallVec::new();
-                                                step_args.push(taken);
-                                                step_args.push(out);
-                                                crate::seqs::call_checked_owned(
-                                                    ev, &f_val, step_args,
-                                                )?
-                                            }
-                                        };
-                                        if let Some(inner) = crate::core::as_reduced(&stepped) {
-                                            acc = Some(inner.clone());
-                                            stopped = true;
-                                            return Ok(Walk::Stop);
-                                        }
-                                        acc = Some(stepped);
-                                    }
-                                    None => acc = Some(out),
-                                }
-                                Ok(Walk::Continue)
-                            })
-                            .map_err(|e| ev.throw(e))?;
-                            if stopped {
-                                break 'outer;
-                            }
-                        }
-                    }
-                }
-                match acc {
-                    Some(v) => Ok(v),
-                    None => crate::seqs::call_checked(ev, &f_val, &[]).map_err(|e| ev.throw(e)),
-                }
-            })
+            for_reduce_walk(
+                ev,
+                f,
+                span,
+                &outer_walk,
+                outer.raw,
+                &outer.bind,
+                &inner_coll_op,
+                inner.raw,
+                &inner.bind,
+                &body,
+                &skip_val,
+                acc_val,
+                &prep,
+                &f_val,
+            )
         }))
     }
 
@@ -11049,83 +12779,14 @@ impl Compiler {
     /// same order, same partial output on error). Anything else
     /// runs the ordinary call.
     fn try_doseq_print(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([for_form], Some("dorun")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
-        let Expr::DirectNative(map) = for_form else {
-            return None;
-        };
-        if crate::vm_ops::core_name(map) != Some("map") {
-            return None;
-        };
-        let [pred, coll] = map.args.as_slice() else {
-            return None;
-        };
-        let arity = fn_arity_shape(pred)?;
-        let [pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        if !matches!(pat, Pattern::Symbol(_)) {
-            return None;
-        }
-        let [body] = arity.body.as_slice() else {
-            return None;
-        };
-        // The expansion wraps the body in a `do`.
-        let body = match body {
-            Expr::Do(inner) => match inner.as_slice() {
-                [one] => one,
-                _ => return None,
-            },
-            other => other,
-        };
-        let Expr::DirectNative(print) = body else {
-            return None;
-        };
-        if crate::vm_ops::core_name(print) != Some("print") {
-            return None;
-        };
-        let [arg] = print.args.as_slice() else {
-            return None;
-        };
+        let (coll, map, print, arg) = doseq_print_shape(call)?;
         let base = self.visible();
-        enum Part {
-            Item,
-            Hoist(crate::vm_ops::InPlace),
-        }
-        let mut parts: Vec<Part> = Vec::new();
-        let mut str_call: Option<&DirectCall> = None;
-        if let Expr::DirectNative(scall) = arg {
-            if crate::vm_ops::core_name(scall) != Some("str") {
-                return None;
-            }
-            str_call = Some(scall);
-            for p in &scall.args {
-                if let Expr::Local(i) = p {
-                    if *i == base {
-                        parts.push(Part::Item);
-                        continue;
-                    }
-                }
-                parts.push(Part::Hoist(self.in_place(p)?));
-            }
-        } else if let Expr::Local(i) = arg {
-            if *i != base {
-                return None;
-            }
-            parts.push(Part::Item);
-        } else {
-            return None;
-        }
+        let (parts, str_call) = doseq_print_parts(self, arg, base)?;
         let mut site_calls: Vec<&DirectCall> = vec![call, map, print];
         if let Some(str) = str_call {
             site_calls.push(str);
         }
-        let sites: Vec<crate::vm_ops::Site> = site_calls
-            .into_iter()
-            .map(|c| crate::vm_ops::Site::new(site_of(c)))
-            .collect();
+        let sites = shape_sites_ref(&site_calls);
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
@@ -11136,56 +12797,12 @@ impl Compiler {
         #[cfg(test)]
         DOSEQ_PRINT_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
             let coll = input.eval(ev, f)?;
-            // Hoisted values in part order (items resolve per row).
-            let mut hov: Vec<Option<Value>> = Vec::with_capacity(parts.len());
-            for p in &parts {
-                match p {
-                    Part::Item => hov.push(None),
-                    Part::Hoist(ip) => hov.push(Some(ip.get(f).clone())),
-                }
-            }
-            let do_print = !parts.is_empty();
-            ev.with_native_span(span, |ev| {
-                use crate::seqs::{Walk, walk_seq};
-                let mut line = String::new();
-                let mut push_row = |ev: &mut Evaluator, head: &Value| -> Result<(), Signal> {
-                    line.clear();
-                    for pv in &hov {
-                        let v = match pv {
-                            None => head,
-                            Some(v) => v,
-                        };
-                        crate::core::str_push(&mut line, ev, v).map_err(|e| ev.throw(e))?;
-                    }
-                    if do_print {
-                        crate::io::print_str(ev, &line).map_err(|e| ev.throw(e))?;
-                    }
-                    Ok(())
-                };
-                if let Value::Vector(v) = &coll {
-                    let len = v.len();
-                    let mut i = 0;
-                    while i < len {
-                        let step = v.read_at(i, |entry| Some(push_row(ev, entry)));
-                        if let Some(r) = step {
-                            r?;
-                        }
-                        i += 1;
-                    }
-                } else {
-                    use crate::ns::signal_to_native;
-                    walk_seq(ev, coll, |ev, head| {
-                        push_row(ev, head).map_err(signal_to_native)?;
-                        Ok(Walk::Continue)
-                    })
-                    .map_err(|e| ev.throw(e))?;
-                }
-                Ok(Value::Nil)
-            })
+            let hov = doseq_hov(f, &parts);
+            doseq_print_walk(ev, span, coll, &parts, &hov)
         }))
     }
 
@@ -11206,241 +12823,36 @@ impl Compiler {
     /// non-`Int` bounds, an empty face, or a rebound
     /// min/max/first/second/`__for-keep*`).
     fn try_face_bounds(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([rfn, init, coll], Some("reduce")) =
-            (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
-        let Expr::MapLit(pairs, None) = init else {
-            return None;
-        };
-        if !pairs.is_empty() {
-            return None;
-        }
-        let Expr::DirectNative(range_nf) = coll else {
-            return None;
-        };
-        if crate::vm_ops::core_name(range_nf) != Some("range") {
-            return None;
-        };
-        let [nf_expr] = range_nf.args.as_slice() else {
-            return None;
-        };
-        let arity = fn_arity_shape(rfn)?;
-        let [acc_pat, f_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
-        if !matches!(acc_pat, Pattern::Symbol(_)) || !matches!(f_pat, Pattern::Symbol(_)) {
-            return None;
-        }
-        let [body] = arity.body.as_slice() else {
-            return None;
-        };
-        let Expr::Let {
-            bindings,
-            body: let_body,
-        } = body
-        else {
-            return None;
-        };
-        let [(Pattern::Symbol(_), for_form)] = bindings.as_slice() else {
-            return None;
-        };
-        let [assoc_form] = let_body.as_slice() else {
-            return None;
-        };
-        let Expr::DirectNative(assoc_call) = assoc_form else {
-            return None;
-        };
-        if crate::vm_ops::core_name(assoc_call) != Some("assoc") {
-            return None;
-        };
-        let [acc_use, f_use, Expr::VecLit(specs, None)] = assoc_call.args.as_slice() else {
-            return None;
-        };
-        if specs.len() != 4 {
-            return None;
-        }
+        let (rfn, range_nf, nf_expr) = face_bounds_head(call)?;
         let base = self.visible();
-        let (Expr::Local(acc_i), Expr::Local(f_i)) = (acc_use, f_use) else {
-            return None;
-        };
-        if *acc_i != base || *f_i != base + 1 {
-            return None;
-        }
-        // Four `(apply min|max (map first|second cells))` summaries
-        // over one shared `cells` local.
-        let mut kinds: [(bool, bool); 4] = [(false, false); 4];
-        let mut cells_i: Option<usize> = None;
-        let mut apply_calls: Vec<&DirectCall> = Vec::with_capacity(4);
-        let mut map_calls: Vec<&DirectCall> = Vec::with_capacity(4);
-        let mut fn_exprs: Vec<(&Expr, &'static str)> = Vec::with_capacity(8);
-        for (k, s) in specs.iter().enumerate() {
-            let Expr::DirectNative(apply) = s else {
-                return None;
-            };
-            if crate::vm_ops::core_name(apply) != Some("apply") {
-                return None;
-            };
-            let [mm, Expr::DirectNative(map)] = apply.args.as_slice() else {
-                return None;
-            };
-            if crate::vm_ops::core_name(map) != Some("map") {
-                return None;
-            };
-            let [fs, cells_use] = map.args.as_slice() else {
-                return None;
-            };
-            let Expr::Local(c) = cells_use else {
-                return None;
-            };
-            if cells_i.replace(*c).is_some_and(|prev| prev != *c) {
-                return None;
-            }
-            let is_min = match face_bounds_core_name(mm)? {
-                "min" => true,
-                "max" => false,
-                _ => return None,
-            };
-            let is_first = match face_bounds_core_name(fs)? {
-                "first" => true,
-                "second" => false,
-                _ => return None,
-            };
-            kinds[k] = (is_min, is_first);
-            apply_calls.push(apply);
-            map_calls.push(map);
-            fn_exprs.push((
-                mm,
-                if is_min {
-                    "clojure.core/min"
-                } else {
-                    "clojure.core/max"
-                },
-            ));
-            fn_exprs.push((
-                fs,
-                if is_first {
-                    "clojure.core/first"
-                } else {
-                    "clojure.core/second"
-                },
-            ));
-        }
-        let nest = for_nest_shape(for_form)?;
-        if !matches!(nest.outer_pat, Pattern::Symbol(_))
-            || !matches!(nest.inner_pat, Pattern::Symbol(_))
-        {
-            return None;
-        }
-        let [_, outer_coll] = nest.mapcat.args.as_slice() else {
-            return None;
-        };
-        let Expr::DirectNative(range_nx) = outer_coll else {
-            return None;
-        };
-        if crate::vm_ops::core_name(range_nx) != Some("range") {
-            return None;
-        };
-        let [nx_expr] = range_nx.args.as_slice() else {
-            return None;
-        };
-        let Expr::DirectNative(range_ny) = nest.inner_coll else {
-            return None;
-        };
-        if crate::vm_ops::core_name(range_ny) != Some("range") {
-            return None;
-        };
-        let [ny_expr] = range_ny.args.as_slice() else {
-            return None;
-        };
-        let [inner_one] = nest.inner_body else {
-            return None;
-        };
-        let Expr::If { test, then, els } = inner_one else {
-            return None;
-        };
-        let Expr::VecLit(emit, None) = then.as_ref() else {
-            return None;
-        };
-        let [e1, e2] = emit.as_slice() else {
-            return None;
-        };
+        let (for_form, specs, assoc_call) = face_bounds_step(rfn, base)?;
+        let (kinds, cells_i, apply_calls, map_calls, fn_exprs) = face_bounds_specs(specs)?;
+        let (nest, range_nx, range_ny, nx_expr, ny_expr, e1, e2, test, els) =
+            face_bounds_nest(for_form)?;
         let skip = nest.skip?;
-        if !face_bounds_same_sentinel(els.as_ref(), skip) {
-            return None;
-        }
-        let Expr::DirectNative(eq) = test.as_ref() else {
-            return None;
-        };
-        if crate::vm_ops::core_name(eq) != Some("=") {
-            return None;
-        };
-        let [a, b] = eq.args.as_slice() else {
-            return None;
-        };
-        let getin_expr = match (a, b) {
-            (Expr::Local(i), g) if *i == base + 1 => g,
-            (g, Expr::Local(i)) if *i == base + 1 => g,
-            _ => return None,
-        };
-        let Expr::DirectNative(getin) = getin_expr else {
-            return None;
-        };
-        if crate::vm_ops::core_name(getin) != Some("get-in") {
-            return None;
-        };
-        let [face_expr, Expr::VecLit(path, None)] = getin.args.as_slice() else {
-            return None;
-        };
-        let [k1, k2] = path.as_slice() else {
-            return None;
-        };
-        // Role resolution by scope position: the analyzer pops
-        // each stage, so the stages bind i at base+2 and j at
-        // base+3 inside the `for`, while `cells` reuses base+2
-        // after the init. The get-in path and the emit pair name
-        // the two loop vars (either order).
-        let (Expr::Local(k1i), Expr::Local(k2i)) = (k1, k2) else {
-            return None;
-        };
-        let (Expr::Local(e1i), Expr::Local(e2i)) = (e1, e2) else {
-            return None;
-        };
-        if k1i == k2i {
-            return None;
-        }
-        if !((e1i == k1i && e2i == k2i) || (e1i == k2i && e2i == k1i)) {
-            return None;
-        }
-        if cells_i? != base + 2 {
-            return None;
-        }
-        if !(*k1i == base + 2 && *k2i == base + 3 || *k1i == base + 3 && *k2i == base + 2) {
-            return None;
-        }
-        let path_outer = [*k1i == base + 2, *k2i == base + 2];
-        let first_is_outer = *e1i == base + 2;
+        let (eq, getin) = face_bounds_guard(test, els, skip, base)?;
+        let (face_expr, path_outer, first_is_outer) =
+            face_bounds_roles(getin, e1, e2, base, cells_i)?;
         // Effect-free grid inputs (locals/literals evaluate once).
         let nf_ip = self.in_place(nf_expr)?;
         let nx_ip = self.in_place(nx_expr)?;
         let ny_ip = self.in_place(ny_expr)?;
         let face_ip = self.in_place(face_expr)?;
-        let mut sites: Vec<Arc<DirectCall>> = vec![
-            site_of(call),
-            site_of(range_nf),
-            site_of(range_nx),
-            site_of(range_ny),
-            site_of(nest.mapcat),
-            site_of(nest.inner),
-            site_of(eq),
-            site_of(getin),
-            site_of(assoc_call),
-        ];
-        sites.extend(apply_calls.iter().map(|c| site_of(c)));
-        sites.extend(map_calls.iter().map(|c| site_of(c)));
-        let sites: Vec<crate::vm_ops::Site> =
-            sites.into_iter().map(crate::vm_ops::Site::new).collect();
+        let sites = face_bounds_sites(
+            [
+                call,
+                range_nf,
+                range_nx,
+                range_ny,
+                nest.mapcat,
+                nest.inner,
+                eq,
+                getin,
+                assoc_call,
+            ],
+            &apply_calls,
+            &map_calls,
+        );
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
@@ -11456,109 +12868,23 @@ impl Compiler {
             fn_names.push(name);
         }
         self.reset(mark);
+        let ops = FaceBoundsOps {
+            fallback,
+            nf_ip,
+            nx_ip,
+            ny_ip,
+            face_ip,
+            fn_ops,
+            fn_names,
+            skip_op,
+            kinds,
+            path_outer,
+            first_is_outer,
+        };
         #[cfg(test)]
         FACE_BOUNDS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
-            if !sites.iter().all(|site| site.valid(ev)) {
-                return fallback(ev, f);
-            }
-            let nf = match nf_ip.get(f) {
-                Value::Int(n) => *n,
-                _ => return fallback(ev, f),
-            };
-            if nf <= 0 {
-                return Ok(Value::Map(clj_value::new_map()));
-            }
-            let (Ok(nf), Ok(nx), Ok(ny)) = (
-                usize::try_from(nf),
-                usize::try_from(match nx_ip.get(f) {
-                    Value::Int(n) => *n,
-                    _ => return fallback(ev, f),
-                }),
-                usize::try_from(match ny_ip.get(f) {
-                    Value::Int(n) => *n,
-                    _ => return fallback(ev, f),
-                }),
-            ) else {
-                return fallback(ev, f);
-            };
-            if nf > 1_000_000 {
-                return fallback(ev, f);
-            }
-            if nx == 0 || ny == 0 {
-                // Empty cells throw per face, like `(apply min [])`.
-                return fallback(ev, f);
-            }
-            for (op, name) in fn_ops.iter().zip(fn_names.iter()) {
-                if !face_bounds_is_core(op.eval(ev, f)?, name) {
-                    return fallback(ev, f);
-                }
-            }
-            if !matches!(skip_op.eval(ev, f)?, Value::Extension(_)) {
-                return fallback(ev, f);
-            }
-            let Value::Vector(grid) = face_ip.get(f) else {
-                return fallback(ev, f);
-            };
-            // Every addressed row is a vector (missing rows read
-            // nil, like `get-in`).
-            for i in 0..nx.min(grid.len()) {
-                if !matches!(grid.get_ref(i), Some(Value::Vector(_))) {
-                    return fallback(ev, f);
-                }
-            }
-            // One grid pass over borrowed rows (no allocation but
-            // the table).
-            let mut acc = vec![FaceBoundsAcc::EMPTY; nf];
-            for oi in 0..nx {
-                for ii in 0..ny {
-                    let rk = if path_outer[0] { oi } else { ii };
-                    let ck = if path_outer[1] { oi } else { ii };
-                    let row = match grid.get_ref(rk) {
-                        Some(Value::Vector(r)) => r,
-                        _ => continue,
-                    };
-                    let Some(id) = row.get_int(ck) else {
-                        continue;
-                    };
-                    let Ok(k) = usize::try_from(id) else {
-                        continue;
-                    };
-                    if k >= nf {
-                        continue;
-                    }
-                    let (fv, sv) = if first_is_outer {
-                        (oi as i64, ii as i64)
-                    } else {
-                        (ii as i64, oi as i64)
-                    };
-                    acc[k].add(fv, sv);
-                }
-            }
-            // Every face needs a cell, else the ordinary `(apply
-            // min [])` throws.
-            if acc.iter().any(|a| a.n == 0) {
-                return fallback(ev, f);
-            }
-            ev.with_native_span(span, |ev| {
-                let mut out = Value::Map(clj_value::new_map());
-                for (f, a) in acc.iter().enumerate() {
-                    let mut items = Vec::with_capacity(4);
-                    for (is_min, is_first) in &kinds {
-                        items.push(Value::Int(match (is_min, is_first) {
-                            (true, true) => a.fmin,
-                            (true, false) => a.smin,
-                            (false, true) => a.fmax,
-                            (false, false) => a.smax,
-                        }));
-                    }
-                    let key = Value::Int(f as i64);
-                    out =
-                        crate::coll::assoc3(ev, out, &key, Value::Vector(Vector::from_vec(items)))
-                            .map_err(|e| ev.throw(e))?;
-                }
-                Ok(out)
-            })
+            face_bounds_run(&ops, &sites, span, ev, f)
         }))
     }
 
@@ -11658,7 +12984,7 @@ impl Compiler {
         let fallback = self.compile_direct_plain(call);
         Some(Box::new(move |ev, frame| {
             use crate::vm_ops::{Nth, Op1, Op2, Peek};
-            if ev.group_valid(site, |ev| sites.iter().all(|site| site.valid(ev))) {
+            if ev.group_valid(site, |ev| sites_ok(&sites, ev)) {
                 if let Some(value) =
                     Peek::apply(stack.get(frame)).and_then(|idx| Nth::apply(coll.get(frame), &idx))
                 {
@@ -11677,7 +13003,7 @@ impl Compiler {
         let predicate = self.operand(predicate, false);
         let input = self.operand(input, false);
         Some(Box::new(move |ev, frame| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, frame);
             }
             let Value::Vector(vector) = input.read(frame, None) else {
@@ -11715,7 +13041,7 @@ impl Compiler {
         let init = self.operand(init, true);
         let input = self.operand(input, false);
         Some(Box::new(move |ev, frame| {
-            if !sites.iter().all(|site| site.valid(ev)) {
+            if !sites_ok(&sites, ev) {
                 return fallback(ev, frame);
             }
             let Value::Vector(input) = input.read(frame, None) else {
@@ -12548,6 +13874,27 @@ enum FillT {
     },
 }
 
+/// Resolve `try_fill_row`'s `t` char: a local char or a text byte.
+fn fill_row_t(f: &Frame<'_>, t: &FillT) -> Option<char> {
+    match t {
+        FillT::Local(ip) => match ip.get(f) {
+            Value::Char(t) => Some(*t),
+            _ => None,
+        },
+        FillT::Text { text, i } => {
+            let (Value::Str(text), Value::Int(i)) = (text.get(f), i.get(f)) else {
+                return None;
+            };
+            if !text.is_ascii() {
+                return None;
+            }
+            let k = i.checked_sub(1).and_then(|k| usize::try_from(k).ok())?;
+            let b = text.as_bytes().get(k)?;
+            Some(*b as char)
+        }
+    }
+}
+
 fn fill_local(e: &Expr) -> Option<usize> {
     match e {
         Expr::Local(i) => Some(*i),
@@ -13039,6 +14386,13 @@ fn argmin_recurs(
 /// swap flag (compare-argument order). The `k` read must be deeper
 /// than the loop vars but not the live `or` temp (a dead temp's
 /// reused slot is `k` by scoping).
+/// A best-index `k` slot: the skip temp's reused slot or a
+/// deeper let slot — never a loop var, the live `or` temp, or an
+/// outer local.
+fn argmin_is_k(kk: usize, i: usize, b: usize, gg: usize, g_skip: usize) -> bool {
+    kk == g_skip || (kk != i && kk != b && kk != gg && kk > i + 1)
+}
+
 fn argmin_better<'e>(
     better: &'e Expr,
     i: usize,
@@ -13062,12 +14416,9 @@ fn argmin_better<'e>(
     let [x, y] = cmp.args.as_slice() else {
         return None;
     };
-    // The `k` read is the let's: the skip temp's reused slot or a
-    // deeper one — never a loop var, the live `or` temp, or an
-    // outer local.
-    let is_k = |kk: usize| kk == g_skip || (kk != i && kk != b && kk != gg && kk > i + 1);
-    let kx = fill_local(x).filter(|kk| is_k(*kk));
-    let ky = fill_local(y).filter(|kk| is_k(*kk));
+    // The `k` read is the let's (see `argmin_is_k`).
+    let kx = fill_local(x).filter(|kk| argmin_is_k(*kk, i, b, gg, g_skip));
+    let ky = fill_local(y).filter(|kk| argmin_is_k(*kk, i, b, gg, g_skip));
     if kx.is_some() == ky.is_some() {
         return None;
     }
@@ -13203,6 +14554,44 @@ fn some_prefix_side(e: &Expr) -> Option<(&Expr, &Expr, &DirectCall)> {
     Some((v, n, sub))
 }
 
+/// A some-prefix local inside the param parts.
+fn some_prefix_in_params(e: &Expr, base: usize, parts: usize) -> bool {
+    matches!(e, Expr::Local(idx) if *idx >= base && *idx < base + parts)
+}
+
+/// Run one `try_some_prefix` search: a hit is `true`, a miss is
+/// `nil`, and a decline runs the ordinary call.
+#[allow(clippy::too_many_arguments)]
+fn some_prefix_run(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    fallback: &Exec,
+    cur: Value,
+    parts: usize,
+    part: usize,
+    v2: &Value,
+    n1: i64,
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        match crate::coll::some_prefix_search(ev, cur, parts, part, v2, n1 as usize)
+            .map_err(|e| ev.throw(e))?
+        {
+            crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
+            crate::coll::PrefixOut::Miss => Ok(Value::Nil),
+            crate::coll::PrefixOut::Decline => fallback(ev, f),
+        }
+    })
+}
+
+/// A some-prefix part position: a param part local, else `None`.
+fn some_prefix_part(e: &Expr, base: usize, parts: usize) -> Option<usize> {
+    match e {
+        Expr::Local(idx) if *idx >= base && *idx < base + parts => Some(idx - base),
+        _ => None,
+    }
+}
+
 /// A some-prefix `=`: two `(subvec v 0 n)` sides, one over a param
 /// part and one over an outer local, with bounds outside the
 /// params. Returns the part position, the outer form, the bounds
@@ -13226,19 +14615,58 @@ fn some_prefix_eq(
     };
     let (vx, nx, subx) = some_prefix_side(x)?;
     let (vy, ny, suby) = some_prefix_side(y)?;
-    let in_params = |e: &Expr| matches!(e, Expr::Local(idx) if *idx >= base && *idx < base + parts);
-    if in_params(nx) || in_params(ny) {
+    if some_prefix_in_params(nx, base, parts) || some_prefix_in_params(ny, base, parts) {
         return None;
     }
-    let part = |e: &Expr| match e {
-        Expr::Local(idx) if *idx >= base && *idx < base + parts => Some(idx - base),
-        _ => None,
-    };
-    match (part(vx), part(vy)) {
+    match (
+        some_prefix_part(vx, base, parts),
+        some_prefix_part(vy, base, parts),
+    ) {
         (Some(p), None) => Some((p, vy, nx, ny, eq_call, subx, suby)),
         (None, Some(p)) => Some((p, vx, ny, nx, eq_call, subx, suby)),
         _ => None,
     }
+}
+
+/// Best-index hoisted reads: outer locals (below the loop
+/// counter), so they stay fixed for the scan. Returns the
+/// done/arrs/now slots.
+fn argmin_hoisted(
+    done: &Expr,
+    arrs: &Expr,
+    now: &Expr,
+    m: &Expr,
+    i: usize,
+) -> Option<(usize, usize, usize)> {
+    let done_idx = fill_local(done)?;
+    let arrs_idx = fill_local(arrs)?;
+    let now_idx = fill_local(now)?;
+    if done_idx >= i || arrs_idx >= i || now_idx >= i {
+        return None;
+    }
+    if let Expr::Local(m_idx) = m {
+        if *m_idx >= i {
+            return None;
+        }
+    }
+    Some((done_idx, arrs_idx, now_idx))
+}
+
+/// Best-index element vectors over outer locals (below the loop
+/// counter), so they stay fixed for the scan.
+fn argmin_vecs_outer(k_raw: &[ArgminRaw], b_raw: &[ArgminRaw], i: usize) -> Option<()> {
+    for e in k_raw.iter().chain(b_raw.iter()) {
+        match e {
+            ArgminRaw::NthI(v) | ArgminRaw::NthB(v) => {
+                let idx = fill_local(v)?;
+                if idx >= i {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(())
 }
 
 /// A best-index loop (see `try_argmin_loop`), with the loop counter
@@ -13253,31 +14681,9 @@ fn argmin_shape<'e>(
     let head = argmin_head(bindings, body, i, &mut sites)?;
     let (done, arrs, now, g_skip) = argmin_skip(head.skip, i, &mut sites)?;
     let (k_raw, b_raw) = argmin_select_shape(head.select, i, head.b, g_skip, &mut sites)?;
-    // Hoisted reads are outer locals (below the loop counter), so
-    // they stay fixed for the scan.
-    let done_idx = fill_local(done)?;
-    let arrs_idx = fill_local(arrs)?;
-    let now_idx = fill_local(now)?;
-    if done_idx >= i || arrs_idx >= i || now_idx >= i {
-        return None;
-    }
-    if let Expr::Local(m_idx) = head.m {
-        if *m_idx >= i {
-            return None;
-        }
-    }
+    let (_done_idx, arrs_idx, _now_idx) = argmin_hoisted(done, arrs, now, head.m, i)?;
+    argmin_vecs_outer(&k_raw, &b_raw, i)?;
     let mut vecs: Vec<usize> = Vec::new();
-    for e in k_raw.iter().chain(b_raw.iter()) {
-        match e {
-            ArgminRaw::NthI(v) | ArgminRaw::NthB(v) => {
-                let idx = fill_local(v)?;
-                if idx >= i {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
     let kk = argmin_resolve(&k_raw, &mut vecs, arrs_idx);
     let bb = argmin_resolve(&b_raw, &mut vecs, arrs_idx);
     let mut elem_vecs: Vec<&'e Expr> = Vec::with_capacity(vecs.len());
@@ -13334,6 +14740,18 @@ struct BfsHead<'e> {
     u: usize,
 }
 
+/// A plain vector pattern of `n` symbol elements (no rest, no
+/// as): the destructured loop/reduce params.
+fn pat_vec_syms(vp: &VecPattern, n: usize) -> Option<()> {
+    if vp.rest.is_some() || vp.as_sym.is_some() || vp.fixed.len() != n {
+        return None;
+    }
+    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    Some(())
+}
+
 /// A BFS loop's head: `(loop [q qi d di] (if (empty? q) d
 /// (let [u (peek q)] step)))`.
 fn bfs_head<'e>(
@@ -13373,12 +14791,7 @@ fn bfs_head<'e>(
     let [(Pattern::Symbol(_), u_init), (Pattern::Vec(vp), red)] = lets.as_slice() else {
         return None;
     };
-    if vp.rest.is_some() || vp.as_sym.is_some() || vp.fixed.len() != 2 {
-        return None;
-    }
-    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-        return None;
-    }
+    pat_vec_syms(vp, 2)?;
     let [rec] = lbody.as_slice() else {
         return None;
     };
@@ -13456,6 +14869,62 @@ fn bfs_rfn_test(test: &Expr, rd: usize, rw: usize, sites: &mut Vec<Arc<DirectCal
 }
 
 /// A BFS neighbor take: `[(conj q w) (assoc d w (inc (nth d u)))]`.
+/// A BFS take-arm queue step: `(conj q w)` over the queue and
+/// neighbor params.
+fn bfs_take_conj(
+    conj_qw: &Expr,
+    rq: usize,
+    rw: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let conj = core_call(conj_qw, "conj", 2)?;
+    sites.push(site_of(conj));
+    let [qq, ww] = conj.args.as_slice() else {
+        return None;
+    };
+    if fill_local(qq)? != rq || fill_local(ww)? != rw {
+        return None;
+    }
+    Some(())
+}
+
+/// A BFS take-arm distance step: `(assoc d w step)` over the
+/// distance and neighbor params, returning the step.
+fn bfs_take_assoc<'e>(
+    assoc_dw: &'e Expr,
+    rd: usize,
+    rw: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let assoc = core_call(assoc_dw, "assoc", 3)?;
+    sites.push(site_of(assoc));
+    let [ddd, www, inc_du] = assoc.args.as_slice() else {
+        return None;
+    };
+    if fill_local(ddd)? != rd || fill_local(www)? != rw {
+        return None;
+    }
+    Some(inc_du)
+}
+
+/// A BFS take-arm step: `(inc (nth d u))` over the distances and
+/// the current node.
+fn bfs_take_inc(
+    inc_du: &Expr,
+    rd: usize,
+    u: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let inc = core_call(inc_du, "inc", 1)?;
+    sites.push(site_of(inc));
+    let (dddd, du, nth_du) = fill_nth_call(&inc.args[0])?;
+    sites.push(site_of(nth_du));
+    if fill_local(dddd)? != rd || fill_local(du)? != u {
+        return None;
+    }
+    Some(())
+}
+
 fn bfs_rfn_take(
     then: &Expr,
     rq: usize,
@@ -13470,30 +14939,9 @@ fn bfs_rfn_take(
     let [conj_qw, assoc_dw] = take.as_slice() else {
         return None;
     };
-    let conj = core_call(conj_qw, "conj", 2)?;
-    sites.push(site_of(conj));
-    let [qq, ww] = conj.args.as_slice() else {
-        return None;
-    };
-    if fill_local(qq)? != rq || fill_local(ww)? != rw {
-        return None;
-    }
-    let assoc = core_call(assoc_dw, "assoc", 3)?;
-    sites.push(site_of(assoc));
-    let [ddd, www, inc_du] = assoc.args.as_slice() else {
-        return None;
-    };
-    if fill_local(ddd)? != rd || fill_local(www)? != rw {
-        return None;
-    }
-    let inc = core_call(inc_du, "inc", 1)?;
-    sites.push(site_of(inc));
-    let (dddd, du, nth_du) = fill_nth_call(&inc.args[0])?;
-    sites.push(site_of(nth_du));
-    if fill_local(dddd)? != rd || fill_local(du)? != u {
-        return None;
-    }
-    Some(())
+    bfs_take_conj(conj_qw, rq, rw, sites)?;
+    let inc_du = bfs_take_assoc(assoc_dw, rd, rw, sites)?;
+    bfs_take_inc(inc_du, rd, u, sites)
 }
 
 /// A BFS neighbor fn: `(fn [[q d] w] (if (neg? (nth d w))
@@ -13518,12 +14966,7 @@ fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()>
     let Pattern::Vec(vp) = acc_pat else {
         return None;
     };
-    if vp.rest.is_some() || vp.as_sym.is_some() || vp.fixed.len() != 2 {
-        return None;
-    }
-    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-        return None;
-    }
+    pat_vec_syms(vp, 2)?;
     if !matches!(w_pat, Pattern::Symbol(_)) {
         return None;
     }
@@ -13565,6 +15008,117 @@ struct MatRow<'e> {
     a_first: bool,
     f_first: bool,
     sites: Vec<Arc<DirectCall>>,
+}
+
+/// A matrix-row loop's compiled operands (see `try_matrix_row`):
+/// the inits plus the optional source rows (`None` reads the
+/// seed row itself).
+struct MatRowOps {
+    j0: Operand,
+    seed: Operand,
+    m: Operand,
+    i: Operand,
+    k: Operand,
+    f: Operand,
+    r1: Option<Operand>,
+    r2: Option<Operand>,
+}
+
+/// Evaluate `try_matrix_row` operands: `(j0, seed, m, i, k, f,
+/// r1, r2)`.
+#[allow(clippy::type_complexity)]
+fn mat_row_eval(
+    ops: &MatRowOps,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<
+    (
+        Value,
+        Value,
+        Value,
+        Value,
+        Value,
+        Value,
+        Option<Value>,
+        Option<Value>,
+    ),
+    Signal,
+> {
+    let j0 = ops.j0.eval(ev, f)?;
+    let seed = ops.seed.eval(ev, f)?;
+    let m = ops.m.eval(ev, f)?;
+    let i = ops.i.eval(ev, f)?;
+    let k = ops.k.eval(ev, f)?;
+    let fv = ops.f.eval(ev, f)?;
+    let r1v = ops.r1.as_ref().map(|op| op.eval(ev, f)).transpose()?;
+    let r2v = ops.r2.as_ref().map(|op| op.eval(ev, f)).transpose()?;
+    Ok((j0, seed, m, i, k, fv, r1v, r2v))
+}
+
+/// Unpack evaluated `try_matrix_row` bounds: `(j0, seed, m,
+/// row_i, row_k, factor)`. `Err` carries the seeded fallback's
+/// `(j0, seed)`.
+#[allow(clippy::type_complexity)]
+fn mat_row_unpack(
+    j0: Value,
+    seed: Value,
+    m: Value,
+    i: Value,
+    k: Value,
+    fv: Value,
+) -> Result<(i64, Value, i64, i64, i64, f64), (Value, Value)> {
+    let j0i = match &j0 {
+        Value::Int(n) => *n,
+        _ => return Err((j0, seed)),
+    };
+    let (m, row_i, row_k) = match (m, i, k) {
+        (Value::Int(m), Value::Int(i), Value::Int(k)) => (m, i, k),
+        _ => return Err((Value::Int(j0i), seed)),
+    };
+    let factor = match fv {
+        Value::Double(x) => x,
+        Value::Int(x) => x as f64,
+        _ => return Err((Value::Int(j0i), seed)),
+    };
+    Ok((j0i, seed, m, row_i, row_k, factor))
+}
+
+/// Run one `try_matrix_row` step: the kernel over the unpacked
+/// bounds, else the seeded ordinary loop.
+#[allow(clippy::too_many_arguments)]
+fn mat_row_run(
+    ops: &MatRowOps,
+    op: crate::vm_ops::MatOp,
+    op2: crate::vm_ops::MatOp,
+    a_first: bool,
+    f_first: bool,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    fallback: &LoopCode,
+) -> Result<Value, Signal> {
+    let (j0, seed, m, i, k, fv, r1v, r2v) = mat_row_eval(ops, ev, f)?;
+    let (j0, seed, m, row_i, row_k, factor) = match mat_row_unpack(j0, seed, m, i, k, fv) {
+        Ok(t) => t,
+        Err((j0, seed)) => return run_loop_seeded2(ev, f, fallback, j0, seed),
+    };
+    let inp = crate::vm_ops::MatRowIn {
+        seed: &seed,
+        r1: r1v.as_ref(),
+        r2: r2v.as_ref(),
+        m,
+        j0,
+        row_i,
+        row_k,
+        f: factor,
+        op,
+        op2,
+        a_first,
+        f_first,
+    };
+    match crate::vm_ops::matrix_row_update(&inp) {
+        Some(v) => Ok(v),
+        None => run_loop_seeded2(ev, f, fallback, Value::Int(j0), seed),
+    }
 }
 
 /// A `(nth (nth r x) y)`: the matrix, the row, the column, and the
@@ -13626,6 +15180,14 @@ fn mat_val_outer(
 /// A matrix-row value (see [`mat_val_outer`]): the inner op's
 /// operands resolve to a double-`nth` over the counter and a local
 /// or literal factor.
+/// One `mat_val` index side: the index at `j` over a local row.
+fn mat_val_side(r: &Expr, idx: &Expr, j: usize) -> Option<()> {
+    if fill_local(idx)? != j || !matches!(r, Expr::Local(_)) {
+        return None;
+    }
+    Some(())
+}
+
 fn mat_val(val: &Expr, j: usize) -> Option<MatVal<'_>> {
     let (op, a_first, a_side, op_call, op2_call) = mat_val_outer(val)?;
     let op2 = mat_op(crate::vm_ops::core_name(op2_call)?)?;
@@ -13633,15 +15195,11 @@ fn mat_val(val: &Expr, j: usize) -> Option<MatVal<'_>> {
         return None;
     };
     let (r1, i_side, aj, in1, out1) = mat_nth2(a_side)?;
-    if fill_local(aj)? != j || !matches!(r1, Expr::Local(_)) {
-        return None;
-    }
+    mat_val_side(r1, aj, j)?;
     let f_first = mat_nth2(q).is_some();
     let (b_side, f_side) = if f_first { (q, p) } else { (p, q) };
     let (r2, k_side, bj, in2, out2) = mat_nth2(b_side)?;
-    if fill_local(bj)? != j || !matches!(r2, Expr::Local(_)) {
-        return None;
-    }
+    mat_val_side(r2, bj, j)?;
     if !matches!(f_side, Expr::Local(_) | Expr::Literal(_)) {
         return None;
     }
@@ -13662,15 +15220,9 @@ fn mat_val(val: &Expr, j: usize) -> Option<MatVal<'_>> {
     })
 }
 
-/// A matrix-row loop (see `try_matrix_row`), with the counter at
-/// lexical index `j`.
-fn mat_row_shape<'e>(
-    bindings: &'e [(Pattern, Expr)],
-    body: &'e [Expr],
-    j: usize,
-) -> Option<MatRow<'e>> {
-    let r = j + 1;
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+/// A matrix-row loop's bindings: `[j j-init v seed]` with a
+/// literal or stepped `j` init. Returns the inits.
+fn mat_row_binds(bindings: &[(Pattern, Expr)]) -> Option<(&Expr, &Expr)> {
     let [(jpat, j_init), (vpat, seed)] = bindings else {
         return None;
     };
@@ -13680,9 +15232,18 @@ fn mat_row_shape<'e>(
     if !matches!(j_init, Expr::Literal(Value::Int(_))) && core_call(j_init, "inc", 1).is_none() {
         return None;
     }
-    let [only] = body else {
-        return None;
-    };
+    Some((j_init, seed))
+}
+
+/// A matrix-row loop's test and step: `(if (>= j m) r
+/// (recur (inc j) ...))`. Returns the step's assoc form and the
+/// bound.
+fn mat_row_test<'e>(
+    only: &'e Expr,
+    j: usize,
+    r: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr)> {
     let Expr::If { test, then, els } = only else {
         return None;
     };
@@ -13705,6 +15266,32 @@ fn mat_row_shape<'e>(
     };
     let inc = fill_step_call(inc_j, "inc", j)?;
     sites.push(site_of(inc));
+    Some((assoc, m))
+}
+
+/// A matrix-row step's cross-checks: the value's row is the
+/// path's, and the counter stays out of the row and factor.
+fn mat_row_xcheck(ipe: &Expr, mv: &MatVal, j: usize) -> Option<()> {
+    if fill_local(mv.i_side)? != fill_local(ipe)? {
+        return None;
+    }
+    if fill_local(ipe) == Some(j) || fill_local(mv.k_side) == Some(j) {
+        return None;
+    }
+    if matches!(mv.f_side, Expr::Local(idx) if *idx == j) {
+        return None;
+    }
+    Some(())
+}
+
+/// A matrix-row step's assoc: `(assoc-in r [i j] v)` with a
+/// matched value. Returns the row form and the value.
+fn mat_row_assoc<'e>(
+    assoc: &'e Expr,
+    j: usize,
+    r: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, MatVal<'e>)> {
     let assoc_call = core_call(assoc, "assoc-in", 3)?;
     sites.push(site_of(assoc_call));
     let [rr, path, val] = assoc_call.args.as_slice() else {
@@ -13726,15 +15313,25 @@ fn mat_row_shape<'e>(
     for c in mv.calls {
         sites.push(site_of(c));
     }
-    if fill_local(mv.i_side)? != fill_local(ipe)? {
+    mat_row_xcheck(ipe, &mv, j)?;
+    Some((ipe, mv))
+}
+
+/// A matrix-row loop (see `try_matrix_row`), with the counter at
+/// lexical index `j`.
+fn mat_row_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    j: usize,
+) -> Option<MatRow<'e>> {
+    let r = j + 1;
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let (j_init, seed) = mat_row_binds(bindings)?;
+    let [only] = body else {
         return None;
-    }
-    if fill_local(ipe) == Some(j) || fill_local(mv.k_side) == Some(j) {
-        return None;
-    }
-    if matches!(mv.f_side, Expr::Local(idx) if *idx == j) {
-        return None;
-    }
+    };
+    let (assoc, m) = mat_row_test(only, j, r, &mut sites)?;
+    let (ipe, mv) = mat_row_assoc(assoc, j, r, &mut sites)?;
     Some(MatRow {
         j_init,
         seed,
@@ -13795,6 +15392,32 @@ fn updred_test<'e>(
     Some(nt)
 }
 
+/// An update-reduce's outer value: a literal or a local outside
+/// the three reduce params.
+fn updred_outer(e: &Expr, base: usize) -> bool {
+    matches!(e, Expr::Literal(_))
+        || matches!(e, Expr::Local(idx) if *idx < base || *idx >= base + 3)
+}
+
+/// One update-reduce take-arm assoc: `(assoc acc r v)` with an outer
+/// `v`, returning the value.
+fn updred_assoc<'e>(
+    v: &'e Expr,
+    base: usize,
+    acc: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let assoc = core_call(v, "assoc", 3)?;
+    sites.push(site_of(assoc));
+    let [aa, ar, va] = assoc.args.as_slice() else {
+        return None;
+    };
+    if fill_local(aa)? != acc || fill_local(ar)? != base + 2 || !updred_outer(va, base) {
+        return None;
+    }
+    Some(va)
+}
+
 /// An update-reduce's take arm: `[(assoc a r va) (assoc b r vb)]`
 /// over the params with outer values.
 fn updred_take<'e>(
@@ -13808,26 +15431,8 @@ fn updred_take<'e>(
     let [av, bv] = take.as_slice() else {
         return None;
     };
-    let outer = |e: &Expr| {
-        matches!(e, Expr::Literal(_))
-            || matches!(e, Expr::Local(idx) if *idx < base || *idx >= base + 3)
-    };
-    let assoca = core_call(av, "assoc", 3)?;
-    sites.push(site_of(assoca));
-    let [aa, ar, va] = assoca.args.as_slice() else {
-        return None;
-    };
-    if fill_local(aa)? != base || fill_local(ar)? != base + 2 || !outer(va) {
-        return None;
-    }
-    let assocb = core_call(bv, "assoc", 3)?;
-    sites.push(site_of(assocb));
-    let [bb, br, vb] = assocb.args.as_slice() else {
-        return None;
-    };
-    if fill_local(bb)? != base + 1 || fill_local(br)? != base + 2 || !outer(vb) {
-        return None;
-    }
+    let va = updred_assoc(av, base, base, sites)?;
+    let vb = updred_assoc(bv, base, base + 1, sites)?;
     Some((va, vb))
 }
 
@@ -13858,12 +15463,7 @@ fn updred_shape<'e>(call: &'e DirectCall, base: usize) -> Option<UpdRed<'e>> {
     let Pattern::Vec(vp) = acc_pat else {
         return None;
     };
-    if vp.rest.is_some() || vp.as_sym.is_some() || vp.fixed.len() != 2 {
-        return None;
-    }
-    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-        return None;
-    }
+    pat_vec_syms(vp, 2)?;
     if !matches!(r_pat, Pattern::Symbol(_)) {
         return None;
     }
@@ -15183,6 +16783,37 @@ enum CmpFlatOp {
     Not,
 }
 
+/// Flatten one `and`/`or` junction's arms with short-circuit
+/// jumps to the shared end.
+fn cmp_flatten_junction(
+    arms: &[CmpT],
+    ops: &mut Vec<CmpFlatOp>,
+    depth: usize,
+    is_and: bool,
+) -> Option<()> {
+    let mut jumps = Vec::with_capacity(arms.len());
+    for (k, a) in arms.iter().enumerate() {
+        cmp_flatten(a, ops, depth + 1)?;
+        if k + 1 < arms.len() {
+            jumps.push(ops.len());
+            if is_and {
+                ops.push(CmpFlatOp::JumpIfFalse(0));
+            } else {
+                ops.push(CmpFlatOp::JumpIfTrue(0));
+            }
+        }
+    }
+    let end = ops.len();
+    for j in jumps {
+        ops[j] = if is_and {
+            CmpFlatOp::JumpIfFalse(end)
+        } else {
+            CmpFlatOp::JumpIfTrue(end)
+        };
+    }
+    Some(())
+}
+
 /// Flatten a resolved test to postfix ops (`None` past the
 /// evaluator's stack depth, or for a non-`Int` literal, which
 /// keeps the general road).
@@ -15191,34 +16822,8 @@ fn cmp_flatten(t: &CmpT, ops: &mut Vec<CmpFlatOp>, depth: usize) -> Option<()> {
         return None;
     }
     match t {
-        CmpT::And(arms) => {
-            let mut jumps = Vec::with_capacity(arms.len());
-            for (k, a) in arms.iter().enumerate() {
-                cmp_flatten(a, ops, depth + 1)?;
-                if k + 1 < arms.len() {
-                    jumps.push(ops.len());
-                    ops.push(CmpFlatOp::JumpIfFalse(0));
-                }
-            }
-            let end = ops.len();
-            for j in jumps {
-                ops[j] = CmpFlatOp::JumpIfFalse(end);
-            }
-        }
-        CmpT::Or(arms) => {
-            let mut jumps = Vec::with_capacity(arms.len());
-            for (k, a) in arms.iter().enumerate() {
-                cmp_flatten(a, ops, depth + 1)?;
-                if k + 1 < arms.len() {
-                    jumps.push(ops.len());
-                    ops.push(CmpFlatOp::JumpIfTrue(0));
-                }
-            }
-            let end = ops.len();
-            for j in jumps {
-                ops[j] = CmpFlatOp::JumpIfTrue(end);
-            }
-        }
+        CmpT::And(arms) => cmp_flatten_junction(arms, ops, depth, true)?,
+        CmpT::Or(arms) => cmp_flatten_junction(arms, ops, depth, false)?,
         CmpT::Not(x) => {
             cmp_flatten(x, ops, depth + 1)?;
             ops.push(CmpFlatOp::Not);
@@ -15285,14 +16890,7 @@ fn cmp_flat_eval_static(
             CmpFlatOp::Cmp { op, a, b } => {
                 let x = cmp_slot_val(a, entry, memo, ovals, nvals)?;
                 let y = cmp_slot_val(b, entry, memo, ovals, nvals)?;
-                stack[top] = match op {
-                    CmpKind::Eq => x == y,
-                    CmpKind::Ne => x != y,
-                    CmpKind::Lt => x < y,
-                    CmpKind::Gt => x > y,
-                    CmpKind::Lte => x <= y,
-                    CmpKind::Gte => x >= y,
-                };
+                stack[top] = cmp_apply_int(*op, x, y);
                 top += 1;
                 pc += 1;
             }
@@ -15339,6 +16937,404 @@ struct CmpNth<'f> {
     k: i32,
 }
 
+/// A comparable some (see `try_some_compare`): `(some
+/// (fn [[a ...]] test) coll)` with a vector pattern and a
+/// resolvable test. Returns the collection, the test, the
+/// sites, and the part count.
+fn some_compare_shape<'e>(
+    call: &'e DirectCall,
+    base: usize,
+) -> Option<(&'e Expr, CmpTest<'e>, Vec<Arc<DirectCall>>, usize)> {
+    let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::Fn(fun) = pred else {
+        return None;
+    };
+    if !fun.display.contains("/fn--") {
+        return None;
+    }
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = elem_pat else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() {
+        return None;
+    }
+    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let parts = vp.fixed.len();
+    if parts == 0 {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let test = cmp_test(body, base, parts, &mut sites)?;
+    sites.push(site_of(call));
+    Some((coll, test, sites, parts))
+}
+
+/// One `try_some_compare` nth-key set: the keys, a plain
+/// fallback, or the closure road (a failing computed key
+/// replays the ordinary call).
+enum CmpKeys {
+    Keys(SmallVec<[i32; 4]>),
+    Fallback,
+    Closure,
+}
+
+/// Resolve `try_some_compare` nth keys (effect order: after
+/// the collection).
+fn some_cmp_keys(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    nths: &[(crate::vm_ops::InPlace, CmpNthKey)],
+) -> Result<CmpKeys, Signal> {
+    let mut kk: SmallVec<[i32; 4]> = SmallVec::new();
+    for (_, key) in nths {
+        let kv: Value;
+        let kv_ref = match key {
+            CmpNthKey::Read(ip) => ip.get(f),
+            CmpNthKey::Lit(v) => v,
+            CmpNthKey::Exec(op) => match op.eval(ev, f) {
+                Ok(v) => {
+                    kv = v;
+                    &kv
+                }
+                Err(_) => return Ok(CmpKeys::Closure),
+            },
+        };
+        let Ok(k) = crate::core::nth_index(kv_ref) else {
+            return Ok(CmpKeys::Fallback);
+        };
+        kk.push(k);
+    }
+    Ok(CmpKeys::Keys(kk))
+}
+
+/// The `try_some_compare` `Int`-road skeleton, compiled once
+/// (each call only fills its per-call slots).
+fn some_cmp_flat(resolved: &CmpT, parts: usize) -> Option<CmpFlat> {
+    if parts > 8 {
+        return None;
+    }
+    let mut ops = Vec::new();
+    cmp_flatten(resolved, &mut ops, 0).map(|()| CmpFlat { ops })
+}
+
+/// One `try_some_compare` closure road: the ordinary call
+/// through the compiled closure on the evaluated collection.
+fn some_cmp_closure(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    fun_op: &Exec,
+    cur: Value,
+) -> Result<Value, Signal> {
+    let f_val = fun_op(ev, f)?;
+    ev.with_native_span(span, |ev| {
+        crate::seqs::native_some_owned(ev, smallvec::SmallVec::from_vec(vec![f_val, cur]))
+            .map_err(|e| ev.throw(e))
+    })
+}
+
+/// `try_some_compare` per-call `Int` values for the static
+/// road (`None` anywhere keeps the general road for every
+/// entry).
+#[allow(clippy::type_complexity)]
+fn some_cmp_flats(
+    outers: &[crate::vm_ops::InPlace],
+    rows: &[CmpNth],
+    f: &Frame<'_>,
+) -> Option<(SmallVec<[i64; 8]>, SmallVec<[i64; 8]>)> {
+    let mut ovals: SmallVec<[i64; 8]> = SmallVec::new();
+    for ip in outers {
+        match ip.get(f) {
+            Value::Int(n) => ovals.push(*n),
+            _ => return None,
+        }
+    }
+    let mut nvals: SmallVec<[i64; 8]> = SmallVec::new();
+    for row in rows {
+        match row.v {
+            Value::Vector(v) => {
+                nvals.push(usize::try_from(row.k).ok().and_then(|i| v.get_int(i))?);
+            }
+            _ => return None,
+        }
+    }
+    Some((ovals, nvals))
+}
+
+/// One `try_some_compare` general entry: destructure and test
+/// without calls per item.
+#[allow(clippy::too_many_arguments)]
+fn some_cmp_general(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    entry: &Value,
+    parts: usize,
+    ps: &mut Vec<Value>,
+    resolved: &CmpT,
+    outers: &[crate::vm_ops::InPlace],
+    rows: &[CmpNth],
+) -> Result<bool, crate::error::NativeError> {
+    cmp_parts(ev, entry, parts, ps)?;
+    cmp_test_eval(ev, f, resolved, ps, outers, rows)
+}
+
+/// One `try_some_compare` entry: the static road when it
+/// decides, else the general road.
+#[allow(clippy::too_many_arguments)]
+fn some_cmp_entry(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    entry: &Value,
+    ops: Option<&CmpFlat>,
+    parts: usize,
+    pmemo: &mut [Option<i64>; 8],
+    ovals: &[i64],
+    nvals: &[i64],
+    ps: &mut Vec<Value>,
+    resolved: &CmpT,
+    outers: &[crate::vm_ops::InPlace],
+    rows: &[CmpNth],
+) -> Result<bool, crate::error::NativeError> {
+    if let Some(t) = ops {
+        #[cfg(test)]
+        SOME_COMPARE_INT_ITEMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(hit) = cmp_entry_static(t, entry, parts, pmemo, ovals, nvals) {
+            return Ok(hit);
+        }
+    }
+    some_cmp_general(ev, f, entry, parts, ps, resolved, outers, rows)
+}
+
+/// A `try_some_compare` map walk: entries direct, like the
+/// native (an early hit never builds the rest).
+#[allow(clippy::too_many_arguments)]
+fn some_cmp_map(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    m: &Map,
+    ops: Option<&CmpFlat>,
+    parts: usize,
+    pmemo: &mut [Option<i64>; 8],
+    ovals: &[i64],
+    nvals: &[i64],
+    ps: &mut Vec<Value>,
+    resolved: &CmpT,
+    outers: &[crate::vm_ops::InPlace],
+    rows: &[CmpNth],
+) -> Result<bool, Signal> {
+    for (key, value) in m.iter() {
+        let entry = clj_value::map_entry(key.clone(), value.clone());
+        if some_cmp_entry(
+            ev, f, &entry, ops, parts, pmemo, ovals, nvals, ps, resolved, outers, rows,
+        )
+        .map_err(|e| ev.throw(e))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A `try_some_compare` memoized lookup: a repeat (outer,
+/// `nth`) key over the same collection skips the walk.
+fn some_cmp_memo_lookup(
+    memo: &Mutex<CmpMemo>,
+    v: &Vector,
+    ovals: &[i64],
+    nvals: &[i64],
+    memo_keys: bool,
+    ops_on: bool,
+    key: &mut [i64; 6],
+) -> (bool, usize, Option<bool>) {
+    let memo_on = ops_on && memo_keys && v.len() <= 65536;
+    if !memo_on {
+        return (false, 0, None);
+    }
+    let klen = ovals.len() + nvals.len();
+    key[..ovals.len()].copy_from_slice(ovals);
+    key[ovals.len()..klen].copy_from_slice(nvals);
+    let remembered = if let Ok(mut m) = memo.lock() {
+        m.lookup(v, &key[..klen])
+    } else {
+        None
+    };
+    (true, klen, remembered)
+}
+
+/// A `try_some_compare` vector walk: entries borrow in place
+/// (no iterator clones), memoized by key.
+#[allow(clippy::too_many_arguments)]
+fn some_cmp_vec(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    v: &Vector,
+    ops: Option<&CmpFlat>,
+    parts: usize,
+    pmemo: &mut [Option<i64>; 8],
+    ovals: &[i64],
+    nvals: &[i64],
+    ps: &mut Vec<Value>,
+    resolved: &CmpT,
+    outers: &[crate::vm_ops::InPlace],
+    rows: &[CmpNth],
+    memo: &Mutex<CmpMemo>,
+    memo_keys: bool,
+) -> Result<bool, Signal> {
+    let mut key = [0i64; 6];
+    let (memo_on, klen, remembered) =
+        some_cmp_memo_lookup(memo, v, ovals, nvals, memo_keys, ops.is_some(), &mut key);
+    if let Some(h) = remembered {
+        return Ok(h);
+    }
+    let mut found = false;
+    let len = v.len();
+    let mut i = 0;
+    while i < len && !found {
+        let step = v.read_at(i, |entry| {
+            Some(
+                some_cmp_entry(
+                    ev, f, entry, ops, parts, pmemo, ovals, nvals, ps, resolved, outers, rows,
+                )
+                .map(|hit| {
+                    found = hit;
+                }),
+            )
+        });
+        if let Some(r) = step {
+            r.map_err(|e| ev.throw(e))?;
+        }
+        i += 1;
+    }
+    if memo_on {
+        if let Ok(mut m) = memo.lock() {
+            m.store(v, &key[..klen], found);
+        }
+    }
+    Ok(found)
+}
+
+/// A `try_some_compare` seq walk: step until the first hit.
+#[allow(clippy::too_many_arguments)]
+fn some_cmp_seq(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    cur: Value,
+    ops: Option<&CmpFlat>,
+    parts: usize,
+    pmemo: &mut [Option<i64>; 8],
+    ovals: &[i64],
+    nvals: &[i64],
+    ps: &mut Vec<Value>,
+    resolved: &CmpT,
+    outers: &[crate::vm_ops::InPlace],
+    rows: &[CmpNth],
+) -> Result<bool, Signal> {
+    use crate::seqs::{Walk, walk_seq};
+    let mut found = false;
+    walk_seq(ev, cur, |ev, head| {
+        if let Some(t) = ops {
+            #[cfg(test)]
+            SOME_COMPARE_INT_ITEMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(hit) = cmp_entry_static(t, head, parts, pmemo, ovals, nvals) {
+                if hit {
+                    found = true;
+                    return Ok(Walk::Stop);
+                }
+                return Ok(Walk::Continue);
+            }
+        }
+        if some_cmp_general(ev, f, head, parts, ps, resolved, outers, rows)? {
+            found = true;
+            return Ok(Walk::Stop);
+        }
+        Ok(Walk::Continue)
+    })
+    .map_err(|e| ev.throw(e))?;
+    Ok(found)
+}
+
+/// One `try_some_compare` walk: maps direct, vectors indexed
+/// (memoized), seqs stepped.
+#[allow(clippy::too_many_arguments)]
+fn some_cmp_walk(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    span: Span,
+    cur: &Value,
+    ops: Option<&CmpFlat>,
+    parts: usize,
+    resolved: &CmpT,
+    outers: &[crate::vm_ops::InPlace],
+    rows: &[CmpNth],
+    ovals: &[i64],
+    nvals: &[i64],
+    memo: &Mutex<CmpMemo>,
+    memo_keys: bool,
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut ps = Vec::with_capacity(parts);
+        let mut pmemo: [Option<i64>; 8] = [None; 8];
+        let found = if let Value::Map(m) = cur {
+            some_cmp_map(
+                ev, f, m, ops, parts, &mut pmemo, ovals, nvals, &mut ps, resolved, outers, rows,
+            )?
+        } else if let Value::Vector(v) = cur {
+            some_cmp_vec(
+                ev, f, v, ops, parts, &mut pmemo, ovals, nvals, &mut ps, resolved, outers, rows,
+                memo, memo_keys,
+            )?
+        } else {
+            let owned = cur.clone();
+            some_cmp_seq(
+                ev, f, owned, ops, parts, &mut pmemo, ovals, nvals, &mut ps, resolved, outers, rows,
+            )?
+        };
+        Ok(if found { Value::Bool(true) } else { Value::Nil })
+    })
+}
+
+/// One some-compare operator name as a comparison kind.
+fn cmp_kind(op: &str) -> Option<CmpKind> {
+    match op {
+        "=" => Some(CmpKind::Eq),
+        "not=" => Some(CmpKind::Ne),
+        "<" => Some(CmpKind::Lt),
+        ">" => Some(CmpKind::Gt),
+        "<=" => Some(CmpKind::Lte),
+        ">=" => Some(CmpKind::Gte),
+        _ => None,
+    }
+}
+
+/// Resolve `and`/`or` arms, collecting outer reads and nth rows.
+fn cmp_resolve_arms(
+    arms: &[CmpTest],
+    outers: &mut Vec<crate::vm_ops::InPlace>,
+    nths: &mut Vec<(crate::vm_ops::InPlace, CmpNthKey)>,
+    compiler: &mut Compiler,
+) -> Option<Vec<CmpT>> {
+    arms.iter()
+        .map(|a| cmp_resolve(a, outers, nths, compiler))
+        .collect::<Option<Vec<_>>>()
+}
+
 /// Resolve a some-compare test, collecting outer reads and nth
 /// rows. Returns the test with the row count.
 fn cmp_resolve(
@@ -15348,33 +17344,14 @@ fn cmp_resolve(
     compiler: &mut Compiler,
 ) -> Option<CmpT> {
     match t {
-        CmpTest::And(arms) => Some(CmpT::And(
-            arms.iter()
-                .map(|a| cmp_resolve(a, outers, nths, compiler))
-                .collect::<Option<Vec<_>>>()?,
-        )),
-        CmpTest::Or(arms) => Some(CmpT::Or(
-            arms.iter()
-                .map(|a| cmp_resolve(a, outers, nths, compiler))
-                .collect::<Option<Vec<_>>>()?,
-        )),
+        CmpTest::And(arms) => Some(CmpT::And(cmp_resolve_arms(arms, outers, nths, compiler)?)),
+        CmpTest::Or(arms) => Some(CmpT::Or(cmp_resolve_arms(arms, outers, nths, compiler)?)),
         CmpTest::Not(x) => Some(CmpT::Not(Box::new(cmp_resolve(x, outers, nths, compiler)?))),
-        CmpTest::Cmp { op, a, b, .. } => {
-            let kind = match *op {
-                "=" => CmpKind::Eq,
-                "not=" => CmpKind::Ne,
-                "<" => CmpKind::Lt,
-                ">" => CmpKind::Gt,
-                "<=" => CmpKind::Lte,
-                ">=" => CmpKind::Gte,
-                _ => return None,
-            };
-            Some(CmpT::Cmp {
-                op: kind,
-                a: cmp_operand_resolve(a, outers, nths, compiler)?,
-                b: cmp_operand_resolve(b, outers, nths, compiler)?,
-            })
-        }
+        CmpTest::Cmp { op, a, b, .. } => Some(CmpT::Cmp {
+            op: cmp_kind(op)?,
+            a: cmp_operand_resolve(a, outers, nths, compiler)?,
+            b: cmp_operand_resolve(b, outers, nths, compiler)?,
+        }),
     }
 }
 
@@ -15417,6 +17394,18 @@ fn cmp_operand_resolve(
 
 /// One some-compare comparison: `Int`s compare directly, anything
 /// else runs the generic equality or ordering.
+/// One `cmp_apply` integer comparison, without boxing.
+fn cmp_apply_int(op: CmpKind, x: i64, y: i64) -> bool {
+    match op {
+        CmpKind::Eq => x == y,
+        CmpKind::Ne => x != y,
+        CmpKind::Lt => x < y,
+        CmpKind::Gt => x > y,
+        CmpKind::Lte => x <= y,
+        CmpKind::Gte => x >= y,
+    }
+}
+
 fn cmp_apply(
     ev: &mut Evaluator,
     op: CmpKind,
@@ -15426,14 +17415,7 @@ fn cmp_apply(
     use crate::ns::signal_to_native;
     use std::cmp::Ordering;
     if let (Value::Int(x), Value::Int(y)) = (a, b) {
-        return Ok(match op {
-            CmpKind::Eq => x == y,
-            CmpKind::Ne => x != y,
-            CmpKind::Lt => x < y,
-            CmpKind::Gt => x > y,
-            CmpKind::Lte => x <= y,
-            CmpKind::Gte => x >= y,
-        });
+        return Ok(cmp_apply_int(op, *x, *y));
     }
     match op {
         CmpKind::Eq => crate::lazy::equiv_vals(ev, a, b).map_err(signal_to_native),
@@ -16251,7 +18233,7 @@ fn int_sites_ok(ev: &mut Evaluator, int: &IntFused, snap: &mut (u64, u64)) -> bo
     if ev.direct_snapshot() == *snap {
         return true;
     }
-    let ok = int.sites.iter().all(|s| s.valid(ev));
+    let ok = sites_ok(&int.sites, ev);
     *snap = ev.direct_snapshot();
     ok
 }
@@ -16643,7 +18625,9 @@ fn ok() -> (bool, bool) {
     (true, false)
 }
 
-fn mapv_inlineable_one(e: &Expr, nested: bool) -> (bool, bool) {
+/// [`mapv_inlineable_one`] over atoms and fns: `None` for any
+/// other form.
+fn mapv_inl_atom(e: &Expr, nested: bool) -> Option<(bool, bool)> {
     match e {
         Expr::Recur(_)
         | Expr::Loop { .. }
@@ -16653,79 +18637,105 @@ fn mapv_inlineable_one(e: &Expr, nested: bool) -> (bool, bool) {
         | Expr::Def { .. }
         | Expr::DefMacro { .. }
         | Expr::Ns { .. }
-        | Expr::Declare { .. } => (false, false),
+        | Expr::Declare { .. } => Some((false, false)),
         Expr::Fn(fun) if nested => {
             // A nested fn whose every body inlines (checked
             // recursively, to any depth): the builders compile it
             // inline when its shape fuses, else as an ordinary
             // closure value per item (slower but correct, like an
             // unfused loop). Calls propagate (tiering sees them).
-            fun.arities
-                .iter()
-                .map(|a| mapv_inlineable(&a.body, true))
-                .fold(ok(), both)
+            Some(
+                fun.arities
+                    .iter()
+                    .map(|a| mapv_inlineable(&a.body, true))
+                    .fold(ok(), both),
+            )
         }
-        Expr::Fn(_) => (false, false),
+        Expr::Fn(_) => Some((false, false)),
         Expr::Literal(_)
         | Expr::Quote(_)
         | Expr::VarRef(_)
         | Expr::Global(_)
         | Expr::Local(_)
-        | Expr::NewThrowable { .. } => ok(),
-        Expr::If { test, then, els } => both(
+        | Expr::NewThrowable { .. } => Some(ok()),
+        _ => None,
+    }
+}
+
+/// [`mapv_inlineable_one`] over sequencing forms: `None` for any
+/// other form.
+fn mapv_inl_seq(e: &Expr, nested: bool) -> Option<(bool, bool)> {
+    match e {
+        Expr::If { test, then, els } => Some(both(
             mapv_inlineable_one(test, nested),
             both(
                 mapv_inlineable_one(then, nested),
                 mapv_inlineable_one(els, nested),
             ),
-        ),
-        Expr::Do(body) => mapv_inlineable(body, nested),
-        Expr::Let { bindings, body } => both(
+        )),
+        Expr::Do(body) => Some(mapv_inlineable(body, nested)),
+        Expr::Let { bindings, body } => Some(both(
             bindings
                 .iter()
                 .map(|(_, init)| mapv_inlineable_one(init, nested))
                 .fold(ok(), both),
             mapv_inlineable(body, nested),
-        ),
-        Expr::Throw(inner) => mapv_inlineable_one(inner, nested),
-        Expr::Set { val, .. } => mapv_inlineable_one(val, nested),
-        Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => both(
+        )),
+        Expr::Throw(inner) => Some(mapv_inlineable_one(inner, nested)),
+        Expr::Set { val, .. } => Some(mapv_inlineable_one(val, nested)),
+        _ => None,
+    }
+}
+
+/// [`mapv_inlineable_one`] over binding forms: `None` for any
+/// other form.
+fn mapv_inl_bind(e: &Expr, nested: bool) -> Option<(bool, bool)> {
+    match e {
+        Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => Some(both(
             pairs
                 .iter()
                 .map(|(_, init)| mapv_inlineable_one(init, nested))
                 .fold(ok(), both),
             mapv_inlineable(body, nested),
-        ),
-        Expr::WithBindings { map, body } => both(
+        )),
+        Expr::WithBindings { map, body } => Some(both(
             mapv_inlineable_one(map, nested),
             mapv_inlineable(body, nested),
-        ),
-        Expr::Assert { test, message, .. } => both(
+        )),
+        Expr::Assert { test, message, .. } => Some(both(
             mapv_inlineable_one(test, nested),
             message
                 .as_ref()
                 .map(|m| mapv_inlineable_one(m, nested))
                 .unwrap_or_else(ok),
-        ),
-        Expr::Time { expr } => mapv_inlineable_one(expr, nested),
-        Expr::WithOutStr { body, .. } => mapv_inlineable(body, nested),
-        Expr::WithInStr { s, body, .. } => both(
+        )),
+        Expr::Time { expr } => Some(mapv_inlineable_one(expr, nested)),
+        Expr::WithOutStr { body, .. } => Some(mapv_inlineable(body, nested)),
+        _ => None,
+    }
+}
+
+/// [`mapv_inlineable_one`] over context forms: `None` for any
+/// other form.
+fn mapv_inl_ctx(e: &Expr, nested: bool) -> Option<(bool, bool)> {
+    match e {
+        Expr::WithInStr { s, body, .. } => Some(both(
             mapv_inlineable_one(s, nested),
             mapv_inlineable(body, nested),
-        ),
-        Expr::LazySeqStar { body } => mapv_inlineable(body, nested),
-        Expr::DelayStar { body, .. } => mapv_inlineable(body, nested),
-        Expr::Locking { lockee, body } => both(
+        )),
+        Expr::LazySeqStar { body } => Some(mapv_inlineable(body, nested)),
+        Expr::DelayStar { body, .. } => Some(mapv_inlineable(body, nested)),
+        Expr::Locking { lockee, body } => Some(both(
             mapv_inlineable_one(lockee, nested),
             mapv_inlineable(body, nested),
-        ),
-        Expr::Sync { body } | Expr::Io { body } => mapv_inlineable(body, nested),
+        )),
+        Expr::Sync { body } | Expr::Io { body } => Some(mapv_inlineable(body, nested)),
         Expr::CaseStar {
             expr,
             default,
             cases,
             ..
-        } => both(
+        } => Some(both(
             mapv_inlineable_one(expr, nested),
             both(
                 mapv_inlineable_one(default, nested),
@@ -16739,7 +18749,15 @@ fn mapv_inlineable_one(e: &Expr, nested: bool) -> (bool, bool) {
                     })
                     .fold(ok(), both),
             ),
-        ),
+        )),
+        _ => None,
+    }
+}
+
+/// [`mapv_inlineable_one`] over calls and literals (the remaining
+/// forms).
+fn mapv_inl_call(e: &Expr, nested: bool) -> (bool, bool) {
+    match e {
         Expr::Invoke { head, args, .. } => {
             let (kids_ok, _) = both(
                 mapv_inlineable_one(head, nested),
@@ -16766,7 +18784,24 @@ fn mapv_inlineable_one(e: &Expr, nested: bool) -> (bool, bool) {
                 )
             })
             .fold(ok(), both),
+        _ => unreachable!("mapv groups cover every form"),
     }
+}
+
+fn mapv_inlineable_one(e: &Expr, nested: bool) -> (bool, bool) {
+    if let Some(out) = mapv_inl_atom(e, nested) {
+        return out;
+    }
+    if let Some(out) = mapv_inl_seq(e, nested) {
+        return out;
+    }
+    if let Some(out) = mapv_inl_bind(e, nested) {
+        return out;
+    }
+    if let Some(out) = mapv_inl_ctx(e, nested) {
+        return out;
+    }
+    mapv_inl_call(e, nested)
 }
 
 /// A `(Math/pow x y)` static call's parts (`None` for any
@@ -16857,6 +18892,35 @@ fn cond_dispatch_head(test: &Expr) -> Option<(&DirectCall, usize, &Expr, &Arc<st
         (Expr::Local(i), Expr::Literal(Value::Str(s))) => Some((call, *i, a, s)),
         (Expr::Literal(Value::Str(s)), Expr::Local(i)) => Some((call, *i, b, s)),
         _ => None,
+    }
+}
+
+/// Snapshot owned direct-call sites for a fused shape (a
+/// rebound op falls back).
+fn shape_sites(sites: &[Arc<DirectCall>]) -> Vec<crate::vm_ops::Site> {
+    sites
+        .iter()
+        .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
+        .collect()
+}
+
+/// Snapshot borrowed direct-call sites for a fused shape.
+fn shape_sites_ref(sites: &[&DirectCall]) -> Vec<crate::vm_ops::Site> {
+    sites
+        .iter()
+        .map(|c| crate::vm_ops::Site::new(site_of(c)))
+        .collect()
+}
+
+/// Whether every fused-shape site still holds.
+fn sites_ok(sites: &[crate::vm_ops::Site], ev: &mut Evaluator) -> bool {
+    sites.iter().all(|s| s.valid(ev))
+}
+
+/// Replay a freeze-plan into the running frame.
+fn freeze_regs(f: &mut Frame<'_>, frozen: &[(usize, usize, usize)]) {
+    for (_, src, dst) in frozen {
+        f.regs[*dst] = f.regs[*src].clone();
     }
 }
 
