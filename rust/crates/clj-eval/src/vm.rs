@@ -7654,6 +7654,7 @@ impl Compiler {
         let var = shape.self_var;
         let source = Arc::clone(source);
         let memo = Mutex::new(MemoRecTable::new());
+        let depth = AtomicU64::new(0);
         let disabled = AtomicBool::new(false);
         #[cfg(test)]
         MEMO_REC_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7711,7 +7712,22 @@ impl Compiler {
                 return Ok(hit.clone());
             }
             drop(m);
-            let out = ordinary(ev, f)?;
+            depth.fetch_add(1, Ordering::Relaxed);
+            let out = ordinary(ev, f);
+            if depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+                // Outermost miss exit: evict memoized lazy seqs.
+                // Their forced chunks would otherwise pin a second
+                // copy of every realized item past the caller's
+                // streaming walk (which frees as it advances only
+                // when it solely owns the head). Strict values stay
+                // cached across calls; evicting is always sound
+                // (later calls just miss and recompute).
+                if let Ok(mut m) = memo.lock() {
+                    m.map.retain(|_, v| crate::lazy::as_pending(v).is_none());
+                }
+                return out;
+            }
+            let out = out?;
             let Ok(mut m) = memo.lock() else {
                 return Ok(out);
             };
@@ -14907,9 +14923,13 @@ static DOSEQ_PRINT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// same contents, so address reuse cannot alias); any other
 /// collection clears the slots. Only completed scans store —
 /// a throwing walk propagates and stores nothing.
+/// Memo slots per site (direct-mapped; collisions evict).
+/// 64 × 56 B = 3.5 KB: hot keys hit, the rest just rescan.
+const CMP_MEMO_SLOTS: usize = 64;
+
 struct CmpMemo {
     epoch: Option<Vector>,
-    slots: Box<[CmpMemoSlot; 4096]>,
+    slots: Option<Box<[CmpMemoSlot; CMP_MEMO_SLOTS]>>,
 }
 
 /// One memo slot: a memoized (outer, `nth`) key and its result.
@@ -14923,16 +14943,11 @@ struct CmpMemoSlot {
 
 impl CmpMemo {
     fn new() -> Self {
+        // Slots allocate on first store (each table is 224KB;
+        // fused sites that never scan must not reserve it).
         CmpMemo {
             epoch: None,
-            slots: Box::new(
-                [CmpMemoSlot {
-                    occupied: false,
-                    result: false,
-                    len: 0,
-                    key: [0; 6],
-                }; 4096],
-            ),
+            slots: None,
         }
     }
 
@@ -14943,13 +14958,16 @@ impl CmpMemo {
             Some(v) if v.same_storage(coll) => {}
             _ => {
                 self.epoch = Some(coll.clone());
-                for s in self.slots.iter_mut() {
-                    s.occupied = false;
+                if let Some(slots) = self.slots.as_mut() {
+                    for s in slots.iter_mut() {
+                        s.occupied = false;
+                    }
                 }
                 return None;
             }
         }
-        let s = &self.slots[cmp_memo_hash(key) as usize & 4095];
+        let slots = self.slots.as_ref()?;
+        let s = &slots[cmp_memo_hash(key) as usize & (CMP_MEMO_SLOTS - 1)];
         if s.occupied && s.len as usize == key.len() && s.key[..key.len()] == key[..] {
             Some(s.result)
         } else {
@@ -14964,7 +14982,17 @@ impl CmpMemo {
             Some(v) if v.same_storage(coll) => {}
             _ => return,
         }
-        let s = &mut self.slots[cmp_memo_hash(key) as usize & 4095];
+        let slots = self.slots.get_or_insert_with(|| {
+            Box::new(
+                [CmpMemoSlot {
+                    occupied: false,
+                    result: false,
+                    len: 0,
+                    key: [0; 6],
+                }; CMP_MEMO_SLOTS],
+            )
+        });
+        let s = &mut slots[cmp_memo_hash(key) as usize & (CMP_MEMO_SLOTS - 1)];
         s.occupied = true;
         s.result = result;
         s.len = key.len() as u8;
