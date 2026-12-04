@@ -119,3 +119,16 @@ On the Linux workstation, all 3,315 interpreter outputs matched the reference fi
 ### AOT ownership for `assoc`
 
 When a three-argument `assoc` is a local collection's last use, the compiler evaluates the key and value before moving the collection. They can read it directly, and the update can reuse its storage when it is uniquely held. With LLVM 23 on the workstation, `wildcard_matching` tc5 fell from 45.6 billion retired instructions to 923 million, with the same output and peak RSS.
+
+### Program-specific fusions removed
+
+The Method rule above excludes snippet-specific paths. A batch of VM fusions broke it. Each one recognized a whole algorithm from one snippet program, such as an n-queens search, a kd-tree range visit, a partition-tree build, Baum-Welch accumulation or a tree serializer, and swapped in a hand-written native version. Another automatically memoized pure recursion. These made that one program fast rather than the interpreter, so they are gone, together with their matchers, native kernels and tests. Several `recipes` cases they had cleared lose to CPython again. Those cases need generic fixes.
+
+A fusion stays when it matches a single core idiom with the same meaning in any program. The kept fusions are:
+
+- `mapv`, `reduce`, `some`, `every?` and `(count (filter …))` over an anonymous fn literal, compiled inline;
+- `for` comprehensions under `count` or `reduce`;
+- `cond` dispatch, `conj`/`disj`, vector concat and `sort-by`;
+- `update` with an arithmetic fn, `doseq` printing, and `Math/pow` and `Math/abs`.
+
+Each kept fusion re-checks its core vars on every call, and a rebound var (`with-redefs`) takes the ordinary call. The `vm.rs` unit tests cover the declines, fallbacks and error paths for each kept fusion.

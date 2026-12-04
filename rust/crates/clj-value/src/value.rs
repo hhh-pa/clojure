@@ -4911,6 +4911,12 @@ mod tests {
         assert_eq!(super::Vector::from_ints(vec![1, 2]).get_int(1), Some(2));
         assert_eq!(super::Vector::from_doubles(vec![1.0]).get_int(0), None);
         assert_eq!(super::Vector::from_chars(vec!['a']).get_int(0), None);
+        // Generic storage reads `Int` items only, and nothing past the end.
+        let mixed = super::Vector::from_vec(vec![Value::Int(3), Value::Nil]);
+        assert_eq!(
+            (mixed.get_int(0), mixed.get_int(1), mixed.get_int(2)),
+            (Some(3), None, None)
+        );
     }
 
     #[test]

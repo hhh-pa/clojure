@@ -618,19 +618,25 @@ fn for_reduce_walk(
 /// A one-param anonymous fn literal's arity: single arity, no
 /// rest (see [`Compiler::try_mapv_inline`]'s shape rules).
 fn fn_arity_shape(f: &Expr) -> Option<&Arity> {
+    anon_fn_arity(f).map(|(_, arity)| arity)
+}
+
+/// An anonymous fn literal with one fixed arity (no rest): the fn
+/// and that arity.
+fn anon_fn_arity(f: &Expr) -> Option<(&FunExpr, &Arity)> {
     let Expr::Fn(fun) = f else {
         return None;
     };
-    if !fun.display.contains("/fn--") {
-        return None;
-    }
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the rest check's line.
+    let anon = fun.display.contains("/fn--");
     let [arity] = &fun.arities[..] else {
         return None;
     };
-    if arity.rest.is_some() {
+    if !anon || arity.rest.is_some() {
         return None;
     }
-    Some(arity)
+    Some((fun, arity))
 }
 
 /// Match `(mapcat (fn [i] INNER) r1)` with `INNER` a single map
@@ -1001,15 +1007,13 @@ fn inline_tier_up(
     let (fun_op, fun, tier) = tier_kit.as_ref()?;
     tier.items.fetch_add(walk_len(cur), Ordering::Relaxed);
     if tier_native(ev, tier, fun, 1) {
-        let f_val = match fun_op.eval(ev, f) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        return Some(ev.with_native_span(span, |ev| {
-            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-            args.push(f_val);
-            args.push(cur.clone());
-            native(ev, args).map_err(|e| ev.throw(e))
+        return Some(fun_op.eval(ev, f).and_then(|f_val| {
+            ev.with_native_span(span, |ev| {
+                let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                args.push(f_val);
+                args.push(cur.clone());
+                native(ev, args).map_err(|e| ev.throw(e))
+            })
         }));
     }
     None
@@ -1307,26 +1311,28 @@ fn some_walk(
     })
 }
 
+/// An inlineable reduce's parts (see `try_reduce_inline`).
+struct ReduceInline<'e> {
+    /// The `f` form and its anonymous fn.
+    f: &'e Expr,
+    fun: &'e FunExpr,
+    init: &'e Expr,
+    coll: &'e Expr,
+    body: &'e [Expr],
+    acc_pat: &'e Pattern,
+    elem_pat: &'e Pattern,
+    /// Whether the body may tier.
+    tiered: bool,
+}
+
 /// An inlineable reduce (see `try_reduce_inline`): `(reduce
-/// f init coll)` over a two-arg anonymous fn. Returns `f`, the
-/// init, the coll, the arity, and whether the body may tier.
-fn reduce_inline_shape(call: &DirectCall) -> Option<(&Expr, &Expr, &Expr, &Arity, bool)> {
+/// f init coll)` over a two-arg anonymous fn.
+fn reduce_inline_shape(call: &DirectCall) -> Option<ReduceInline<'_>> {
     let ([f, init, coll], Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
     else {
         return None;
     };
-    let Expr::Fn(fun) = f else {
-        return None;
-    };
-    if !fun.display.contains("/fn--") {
-        return None;
-    }
-    let [arity] = &fun.arities[..] else {
-        return None;
-    };
-    if arity.rest.is_some() {
-        return None;
-    }
+    let (fun, arity) = anon_fn_arity(f)?;
     let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
         return None;
     };
@@ -1336,7 +1342,16 @@ fn reduce_inline_shape(call: &DirectCall) -> Option<(&Expr, &Expr, &Expr, &Arity
     }
     let tiered =
         has_call && matches!(acc_pat, Pattern::Symbol(_)) && matches!(elem_pat, Pattern::Symbol(_));
-    Some((f, init, coll, arity, tiered))
+    Some(ReduceInline {
+        f,
+        fun,
+        init,
+        coll,
+        body: &arity.body,
+        acc_pat,
+        elem_pat,
+        tiered,
+    })
 }
 
 /// A `try_reduce_inline` eduction: eductions complete through
@@ -1351,16 +1366,14 @@ fn reduce_eduction(
     cur: &Value,
 ) -> Option<Result<Value, Signal>> {
     if crate::xform::Eduction::parts(cur).is_some() {
-        let f_val = match fun_op.eval(ev, f) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        return Some(ev.with_native_span(span, |ev| {
-            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-            args.push(f_val);
-            args.push(acc_val.clone());
-            args.push(cur.clone());
-            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+        return Some(fun_op.eval(ev, f).and_then(|f_val| {
+            ev.with_native_span(span, |ev| {
+                let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                args.push(f_val);
+                args.push(acc_val.clone());
+                args.push(cur.clone());
+                crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+            })
         }));
     }
     None
@@ -1376,21 +1389,17 @@ fn reduce_ranged(
     acc_val: &Value,
     cur: &Value,
 ) -> (bool, Option<Result<Value, Signal>>) {
-    if let Some((start, step, count)) = crate::seqs::long_range(cur) {
-        if let Ok(n) = usize::try_from(count) {
-            if n >= 8 {
-                let f_val = match fun_op.eval(ev, f) {
-                    Ok(v) => v,
-                    Err(e) => return (true, Some(Err(e))),
-                };
-                if let Some(v) = reduce_range(ev, &f_val, acc_val, start, step, n) {
-                    return (true, Some(Ok(v)));
-                }
-                return (true, None);
-            }
-        }
-    }
-    (false, None)
+    // `long_range` clamps its count at zero (it fits a `usize`).
+    let Some((start, step, n)) = crate::seqs::long_range(cur)
+        .and_then(|(start, step, count)| Some((start, step, usize::try_from(count).ok()?)))
+        .filter(|&(_, _, n)| n >= 8)
+    else {
+        return (false, None);
+    };
+    let done = fun_op
+        .eval(ev, f)
+        .map(|f_val| reduce_range(ev, &f_val, acc_val, start, step, n));
+    (true, done.transpose())
 }
 
 /// A `try_reduce_inline` tier-up: other colls past the hot
@@ -1413,16 +1422,14 @@ fn reduce_tier_up(
     let (fun, tier) = tier_kit.as_ref()?;
     tier.items.fetch_add(walk_len(cur), Ordering::Relaxed);
     if tier_native(ev, tier, fun, 2) {
-        let f_val = match fun_op.eval(ev, f) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        return Some(ev.with_native_span(span, |ev| {
-            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-            args.push(f_val);
-            args.push(acc_val.clone());
-            args.push(cur.clone());
-            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+        return Some(fun_op.eval(ev, f).and_then(|f_val| {
+            ev.with_native_span(span, |ev| {
+                let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+                args.push(f_val);
+                args.push(acc_val.clone());
+                args.push(cur.clone());
+                crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+            })
         }));
     }
     None
@@ -1616,9 +1623,8 @@ fn doseq_print_walk(
                 let step = v.read_at(i, |entry| {
                     Some(doseq_push_row(ev, &mut line, hov, entry, do_print))
                 });
-                if let Some(r) = step {
-                    r?;
-                }
+                // `i < len`, so the read always lands.
+                step.unwrap_or(Ok(()))?;
                 i += 1;
             }
         } else {
@@ -1676,21 +1682,9 @@ fn count_filter_shape(call: &DirectCall) -> Option<(&DirectCall, &Pattern, &Expr
         return None;
     };
     let filter = core_call(filtered, "filter", 2)?;
-    let [pred, coll] = filter.args.as_slice() else {
-        return None;
-    };
-    let Expr::Fn(fun) = pred else {
-        return None;
-    };
-    if !fun.display.contains("/fn--") {
-        return None;
-    }
-    let [arity] = &fun.arities[..] else {
-        return None;
-    };
-    if arity.rest.is_some() {
-        return None;
-    }
+    // Two args: `core_call` pinned the arity.
+    let (pred, coll) = (&filter.args[0], &filter.args[1]);
+    let arity = fn_arity_shape(pred)?;
     let [elem_pat] = arity.fixed.as_slice() else {
         return None;
     };
@@ -1876,11 +1870,9 @@ fn count_eq_item(
             }
         }
     }
-    if let EqResolve::Char(ch) = *resolve {
-        if matches!(x.get(f), Value::Char(c) if *c == ch) {
-            *n += 1;
-        }
-    }
+    // `E` resolved to a char above (anything else returned).
+    let hit = matches!((*resolve, x.get(f)), (EqResolve::Char(ch), Value::Char(c)) if *c == ch);
+    *n += usize::from(hit);
     Ok(true)
 }
 
@@ -2812,18 +2804,7 @@ fn reduce_fold_map_shape(
     let [mapfn, mapcoll] = map.args.as_slice() else {
         return None;
     };
-    let Expr::Fn(fun) = mapfn else {
-        return None;
-    };
-    if !fun.display.contains("/fn--") {
-        return None;
-    }
-    let [arity] = &fun.arities[..] else {
-        return None;
-    };
-    if arity.rest.is_some() {
-        return None;
-    }
+    let arity = fn_arity_shape(mapfn)?;
     let [elem_pat] = arity.fixed.as_slice() else {
         return None;
     };
@@ -4566,11 +4547,16 @@ impl Compiler {
     /// and long ranges try the scalar tier first. Same shape
     /// rules as [`Self::try_mapv_inline`].
     fn try_reduce_inline(&mut self, call: &DirectCall) -> Option<Exec> {
-        let (f, init, coll, arity, tiered) = reduce_inline_shape(call)?;
-        // The shape matched an anonymous fn (see above).
-        let Expr::Fn(fun) = f else {
-            return None;
-        };
+        let ReduceInline {
+            f,
+            fun,
+            init,
+            coll,
+            body: arity_body,
+            acc_pat,
+            elem_pat,
+            tiered,
+        } = reduce_inline_shape(call)?;
         let site = crate::vm_ops::Site::new(site_of(call));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
@@ -4578,15 +4564,12 @@ impl Compiler {
         // Capture regs first, operands under the enclosing
         // liveness (moves on), params at the fn's base, body
         // over the frozen clones (see try_mapv_inline).
-        let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
-            return None;
-        };
         let total = pattern_count(acc_pat) + pattern_count(elem_pat);
         let fbase = {
             let scope = self.scope();
             scope.base + scope.locals.len()
         };
-        let frozen = self.frozen_enclosing(&arity.body, &[acc_pat, elem_pat], total, fbase);
+        let frozen = self.frozen_enclosing(arity_body, &[acc_pat, elem_pat], total, fbase);
         let om = self.mark();
         let acc_op = self.operand(init, true);
         self.reset(om);
@@ -4609,8 +4592,8 @@ impl Compiler {
         let acc = self.bind_inline_param(acc_pat);
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
-        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
-        let body = self.compile_all(&arity.body);
+        self.scope().last = crate::vm_live::last_uses(arity_body, base, base + nlocals);
+        let body = self.compile_all(arity_body);
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -4861,18 +4844,7 @@ impl Compiler {
         else {
             return None;
         };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
+        let (fun, arity) = anon_fn_arity(pred)?;
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
@@ -4937,18 +4909,7 @@ impl Compiler {
         else {
             return None;
         };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
+        let (fun, arity) = anon_fn_arity(pred)?;
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
@@ -5020,21 +4981,9 @@ impl Compiler {
             return None;
         };
         let filter = core_call(filtered, "filter", 2)?;
-        let [pred, coll] = filter.args.as_slice() else {
-            return None;
-        };
-        let Expr::Fn(fun) = pred else {
-            return None;
-        };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        if arity.rest.is_some() {
-            return None;
-        }
+        // Two args: `core_call` pinned the arity.
+        let (pred, coll) = (&filter.args[0], &filter.args[1]);
+        let arity = fn_arity_shape(pred)?;
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
@@ -5048,10 +4997,8 @@ impl Compiler {
             return None;
         };
         let eq_call = core_call(eq, "=", 2)?;
-        let [a, b] = eq_call.args.as_slice() else {
-            return None;
-        };
-        let (x_expr, e_expr) = count_eq_sides(a, b, base, total)?;
+        // Two args: `core_call` pinned the arity.
+        let (x_expr, e_expr) = count_eq_sides(&eq_call.args[0], &eq_call.args[1], base, total)?;
         let sites = [call, filter, eq_call].map(|call| crate::vm_ops::Site::new(site_of(call)));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
@@ -6489,11 +6436,8 @@ impl CmpMemo {
 
     /// Store a completed scan's result (a collection switch
     /// under us skips the store rather than mixing epochs).
-    fn store(&mut self, coll: &Vector, key: &[i64], result: bool) {
-        match &self.epoch {
-            Some(v) if v.same_storage(coll) => {}
-            _ => return,
-        }
+    fn store(&mut self, coll: &Vector, key: &[i64], result: bool) -> Option<()> {
+        self.epoch.as_ref().filter(|v| v.same_storage(coll))?;
         let slots = self.slots.get_or_insert_with(|| {
             Box::new(
                 [CmpMemoSlot {
@@ -6509,6 +6453,7 @@ impl CmpMemo {
         s.result = result;
         s.len = key.len() as u8;
         s.key[..key.len()].copy_from_slice(key);
+        Some(())
     }
 }
 
@@ -7084,9 +7029,11 @@ fn some_cmp_vec(
         i += 1;
     }
     if memo_on {
-        memo.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .store(v, &key[..klen], found);
+        // A poisoned memo just stops remembering (like the lookup).
+        let _ = memo
+            .lock()
+            .ok()
+            .and_then(|mut m| m.store(v, &key[..klen], found));
     }
     Ok(found)
 }
@@ -9729,5 +9676,187 @@ mod tests {
         };
         assert!(super::and_or_test(&reads_g, 0).is_none());
         assert!(super::and_or_test(&super::Expr::Literal(Value::Nil), 0).is_none());
+    }
+    /// Define `defs`, then check each `(form, printed)` row in the
+    /// same evaluator: `printed` is the form's `pr-str`. Bodies sit
+    /// in `defn`s so the VM (not the top-level tree walk) compiles
+    /// them.
+    fn rows_277(defs: &str, rows: &[(&str, &str)]) {
+        let mut eval = crate::boot();
+        eval.eval_source(defs).unwrap();
+        for (src, want) in rows {
+            let got = eval.eval_source(&format!("(pr-str {src})")).unwrap();
+            assert_eq!(got.last(), Some(&Value::Str((*want).into())), "{src}");
+        }
+    }
+
+    #[test]
+    fn count_eq_counts_hoisted_values_277() {
+        // Char `E`s count directly (closed locals and pure core
+        // calls hoist), other `E`s run the count-filter road over
+        // the same items, maps walk entries, and a rebound site or
+        // an unwalkable coll behaves like the ordinary call.
+        rows_277(
+            "(binding [*warn-on-reflection* *warn-on-reflection*] (require 'clojure.string))
+             (defn ce1 [s ch] (count (filter (fn [x] (= x ch)) s)))
+             (defn ce2 [s] (count (filter (fn [x] (= (char 97) x)) s)))
+             (defn ce3 [s] (count (filter (fn [x] (= x (first s))) s)))
+             (defn ce4 [s] (count (filter (fn [x] (= x (clojure.string/trim s))) s)))
+             (defn ce5 [m] (count (filter (fn [[k v]] (= v \\a)) m)))
+             (defn ce6 [m] (count (filter (fn [[k v]] (= v 1)) m)))
+             (defn ce7 [c] (count (filter (fn [x] (= x 1)) c)))
+             (defn ce8 [c] (count (filter (fn [x] 1 (= x 2)) c)))
+             (defn ce9 [c] (count (filter (fn [x] (= x 2 2)) c)))",
+            &[
+                ("(ce1 \"banana\" \\a)", "3"),
+                ("(ce1 \"\" \\a)", "0"),
+                ("(ce1 [\\a 1 \\a] \\a)", "2"),
+                ("(ce2 \"abca\")", "2"),
+                ("(ce3 \"abca\")", "2"),
+                ("(ce4 \" a \")", "0"),
+                ("(ce5 {:x \\a :y \\b :z \\a})", "2"),
+                ("(ce6 {:x 1 :y 2 :z 1})", "2"),
+                ("(ce7 [1 2 1])", "2"),
+                ("(ce8 [2 3 2])", "2"),
+                ("(ce9 [2 3 2])", "2"),
+                ("(try (ce1 5 \\a) (catch Throwable _ :threw))", ":threw"),
+                (
+                    "(with-redefs [filter (fn [p c] [1 2 3])] (ce1 \"aaa\" \\a))",
+                    "3",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn count_filter_walks_and_declines_277() {
+        // Destructured and map walks count inline; multi-arity,
+        // rest, two-param, and nested-fn predicates decline to the
+        // ordinary call; a rebound site or an unwalkable coll
+        // behaves like the ordinary call.
+        rows_277(
+            "(defn cf1 [c] (count (filter (fn [[a b]] (> a b)) c)))
+             (defn cf2 [m] (count (filter (fn [[k v]] (odd? v)) m)))
+             (defn cf3 [c] (count (filter (fn ([x] x) ([x y] x)) c)))
+             (defn cf4 [c] (count (filter (fn [x & r] x) c)))
+             (defn cf5 [c] (count (filter (fn [x y] x) c)))
+             (defn cf6 [c] (count (filter (fn [x] (fn? (fn [] x))) c)))",
+            &[
+                ("(cf1 [[2 1] [1 2] [3 0]])", "2"),
+                ("(cf2 {:a 1 :b 2 :c 3})", "2"),
+                ("(cf3 [1 nil 2])", "2"),
+                ("(cf4 [1 nil])", "1"),
+                ("(cf5 [])", "0"),
+                ("(cf6 [1 nil])", "2"),
+                ("(try (cf1 5) (catch Throwable _ :threw))", ":threw"),
+                (
+                    "(with-redefs [filter (fn [p c] [1])] (cf1 [[2 1] [3 1]]))",
+                    "1",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn every_inline_declines_non_unary_literals_277() {
+        // Multi-arity, rest, and two-param predicates decline to
+        // the ordinary `every?`.
+        rows_277(
+            "(defn ev1 [c] (every? (fn ([x] x) ([x y] y)) c))
+             (defn ev2 [c] (every? (fn [x & r] x) c))
+             (defn ev3 [c] (every? (fn [x y] x) c))",
+            &[
+                ("(ev1 [1 2])", "true"),
+                ("(ev2 [1 nil])", "false"),
+                ("(ev3 [])", "true"),
+            ],
+        );
+    }
+
+    #[test]
+    fn doseq_print_declines_and_edges_277() {
+        // Near-miss print loops decline; an empty `str` prints
+        // nothing; a throwing seq propagates from the walk.
+        rows_277(
+            "(defn dp1 [c] (doseq [x c] (print (str))))
+             (defn dp2 [c] (doseq [x c] (print x)))
+             (defn dp3 [s] (dorun s))
+             (defn dp4 [] (dorun (map (fn [a b] (print a)) [])))
+             (defn dp5 [] (dorun (map (fn [[a]] (print a)) [])))
+             (defn dp6 [] (dorun (map (fn [a] (print a) (print a)) [])))
+             (defn dp7 [c] (doseq [x c] (print (inc x))))
+             (defn dp8 [c y] (doseq [x c] (print y)))",
+            &[
+                ("(with-out-str (dp1 [1 2]))", "\"\""),
+                ("(with-out-str (dp1 (map inc [1 2])))", "\"\""),
+                (
+                    "(try (dp2 (map (fn [y] (/ 1 y)) [0])) (catch Throwable _ :threw))",
+                    ":threw",
+                ),
+                ("(dp3 (map inc [1]))", "nil"),
+                ("(dp4)", "nil"),
+                ("(dp5)", "nil"),
+                ("(dp6)", "nil"),
+                ("(with-out-str (dp7 [1 2]))", "\"23\""),
+                ("(with-out-str (dp8 [1 2] 7))", "\"77\""),
+            ],
+        );
+    }
+
+    #[test]
+    fn fused_sites_fall_back_when_rebound_277() {
+        // Each fused road re-checks its core sites per call: a
+        // rebound op runs the ordinary call (which sees the
+        // rebinding).
+        rows_277(
+            "(defn fc1 [n] (count (for [i (range n) j (range n)] [i j])))
+             (defn fc2 [n] (count (for [i (range n) j (map (fn [y] (/ 1 y)) [0])] [i j])))
+             (defn fr1 [n] (reduce + 0 (for [i (range n) j (range n)] (* i j))))
+             (defn ua [m] (update m :a + 1))
+             (defn smk [m x] (some (fn [[k v]] (when (= (:id v) x) k)) m))
+             (defn rfm [c] (reduce + 0 (map (fn [x] (* x x)) c)))
+             (defn ab1 [x] (Math/abs x))",
+            &[
+                ("(fc1 2)", "4"),
+                ("(try (fc2 2) (catch Throwable _ :threw))", ":threw"),
+                ("(with-redefs [count (fn [_] :c)] (fc1 2))", ":c"),
+                ("(fr1 3)", "9"),
+                ("(with-redefs [reduce (fn [& _] :r)] (fr1 2))", ":r"),
+                ("(ua {:a 1})", "{:a 2}"),
+                ("(with-redefs [update (fn [& _] :u)] (ua {:a 1}))", ":u"),
+                ("(smk {:a {:id 1} :b {:id 2}} 2)", ":b"),
+                (
+                    "(with-redefs [some (fn [& _] :s)] (smk {:a {:id 1}} 1))",
+                    ":s",
+                ),
+                ("(rfm [1 2])", "5"),
+                ("(with-redefs [map (fn [& _] [5])] (rfm [1 2]))", "5"),
+                ("(with-redefs [reduce (fn [& _] :r)] (rfm [1 2]))", ":r"),
+                ("(ab1 -5)", "5"),
+                (
+                    "(with-redefs [clojure.core/__static* (fn [& _] :v)] (ab1 -5))",
+                    ":v",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn reduce_shapes_decline_and_short_ranges_277() {
+        // Multi-coll and non-literal maps decline the fold; short
+        // ranges walk inline.
+        rows_277(
+            "(defn rf2 [a b] (reduce + 0 (map (fn [x y] (+ x y)) a b)))
+             (defn rf3 [c] (reduce + 0 (map inc c)))
+             (defn rf4 [c] (reduce + 0 (map (fn [x y] x) c)))
+             (defn rr [n] (reduce (fn [a x] (+ a (* x x))) 0 (range n)))",
+            &[
+                ("(rf2 [1 2] [3 4])", "10"),
+                ("(rf3 [1 2])", "5"),
+                ("(rf4 [])", "0"),
+                ("(rr 3)", "5"),
+                ("(rr 10)", "285"),
+            ],
+        );
     }
 }
