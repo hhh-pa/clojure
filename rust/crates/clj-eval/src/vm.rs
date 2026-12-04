@@ -6215,6 +6215,130 @@ fn inline_callee(root: &Value, argc: usize) -> Option<crate::vm_scalar::Callee> 
     crate::vm_scalar::callee_for_arities(fun.base, &fun.source, argc, Some(Arc::clone(expect)))
 }
 
+/// A memoized recursion's probe verdict: a cached hit, a miss
+/// with its key, or a fallback to the ordinary body.
+enum MemoProbe {
+    Hit(Value),
+    Miss(Box<SmallVec<[Value; 8]>>),
+    Ordinary,
+}
+
+/// A memoized recursion's ordinary body (see [`try_memo_rec`]).
+fn memo_ordinary(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    bind: &Option<Exec>,
+    body: &Exec,
+) -> Result<Value, Signal> {
+    if let Some(b) = bind {
+        b(ev, f)?;
+    }
+    body(ev, f)
+}
+
+/// Probe a memoized recursion (see [`try_memo_rec`]): disabled,
+/// rebound, transient, or contended calls stay ordinary; a stable
+/// root over this closure's own code hits or misses by params.
+#[allow(clippy::too_many_arguments)]
+fn memo_rec_probe(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    sites: &[crate::vm_ops::Site],
+    var: &Var,
+    source: &Arc<[Arity]>,
+    memo: &Mutex<MemoRecTable>,
+    disabled: &AtomicBool,
+    nargs: usize,
+) -> MemoProbe {
+    if disabled.load(Ordering::Relaxed) {
+        return MemoProbe::Ordinary;
+    }
+    if !sites.iter().all(|s| s.valid(ev)) {
+        if let Ok(mut m) = memo.lock() {
+            m.map.clear();
+            m.code = None;
+        }
+        return MemoProbe::Ordinary;
+    }
+    let root = ev.deref_var_cached(var.id, &var.sym);
+    // The shape pins one repeated global; only memoize when it
+    // holds this closure (true self-recursion). A helper (two
+    // calls, never self) must stay ordinary: memoizing would
+    // cache another fn's answers — and wrong ones when it reads
+    // mutable state.
+    let is_self = crate::ext::as_closure(&root)
+        .map(|c| Arc::ptr_eq(&c.arities, source))
+        .unwrap_or(false);
+    if !is_self {
+        return MemoProbe::Ordinary;
+    }
+    let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
+    let mut key: SmallVec<[Value; 8]> = SmallVec::new();
+    for v in f.regs.iter().take(nargs) {
+        let v = v.clone();
+        if matches!(v, Value::Transient(_)) {
+            return MemoProbe::Ordinary;
+        }
+        key.push(v);
+    }
+    let Ok(mut m) = memo.lock() else {
+        return MemoProbe::Ordinary;
+    };
+    let same = match (&m.code, &code) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same {
+        m.map.clear();
+        m.code = code;
+    }
+    if let Some(hit) = m.map.get(key.as_slice()) {
+        MemoProbe::Hit(hit.clone())
+    } else {
+        MemoProbe::Miss(Box::new(key))
+    }
+}
+
+/// Run a memoized recursion's miss (see [`try_memo_rec`]): the
+/// ordinary body answers; the outermost miss exit evicts memoized
+/// lazy seqs (their forced chunks would otherwise pin a second
+/// copy of every realized item past the caller's streaming walk,
+/// which frees as it advances only when it solely owns the head)
+/// while strict values stay cached across calls.
+#[allow(clippy::too_many_arguments)]
+fn memo_rec_miss(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    memo: &Mutex<MemoRecTable>,
+    depth: &AtomicU64,
+    disabled: &AtomicBool,
+    bind: &Option<Exec>,
+    body: &Exec,
+    key: SmallVec<[Value; 8]>,
+) -> Result<Value, Signal> {
+    depth.fetch_add(1, Ordering::Relaxed);
+    let out = memo_ordinary(ev, f, bind, body);
+    if depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // Evicting is always sound (later calls just miss and
+        // recompute), including under concurrent interleavings.
+        if let Ok(mut m) = memo.lock() {
+            m.map.retain(|_, v| crate::lazy::as_pending(v).is_none());
+        }
+        return out;
+    }
+    let out = out?;
+    let Ok(mut m) = memo.lock() else {
+        return Ok(out);
+    };
+    if m.map.len() >= 4096 {
+        disabled.store(true, Ordering::Relaxed);
+    } else {
+        m.map.insert(key.into_vec(), out.clone());
+    }
+    Ok(out)
+}
+
 impl Compiler {
     fn scope(&mut self) -> &mut Scope {
         self.scopes.last_mut().expect("a scope is always open")
@@ -7659,84 +7783,13 @@ impl Compiler {
         #[cfg(test)]
         MEMO_REC_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(move |ev, f| {
-            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                if let Some(b) = &bind {
-                    b(ev, f)?;
+            match memo_rec_probe(ev, f, &sites, &var, &source, &memo, &disabled, nargs) {
+                MemoProbe::Hit(v) => Ok(v),
+                MemoProbe::Ordinary => memo_ordinary(ev, f, &bind, &body),
+                MemoProbe::Miss(key) => {
+                    memo_rec_miss(ev, f, &memo, &depth, &disabled, &bind, &body, *key)
                 }
-                body(ev, f)
-            };
-            if disabled.load(Ordering::Relaxed) {
-                return ordinary(ev, f);
             }
-            if !sites.iter().all(|s| s.valid(ev)) {
-                if let Ok(mut m) = memo.lock() {
-                    m.map.clear();
-                    m.code = None;
-                }
-                return ordinary(ev, f);
-            }
-            let root = ev.deref_var_cached(var.id, &var.sym);
-            // The shape pins one repeated global; only memoize when
-            // it holds this closure (true self-recursion). A helper
-            // (two calls, never self) must stay ordinary:
-            // memoizing would cache another fn's answers — and wrong
-            // ones when it reads mutable state.
-            let is_self = crate::ext::as_closure(&root)
-                .map(|c| Arc::ptr_eq(&c.arities, &source))
-                .unwrap_or(false);
-            if !is_self {
-                return ordinary(ev, f);
-            }
-            let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
-            let mut key: SmallVec<[Value; 8]> = SmallVec::new();
-            for r in 0..nargs {
-                let v = f.regs[r].clone();
-                if matches!(v, Value::Transient(_)) {
-                    return ordinary(ev, f);
-                }
-                key.push(v);
-            }
-            let Ok(mut m) = memo.lock() else {
-                return ordinary(ev, f);
-            };
-            let same = match (&m.code, &code) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                m.map.clear();
-                m.code = code;
-            }
-            if let Some(hit) = m.map.get(key.as_slice()) {
-                return Ok(hit.clone());
-            }
-            drop(m);
-            depth.fetch_add(1, Ordering::Relaxed);
-            let out = ordinary(ev, f);
-            if depth.fetch_sub(1, Ordering::Relaxed) == 1 {
-                // Outermost miss exit: evict memoized lazy seqs.
-                // Their forced chunks would otherwise pin a second
-                // copy of every realized item past the caller's
-                // streaming walk (which frees as it advances only
-                // when it solely owns the head). Strict values stay
-                // cached across calls; evicting is always sound
-                // (later calls just miss and recompute).
-                if let Ok(mut m) = memo.lock() {
-                    m.map.retain(|_, v| crate::lazy::as_pending(v).is_none());
-                }
-                return out;
-            }
-            let out = out?;
-            let Ok(mut m) = memo.lock() else {
-                return Ok(out);
-            };
-            if m.map.len() >= 4096 {
-                disabled.store(true, Ordering::Relaxed);
-            } else {
-                m.map.insert(key.into_vec(), out.clone());
-            }
-            Ok(out)
         })
     }
 

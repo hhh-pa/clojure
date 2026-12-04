@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use clj_value::Value;
+use clj_value::{Value, Vector};
 use smallvec::{SmallVec, smallvec};
 
 use crate::error::Signal;
@@ -1858,26 +1858,40 @@ pub(crate) fn bfs_distances(q0: &Value, d0: &Value, adj: &Value) -> Option<Value
         let Some(Value::Vector(row)) = av.get(u) else {
             return None;
         };
-        for w in row.iter() {
-            let Value::Int(w) = w else {
-                return None;
-            };
-            let Ok(w) = usize::try_from(w) else {
-                return None;
-            };
-            if w >= n {
-                return None;
-            }
-            if dist[w] < 0 {
-                dist[w] = du.checked_add(1)?;
-                queue.push_back(w);
-            }
-        }
+        bfs_scan_row(&row, &mut dist, &mut queue, du, n)?;
     }
     let meta = dv.meta().cloned();
     Some(Value::Vector(
         clj_value::Vector::from_ints(dist).with_meta(meta),
     ))
+}
+
+/// Scan one adjacency row into the BFS frontier (see
+/// [`bfs_distances`]): unvisited integer neighbors below `n` take
+/// their distance and join the queue.
+fn bfs_scan_row(
+    row: &Vector,
+    dist: &mut [i64],
+    queue: &mut std::collections::VecDeque<usize>,
+    du: i64,
+    n: usize,
+) -> Option<()> {
+    for w in row.iter() {
+        let Value::Int(w) = w else {
+            return None;
+        };
+        let Ok(w) = usize::try_from(w) else {
+            return None;
+        };
+        if w >= n {
+            return None;
+        }
+        if dist[w] < 0 {
+            dist[w] = du.checked_add(1)?;
+            queue.push_back(w);
+        }
+    }
+    Some(())
 }
 
 /// A matrix-row arithmetic op (see `try_matrix_row`).
