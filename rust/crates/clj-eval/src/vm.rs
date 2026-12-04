@@ -1852,12 +1852,16 @@ fn probe_digit_test(
 
 /// Split a probe-table's recur/term branches: the recur runs
 /// under one inner let, the other branch answers directly.
-/// Returns the recur form, the term, and whether the test was
+/// Returns the let's parts, the term, and whether the test was
 /// flipped.
-fn probe_term_split<'e>(d_then: &'e Expr, d_els: &'e Expr) -> Option<(&'e Expr, &'e Expr, bool)> {
+#[allow(clippy::type_complexity)]
+fn probe_term_split<'e>(
+    d_then: &'e Expr,
+    d_els: &'e Expr,
+) -> Option<(&'e [(Pattern, Expr)], &'e [Expr], &'e Expr, bool)> {
     match (d_then, d_els) {
-        (l @ Expr::Let { .. }, term) => Some((l, term, false)),
-        (term, l @ Expr::Let { .. }) => Some((l, term, true)),
+        (Expr::Let { bindings, body }, term) => Some((bindings, body, term, false)),
+        (term, Expr::Let { bindings, body }) => Some((bindings, body, term, true)),
         _ => None,
     }
 }
@@ -1867,35 +1871,28 @@ fn probe_term_split<'e>(d_then: &'e Expr, d_els: &'e Expr) -> Option<(&'e Expr, 
 /// position, call, key, and table slot plus the bindings and
 /// recur args.
 #[allow(clippy::type_complexity)]
-fn probe_recur_scan(
-    recur_let: &Expr,
+fn probe_recur_scan<'e>(
+    l_bindings: &'e [(Pattern, Expr)],
+    l_body: &'e [Expr],
 ) -> Option<(
     usize,
-    &DirectCall,
-    &Expr,
+    &'e DirectCall,
+    &'e Expr,
     usize,
-    &[(Pattern, Expr)],
-    &[Expr],
+    &'e [(Pattern, Expr)],
+    &'e [Expr],
 )> {
-    let Expr::Let {
-        bindings: l_bindings,
-        body: l_body,
-    } = recur_let
-    else {
-        return None;
-    };
     if !l_bindings
         .iter()
         .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
     {
         return None;
     }
-    let [Expr::Recur(l_recur)] = l_body.as_slice() else {
+    let [Expr::Recur(l_recur)] = l_body else {
         return None;
     };
-    if l_recur.len() != 4 {
-        return None;
-    }
+    // Four args: the recur targets the digit loop, and anything
+    // else is an analyze-time arity error, never a shape.
     // Exactly one probe `(get t key)` among the inner lets; the
     // table binding is the one it reads.
     let mut probe: Option<(usize, &DirectCall, &Expr, usize)> = None;
@@ -1995,9 +1992,9 @@ fn probe_table_steps<'e>(
     &'e Expr,
     &'e Expr,
 )> {
-    let [j_step, c_step, t_step] = t_recur else {
-        return None;
-    };
+    // Three steps: the recur targets the table loop, and anything
+    // else is an analyze-time arity error, never a shape.
+    let (j_step, c_step, t_step) = (&t_recur[0], &t_recur[1], &t_recur[2]);
     let Expr::DirectNative(inc) = j_step else {
         return None;
     };
@@ -2104,7 +2101,7 @@ fn probe_table_shape<'e>(
     let (d_test, d_ge, e, d_then, d_els) = probe_digit_test(d_body, d)?;
     // The recur runs under one inner let holding the probe;
     // the other branch answers the accumulator directly.
-    let (recur_let, d_term, digit_twt) = probe_term_split(d_then, d_els)?;
+    let (l_bindings, l_body, d_term, digit_twt) = probe_term_split(d_then, d_els)?;
     let Expr::Local(d_term) = d_term else {
         return None;
     };
@@ -2112,7 +2109,8 @@ fn probe_table_shape<'e>(
         return None;
     }
     let k0 = &d_bindings[0].1;
-    let (dk_pos, get_call, key, table_idx, l_bindings, l_recur) = probe_recur_scan(recur_let)?;
+    let (dk_pos, get_call, key, table_idx, l_bindings, l_recur) =
+        probe_recur_scan(l_bindings, l_body)?;
     if table_idx < base || table_idx >= base + bindings.len() {
         return None;
     }
@@ -19775,6 +19773,142 @@ mod tests {
         }
         let after = super::TABLE_PROBES_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "table-probes shape never fused");
+    }
+
+    #[test]
+    fn table_probes_decline_near_misses() {
+        // Near-miss lets decline every matcher arm and run
+        // ordinarily; exotic integers take the seeded road.
+        let mut eval = crate::boot();
+        for src in [
+            // Digit body holds two forms.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] k (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Digit test is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if qk xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 0)",
+            // Digit test is `>`.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (> k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 18)",
+            // Digit test compares a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= 9 e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 0)",
+            // Digit test compares the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= xi e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Digit recur sits in the then branch.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q))) xi))) 0)",
+            // Digit branches hold no let.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi 42))) 42)",
+            // Probe let destructures.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [[x] [1]] (recur (inc k) (+ xi x 4) hcur qk))))) 5)",
+            // Probe let holds two forms.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] dk (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Probe let holds two probes.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) dk2 (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Probe reads a scalar binding.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get hi hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table loop binds two vars.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 t {}] (if (>= j q) t (recur (inc j) (assoc t j j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table acc starts scalar.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t 0] (if (>= j q) t (recur (inc j) (inc cur) (inc t))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table acc starts non-empty.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {1 2}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Table loop holds two forms.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] j (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Table test is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if j t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table test is `>`.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (> j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Table test compares a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= 9 q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table test compares the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= cur q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table recur sits in the then branch.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) (recur (inc j) (rem (* cur gamma) p) (assoc t cur j)) t))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table branches hold no recur.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t t))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step is a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur 9 (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step adds.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (+ j 9) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step incs a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc 9) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step incs the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc cur) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) cur (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step quots.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (quot (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step rems a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem cur p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step adds inside rem.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (+ cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step scales a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* 1 gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step scales the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* j gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) t)))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step dissocs.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (dissoc t cur))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step assocs a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur 0))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step swaps key and value.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t j cur))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table term is a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) {} (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Digit seed reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi (count table) hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 8)",
+            // Probe key reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (count table))] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 2)",
+            // Probe sibling reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) sub (count table)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Recur arg reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk (count table))))))) 3)",
+            // Digit term is a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) 42 (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 42)",
+            // Digit term answers the counter.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) k (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 1)",
+            // Probe key misses every row.
+            "(= (let [q 2 gamma 2 p 100 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table :k)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table term answers the counter.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) j (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Probe reads a digit var.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get k hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic integers take the seeded road (running the table
+        // init, then the digit loop ordinarily).
+        for src in [
+            // Non-integer bound.
+            "(let [q 5 gamma 4 p 11 hi 9 e nil table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))",
+            // Non-integer counter seed.
+            "(let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k \"x\" xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))",
+            // Zero modulus (the build throws like the source).
+            "(let [q 5 gamma 4 p 0 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // An overflowing seed throws exactly like the source
+        // (agreeing with forced ordinary proves the seeded road).
+        eval.eval_source("(def remop rem)").unwrap();
+        assert_eq!(
+            eval.eval_source("(= (try (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 4611686018427387904 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) (catch ArithmeticException e :over)) (try (with-redefs [rem (fn [a b] (remop a b))] (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 4611686018427387904 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))) (catch ArithmeticException e :over)))")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        // A rebound rem misses the fused sites: the call compiled
+        // fused runs the ordinary code instead.
+        eval.eval_source("(defn pb2 [q gamma p hi e] (let [table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))))")
+            .unwrap();
+        assert_eq!(
+            eval.eval_source("(= (with-redefs [rem (fn [a b] (remop a b))] (pb2 5 4 11 9 1)) 3)")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
     }
 
     #[test]
