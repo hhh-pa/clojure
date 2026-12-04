@@ -10058,6 +10058,8 @@ impl Compiler {
         let group = next_site();
         let (op, op2, a_first, f_first) = (shape.op, shape.op2, shape.a_first, shape.f_first);
         self.reset(mark);
+        #[cfg(test)]
+        MAT_ROW_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
             if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
                 return run_loop(ev, f, &fallback);
@@ -15059,14 +15061,14 @@ fn mat_row_unpack(
     k: Value,
     fv: Value,
 ) -> Result<(i64, Value, i64, i64, i64, f64), (Value, Value)> {
-    let j0i = match &j0 {
-        Value::Int(n) => *n,
-        _ => return Err((j0, seed)),
+    // One check: `j0` reads a literal or `inc` (an `Int` or a
+    // throw from the operand itself), so only `m`/`i`/`k` can
+    // decline here — with the same seeded payload either way.
+    let (Value::Int(j0i), Value::Int(m), Value::Int(row_i), Value::Int(row_k)) = (&j0, &m, &i, &k)
+    else {
+        return Err((j0, seed));
     };
-    let (m, row_i, row_k) = match (m, i, k) {
-        (Value::Int(m), Value::Int(i), Value::Int(k)) => (m, i, k),
-        _ => return Err((Value::Int(j0i), seed)),
-    };
+    let (j0i, m, row_i, row_k) = (*j0i, *m, *row_i, *row_k);
     let factor = match fv {
         Value::Double(x) => x,
         Value::Int(x) => x as f64,
@@ -15117,9 +15119,8 @@ fn mat_row_run(
 /// calls (inner first).
 fn mat_nth2(e: &Expr) -> Option<(&Expr, &Expr, &Expr, &DirectCall, &DirectCall)> {
     let outer = core_call(e, "nth", 2)?;
-    let [mid, col] = outer.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (mid, col) = (&outer.args[0], &outer.args[1]);
     let (mat, row, inner) = fill_nth_call(mid)?;
     Some((mat, row, col, inner, outer))
 }
@@ -15241,9 +15242,8 @@ fn mat_row_test<'e>(
     };
     let gt = core_call(test, ">=", 2)?;
     sites.push(site_of(gt));
-    let [jj, m] = gt.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (jj, m) = (&gt.args[0], &gt.args[1]);
     if fill_local(jj)? != j || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
         return None;
     }
@@ -15253,9 +15253,9 @@ fn mat_row_test<'e>(
     let Expr::Recur(args) = els.as_ref() else {
         return None;
     };
-    let [inc_j, assoc] = args.as_slice() else {
-        return None;
-    };
+    // Two args: the recur targets this loop, and anything else is
+    // an analyze-time arity error, never a shape.
+    let (inc_j, assoc) = (&args[0], &args[1]);
     let inc = fill_step_call(inc_j, "inc", j)?;
     sites.push(site_of(inc));
     Some((assoc, m))
@@ -15286,9 +15286,12 @@ fn mat_row_assoc<'e>(
 ) -> Option<(&'e Expr, MatVal<'e>)> {
     let assoc_call = core_call(assoc, "assoc-in", 3)?;
     sites.push(site_of(assoc_call));
-    let [rr, path, val] = assoc_call.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned three args.
+    let (rr, path, val) = (
+        &assoc_call.args[0],
+        &assoc_call.args[1],
+        &assoc_call.args[2],
+    );
     if fill_local(rr)? != r {
         return None;
     }
@@ -16489,6 +16492,10 @@ static MAPV_MAP_STR_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 /// Fused probe-table lets compiled (test-only firing witness).
 #[cfg(test)]
 static TABLE_PROBES_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused matrix-row loops compiled (test-only firing witness).
+#[cfg(test)]
+static MAT_ROW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Memoized recursions compiled (test-only firing witness).
 #[cfg(test)]
@@ -19877,6 +19884,92 @@ mod tests {
         }
         let after = super::TABLE_PROBES_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "table-probes shape never fused");
+    }
+
+    #[test]
+    fn matrix_row_folds_lup_steps() {
+        // `(loop [j r] (if (>= j m) r (recur (inc j) (assoc-in
+        // r [i j] (op a (op2 b f))))))` recomputes one row over
+        // flat buffers; near-misses and exotic inputs run the
+        // ordinary loop with the same values.
+        let mut eval = crate::boot();
+        let before = super::MAT_ROW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            // Match: self sources read the seed row.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 42.0] [3.0 4.0]])",
+            // Match: outer source rows.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] b1 [[10.0 20.0] [30.0 40.0]] b2 [[1.0 1.0] [1.0 1.0]] i 0 k 1 f 2.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth b1 i) j) (* (nth (nth b2 k) j) f))))))) [[12.0 22.0] [3.0 4.0]])",
+            // Match: integer rows decline the kernel, run plain.
+            "(= (let [a [[1 2] [3 4]] i 0 k 1 f 10] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31 42] [3 4]])",
+            // Decline: destructured counter.
+            "(= (loop [[x] [0] r [[1.0]]] (if (>= x 1) r (recur [(inc x)] r))) [[1.0]])",
+            // Decline: counter seeds from a local.
+            "(= (let [k 0 a [[1.0 2.0] [3.0 4.0]]] (loop [j k r a] (if (>= j 2) r (recur (inc j) (assoc-in r [0 j] 9.0))))) [[9.0 9.0] [3.0 4.0]])",
+            // Decline: test compares the wrong slot.
+            "(= (let [k 5 a [[1.0]]] (loop [j 0 r a] (if (>= k 2) r (recur (inc j) r)))) [[1.0]])",
+            // Decline: exit answers the counter.
+            "(= (let [a [[1.0]]] (loop [j 0 r a] (if (>= j 2) j (recur (inc j) r)))) 2)",
+            // Decline: else keeps instead of recurring.
+            "(= (let [a [[1.0]]] (loop [j 0 r a] (if (>= j 2) r r))) [[1.0]])",
+            // Decline: value reads another row.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r k) j) (* (nth (nth r k) j) f))))))) [[33.0 44.0] [3.0 4.0]])",
+            // Decline: value reads a fixed column.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) k) (* (nth (nth r k) j) f))))))) [[32.0 42.0] [3.0 4.0]])",
+            // Decline: path reads the counter row.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [j j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 2.0] [3.0 42.0]])",
+            // Decline: factor reads the counter.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) j))))))) [[1.0 6.0] [3.0 4.0]])",
+            // Decline: assoc targets another matrix.
+            "(= (let [a [[1.0]] q [[2.0]]] (loop [j 0 r a] (if (>= j 1) r (recur (inc j) (assoc-in q [0 j] 9.0))))) [[9.0]])",
+            // Decline: path holds one index.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i] (+ j 100.0)))))) [101.0 [3.0 4.0]])",
+            // Decline: path writes another column.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i k] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 71.0] [3.0 4.0]])",
+            // Decline: value is a literal.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] 5.0))))) [[5.0 5.0] [3.0 4.0]])",
+            // Decline: value calls with one arg.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j))))))) [[1.0 2.0] [3.0 4.0]])",
+            // Decline: value adds a literal.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) 5)))))) [[6.0 7.0] [3.0 4.0]])",
+            // Decline: inner op takes one arg.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r i) j)))))))) [[2.0 4.0] [3.0 4.0]])",
+            // Decline: factor computes.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) (+ f 1)))))))) [[34.0 46.0] [3.0 4.0]])",
+            // Decline: outer op rems.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (rem (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 2.0] [3.0 4.0]])",
+            // Decline: path reads the counter row over itself.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [j j] (+ (nth (nth r j) j) (* (nth (nth r k) j) f))))))) [[31.0 2.0] [3.0 44.0]])",
+            // Decline: two-form body.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] j (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 42.0] [3.0 4.0]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic bounds seed the ordinary loop; a scalar path
+        // errors like the source call.
+        for src in [
+            "(let [a [[1.0 2.0] [3.0 4.0]] m \"x\" i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j m) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))",
+            "(let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth j i) j) (* (nth (nth r k) j) f)))))))",
+            "(let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f \"x\"] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))",
+            "(let [a [[1.0]]] (loop [j 0 r a] (if (>= j 1) r (recur (inc j) (assoc-in r 0 9.0)))))",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A rebound `>=` over a fused site runs the ordinary loop.
+        eval.eval_source("(def geop >=)").unwrap();
+        eval.eval_source("(defn mrow [a i k f m] (loop [j 0 r a] (if (>= j m) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))")
+            .unwrap();
+        assert_eq!(
+            eval.eval_source("(= (with-redefs [>= (fn [a b] (geop a b))] (mrow [[1.0 2.0] [3.0 4.0]] 0 1 10.0 2)) [[31.0 42.0] [3.0 4.0]])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        let after = super::MAT_ROW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "matrix-row shape never fused");
     }
 
     #[test]
