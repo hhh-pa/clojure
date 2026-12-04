@@ -5205,6 +5205,11 @@ pub(crate) fn collect_all(eval: &mut Evaluator, v: Value) -> Result<Vec<Value>, 
             x.into_vec()
         });
     }
+    // Subvector views bulk-collect (per-unit stepping costs a
+    // `step_unit` descent per chunk).
+    if let Some(sv) = as_subvector(&v) {
+        return Ok(sv.items());
+    }
     let mut out = Vec::new();
     let mut push = |_: &mut Evaluator, item: Value| {
         out.push(item);

@@ -1056,6 +1056,920 @@ fn queen_key_eval(k: &QueenKey, r: i64, c: i64) -> Result<i64, NativeError> {
     }
 }
 
+/// A keyword field read `(:kw node)` over one local.
+fn kd_field(e: &Expr, node: usize) -> Option<clj_value::Keyword> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let Expr::Literal(Value::Keyword(kw)) = head.as_ref() else {
+        return None;
+    };
+    let [Expr::Local(n)] = args.as_slice() else {
+        return None;
+    };
+    if *n != node {
+        return None;
+    }
+    Some(kw.clone())
+}
+
+/// A matched kd-visit range search (see `kd_visit_shape`):
+/// params `[node q0 q1 q2 q3 b0 b1 b2 b3]`, a disjoint prune, an
+/// inside report, a point leaf, and a split visit over two arms
+/// with per-child bound updates.
+struct KdVisit<'e> {
+    self_var: Var,
+    disj_var: Var,
+    ins_var: Var,
+    rep_var: Var,
+    leaf_kw: clj_value::Keyword,
+    pt_kw: clj_value::Keyword,
+    split_kw: clj_value::Keyword,
+    axis_kw: clj_value::Keyword,
+    arms: [[KdArm; 2]; 2],
+    sites: Vec<&'e DirectCall>,
+}
+
+/// One arm child: its field plus its `(bound slot, s2 or
+/// `(inc s2)`)` updates (`true` = incremented).
+struct KdArm {
+    kid_kw: clj_value::Keyword,
+    updates: Vec<(usize, bool)>,
+}
+
+/// Match `(D x-bounds y-bounds)` with the exact bound slots for
+/// one axis pair through a single helper var.
+fn kd_axis_call(e: &Expr, base: usize, off: usize, var: &mut Option<Var>) -> Option<()> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    match var {
+        None => *var = Some(v.clone()),
+        Some(u) if u.id == v.id => {}
+        Some(_) => return None,
+    }
+    let [b0, b1, q0, q1] = args.as_slice() else {
+        return None;
+    };
+    let slots = [b0, b1, q0, q1].map(|a| match a {
+        Expr::Local(i) => Some(*i),
+        _ => None,
+    });
+    let [Some(a), Some(b), Some(c), Some(d)] = slots else {
+        return None;
+    };
+    if (a, b, c, d)
+        != (
+            base + 5 + off,
+            base + 6 + off,
+            base + 1 + off,
+            base + 2 + off,
+        )
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// Unroll a two-test `or`/`and` over the axis pairs (anything
+/// else declines).
+fn kd_axis_tests(e: &Expr, base: usize, orred: bool) -> Option<Var> {
+    let mut var: Option<Var> = None;
+    let mut arms: Vec<&Expr> = Vec::new();
+    let mut cur = e;
+    loop {
+        if orred {
+            let Some((a, els, g)) = fill_or_shape(cur) else {
+                arms.push(cur);
+                break;
+            };
+            if fill_local(els) == Some(g) {
+                return None;
+            }
+            arms.push(a);
+            cur = els;
+        } else {
+            let Some((a, b)) = cmp_and_shape(cur) else {
+                arms.push(cur);
+                break;
+            };
+            arms.push(a);
+            cur = b;
+        }
+    }
+    let [x, y] = arms.as_slice() else {
+        return None;
+    };
+    kd_axis_call(x, base, 0, &mut var)?;
+    kd_axis_call(y, base, 2, &mut var)?;
+    var
+}
+
+/// Match the point leaf `(let [[x y] (:pt node)] (if (and
+/// (<= q0 (* 2 x) q1) (<= q2 (* 2 y) q3)) [[x y]] []))`: the
+/// destructure binds two fresh locals, used consistently.
+fn kd_leaf_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    node: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<clj_value::Keyword> {
+    let Expr::Let { bindings, body } = e else {
+        return None;
+    };
+    let [(Pattern::Vec(pat), init)] = bindings.as_slice() else {
+        return None;
+    };
+    let [Pattern::Symbol(_), Pattern::Symbol(_)] = pat.fixed.as_slice() else {
+        return None;
+    };
+    if pat.rest.is_some() || pat.as_sym.is_some() {
+        return None;
+    }
+    let pt_kw = kd_field(init, node)?;
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = b else {
+        return None;
+    };
+    let (le0, le1) = cmp_and_shape(test)?;
+    let mut xy: Option<(usize, usize)> = None;
+    for (le, qi) in [(le0, 0), (le1, 1)] {
+        let le_call = core_call(le, "<=", 3)?;
+        let [lo, mid, hi] = le_call.args.as_slice() else {
+            return None;
+        };
+        if fill_local(lo)? != base + 1 + 2 * qi || fill_local(hi)? != base + 2 + 2 * qi {
+            return None;
+        }
+        let mul = core_call(mid, "*", 2)?;
+        sites.push(mul);
+        let var = match mul.args.as_slice() {
+            [Expr::Literal(Value::Int(2)), v] | [v, Expr::Literal(Value::Int(2))] => v,
+            _ => return None,
+        };
+        let v = fill_local(var)?;
+        if v < base + 9 {
+            return None;
+        }
+        xy = match (xy, qi) {
+            (None, 0) => Some((v, usize::MAX)),
+            (Some((x, _)), 1) if v != x => Some((x, v)),
+            _ => return None,
+        };
+        sites.push(le_call);
+    }
+    let (x, y) = xy?;
+    if y == usize::MAX {
+        return None;
+    }
+    let Expr::VecLit(items, None) = then.as_ref() else {
+        return None;
+    };
+    let [Expr::VecLit(pair, None)] = items.as_slice() else {
+        return None;
+    };
+    let [Expr::Local(px), Expr::Local(py)] = pair.as_slice() else {
+        return None;
+    };
+    if (*px, *py) != (x, y) {
+        return None;
+    }
+    let Expr::VecLit(items, None) = els.as_ref() else {
+        return None;
+    };
+    if !items.is_empty() {
+        return None;
+    }
+    Some(pt_kw)
+}
+
+/// Match one `(vec (concat L R))` arm's child call: the child
+/// field plus bound updates over `s2` (`(inc s2)` allowed).
+fn kd_arm_child<'e>(
+    e: &'e Expr,
+    base: usize,
+    node: usize,
+    self_id: u64,
+    s2: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<KdArm> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    if v.id != self_id {
+        return None;
+    }
+    let [kid, q0, q1, q2, q3, b0, b1, b2, b3] = args.as_slice() else {
+        return None;
+    };
+    let kid_kw = kd_field(kid, node)?;
+    for (q, slot) in [(q0, 1), (q1, 2), (q2, 3), (q3, 4)] {
+        if fill_local(q)? != base + slot {
+            return None;
+        }
+    }
+    let mut updates: Vec<(usize, bool)> = Vec::new();
+    for (i, b) in [b0, b1, b2, b3].into_iter().enumerate() {
+        if fill_local(b) == Some(s2) {
+            updates.push((i, false));
+            continue;
+        }
+        if let Some(slot) = fill_local(b) {
+            if slot != base + 5 + i {
+                return None;
+            }
+            continue;
+        }
+        let inc = core_call(b, "inc", 1)?;
+        let [Expr::Local(s)] = inc.args.as_slice() else {
+            return None;
+        };
+        if *s != s2 {
+            return None;
+        }
+        sites.push(inc);
+        updates.push((i, true));
+    }
+    Some(KdArm { kid_kw, updates })
+}
+
+/// Match `(vec (concat L R))` over two self calls.
+fn kd_arm_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    node: usize,
+    self_id: u64,
+    s2: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<[KdArm; 2]> {
+    let vec = core_call(e, "vec", 1)?;
+    let [arg] = vec.args.as_slice() else {
+        return None;
+    };
+    let concat = core_call(arg, "concat", 2)?;
+    let [l, r] = concat.args.as_slice() else {
+        return None;
+    };
+    sites.push(vec);
+    sites.push(concat);
+    let l = kd_arm_child(l, base, node, self_id, s2, sites)?;
+    let r = kd_arm_child(r, base, node, self_id, s2, sites)?;
+    Some([l, r])
+}
+
+/// Match the split visit `(let [s2 (* 2 (:split node))] (if
+/// (zero? (:axis node)) arm0 arm1))`.
+fn kd_else_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    node: usize,
+    self_id: u64,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(clj_value::Keyword, clj_value::Keyword, [[KdArm; 2]; 2])> {
+    let Expr::Let { bindings, body } = e else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), init)] = bindings.as_slice() else {
+        return None;
+    };
+    let mul = core_call(init, "*", 2)?;
+    let split_e = match mul.args.as_slice() {
+        [Expr::Literal(Value::Int(2)), s] | [s, Expr::Literal(Value::Int(2))] => s,
+        _ => return None,
+    };
+    let split_kw = kd_field(split_e, node)?;
+    sites.push(mul);
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = b else {
+        return None;
+    };
+    let zero = core_call(test, "zero?", 1)?;
+    let [ax] = zero.args.as_slice() else {
+        return None;
+    };
+    let axis_kw = kd_field(ax, node)?;
+    sites.push(zero);
+    // The `s2` slot is the fresh local the arms read.
+    let mut s2_slot: Option<usize> = None;
+    for arm_e in [then.as_ref(), els.as_ref()] {
+        let vec = core_call(arm_e, "vec", 1)?;
+        let [arg] = vec.args.as_slice() else {
+            return None;
+        };
+        let concat = core_call(arg, "concat", 2)?;
+        for call in concat.args.as_slice() {
+            let Expr::Invoke { args, .. } = call else {
+                return None;
+            };
+            for b in args.iter().skip(5) {
+                if let Some(inc) = core_call(b, "inc", 1) {
+                    let [Expr::Local(s)] = inc.args.as_slice() else {
+                        return None;
+                    };
+                    match s2_slot {
+                        None => s2_slot = Some(*s),
+                        Some(t) if t == *s => {}
+                        Some(_) => return None,
+                    }
+                } else if let Some(s) = fill_local(b) {
+                    if s >= base + 9 {
+                        match s2_slot {
+                            None => s2_slot = Some(s),
+                            Some(t) if t == s => {}
+                            Some(_) => return None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let s2 = s2_slot?;
+    let arms = [
+        kd_arm_shape(then.as_ref(), base, node, self_id, s2, sites)?,
+        kd_arm_shape(els.as_ref(), base, node, self_id, s2, sites)?,
+    ];
+    Some((split_kw, axis_kw, arms))
+}
+
+/// Match `(if T1 [] (if T2 (rep node) (if (:leaf node) leaf
+/// else)))` over nine symbol params (anything else declines).
+fn kd_visit_shape(arity: &Arity, base: usize) -> Option<KdVisit<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 9 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If {
+        test: t1,
+        then: e1,
+        els: r1,
+    } = body
+    else {
+        return None;
+    };
+    let Expr::VecLit(items, None) = e1.as_ref() else {
+        return None;
+    };
+    if !items.is_empty() {
+        return None;
+    }
+    let Expr::If {
+        test: t2,
+        then: e2,
+        els: r2,
+    } = r1.as_ref()
+    else {
+        return None;
+    };
+    let Expr::If {
+        test: t3,
+        then: leaf,
+        els,
+    } = r2.as_ref()
+    else {
+        return None;
+    };
+    // The `:else` arm arrives as `(if <truthy> else nil)`.
+    let Expr::If {
+        test: etest,
+        then: eelse,
+        els: enil,
+    } = els.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Literal(etest) = etest.as_ref() else {
+        return None;
+    };
+    if matches!(etest, Value::Nil | Value::Bool(false)) {
+        return None;
+    }
+    let Expr::Literal(Value::Nil) = enil.as_ref() else {
+        return None;
+    };
+    let els = eelse;
+    let node = base;
+    let disj_var = kd_axis_tests(t1.as_ref(), base, true)?;
+    let ins_var = kd_axis_tests(t2.as_ref(), base, false)?;
+    let Expr::Invoke { head, args, .. } = e2.as_ref() else {
+        return None;
+    };
+    let Expr::Global(rep_var) = head.as_ref() else {
+        return None;
+    };
+    let [Expr::Local(n)] = args.as_slice() else {
+        return None;
+    };
+    if *n != node {
+        return None;
+    }
+    let leaf_kw = kd_field(t3.as_ref(), node)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let pt_kw = kd_leaf_shape(leaf.as_ref(), base, node, &mut sites)?;
+    let rep_var = rep_var.clone();
+    let self_var = kd_self_var(els.as_ref())?;
+    let (split_kw, axis_kw, arms) =
+        kd_else_shape(els.as_ref(), base, node, self_var.id, &mut sites)?;
+    Some(KdVisit {
+        self_var,
+        disj_var,
+        ins_var,
+        rep_var,
+        leaf_kw,
+        pt_kw,
+        split_kw,
+        axis_kw,
+        arms,
+        sites,
+    })
+}
+
+/// The recursion target: the first self call's head in the
+/// else arms (every self call must target it).
+fn kd_self_var(els: &Expr) -> Option<Var> {
+    let Expr::Let { body, .. } = els else {
+        return None;
+    };
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::If { then, .. } = b else {
+        return None;
+    };
+    let vec = core_call(then, "vec", 1)?;
+    let [arg] = vec.args.as_slice() else {
+        return None;
+    };
+    let concat = core_call(arg, "concat", 2)?;
+    let [l, ..] = concat.args.as_slice() else {
+        return None;
+    };
+    let Expr::Invoke { head, .. } = l else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    Some(v.clone())
+}
+
+/// The serving arity of a helper's code (fixed symbols, no rest).
+fn kd_find_arity(code: &Option<Arc<[Arity]>>, n: usize) -> Option<&Arity> {
+    code.as_ref()?.iter().find(|a| {
+        a.rest.is_none()
+            && a.fixed.len() == n
+            && a.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)))
+    })
+}
+
+/// A top-level helper's single body (symbol params only).
+fn kd_helper_body(arity: &Arity, nparams: usize) -> Option<&Expr> {
+    if arity.rest.is_some() || arity.fixed.len() != nparams {
+        return None;
+    }
+    if !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    Some(body)
+}
+
+/// Match `(or (and (some? hi) (< hi rl)) (and (some? lo) (>
+/// lo rh)))` over `[lo hi rl rh]`: the bypassed op sites.
+fn kd_disj_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
+    let body = kd_helper_body(arity, 4)?;
+    let (a0, els, g) = fill_or_shape(body)?;
+    if fill_local(els) == Some(g) {
+        return None;
+    }
+    let (a0a, a0b) = cmp_and_shape(a0)?;
+    let (a1a, a1b) = cmp_and_shape(els)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let sp = core_call(a0a, "some?", 1)?;
+    if fill_local(&sp.args[0])? != 1 {
+        return None;
+    }
+    sites.push(sp);
+    let lt = core_call(a0b, "<", 2)?;
+    if fill_local(&lt.args[0])? != 1 || fill_local(&lt.args[1])? != 2 {
+        return None;
+    }
+    sites.push(lt);
+    let sp = core_call(a1a, "some?", 1)?;
+    if fill_local(&sp.args[0])? != 0 {
+        return None;
+    }
+    sites.push(sp);
+    let gt = core_call(a1b, ">", 2)?;
+    if fill_local(&gt.args[0])? != 0 || fill_local(&gt.args[1])? != 3 {
+        return None;
+    }
+    sites.push(gt);
+    Some(sites)
+}
+
+/// Match `(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))`
+/// over `[lo hi rl rh]`: the bypassed op sites.
+fn kd_ins_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
+    let body = kd_helper_body(arity, 4)?;
+    let mut arms: Vec<&Expr> = Vec::new();
+    let mut cur = body;
+    loop {
+        let Some((a, b)) = cmp_and_shape(cur) else {
+            arms.push(cur);
+            break;
+        };
+        arms.push(a);
+        cur = b;
+    }
+    let [a, b, c, d] = arms.as_slice() else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let sp = core_call(a, "some?", 1)?;
+    if fill_local(&sp.args[0])? != 0 {
+        return None;
+    }
+    sites.push(sp);
+    let sp = core_call(b, "some?", 1)?;
+    if fill_local(&sp.args[0])? != 1 {
+        return None;
+    }
+    sites.push(sp);
+    let ge = core_call(c, ">=", 2)?;
+    if fill_local(&ge.args[0])? != 0 || fill_local(&ge.args[1])? != 2 {
+        return None;
+    }
+    sites.push(ge);
+    let le = core_call(d, "<=", 2)?;
+    if fill_local(&le.args[0])? != 1 || fill_local(&le.args[1])? != 3 {
+        return None;
+    }
+    sites.push(le);
+    Some(sites)
+}
+
+/// A matched report helper's field keywords.
+#[derive(Clone)]
+struct KdRepKws {
+    leaf: clj_value::Keyword,
+    pt: clj_value::Keyword,
+    left: clj_value::Keyword,
+    right: clj_value::Keyword,
+}
+
+/// Runtime-matched helper state: identity baselines, the report
+/// keywords, and the helpers' baked op sites.
+struct KdHelpers {
+    disj: Option<Arc<[Arity]>>,
+    ins: Option<Arc<[Arity]>>,
+    rep: Option<Arc<[Arity]>>,
+    rep_kws: Option<KdRepKws>,
+    sites: Vec<crate::vm_ops::Site>,
+}
+
+/// Resolve and shape-match the three helpers (cached by code
+/// identity): the report root and keywords on success. A site
+/// miss, a lock miss, or an unmatched helper declines.
+fn kd_helpers(
+    ev: &mut Evaluator,
+    cache: &Mutex<KdHelpers>,
+    disj_var: &Var,
+    ins_var: &Var,
+    rep_var: &Var,
+) -> Option<(Value, KdRepKws)> {
+    let droot = ev.deref_var_cached(disj_var.id, &disj_var.sym);
+    let iroot = ev.deref_var_cached(ins_var.id, &ins_var.sym);
+    let rroot = ev.deref_var_cached(rep_var.id, &rep_var.sym);
+    let dcode = crate::ext::as_closure(&droot).map(|c| Arc::clone(&c.arities));
+    let icode = crate::ext::as_closure(&iroot).map(|c| Arc::clone(&c.arities));
+    let rcode = crate::ext::as_closure(&rroot).map(|c| Arc::clone(&c.arities));
+    let Ok(mut h) = cache.lock() else {
+        return None;
+    };
+    let hit = [&h.disj, &h.ins, &h.rep]
+        .into_iter()
+        .zip([&dcode, &icode, &rcode])
+        .all(|(a, b)| match (a, b) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        });
+    if !hit {
+        let dsites = kd_disj_shape(kd_find_arity(&dcode, 4)?)?;
+        let isites = kd_ins_shape(kd_find_arity(&icode, 4)?)?;
+        let (rep_kws, rsites) = kd_rep_shape(kd_find_arity(&rcode, 1)?, rep_var.id)?;
+        h.disj = dcode.clone();
+        h.ins = icode.clone();
+        h.rep = rcode.clone();
+        h.rep_kws = Some(rep_kws);
+        h.sites = dsites
+            .iter()
+            .chain(isites.iter())
+            .chain(rsites.iter())
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+    }
+    if !h.sites.iter().all(|s| s.valid(ev)) {
+        return None;
+    }
+    Some((rroot, h.rep_kws.clone()?))
+}
+
+/// Match `(if (:leaf n) [(:pt n)] (vec (concat (rep (:left
+/// n)) (rep (:right n)))))`: field keywords plus op sites.
+fn kd_rep_shape(arity: &Arity, rep_id: u64) -> Option<(KdRepKws, Vec<&DirectCall>)> {
+    let body = kd_helper_body(arity, 1)?;
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let leaf = kd_field(test, 0)?;
+    let Expr::VecLit(items, None) = then.as_ref() else {
+        return None;
+    };
+    let [one] = items.as_slice() else {
+        return None;
+    };
+    let pt = kd_field(one, 0)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let vec = core_call(els, "vec", 1)?;
+    let [arg] = vec.args.as_slice() else {
+        return None;
+    };
+    let concat = core_call(arg, "concat", 2)?;
+    let [l, r] = concat.args.as_slice() else {
+        return None;
+    };
+    sites.push(vec);
+    sites.push(concat);
+    let mut kws: Vec<clj_value::Keyword> = Vec::new();
+    for call in [l, r] {
+        let Expr::Invoke { head, args, .. } = call else {
+            return None;
+        };
+        let Expr::Global(v) = head.as_ref() else {
+            return None;
+        };
+        if v.id != rep_id {
+            return None;
+        }
+        let [kid] = args.as_slice() else {
+            return None;
+        };
+        kws.push(kd_field(kid, 0)?);
+    }
+    let [left, right] = kws.try_into().ok()?;
+    Some((
+        KdRepKws {
+            leaf,
+            pt,
+            left,
+            right,
+        },
+        sites,
+    ))
+}
+
+/// One native arm child: the child field plus bound updates
+/// (`true` = `(inc s2)`).
+#[derive(Clone)]
+struct KdArmRt {
+    kid: Value,
+    updates: Vec<(usize, bool)>,
+}
+
+/// The native report helper: field keywords plus the ordinary
+/// root for exotic nodes.
+struct KdRepRt {
+    leaf: Value,
+    pt: Value,
+    left: Value,
+    right: Value,
+    root: Value,
+}
+
+/// A native kd-visit run: query bounds, field keywords, arms,
+/// the report helper, and the ordinary body for exotic nodes.
+struct KdCtx {
+    q: [i64; 4],
+    leaf: Value,
+    pt: Value,
+    split: Value,
+    axis: Value,
+    arms: [[KdArmRt; 2]; 2],
+    rep: KdRepRt,
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// `(or (and (some? hi) (< hi rl)) (and (some? lo) (> lo
+/// rh)))` over int-or-open bounds.
+fn kd_disjoint(lo: Option<i64>, hi: Option<i64>, rl: i64, rh: i64) -> bool {
+    hi.is_some_and(|h| h < rl) || lo.is_some_and(|l| l > rh)
+}
+
+/// `(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))` over
+/// int-or-open bounds.
+fn kd_inside(lo: Option<i64>, hi: Option<i64>, rl: i64, rh: i64) -> bool {
+    matches!((lo, hi), (Some(l), Some(h)) if l >= rl && h <= rh)
+}
+
+/// Run the ordinary body over one exotic node in a synthesized
+/// frame (params only, like the top call) and splice its
+/// realized vector into the output.
+fn kd_body_fallback(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = node.clone();
+    for (i, q) in ctx.q.iter().enumerate() {
+        regs[1 + i] = Value::Int(*q);
+    }
+    for (i, bound) in b.iter().enumerate() {
+        regs[5 + i] = bound.map_or(Value::Nil, Value::Int);
+    }
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    let result = ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))?;
+    let Value::Vector(v) = result else {
+        unreachable!("kd body vector");
+    };
+    out.extend(v.iter());
+    Ok(())
+}
+
+/// One native visit level (guarded, like an ordinary call):
+/// prune, report, or descend, falling back per exotic node.
+fn kd_visit(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    ev.guarded_call(|ev| kd_visit_inner(ev, ctx, node, b, out).map(|()| Value::Nil))
+        .map(|_| ())
+}
+
+fn kd_visit_inner(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    if kd_disjoint(b[0], b[1], ctx.q[0], ctx.q[1]) || kd_disjoint(b[2], b[3], ctx.q[2], ctx.q[3]) {
+        return Ok(());
+    }
+    if kd_inside(b[0], b[1], ctx.q[0], ctx.q[1]) && kd_inside(b[2], b[3], ctx.q[2], ctx.q[3]) {
+        return kd_report(ev, ctx, node, out);
+    }
+    let Value::Map(_) = node else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let Some(leaf) = crate::vm_intrinsics::get_of(node, &ctx.leaf, None) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    if matches!(leaf, Value::Nil | Value::Bool(false)) {
+        return kd_visit_split(ev, ctx, node, b, out);
+    }
+    let Some(pt) = crate::vm_intrinsics::get_of(node, &ctx.pt, None) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let Value::Vector(ptv) = &pt else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let (Some(x2), Some(y2)) = (x.checked_mul(2), y.checked_mul(2)) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    if ctx.q[0] <= x2 && x2 <= ctx.q[1] && ctx.q[2] <= y2 && y2 <= ctx.q[3] {
+        out.push(Value::Vector(Vector::from_vec(vec![
+            Value::Int(x),
+            Value::Int(y),
+        ])));
+    }
+    Ok(())
+}
+
+/// The split descent: read the split/axis, pick the arm, and
+/// visit each child with its updated bounds.
+fn kd_visit_split(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    let Some(split) = crate::vm_intrinsics::get_of(node, &ctx.split, None) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let Some(axis) = crate::vm_intrinsics::get_of(node, &ctx.axis, None) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let (Value::Int(split), Value::Int(axis)) = (split, axis) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let Some(s2) = split.checked_mul(2) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let arm = if axis == 0 { 0 } else { 1 };
+    for kid in &ctx.arms[arm] {
+        let Some(kid_node) = crate::vm_intrinsics::get_of(node, &kid.kid, None) else {
+            return kd_body_fallback(ev, ctx, node, b, out);
+        };
+        let mut nb = b;
+        // `s2` is even and below max (its double never overflowed),
+        // so `inc` never overflows either.
+        debug_assert!(s2 < i64::MAX);
+        for (pos, inc) in &kid.updates {
+            nb[*pos] = Some(if *inc { s2 + 1 } else { s2 });
+        }
+        kd_visit(ev, ctx, &kid_node, nb, out)?;
+    }
+    Ok(())
+}
+
+/// The native report: push every `:pt` below a map node (guarded
+/// per level); exotic nodes run the ordinary report root.
+fn kd_report(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    ev.guarded_call(|ev| kd_report_inner(ev, ctx, node, out).map(|()| Value::Nil))
+        .map(|_| ())
+}
+
+/// An exotic report node runs the ordinary report root and
+/// splices its realized vector into the output.
+fn kd_report_exotic(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    let result = ev.call(&ctx.rep.root, std::slice::from_ref(node))?;
+    let Value::Vector(v) = result else {
+        unreachable!("kd report vector");
+    };
+    out.extend(v.iter());
+    Ok(())
+}
+
+fn kd_report_inner(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    let Value::Map(_) = node else {
+        return kd_report_exotic(ev, ctx, node, out);
+    };
+    let Some(leaf) = crate::vm_intrinsics::get_of(node, &ctx.rep.leaf, None) else {
+        return kd_report_exotic(ev, ctx, node, out);
+    };
+    if !matches!(leaf, Value::Nil | Value::Bool(false)) {
+        let Some(pt) = crate::vm_intrinsics::get_of(node, &ctx.rep.pt, None) else {
+            return kd_report_exotic(ev, ctx, node, out);
+        };
+        out.push(pt);
+        return Ok(());
+    }
+    for kid in [&ctx.rep.left, &ctx.rep.right] {
+        let Some(kid_node) = crate::vm_intrinsics::get_of(node, kid, None) else {
+            return kd_report_exotic(ev, ctx, node, out);
+        };
+        kd_report(ev, ctx, &kid_node, out)?;
+    }
+    Ok(())
+}
+
 /// A matched backtracking search (see `nq_backtrack_shape`):
 /// params `[n r cur s1 s2 s3]`, a base over `cur` alone, and an
 /// `or` of membership guards feeding same-shaped conjuncts.
@@ -4183,6 +5097,110 @@ impl Compiler {
         })
     }
 
+    /// Fuse a kd-visit range search (see [`kd_visit_shape`]):
+    /// while the self var holds this code, the helpers match, and
+    /// every bypassed op stays put, int query bounds run the
+    /// native traversal (predicates inline, points buffer
+    /// directly); anything else runs the ordinary body, as does
+    /// each exotic node within a fused run.
+    fn try_kd_exec(
+        &mut self,
+        shape: KdVisit,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let source = Arc::clone(source);
+        let disj_var = shape.disj_var;
+        let ins_var = shape.ins_var;
+        let rep_var = shape.rep_var;
+        let leaf = Value::Keyword(shape.leaf_kw);
+        let pt = Value::Keyword(shape.pt_kw);
+        let split = Value::Keyword(shape.split_kw);
+        let axis = Value::Keyword(shape.axis_kw);
+        let arms = shape.arms.map(|pair| {
+            pair.map(|arm| KdArmRt {
+                kid: Value::Keyword(arm.kid_kw),
+                updates: arm.updates,
+            })
+        });
+        let helpers = Mutex::new(KdHelpers {
+            disj: None,
+            ins: None,
+            rep: None,
+            rep_kws: None,
+            sites: Vec::new(),
+        });
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        KD_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites.iter().all(|s| s.valid(ev)) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(var.id, &var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            let Some((rep_root, rep_kws)) = kd_helpers(ev, &helpers, &disj_var, &ins_var, &rep_var)
+            else {
+                return ordinary(ev, f);
+            };
+            let node = f.regs[0].clone();
+            let mut q = [0i64; 4];
+            for (i, slot) in q.iter_mut().enumerate() {
+                let Value::Int(v) = f.regs[1 + i].clone() else {
+                    return ordinary(ev, f);
+                };
+                *slot = v;
+            }
+            let mut b = [None; 4];
+            for (i, slot) in b.iter_mut().enumerate() {
+                match f.regs[5 + i].clone() {
+                    Value::Int(v) => *slot = Some(v),
+                    Value::Nil => {}
+                    _ => return ordinary(ev, f),
+                }
+            }
+            let ctx = KdCtx {
+                q,
+                leaf: leaf.clone(),
+                pt: pt.clone(),
+                split: split.clone(),
+                axis: axis.clone(),
+                arms: arms.clone(),
+                rep: KdRepRt {
+                    leaf: Value::Keyword(rep_kws.leaf),
+                    pt: Value::Keyword(rep_kws.pt),
+                    left: Value::Keyword(rep_kws.left),
+                    right: Value::Keyword(rep_kws.right),
+                    root: rep_root,
+                },
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let mut out: Vec<Value> = Vec::new();
+            kd_visit(ev, &ctx, &node, b, &mut out)?;
+            Ok(Value::Vector(Vector::from_vec(out)))
+        })
+    }
+
     fn compile_arity(
         &mut self,
         index: usize,
@@ -4222,6 +5240,19 @@ impl Compiler {
         // would only memoize the ordinary search), so it goes first.
         if let Some(shape) = nq_backtrack_shape(arity, base).filter(|s| s.guards.len() <= 4) {
             let wrapped = self.try_nq_exec(shape, base, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The kd-visit fusion beats memoization (which would
+        // still run the ordinary search first), so it goes first.
+        if let Some(shape) = kd_visit_shape(arity, base) {
+            let wrapped = self.try_kd_exec(shape, source, bind, body);
             return CompiledArity {
                 fixed: arity.fixed.len(),
                 variadic: arity.rest.is_some(),
@@ -4585,6 +5616,9 @@ impl Compiler {
         if let Some(code) = self.try_vec_concat(call) {
             return code;
         }
+        if let Some(code) = self.try_vec_sort_by(call) {
+            return code;
+        }
         if let Some(code) = self.try_for_count(call) {
             return code;
         }
@@ -4678,6 +5712,35 @@ impl Compiler {
             // intermediate concat thunk per call.
             ev.with_native_span(span, |ev| {
                 crate::coll::vec_concat_owned(ev, values).map_err(|e| ev.throw(e))
+            })
+        }))
+    }
+
+    /// `(vec (sort-by ...))` sorts straight into a vector: no lazy
+    /// seq between the sort and its realization. Anything else (a
+    /// rebound `vec`/`sort-by`) runs the ordinary call.
+    fn try_vec_sort_by(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([arg], Some("vec")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
+            return None;
+        };
+        let Expr::DirectNative(inner) = arg else {
+            return None;
+        };
+        if crate::vm_ops::core_name(inner) != Some("sort-by") {
+            return None;
+        }
+        let sites = [call, inner].map(|c| crate::vm_ops::Site::new(site_of(c)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let parts: Vec<Operand> = inner.args.iter().map(|a| self.operand(a, true)).collect();
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let mut values: SmallVec<[Value; 4]> = SmallVec::new();
+            eval_operands(ev, f, &parts, &mut values)?;
+            ev.with_native_span(span, |ev| {
+                crate::seqs::sort_by_vector(ev, values).map_err(|e| ev.throw(e))
             })
         }))
     }
@@ -9841,6 +10904,10 @@ static MEMO_REC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 #[cfg(test)]
 static NQ_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Fused kd-visit range searches compiled (test-only witness).
+#[cfg(test)]
+static KD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Fused doseq-print loops compiled (test-only firing witness).
 #[cfg(test)]
 static DOSEQ_PRINT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -12122,6 +13189,158 @@ mod tests {
         // Removing an absent overflow key is a no-op.
         super::queen_remove(&mut search, 0, 1000);
         assert!(!super::queen_present(&search, 0, 1000));
+    }
+
+    #[test]
+    fn kd_visit_searches_natively() {
+        // The recipe shape visits, prunes, and reports exactly;
+        // exotic nodes fall back per node (forced ordinary via
+        // `with-redefs` agrees everywhere).
+        let mut eval = crate::boot();
+        let before = super::KD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn kd-d [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh)))) \
+             (defn kd-i [lo hi rl rh] (and (some? lo) (some? hi) (>= lo rl) (<= hi rh))) \
+             (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node)))))) \
+             (defn kd-v [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+               (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                     (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                     (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                     :else (let [s2 (* 2 (:split node))] \
+                             (if (zero? (:axis node)) \
+                               (vec (concat (kd-v (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                            (kd-v (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                               (vec (concat (kd-v (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                            (kd-v (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+             (def kd-tree {:leaf false :axis 0 :split 5 \
+                           :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}) \
+             (def kd-oc <))",
+        )
+        .unwrap();
+        for src in [
+            "(= (kd-v kd-tree 0 20 0 20 nil nil nil nil) [[3 7] [8 1]])",
+            "(= (kd-v kd-tree 0 10 0 20 nil nil nil nil) [[3 7]])",
+            "(= (kd-v kd-tree 100 200 100 200 nil nil nil nil) [])",
+            "(= (kd-v kd-tree 0 20 0 20 0 20 0 20) [[3 7] [8 1]])",
+            "(= (kd-v nil 0 20 0 20 100 200 100 200) [])",
+            "(= (kd-v {:leaf 1 :pt [3 7]} 0 20 0 20 nil nil nil nil) [[3 7]])",
+            "(= (kd-v {:leaf true :pt (quote (3 7))} 0 20 0 20 nil nil nil nil) [[3 7]])",
+            "(= (kd-v (sorted-map :leaf true :pt [3 7]) 0 20 0 20 nil nil nil nil) [[3 7]])",
+            "(= (with-redefs [< (fn [a b] (kd-oc a b))] (kd-v kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-d2 ([x] :one) ([lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh))))) \
+                 (defn kd-v2 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d2 xlo xhi qxl qxr) (kd-d2 ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v2 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v2 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v2 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v2 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-v2 kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-d3 [lo hi rl rh] false) \
+                 (defn kd-v3 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d3 xlo xhi qxl qxr) (kd-d3 ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v3 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v3 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v3 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v3 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-v3 kd-tree 0 10 0 20 nil nil nil nil)) [[3 7]])",
+            "(= (kd-v kd-tree 0 20 0 20 nil nil nil nil) (with-redefs [kd-d (fn [lo hi rl rh] false)] (kd-v kd-tree 0 20 0 20 nil nil nil nil)))",
+            "(= (do (defn kd-vm [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-vm (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-vm (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-vm (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-vm (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-vm kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-vq [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-vq (:left node) qxr qxl qyl qyh xlo s2 ylo yhi) \
+                                                (kd-vq (:right node) qxr qxl qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-vq (:left node) qxr qxl qyl qyh xlo xhi ylo s2) \
+                                                (kd-vq (:right node) qxr qxl qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-vq kd-tree 0 20 0 20 nil nil nil nil)) [])",
+            "(= (do (defn kd-vl [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y z] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-vl (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-vl (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-vl (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-vl (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-vl kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-d5 [a b c] :three) \
+                 (defn kd-v5 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d5 xlo xhi qxl qxr) (kd-d5 ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v5 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v5 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v5 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v5 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (try (kd-v5 kd-tree 0 20 0 20 nil nil nil nil) (catch Exception e :thrown))) :thrown)",
+            "(= (do (defn kd-v6 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh) true) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v6 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v6 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v6 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v6 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-v6 kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic shapes throw exactly where ordinary throws (the
+        // fallback runs the ordinary body).
+        for src in [
+            "(kd-v 42 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis 0 :split \"s\" :left nil :right nil} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis nil :split 5 :left nil :right nil} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf true :pt [3]} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis 0 :split 5 :left nil :right {:leaf true :pt [8 1]}} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis 0 :split 4611686018427387904 :left nil :right nil} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf true :pt [4611686018427387904 1]} 0 200 0 200 nil nil nil nil)",
+            "(kd-v kd-tree \"x\" 20 0 20 nil nil nil nil)",
+            "(kd-v kd-tree 0 20 0 20 \"x\" nil nil nil)",
+            "(kd-v 42 0 20 0 20 0 20 0 20)",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A redefined self var runs the stale body ordinarily (the
+        // recursion follows the var to the marker).
+        assert_eq!(
+            eval.eval_source("(do (def kd-v-orig kd-v) (defn kd-v [a b c d e f g h i] [:marker]) (= (kd-v-orig kd-tree 0 20 0 20 nil nil nil nil) [:marker :marker]))")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        let after = super::KD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "kd shape never fused");
     }
 
     #[test]

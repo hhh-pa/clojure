@@ -111,6 +111,37 @@ fn vec_concat_preserves_order_and_mixed_numeric_types() {
 }
 
 #[test]
+fn vec_sort_by_sorts_straight_into_vectors() {
+    let mut eval = boot();
+    let cases = [
+        ("(vec (sort-by (fn [x] x) [3 1 2]))", "[1 2 3]"),
+        ("(vec (sort-by first [[2 :a] [1 :b]]))", "[[1 :b] [2 :a]]"),
+        (
+            "(vec (sort-by (fn [x] (rem x 3)) (range 10 0 -1)))",
+            "[9 6 3 10 7 4 1 8 5 2]",
+        ),
+        ("(vec (sort-by str [\"b\" \"a\"]))", "[\"a\" \"b\"]"),
+        ("(vec (sort-by (fn [x] x) []))", "[]"),
+        ("(vec (sort-by (fn [x] x) [1]))", "[1]"),
+        (
+            "(vec (sort-by (fn [x] x) (fn [a b] (compare b a)) [1 2 3]))",
+            "[3 2 1]",
+        ),
+        (
+            "(with-redefs [sort-by (fn [f c] (map identity c))] (vec (sort-by (fn [x] x) [2 1])))",
+            "[2 1]",
+        ),
+        (
+            "(with-redefs [vec (fn [c] :vec)] (vec (sort-by (fn [x] x) [2 1])))",
+            ":vec",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run_last(&mut eval, source), expected, "{source}");
+    }
+}
+
+#[test]
 fn sort_by_caches_integer_keys_read_from_vectors() {
     let mut eval = boot();
     assert_eq!(
@@ -156,6 +187,33 @@ fn sort_by_can_cache_pure_integer_vector_keys() {
                    (vec (sort-by effectful desc xs)))])",
         ),
         "[true true true true true true true true true]",
+    );
+}
+
+#[test]
+fn sort_by_caches_small_pure_keyfns_277() {
+    // Small sorts take the cached path for pure keyfns (one
+    // call per item); effectful keyfns stay per-comparison, and
+    // subvector inputs bulk-collect.
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [xs (vec (range 32 0 -1))
+                   keyfn (fn [i] [(rem i 7) (quot i 11)])
+                   calls (atom 0)
+                   effectful (fn [i] (do (swap! calls inc) [(rem i 7) (quot i 11)]))
+                   fast (vec (sort-by keyfn xs))
+                   boxed (vec (sort-by effectful xs))
+                   tiny (vec (sort-by keyfn [3 1 2]))
+                   pair (vec (sort-by keyfn [2 1]))
+                   one (vec (sort-by keyfn [1]))
+                   sub (vec (sort-by keyfn (subvec (vec (range 32 0 -1)) 4 28)))]
+               [(= fast boxed) (> @calls 32)
+                (= tiny [1 2 3]) (= pair [1 2]) (= one [1])
+                (= sub (vec (sort-by keyfn (vec (range 28 4 -1)))))])",
+        ),
+        "[true true true true true true]",
     );
 }
 
