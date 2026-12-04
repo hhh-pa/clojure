@@ -6373,6 +6373,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn for_nest_outer_declines_non_cat_thunks() {
+        // A pending non-`MapCat` thunk has no nest outer.
+        let map = pending_value(Thunk::Map {
+            f: Value::Nil,
+            inputs: Vec::new(),
+        });
+        assert!(super::for_nest_outer(&map).is_none());
+        // A settled cell is not pending either.
+        let settled = Value::Extension(std::sync::Arc::new(pending_seq(
+            SeqState::Empty,
+            LazyKind::LazySeq,
+        )));
+        assert!(super::for_nest_outer(&settled).is_none());
+        // A multi-input inner map has no single outer.
+        let wide = pending_value(Thunk::Map {
+            f: Value::Nil,
+            inputs: vec![Value::Nil, Value::Nil],
+        });
+        let wide_cat = pending_value(Thunk::MapCat { outer: wide });
+        assert!(super::for_nest_outer(&wide_cat).is_none());
+        // A settled inner map is not pending either.
+        let settled_inner = Value::Extension(std::sync::Arc::new(pending_seq(
+            SeqState::Empty,
+            LazyKind::LazySeq,
+        )));
+        let settled_cat = pending_value(Thunk::MapCat {
+            outer: settled_inner,
+        });
+        assert!(super::for_nest_outer(&settled_cat).is_none());
+    }
+
     /// Non-numbers fall back to an exact zero bound (callers
     /// validate numbers first — the pin keeps the totality).
     #[test]

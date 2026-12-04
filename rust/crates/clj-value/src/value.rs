@@ -4907,6 +4907,13 @@ mod tests {
     use crate::{HostDef, HostInst, HostKind, HostVal, Keyword, Symbol, Vector};
 
     #[test]
+    fn vector_get_int_reads_int_packs_only() {
+        assert_eq!(super::Vector::from_ints(vec![1, 2]).get_int(1), Some(2));
+        assert_eq!(super::Vector::from_doubles(vec![1.0]).get_int(0), None);
+        assert_eq!(super::Vector::from_chars(vec!['a']).get_int(0), None);
+    }
+
+    #[test]
     fn vector_iter_nth_skips_flat_and_trie_vectors() {
         // Flat storage (constructed), then trie storage (pushed past
         // `trie::FLAT_MAX`), for every packing.

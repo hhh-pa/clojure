@@ -21199,6 +21199,18 @@ mod tests {
             "(= (try (with-redefs [mapcat (fn [& _] :v)] (count (for [i [1] j [2]] 1))) (catch UnsupportedOperationException _ :err)) :err)",
             "(= (try (count (mapcat (fn [a b] a) [1])) (catch clojure.lang.ArityException _ :err)) :err)",
             "(= (try (count (mapcat (fn [i] (map (fn [a b] a) [i])) [1])) (catch clojure.lang.ArityException _ :err)) :err)",
+            "(= (count (for [i [1 2] [a b] [[10 20] [30 40]]] 1)) 4)",
+            "(= (count (for [[a b] [[1 2] [3 4]] j [10 20]] 1)) 4)",
+            "(= (count (for [i [1 2] j (map inc [10 20]) :when (even? j)] 1)) 0)",
+            "(= (count (for [i (map vector [1 2] [3 4]) j [10]] 1)) 2)",
+            "(= (count (for [i (concat [1 2] [3]) j [10]] 1)) 3)",
+            "(= (count (mapcat (fn [i] (__for-keep* (fn [j] j) [i] i)) [1 2])) 2)",
+            "(= (count (mapcat (fn [i] (__for-keep* (fn [j] (loop [k 0] (if (= k j) k (recur (inc k))))) [i] clojure.core/__for-keep*)) [1 2])) 2)",
+            "(= (try (count (mapcat vector)) (catch UnsupportedOperationException _ :err)) :err)",
+            "(= (try (count (mapcat (fn [i] (__for-keep* (fn [j] j) [i])) [1 2])) (catch clojure.lang.ArityException _ :err)) :err)",
+            "(= (try (count (mapcat (fn [i] (__for-keep* (fn [j k] j) [i] clojure.core/__for-keep*)) [1 2])) (catch clojure.lang.ArityException _ :err)) :err)",
+            "(= (count (mapcat (fn [i] (map (fn [[a b]] a) [[i]])) [1 2])) 2)",
+            "(= (count (mapcat (fn [[a b]] (map (fn [j] j) [a])) [[1 2] [3 4]])) 2)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
@@ -21236,6 +21248,10 @@ mod tests {
             "(= (try (reduce +) (catch clojure.lang.ArityException _ :err)) :err)",
             "(= (with-redefs [reduce (fn [& _] :v)] (reduce + 0 (for [i [1] j [2]] 1))) :v)",
             "(= (with-redefs [mapcat (fn [& _] [5])] (reduce + 0 (for [i [1] j [2]] 1))) 5)",
+            "(= (reduce + 0 (for [i [1 2] [a b] [[10 20] [30 40]]] 1)) 4)",
+            "(= (reduce + 0 (for [[a b] [[1 2] [3 4]] j [10 20]] 1)) 4)",
+            "(= (reduce + 0 (mapcat (fn [i] (map (fn [[a b]] a) [[i]])) [1 2])) 3)",
+            "(= (reduce + 0 (mapcat (fn [[a b]] (map (fn [j] j) [a])) [[1 2] [3 4]])) 4)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),

@@ -285,6 +285,19 @@ fn sort_by_caches_pure_keys_without_scalar_shape_277() {
 }
 
 #[test]
+fn cached_sort_by_skips_short_runs_277() {
+    let mut eval = boot();
+    let keyfn = eval.eval_source("(fn [i] [i])").unwrap().pop().unwrap();
+    let coll = eval
+        .eval_source("(vec (range 3 0 -1))")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let skipped = clj_eval::seqs::cached_sort_by_owned(&mut eval, keyfn, coll);
+    assert!(skipped.is_none());
+}
+
+#[test]
 fn cached_sort_by_refuses_a_rebound_compare_277() {
     let mut eval = boot();
     eval.eval_source("(alter-var-root #'clojure.core/compare (fn [_] (fn [a b] 0)))")

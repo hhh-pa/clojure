@@ -8188,6 +8188,7 @@ mod tests {
             r#"(fn [[x]] (Long/parseLong x))"#,
             r#"(let [x "7"] (fn [_] (Long/parseLong x)))"#,
             r#"(fn [x] (Long/valueOf x))"#,
+            r#"(fn [x] (Long/parseLong x 16))"#,
             r#"(let [f other-static] (fn [x] (f '"java.lang.Long" '"parseLong" x)))"#,
             r#"(fn [x] (other-static '"java.lang.Long" '"parseLong" x))"#,
         ] {

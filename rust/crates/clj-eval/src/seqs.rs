@@ -1424,9 +1424,9 @@ fn sort_default_fast(
         return Some(Ok(()));
     }
     if default_compare && items.len() >= 8 && pure_keyfn(keyfn) {
-        if let Some(result) = cached_sort_by_items(eval, keyfn, items) {
-            return Some(result);
-        }
+        // The guards pin `Some` (comparator valid, long run):
+        // `None` only routes through the unguarded entry below.
+        return cached_sort_by_items(eval, keyfn, items);
     }
     None
 }

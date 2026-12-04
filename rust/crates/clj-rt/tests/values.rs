@@ -59,6 +59,20 @@ fn cached_sort_by_is_mapped_for_the_native_jit_277() {
 }
 
 #[test]
+fn cached_sort_by_falls_back_on_short_runs_277() {
+    let mut eval = clj_eval::boot();
+    let keyfn = eval.eval_source("(fn [i] [i])").unwrap().pop().unwrap();
+    let coll = eval
+        .eval_source("(vec (range 3 0 -1))")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut out = Value::Nil;
+    assert_eq!(nabi::rt_n_cached_sort_by(&mut out, &keyfn, &coll), 2);
+    assert_eq!(out, Value::Nil);
+}
+
+#[test]
 fn reversed_scale_add_preserves_order_and_accepts_only_packed_doubles() {
     let coefficients = Value::Vector(clj_value::Vector::from_flat_doubles(vec![1.0, 2.0, 3.0]));
     let integers = Value::Vector(clj_value::Vector::from_ints(vec![1, 2, 3]));
