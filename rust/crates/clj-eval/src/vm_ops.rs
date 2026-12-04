@@ -1849,12 +1849,15 @@ pub(crate) fn bfs_distances(q0: &Value, d0: &Value, adj: &Value) -> Option<Value
     if queue.iter().any(|id| *id >= n) {
         return None;
     }
-    let mut nbrs: Vec<Vec<usize>> = Vec::with_capacity(n);
-    for u in 0..n {
+    // Neighbors read on demand (never a `Vec` per node, whose
+    // headers alone cost megabytes past 100k nodes): the first
+    // exotic row or id restarts the ordinary loop over the same
+    // values, so the abort answers exactly like the source.
+    while let Some(u) = queue.pop_front() {
+        let du = dist[u];
         let Some(Value::Vector(row)) = av.get(u) else {
             return None;
         };
-        let mut out = Vec::with_capacity(row.len());
         for w in row.iter() {
             let Value::Int(w) = w else {
                 return None;
@@ -1865,16 +1868,9 @@ pub(crate) fn bfs_distances(q0: &Value, d0: &Value, adj: &Value) -> Option<Value
             if w >= n {
                 return None;
             }
-            out.push(w);
-        }
-        nbrs.push(out);
-    }
-    while let Some(u) = queue.pop_front() {
-        let du = dist[u];
-        for w in &nbrs[u] {
-            if dist[*w] < 0 {
-                dist[*w] = du.checked_add(1)?;
-                queue.push_back(*w);
+            if dist[w] < 0 {
+                dist[w] = du.checked_add(1)?;
+                queue.push_back(w);
             }
         }
     }
