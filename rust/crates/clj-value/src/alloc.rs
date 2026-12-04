@@ -169,14 +169,8 @@ unsafe impl GlobalAlloc for ClassAlloc {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         match class(layout) {
-            Some(c) => {
-                let block = alloc_small(c) as *mut u8;
-                if !block.is_null() {
-                    // SAFETY: a fresh block of at least `layout.size()` bytes.
-                    unsafe { block.write_bytes(0, layout.size()) };
-                }
-                block
-            }
+            // SAFETY: a fresh block of at least `layout.size()` bytes.
+            Some(c) => unsafe { zeroed(alloc_small(c) as *mut u8, layout.size()) },
             // SAFETY: the caller's layout contract, passed on.
             None => unsafe { System.alloc_zeroed(layout) },
         }
@@ -190,20 +184,41 @@ unsafe impl GlobalAlloc for ClassAlloc {
             // SAFETY: a `System` block, resized under the caller's contract.
             (None, None) => unsafe { System.realloc(block, layout, new_size) },
             (Some(a), Some(b)) if a == b => block,
-            _ => {
-                // SAFETY: a fresh block for `new`; the old one holds
-                // `layout.size()` bytes and is freed after the copy.
-                unsafe {
-                    let moved = self.alloc(new);
-                    if !moved.is_null() {
-                        ptr::copy_nonoverlapping(block, moved, layout.size().min(new_size));
-                        self.dealloc(block, layout);
-                    }
-                    moved
-                }
-            }
+            // SAFETY: a fresh block for `new`, and the caller's live
+            // `block` of `layout`.
+            _ => unsafe { moved(self.alloc(new), block, layout, new_size) },
         }
     }
+}
+
+/// `block` zeroed for `size` bytes (null, out of memory, stays null).
+///
+/// # Safety
+/// `block` is null or a fresh block of at least `size` bytes.
+unsafe fn zeroed(block: *mut u8, size: usize) -> *mut u8 {
+    if !block.is_null() {
+        // SAFETY: the caller's fresh block.
+        unsafe { block.write_bytes(0, size) };
+    }
+    block
+}
+
+/// `realloc`'s move: `block`'s first `layout.size().min(new_size)`
+/// bytes into `to`, then `block` freed; a null `to` (out of memory)
+/// leaves `block` as it was.
+///
+/// # Safety
+/// `to` is null or a fresh block of at least `new_size` bytes; `block`
+/// is a live block of `layout`.
+unsafe fn moved(to: *mut u8, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+    if !to.is_null() {
+        // SAFETY: two distinct live blocks, each holding the bytes copied.
+        unsafe {
+            ptr::copy_nonoverlapping(block, to, layout.size().min(new_size));
+            ClassAlloc.dealloc(block, layout);
+        }
+    }
+    to
 }
 
 /// A block of class `c` (0 when out of memory).
@@ -313,9 +328,8 @@ fn adopt_chain(c: usize) -> usize {
         // SAFETY: a pooled chain head links the next chain.
         pool.chains[c] = unsafe { word(head, 1) };
     }
-    if pool.chains[c] == 0 {
-        POOL_MASK.fetch_and(!(1 << c), Ordering::Relaxed);
-    }
+    let empty = u32::from(pool.chains[c] == 0);
+    POOL_MASK.fetch_and(!(empty << c), Ordering::Relaxed);
     head
 }
 
@@ -346,9 +360,8 @@ fn adopt_tail() -> Option<(usize, usize)> {
     if let Some((_, _, next)) = span {
         pool.tails = next;
     }
-    if pool.tails == 0 {
-        POOL_MASK.fetch_and(!TAILS_BIT, Ordering::Relaxed);
-    }
+    let empty = u32::from(pool.tails == 0);
+    POOL_MASK.fetch_and(!(empty << CLASSES), Ordering::Relaxed);
     span.map(|(at, end, _)| (at, end))
 }
 
@@ -469,6 +482,18 @@ mod tests {
         assert_eq!(POOL_MASK.load(Ordering::Relaxed) & (1 << 3), 0);
         assert_eq!(again, blocks.iter().rev().copied().collect::<Vec<_>>());
         again.iter().for_each(|&p| free(p, layout(64)));
+        // Two pooled chains: adopting one leaves the other, and its bit.
+        let (x, y) = (alloc(layout(64)), alloc(layout(64)));
+        HEAP.with(|heap| {
+            free(x, layout(64));
+            donate(heap, 3);
+            free(y, layout(64));
+            donate(heap, 3);
+        });
+        assert_eq!(adopt_chain(3), y);
+        assert_ne!(POOL_MASK.load(Ordering::Relaxed) & (1 << 3), 0);
+        assert_eq!(adopt_chain(3), x);
+        assert_eq!(POOL_MASK.load(Ordering::Relaxed) & (1 << 3), 0);
     }
 
     fn exiting_threads_donate() {
@@ -494,6 +519,14 @@ mod tests {
     }
 
     fn stale_bits_and_failed_slabs() {
+        // Out of memory: nothing to zero or move into.
+        let p = alloc(layout(40));
+        // SAFETY: a null target, and a live block of 40 bytes.
+        unsafe {
+            assert!(super::zeroed(ptr::null_mut(), 16).is_null());
+            assert!(moved(ptr::null_mut(), p as *mut u8, layout(40), 64).is_null());
+        }
+        free(p, layout(40));
         assert_eq!(adopt_chain(19), 0);
         assert_eq!(adopt_tail(), None);
         // A mask bit can outlive its chain (another thread adopted

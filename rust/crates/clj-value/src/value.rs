@@ -1954,14 +1954,6 @@ impl Vector {
         }
     }
 
-    /// Whether `other` shares this vector's storage (same
-    /// allocation, hence — vectors are immutable — same items).
-    #[inline]
-    #[must_use]
-    pub fn same_storage(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-
     /// The items from `index` to the end of its 32-item chunk (the
     /// JVM `ChunkedSeq` chunk; empty past the end): borrowed from
     /// generic storage, boxed from typed.
