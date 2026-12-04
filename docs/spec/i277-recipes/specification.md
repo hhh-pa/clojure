@@ -132,3 +132,13 @@ A fusion stays when it matches a single core idiom with the same meaning in any 
 - `update` with an arithmetic fn, `doseq` printing, and `Math/pow` and `Math/abs`.
 
 Each kept fusion re-checks its core vars on every call, and a rebound var (`with-redefs`) takes the ordinary call. The `vm.rs` unit tests cover the declines, fallbacks and error paths for each kept fusion.
+
+### Size-class allocator on Linux
+
+The Linux `clojure-rs` binary allocates through `clj_value::alloc::ClassAlloc` instead of glibc malloc. Blocks of 1 to 1024 bytes with alignment up to 16 come from per-thread free lists in 20 size classes (16 to 1024 bytes), bumped out of 64 KiB slabs from the system allocator. `GlobalAlloc` passes the size back on free, so blocks carry no header. Larger or over-aligned blocks, and large zeroed blocks, go to the system allocator. Other platforms keep the system allocator.
+
+Any thread may free any block; the block joins the freeing thread's list. After a thread frees 256 KiB of one class since its last exchange, it donates that list to a global pool. A thread whose list runs dry adopts a donated chain before bumping new memory. When a thread exits, it donates all its lists and the unused rest of its slab. Slabs are never returned to the system.
+
+The allocator's fast paths stay out of line. Inlined into every allocation site they added 1.1 MB of text, and resident text counts in peak RSS.
+
+The allocator adds `unsafe` code (raw block links and the `GlobalAlloc` impl), so the geiger baseline rises by its count. On the workstation proxy of the `recipes` losers, it cut retired instructions by 1% to 26% (most allocation-heavy: `pohlig_hellman` 26%, `n_queens` 15%). Peak RSS stayed within a few hundred KB of glibc's.
