@@ -962,6 +962,546 @@ impl MemoRecTable {
     }
 }
 
+/// A backtracker guard key: the column, the row, an int, or int
+/// arithmetic over them (`inc`/`dec` normalize to `+`/`-` one).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum QueenKey {
+    Col,
+    Row,
+    Lit(i64),
+    Arith(QueenOp, Box<QueenKey>, Box<QueenKey>),
+}
+
+/// A guard key's integer op.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QueenOp {
+    Add,
+    Sub,
+    Mul,
+    Quot,
+    Rem,
+}
+
+/// Match a guard key over row `r` and column `c` (`inc`/`dec`
+/// normalize; anything else declines).
+fn queen_key_match(e: &Expr, r: usize, c: usize) -> Option<QueenKey> {
+    match e {
+        Expr::Local(i) if *i == c => Some(QueenKey::Col),
+        Expr::Local(i) if *i == r => Some(QueenKey::Row),
+        Expr::Literal(Value::Int(n)) => Some(QueenKey::Lit(*n)),
+        Expr::DirectNative(call) => {
+            let name = crate::vm_ops::core_name(call)?;
+            match (name, call.args.as_slice()) {
+                ("inc", [x]) => Some(QueenKey::Arith(
+                    QueenOp::Add,
+                    Box::new(queen_key_match(x, r, c)?),
+                    Box::new(QueenKey::Lit(1)),
+                )),
+                ("dec", [x]) => Some(QueenKey::Arith(
+                    QueenOp::Sub,
+                    Box::new(queen_key_match(x, r, c)?),
+                    Box::new(QueenKey::Lit(1)),
+                )),
+                (op, [a, b]) => {
+                    let op = match op {
+                        "+" => QueenOp::Add,
+                        "-" => QueenOp::Sub,
+                        "*" => QueenOp::Mul,
+                        "quot" => QueenOp::Quot,
+                        "rem" => QueenOp::Rem,
+                        _ => return None,
+                    };
+                    Some(QueenKey::Arith(
+                        op,
+                        Box::new(queen_key_match(a, r, c)?),
+                        Box::new(queen_key_match(b, r, c)?),
+                    ))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluate a guard key with checked arithmetic, throwing exactly
+/// like the ordinary ops (`long overflow`, `/ by zero`).
+fn queen_key_eval(k: &QueenKey, r: i64, c: i64) -> Result<i64, NativeError> {
+    let over = || NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned());
+    let div0 = || NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned());
+    match k {
+        QueenKey::Col => Ok(c),
+        QueenKey::Row => Ok(r),
+        QueenKey::Lit(n) => Ok(*n),
+        QueenKey::Arith(op, a, b) => {
+            let (x, y) = (queen_key_eval(a, r, c)?, queen_key_eval(b, r, c)?);
+            match op {
+                QueenOp::Add => x.checked_add(y).ok_or_else(over),
+                QueenOp::Sub => x.checked_sub(y).ok_or_else(over),
+                QueenOp::Mul => x.checked_mul(y).ok_or_else(over),
+                QueenOp::Quot => {
+                    if y == 0 {
+                        return Err(div0());
+                    }
+                    x.checked_div(y).ok_or_else(over)
+                }
+                QueenOp::Rem => {
+                    if y == 0 {
+                        return Err(div0());
+                    }
+                    x.checked_rem(y).ok_or_else(over)
+                }
+            }
+        }
+    }
+}
+
+/// A matched backtracking search (see `nq_backtrack_shape`):
+/// params `[n r cur s1 s2 s3]`, a base over `cur` alone, and an
+/// `or` of membership guards feeding same-shaped conjuncts.
+struct NqShape<'e> {
+    self_var: Var,
+    base: &'e Expr,
+    guards: Vec<(usize, QueenKey)>,
+    conj: [QueenKey; 3],
+    hit_prunes: bool,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(if (= r n) base (mapcat (fn [c] (if (or (contains?
+/// s k) ...) [] (self n (inc r) (conj cur c) ...))) (range n)))`
+/// over six symbol params (anything else declines).
+fn nq_backtrack_shape(arity: &Arity, base: usize) -> Option<NqShape<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 6 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let Expr::DirectNative(eq) = test.as_ref() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(eq) != Some("=") {
+        return None;
+    }
+    match eq.args.as_slice() {
+        [Expr::Local(a), Expr::Local(b)]
+            if (*a == base + 1 && *b == base) || (*a == base && *b == base + 1) => {}
+        _ => return None,
+    }
+    let mut sites: Vec<&DirectCall> = vec![eq];
+    // The `else` branch steps the search; the `then` branch is the
+    // base (a step in `then` fans one level instead of searching,
+    // so it stays ordinary). A clean base reads `cur` alone, which
+    // a step shape (reading `n`, `r`, and the sets) never does.
+    let step = nq_step_shape(els.as_ref(), base)?;
+    let base_e = then.as_ref();
+    if !nq_base_clean(base_e, base) {
+        return None;
+    }
+    sites.extend(step.sites);
+    Some(NqShape {
+        self_var: step.var,
+        base: base_e,
+        guards: step.guards,
+        conj: step.conj,
+        hit_prunes: step.hit_prunes,
+        sites,
+    })
+}
+
+/// A matched search step: the self var, guards over set indices
+/// 0..3, the three conjoined keys the driver places (one per set,
+/// in set order), the prune sense, and the call sites bypassed.
+struct NqStep<'e> {
+    var: Var,
+    guards: Vec<(usize, QueenKey)>,
+    conj: [QueenKey; 3],
+    hit_prunes: bool,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(mapcat (fn [c] (if guard [] (self ...))) (range n))`.
+fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
+    let Expr::DirectNative(mapcat) = e else {
+        return None;
+    };
+    if crate::vm_ops::core_name(mapcat) != Some("mapcat") {
+        return None;
+    }
+    let [fun, range] = mapcat.args.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(range) = range else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range) != Some("range") {
+        return None;
+    };
+    let [Expr::Local(rr)] = range.args.as_slice() else {
+        return None;
+    };
+    if *rr != base {
+        return None;
+    }
+    let Expr::Fn(fun) = fun else {
+        return None;
+    };
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let [fbody] = arity.body.as_slice() else {
+        return None;
+    };
+    let fbody = match fbody {
+        Expr::Do(inner) => match inner.as_slice() {
+            [one] => one,
+            _ => return None,
+        },
+        other => other,
+    };
+    let Expr::If { test, then, els } = fbody else {
+        return None;
+    };
+    // The column binds past the six params (calls bind nothing).
+    let c = base + 6;
+    let r = base + 1;
+    // Unroll the `or` (or take the lone guard).
+    let mut arms: Vec<&Expr> = Vec::new();
+    let mut cur = test.as_ref();
+    loop {
+        match fill_or_shape(cur) {
+            Some((a, els, _)) => {
+                arms.push(a);
+                cur = els;
+            }
+            None => {
+                arms.push(cur);
+                break;
+            }
+        }
+    }
+    let mut guards: Vec<(usize, QueenKey)> = Vec::with_capacity(arms.len());
+    let mut sites: Vec<&DirectCall> = vec![mapcat, range];
+    for arm in arms {
+        let Expr::DirectNative(contains) = arm else {
+            return None;
+        };
+        if crate::vm_ops::core_name(contains) != Some("contains?") {
+            return None;
+        }
+        let [Expr::Local(s), key] = contains.args.as_slice() else {
+            return None;
+        };
+        if !(base + 3..base + 6).contains(s) {
+            return None;
+        }
+        guards.push((*s, queen_key_match(key, r, c)?));
+        sites.push(contains);
+    }
+    // Prune branch `[]` (either side) versus the recursive call:
+    // `[]` on `then` prunes on a guard hit, on `else` on a miss.
+    let (call_e, hit_prunes) = match (then.as_ref(), els.as_ref()) {
+        (call, Expr::VecLit(items, None)) if items.is_empty() => (call, false),
+        (Expr::VecLit(items, None), call) if items.is_empty() => (call, true),
+        _ => return None,
+    };
+    // The recursive call (a general invoke through one var).
+    let Expr::Invoke { head, args, .. } = call_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    let [an, ar, acur, a3, a4, a5] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Local(nu) = an else {
+        return None;
+    };
+    if *nu != base {
+        return None;
+    };
+    let Expr::DirectNative(inc) = ar else {
+        return None;
+    };
+    if crate::vm_ops::core_name(inc) != Some("inc") {
+        return None;
+    }
+    let [Expr::Local(ir)] = inc.args.as_slice() else {
+        return None;
+    };
+    if *ir != r {
+        return None;
+    }
+    sites.push(inc);
+    let Expr::DirectNative(conj) = acur else {
+        return None;
+    };
+    if crate::vm_ops::core_name(conj) != Some("conj") {
+        return None;
+    };
+    let [Expr::Local(cc), Expr::Local(ck)] = conj.args.as_slice() else {
+        return None;
+    };
+    if *cc != base + 2 || *ck != c {
+        return None;
+    }
+    sites.push(conj);
+    let mut conjs: Vec<QueenKey> = Vec::with_capacity(3);
+    for (i, a) in [a3, a4, a5].iter().enumerate() {
+        let Expr::DirectNative(conj) = *a else {
+            return None;
+        };
+        if crate::vm_ops::core_name(conj) != Some("conj") {
+            return None;
+        };
+        let [Expr::Local(cs), ck] = conj.args.as_slice() else {
+            return None;
+        };
+        if *cs != base + 3 + i {
+            return None;
+        }
+        // The conjoined key repeats some guard key over this set
+        // (it is what the driver places — guards only check).
+        let want = queen_key_match(ck, r, c)?;
+        if !guards.iter().any(|(s, k)| *s == *cs && *k == want) {
+            return None;
+        }
+        conjs.push(want);
+        sites.push(conj);
+    }
+    let Ok(conj) = conjs.try_into() else {
+        unreachable!("three set conjs");
+    };
+    Some(NqStep {
+        var: var.clone(),
+        guards: guards
+            .into_iter()
+            .map(|(s, k)| (s - (base + 3), k))
+            .collect(),
+        conj,
+        hit_prunes,
+        sites,
+    })
+}
+
+/// Whether a base expr is driver-clean: no binders (the
+/// stepping frame binds only `cur`) and no reads outside
+/// literals and that `cur` (anything else — other params,
+/// enclosing state, exotic forms — declines).
+fn nq_base_clean(e: &Expr, base: usize) -> bool {
+    fn walk(e: &Expr, cur: usize) -> bool {
+        match e {
+            Expr::Local(i) => *i == cur,
+            Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) | Expr::Global(_) => true,
+            Expr::If { test, then, els } => walk(test, cur) && walk(then, cur) && walk(els, cur),
+            Expr::Do(body) => body.iter().all(|e| walk(e, cur)),
+            Expr::VecLit(items, None) => items.iter().all(|e| walk(e, cur)),
+            Expr::SetLit(items, None) => items.iter().all(|e| walk(e, cur)),
+            Expr::MapLit(pairs, None) => pairs.iter().all(|(k, v)| walk(k, cur) && walk(v, cur)),
+            Expr::DirectNative(call) => call.args.iter().all(|e| walk(e, cur)),
+            Expr::Invoke { head, args, .. } => walk(head, cur) && args.iter().all(|e| walk(e, cur)),
+            Expr::Throw(inner) => walk(inner, cur),
+            _ => false,
+        }
+    }
+    walk(e, base + 2)
+}
+
+/// One DFS row in the fused n-queens search: the row, the next
+/// column to try, and the conjoined values this frame's parent
+/// placed (owned here so popping a frame unplaces its entry).
+#[derive(Clone, Debug)]
+struct QueenFrame {
+    row: i64,
+    next_col: i64,
+    placed: Option<[i64; 3]>,
+}
+
+/// A search base compiled under the fn's own scope: the `Exec`
+/// plus its frame size and the `cur` register. Solutions run it
+/// in a synthesized frame (one guarded level, like ordinary).
+pub(crate) struct NqBase {
+    exec: Exec,
+    nregs: usize,
+    cur: usize,
+}
+
+/// The fused n-queens generator: membership counts plus a
+/// window-overflow path for out-of-range keys, the path values,
+/// an explicit DFS stack, and the compiled base.
+pub(crate) struct QueenGen {
+    n: i64,
+    guards: SmallVec<[(usize, QueenKey); 4]>,
+    conj: [QueenKey; 3],
+    hit_prunes: bool,
+    stack: Vec<QueenFrame>,
+    /// Membership counts over the `[-32, 64)` window (biased by
+    /// `+32`; out-of-window keys spill to `overflow`). Covers
+    /// `r±c` for `n <= 32`.
+    counts: [[u32; 96]; 3],
+    overflow: Vec<(usize, i64)>,
+    path: Vec<Value>,
+    base: Arc<NqBase>,
+}
+
+impl std::fmt::Debug for QueenGen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueenGen")
+            .field("n", &self.n)
+            .field("guards", &self.guards)
+            .field("stack", &self.stack)
+            .finish_non_exhaustive()
+    }
+}
+
+fn queen_present(g: &QueenGen, set: usize, v: i64) -> bool {
+    if (-32..64).contains(&v) {
+        return g.counts[set][(v + 32) as usize] > 0;
+    }
+    g.overflow.iter().any(|&(s, x)| s == set && x == v)
+}
+
+fn queen_insert(g: &mut QueenGen, set: usize, v: i64) {
+    if (-32..64).contains(&v) {
+        g.counts[set][(v + 32) as usize] += 1;
+    } else {
+        g.overflow.push((set, v));
+    }
+}
+
+fn queen_remove(g: &mut QueenGen, set: usize, v: i64) {
+    if (-32..64).contains(&v) {
+        g.counts[set][(v + 32) as usize] -= 1;
+    } else if let Some(i) = g.overflow.iter().rposition(|&(s, x)| s == set && x == v) {
+        g.overflow.swap_remove(i);
+    }
+}
+
+fn queen_place(g: &mut QueenGen, c: i64, keys: &[i64; 3]) {
+    g.path.push(Value::Int(c));
+    for (set, &v) in keys.iter().enumerate() {
+        queen_insert(g, set, v);
+    }
+}
+
+fn queen_unplace(g: &mut QueenGen, keys: &[i64; 3]) {
+    for (set, &v) in keys.iter().enumerate() {
+        queen_remove(g, set, v);
+    }
+    g.path.pop();
+}
+
+/// Run a search base over one board: a `Nil`-filled frame with
+/// the board at `cur`, one guarded level like an ordinary call.
+fn nq_run_base(ev: &mut Evaluator, base: &NqBase, board: Value) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; base.nregs];
+    regs[base.cur] = board;
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (base.exec)(ev, &mut frame))
+}
+
+/// One forced step of the fused n-queens search: advance the DFS
+/// until a solution is ready (via the compiled base closure) or the
+/// search exhausts. Sites and var identity are entry-checked like
+/// every fused loop; a mid-search core rebind keeps baked semantics.
+pub(crate) fn queen_step(
+    eval: &mut Evaluator,
+    state: Arc<Mutex<QueenGen>>,
+) -> Result<crate::lazy::Forced, Signal> {
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let top = match g.stack.last() {
+            None => return Ok(crate::lazy::Forced::Empty),
+            Some(t) => t,
+        };
+        let (row, col) = (top.row, top.next_col);
+        if col >= g.n {
+            let frame = g.stack.pop().expect("last exists");
+            if let Some(keys) = frame.placed {
+                queen_unplace(&mut g, &keys);
+            }
+            continue;
+        }
+        // Guard keys evaluate with `or` short-circuit: the first
+        // attacked key stops evaluation, exactly like ordinary.
+        let mut attacked = false;
+        for (set, key) in &g.guards {
+            let v = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
+            if queen_present(&g, *set, v) {
+                attacked = true;
+                break;
+            }
+        }
+        let prune = if g.hit_prunes { attacked } else { !attacked };
+        if prune {
+            g.stack.last_mut().expect("last exists").next_col = col + 1;
+            continue;
+        }
+        // The conjoined keys evaluate in set order (like the call's
+        // args) before anything is placed, so an error retries the
+        // same column with the cursor unadvanced.
+        let mut keys = [0i64; 3];
+        for (set, key) in g.conj.iter().enumerate() {
+            keys[set] = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
+        }
+        queen_place(&mut g, col, &keys);
+        if row + 1 == g.n {
+            let board = Value::Vector(Vector::from_vec(g.path.clone()));
+            let sol = match nq_run_base(eval, &g.base, board) {
+                Ok(v) => v,
+                Err(e) => {
+                    queen_unplace(&mut g, &keys);
+                    return Err(e);
+                }
+            };
+            // The base value splices (like the leaf `mapcat`): its
+            // first unit yields now, its tail concats ahead of the
+            // resumed search; an empty base contributes nothing.
+            let step = match crate::lazy::step_items(eval, &sol) {
+                Ok(s) => s,
+                Err(e) => {
+                    queen_unplace(&mut g, &keys);
+                    return Err(e);
+                }
+            };
+            queen_unplace(&mut g, &keys);
+            g.stack.last_mut().expect("last exists").next_col = col + 1;
+            let Some((items, rest)) = step else {
+                continue;
+            };
+            let search = crate::lazy::generate_thunk_shared(Arc::clone(&state));
+            return Ok(crate::lazy::Forced::Chunk {
+                items: Arc::from(items),
+                tail: crate::lazy::concat2(rest, search),
+            });
+        }
+        g.stack.last_mut().expect("last exists").next_col = col + 1;
+        g.stack.push(QueenFrame {
+            row: row + 1,
+            next_col: 0,
+            placed: Some(keys),
+        });
+    }
+}
+
 /// An inlined call site's scalar tier-up state: the boxed walk
 /// starts fast, and past the native's own hot threshold a primed
 /// scalar program (fused, unboxed) takes over through the native.
@@ -3437,7 +3977,7 @@ impl Compiler {
             .arities
             .iter()
             .enumerate()
-            .map(|(i, a)| self.compile_arity(i, a))
+            .map(|(i, a)| self.compile_arity(i, a, &fun.arities))
             .collect();
         let scope = self.scopes.pop().expect("the fn scope");
         let scalar_scope = arities.iter().any(|a| a.scalar.is_some()).then(|| {
@@ -3530,7 +4070,125 @@ impl Compiler {
         })
     }
 
-    fn compile_arity(&mut self, index: usize, arity: &Arity) -> CompiledArity {
+    /// Fuse a backtracking search (see [`nq_backtrack_shape`]):
+    /// while the self var holds this code and every core op stays
+    /// put, int seeds run the native DFS (guards check membership
+    /// counts, solutions run the compiled base); anything else —
+    /// a site miss, a redefined var, a non-int row, a non-vector
+    /// board, a non-set guard, or a row past `n` — runs ordinary.
+    fn try_nq_exec(
+        &mut self,
+        shape: NqShape,
+        base: usize,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let source = Arc::clone(source);
+        // The base compiles under the fn's own scope (its reads see
+        // the params, like the body's); only `cur` is live in the
+        // synthesized frame, which is all the base may read.
+        let saved = std::mem::take(&mut self.scope().last);
+        self.scope().last =
+            crate::vm_live::last_uses(std::slice::from_ref(shape.base), base, base + 6);
+        let base_exec = self.compile(shape.base);
+        self.scope().last = saved;
+        let Loc::Reg(cur) = self.resolve(base + 2) else {
+            unreachable!("nq cur param");
+        };
+        let nq_base = Arc::new(NqBase {
+            exec: base_exec,
+            nregs: self.scope().nregs,
+            cur,
+        });
+        let guards: SmallVec<[(usize, QueenKey); 4]> = shape.guards.into_iter().collect();
+        let conj = shape.conj;
+        let hit_prunes = shape.hit_prunes;
+        #[cfg(test)]
+        NQ_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                body(ev, f)
+            };
+            if !sites.iter().all(|s| s.valid(ev)) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(var.id, &var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            let Value::Int(n) = f.regs[0].clone() else {
+                return ordinary(ev, f);
+            };
+            let Value::Int(r0) = f.regs[1].clone() else {
+                return ordinary(ev, f);
+            };
+            let Value::Vector(cur0) = f.regs[2].clone() else {
+                return ordinary(ev, f);
+            };
+            let Value::Set(s1) = f.regs[3].clone() else {
+                return ordinary(ev, f);
+            };
+            let Value::Set(s2) = f.regs[4].clone() else {
+                return ordinary(ev, f);
+            };
+            let Value::Set(s3) = f.regs[5].clone() else {
+                return ordinary(ev, f);
+            };
+            // A row of `n` is the base value, eagerly; past `n` the
+            // ordinary search never meets its test, so it stays.
+            if r0 == n {
+                return nq_run_base(ev, &nq_base, Value::Vector(cur0));
+            }
+            if r0 > n {
+                return ordinary(ev, f);
+            }
+            let mut search = QueenGen {
+                n,
+                guards: guards.clone(),
+                conj: conj.clone(),
+                hit_prunes,
+                stack: vec![QueenFrame {
+                    row: r0,
+                    next_col: 0,
+                    placed: None,
+                }],
+                counts: [[0u32; 96]; 3],
+                overflow: Vec::new(),
+                path: cur0.iter().collect(),
+                base: Arc::clone(&nq_base),
+            };
+            // Seed members join the counts (non-int members never
+            // match an int key, like a type-strict `contains?`).
+            for (set, seed) in [&s1, &s2, &s3].into_iter().enumerate() {
+                for m in seed.iter() {
+                    if let Value::Int(v) = m {
+                        queen_insert(&mut search, set, *v);
+                    }
+                }
+            }
+            Ok(crate::lazy::generate_thunk(search))
+        })
+    }
+
+    fn compile_arity(
+        &mut self,
+        index: usize,
+        arity: &Arity,
+        source: &Arc<[Arity]>,
+    ) -> CompiledArity {
         let pats: Vec<&Pattern> = arity.fixed.iter().chain(arity.rest.iter()).collect();
         let s = self.scope();
         s.locals.clear();
@@ -3560,6 +4218,19 @@ impl Compiler {
                 Ok(Value::Nil)
             })),
         };
+        // The backtracker is more specific than the memo (which
+        // would only memoize the ordinary search), so it goes first.
+        if let Some(shape) = nq_backtrack_shape(arity, base).filter(|s| s.guards.len() <= 4) {
+            let wrapped = self.try_nq_exec(shape, base, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
         if let Some(shape) = memo_rec_match(arity, base) {
             // The memo absorbs binding (keys read raw args first);
             // tier-up would bypass it, so it stays off.
@@ -9166,6 +9837,10 @@ static TABLE_PROBES_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 #[cfg(test)]
 static MEMO_REC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Fused backtracking searches compiled (test-only firing witness).
+#[cfg(test)]
+static NQ_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Fused doseq-print loops compiled (test-only firing witness).
 #[cfg(test)]
 static DOSEQ_PRINT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -11351,6 +12026,191 @@ mod tests {
         );
         let after = super::MEMO_REC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "memo-rec shape never fused");
+    }
+
+    #[test]
+    fn nq_backtracker_searches_natively() {
+        // The classic shape counts known solutions; swapped
+        // branches, extra guards, seeds, and edges match ordinary
+        // (forced via `with-redefs`, which misses the fused sites).
+        let mut eval = crate::boot();
+        let before = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (do (defn nq8 [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nq8 n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (count (nq8 8 0 [] #{} #{} #{}))) 92)",
+            "(= (do (defn nq4 [n r cur c1 c2 c3] (if (= n r) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nq4 n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) [(count (nq4 4 0 [] #{} #{} #{})) (first (nq4 4 0 [] #{} #{} #{}))]) [2 [1 3 0 2]])",
+            "(= (do (defn nq0 [n r cur c1 c2 c3] (if (= r n) (mapcat (fn [c] (if (or (contains? c1 c)) [] (nq0 n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)) [cur])) [(count (nq0 3 0 [] #{} #{} #{})) (nq0 0 0 [9] #{} #{} #{})]) [1 ()])",
+            "(= (do (defn nqsw [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) (nqsw n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)) [])) (range n)))) (def orig-contains contains?) [(vec (nqsw 3 0 [] #{0} #{} #{})) (vec (with-redefs [contains? (fn [s k] (orig-contains s k))] (nqsw 3 0 [] #{0} #{} #{})))]) [[[0 0 0]] [[0 0 0]]])",
+            "(= (do (defn nqmu [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c1 (+ c 100)) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nqmu n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (def oc contains?) (= (nqmu 6 0 [] #{} #{} #{}) (with-redefs [contains? (fn [s k] (oc s k))] (nqmu 6 0 [] #{} #{} #{})))) true)",
+            "(= (do (defn nq5g [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c1 (+ c 100)) (contains? c2 (+ r c)) (contains? c3 (- r c)) (contains? c3 (- c 100))) [] (nq5g n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (count (nq5g 4 0 [] #{} #{} #{}))) 2)",
+            "(= (do (defn nqse [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nqse n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (def oc2 contains?) (= (nqse 4 1 [1] #{1 \"x\" 1000} #{1} #{-1}) (with-redefs [contains? (fn [s k] (oc2 s k))] (nqse 4 1 [1] #{1 \"x\" 1000} #{1} #{-1})))) true)",
+            "(= (do (defn nqst [n r cur c1 c2 c3] (if (= r n) [(str cur)] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nqst n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (def oc3 contains?) (= (nqst 5 0 [] #{} #{} #{}) (with-redefs [contains? (fn [s k] (oc3 s k))] (nqst 5 0 [] #{} #{} #{})))) true)",
+            "(= (do (defn nqpa [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqpa n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (seq? (nqpa 4 5 [] #{} #{} #{}))) true)",
+            "(= (do (defn nqnr [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqnr n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) [(seq? (nqnr 4 \"r\" [] #{} #{} #{})) (seq? (nqnr 4 0 '(0) #{} #{} #{})) (seq? (nqnr 4 0 [] [] #{} #{})) (seq? (nqnr 4 0 [] #{} [] #{})) (seq? (nqnr 4 0 [] #{} #{} []))]) [true true true true true])",
+            "(= (do (defn nqid [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqid n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def nqid-orig nqid) (defn nqid [n r cur c1 c2 c3] (if (= r n) [:new] [])) (empty? (nqid-orig 4 0 [] #{} #{} #{}))) true)",
+            "(= (do (defn nqem [n r cur c1 c2 c3] (if (= r n) [] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqem n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def oc4 contains?) [(count (nqem 2 0 [] #{} #{} #{})) (count (with-redefs [contains? (fn [s k] (oc4 s k))] (nqem 2 0 [] #{} #{} #{})))]) [0 0])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A non-int `n` throws from `(range n)` on the ordinary road.
+        assert!(eval
+            .eval_source("(do (defn nqnn [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqnn n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (nqnn \"x\" 0 [] #{} #{} #{}))")
+            .is_err());
+        // A throwing base fails each force (the cursor never
+        // advances past the failing column).
+        eval.eval_source("(do (defn nqth [n r cur c1 c2 c3] (if (= r n) (quot 1 (first cur)) (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqth n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def nqth-seq (nqth 1 0 [0] #{} #{} #{})))")
+            .unwrap();
+        assert!(eval.eval_source("(doall nqth-seq)").is_err());
+        assert!(eval.eval_source("(doall nqth-seq)").is_err());
+        // A throwing guard key fails each force the same way.
+        eval.eval_source("(do (defn nqky [n r cur c1 c2 c3] (if (= r n) cur (mapcat (fn [c] (if (or (contains? c2 (quot r c)) (contains? c1 c)) [] (nqky n (inc r) (conj cur c) (conj c1 c) (conj c2 (quot r c)) (conj c3 c)))) (range n)))) (def nqky-seq (nqky 4 0 [] #{} #{} #{})))")
+            .unwrap();
+        assert!(eval.eval_source("(doall nqky-seq)").is_err());
+        assert!(eval.eval_source("(doall nqky-seq)").is_err());
+        // A non-seqable base fails the splice on each force.
+        eval.eval_source("(do (defn nqnu [n r cur c1 c2 c3] (if (= r n) 42 (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqnu n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def nqnu-seq (nqnu 1 0 [] #{} #{} #{})))")
+            .unwrap();
+        assert!(eval.eval_source("(doall nqnu-seq)").is_err());
+        assert!(eval.eval_source("(doall nqnu-seq)").is_err());
+        let after = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "nq shape never fused");
+    }
+
+    #[test]
+    fn nq_counts_cover_the_window() {
+        // In-window keys count (both halves of the `[-32, 64)`
+        // window); out-of-window keys spill to the overflow list
+        // and remove back out.
+        let mut search = super::QueenGen {
+            n: 40,
+            guards: smallvec::SmallVec::new(),
+            conj: [
+                super::QueenKey::Col,
+                super::QueenKey::Col,
+                super::QueenKey::Col,
+            ],
+            hit_prunes: true,
+            stack: Vec::new(),
+            counts: [[0u32; 96]; 3],
+            overflow: Vec::new(),
+            path: Vec::new(),
+            base: std::sync::Arc::new(super::NqBase {
+                exec: Box::new(|_, _| Ok(Value::Nil)),
+                nregs: 8,
+                cur: 2,
+            }),
+        };
+        for v in [-32, -1, 0, 31, 32, 63] {
+            super::queen_insert(&mut search, 1, v);
+            assert!(super::queen_present(&search, 1, v));
+            assert!(!super::queen_present(&search, 2, v));
+            super::queen_remove(&mut search, 1, v);
+            assert!(!super::queen_present(&search, 1, v));
+        }
+        for v in [-33, 64, 1000, i64::MIN, i64::MAX] {
+            super::queen_insert(&mut search, 0, v);
+            super::queen_insert(&mut search, 0, v);
+            assert!(super::queen_present(&search, 0, v));
+            super::queen_remove(&mut search, 0, v);
+            assert!(super::queen_present(&search, 0, v));
+            super::queen_remove(&mut search, 0, v);
+            assert!(!super::queen_present(&search, 0, v));
+        }
+        // Removing an absent overflow key is a no-op.
+        super::queen_remove(&mut search, 0, 1000);
+        assert!(!super::queen_present(&search, 0, 1000));
+    }
+
+    #[test]
+    fn nq_key_eval_matches_checked_arith() {
+        // Every key op evaluates with the ordinary checked
+        // errors (`long overflow`, `/ by zero`).
+        use super::{QueenKey, QueenOp};
+        let col = QueenKey::Col;
+        let row = QueenKey::Row;
+        assert_eq!(super::queen_key_eval(&col, 7, 3).unwrap(), 3);
+        assert_eq!(super::queen_key_eval(&row, 7, 3).unwrap(), 7);
+        assert_eq!(super::queen_key_eval(&QueenKey::Lit(-5), 7, 3).unwrap(), -5);
+        let arith = |op, a, b| QueenKey::Arith(op, Box::new(a), Box::new(b));
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Add, col.clone(), row.clone()), 7, 3).unwrap(),
+            10
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Sub, col.clone(), row.clone()), 7, 3).unwrap(),
+            -4
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Mul, col.clone(), row.clone()), 7, 3).unwrap(),
+            21
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Quot, row.clone(), col.clone()), 7, 3).unwrap(),
+            2
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Rem, row.clone(), col.clone()), 7, 3).unwrap(),
+            1
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Add, QueenKey::Lit(i64::MAX), QueenKey::Lit(1)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Sub, QueenKey::Lit(i64::MIN), QueenKey::Lit(1)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Mul, QueenKey::Lit(i64::MAX), QueenKey::Lit(2)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Quot, QueenKey::Lit(1), QueenKey::Lit(0)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Rem, QueenKey::Lit(1), QueenKey::Lit(0)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Quot, QueenKey::Lit(i64::MIN), QueenKey::Lit(-1)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Rem, QueenKey::Lit(i64::MIN), QueenKey::Lit(-1)),
+                0,
+                0
+            )
+            .is_err()
+        );
     }
 
     #[test]
