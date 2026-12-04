@@ -2666,9 +2666,8 @@ fn kd_leaf_axis<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<usize> {
     let le_call = core_call(le, "<=", 3)?;
-    let [lo, mid, hi] = le_call.args.as_slice() else {
-        return None;
-    };
+    // Three args: `core_call` pinned the arity.
+    let (lo, mid, hi) = (&le_call.args[0], &le_call.args[1], &le_call.args[2]);
     if fill_local(lo)? != base + 1 + 2 * qi || fill_local(hi)? != base + 2 + 2 * qi {
         return None;
     }
@@ -2744,10 +2743,8 @@ fn kd_leaf_shape<'e>(
             _ => return None,
         };
     }
+    // Both axes set distinct slots (anything else returned above).
     let (x, y) = xy?;
-    if y == usize::MAX {
-        return None;
-    }
     kd_leaf_emit(then.as_ref(), els.as_ref(), x, y)?;
     Some(pt_kw)
 }
@@ -2793,12 +2790,8 @@ fn kd_arm_child<'e>(
             continue;
         }
         let inc = core_call(b, "inc", 1)?;
-        let [Expr::Local(s)] = inc.args.as_slice() else {
-            return None;
-        };
-        if *s != s2 {
-            return None;
-        }
+        // `(inc s2)`: `kd_else_s2` proved the arg a local and the
+        // slot consistent across both arms.
         sites.push(inc);
         updates.push((i, true));
     }
@@ -2815,13 +2808,11 @@ fn kd_arm_shape<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<[KdArm; 2]> {
     let vec = core_call(e, "vec", 1)?;
-    let [arg] = vec.args.as_slice() else {
-        return None;
-    };
+    // One arg: `core_call` pinned the arity.
+    let arg = &vec.args[0];
     let concat = core_call(arg, "concat", 2)?;
-    let [l, r] = concat.args.as_slice() else {
-        return None;
-    };
+    // Two args: `core_call` pinned the arity.
+    let (l, r) = (&concat.args[0], &concat.args[1]);
     sites.push(vec);
     sites.push(concat);
     let l = kd_arm_child(l, base, node, self_id, s2, sites)?;
@@ -2862,13 +2853,14 @@ fn kd_else_s2(then: &Expr, els: &Expr, base: usize) -> Option<usize> {
     let mut s2_slot: Option<usize> = None;
     for arm_e in [then, els] {
         let vec = core_call(arm_e, "vec", 1)?;
-        let [arg] = vec.args.as_slice() else {
-            return None;
-        };
+        // One arg: `core_call` pinned the arity.
+        let arg = &vec.args[0];
         let concat = core_call(arg, "concat", 2)?;
         for call in concat.args.as_slice() {
+            // Non-invokes decline in `kd_arm_child`; the slot scan
+            // skips them.
             let Expr::Invoke { args, .. } = call else {
-                return None;
+                continue;
             };
             for b in args.iter().skip(5) {
                 kd_else_slot(b, base, &mut s2_slot)?;
@@ -2879,16 +2871,12 @@ fn kd_else_s2(then: &Expr, els: &Expr, base: usize) -> Option<usize> {
 }
 
 fn kd_else_shape<'e>(
-    e: &'e Expr,
+    parts: &KdElseParts<'e>,
     base: usize,
     node: usize,
-    self_id: u64,
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<(clj_value::Keyword, clj_value::Keyword, [[KdArm; 2]; 2])> {
-    let Expr::Let { bindings, body } = e else {
-        return None;
-    };
-    let [(Pattern::Symbol(_), init)] = bindings.as_slice() else {
+    let [(Pattern::Symbol(_), init)] = parts.bindings else {
         return None;
     };
     let mul = core_call(init, "*", 2)?;
@@ -2898,22 +2886,15 @@ fn kd_else_shape<'e>(
     };
     let split_kw = kd_field(split_e, node)?;
     sites.push(mul);
-    let [b] = body.as_slice() else {
-        return None;
-    };
-    let Expr::If { test, then, els } = b else {
-        return None;
-    };
-    let zero = core_call(test, "zero?", 1)?;
-    let [ax] = zero.args.as_slice() else {
-        return None;
-    };
+    let zero = core_call(parts.test, "zero?", 1)?;
+    // One arg: `core_call` pinned the arity.
+    let ax = &zero.args[0];
     let axis_kw = kd_field(ax, node)?;
     sites.push(zero);
-    let s2 = kd_else_s2(then.as_ref(), els.as_ref(), base)?;
+    let s2 = kd_else_s2(parts.then, parts.els, base)?;
     let arms = [
-        kd_arm_shape(then.as_ref(), base, node, self_id, s2, sites)?,
-        kd_arm_shape(els.as_ref(), base, node, self_id, s2, sites)?,
+        kd_arm_shape(parts.then, base, node, parts.var.id, s2, sites)?,
+        kd_arm_shape(parts.els, base, node, parts.var.id, s2, sites)?,
     ];
     Some((split_kw, axis_kw, arms))
 }
@@ -2998,11 +2979,10 @@ fn kd_visit_shape(arity: &Arity, base: usize) -> Option<KdVisit<'_>> {
     let mut sites: Vec<&DirectCall> = Vec::new();
     let pt_kw = kd_leaf_shape(leaf.as_ref(), base, node, &mut sites)?;
     let rep_var = rep_var.clone();
-    let self_var = kd_self_var(els.as_ref())?;
-    let (split_kw, axis_kw, arms) =
-        kd_else_shape(els.as_ref(), base, node, self_var.id, &mut sites)?;
+    let parts = kd_self_var(els.as_ref())?;
+    let (split_kw, axis_kw, arms) = kd_else_shape(&parts, base, node, &mut sites)?;
     Some(KdVisit {
-        self_var,
+        self_var: parts.var,
         disj_var,
         ins_var,
         rep_var,
@@ -3015,33 +2995,48 @@ fn kd_visit_shape(arity: &Arity, base: usize) -> Option<KdVisit<'_>> {
     })
 }
 
+/// A kd else's deconstructed split visit (matched once, shared
+/// by `kd_self_var` and `kd_else_shape`): the self var, the `s2`
+/// bindings, and the axis if's test and arms.
+struct KdElseParts<'e> {
+    var: Var,
+    bindings: &'e [(Pattern, Expr)],
+    test: &'e Expr,
+    then: &'e Expr,
+    els: &'e Expr,
+}
+
 /// The recursion target: the first self call's head in the
 /// else arms (every self call must target it).
-fn kd_self_var(els: &Expr) -> Option<Var> {
-    let Expr::Let { body, .. } = els else {
+fn kd_self_var<'e>(els: &'e Expr) -> Option<KdElseParts<'e>> {
+    let Expr::Let { bindings, body } = els else {
         return None;
     };
     let [b] = body.as_slice() else {
         return None;
     };
-    let Expr::If { then, .. } = b else {
+    let Expr::If { test, then, els } = b else {
         return None;
     };
     let vec = core_call(then, "vec", 1)?;
-    let [arg] = vec.args.as_slice() else {
-        return None;
-    };
+    // One arg: `core_call` pinned the arity.
+    let arg = &vec.args[0];
     let concat = core_call(arg, "concat", 2)?;
-    let [l, ..] = concat.args.as_slice() else {
-        return None;
-    };
+    // Two args: the first child call always exists.
+    let l = &concat.args[0];
     let Expr::Invoke { head, .. } = l else {
         return None;
     };
     let Expr::Global(v) = head.as_ref() else {
         return None;
     };
-    Some(v.clone())
+    Some(KdElseParts {
+        var: v.clone(),
+        bindings: bindings.as_slice(),
+        test,
+        then,
+        els,
+    })
 }
 
 /// The serving arity of a helper's code (fixed symbols, no rest).
@@ -3053,14 +3048,9 @@ fn kd_find_arity(code: &Option<Arc<[Arity]>>, n: usize) -> Option<&Arity> {
     })
 }
 
-/// A top-level helper's single body (symbol params only).
-fn kd_helper_body(arity: &Arity, nparams: usize) -> Option<&Expr> {
-    if arity.rest.is_some() || arity.fixed.len() != nparams {
-        return None;
-    }
-    if !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
-        return None;
-    }
+/// A top-level helper's single body (`kd_find_arity` proved the
+/// fixed symbol params).
+fn kd_helper_body(arity: &Arity) -> Option<&Expr> {
     let [body] = arity.body.as_slice() else {
         return None;
     };
@@ -3070,7 +3060,7 @@ fn kd_helper_body(arity: &Arity, nparams: usize) -> Option<&Expr> {
 /// Match `(or (and (some? hi) (< hi rl)) (and (some? lo) (>
 /// lo rh)))` over `[lo hi rl rh]`: the bypassed op sites.
 fn kd_disj_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
-    let body = kd_helper_body(arity, 4)?;
+    let body = kd_helper_body(arity)?;
     let (a0, els, g) = fill_or_shape(body)?;
     if fill_local(els) == Some(g) {
         return None;
@@ -3114,7 +3104,7 @@ fn kd_cmp_slots<'e>(
 }
 
 fn kd_ins_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
-    let body = kd_helper_body(arity, 4)?;
+    let body = kd_helper_body(arity)?;
     let mut arms: Vec<&Expr> = Vec::new();
     let mut cur = body;
     loop {
@@ -3341,7 +3331,7 @@ fn pt_bisect_splits<'e>(b: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<
 }
 
 fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
-    let body = kd_helper_body(arity, 3)?;
+    let body = kd_helper_body(arity)?;
     let Expr::If { test, then, els } = body else {
         return None;
     };
@@ -3508,7 +3498,7 @@ fn pt_tri_items<'e>(body: &'e [Expr], sites: &mut Vec<&'e DirectCall>) -> Option
 }
 
 fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
-    let body = kd_helper_body(arity, 2)?;
+    let body = kd_helper_body(arity)?;
     let Expr::Let { bindings, body } = body else {
         return None;
     };
@@ -5037,7 +5027,7 @@ fn bw_xiprod_d<'e>(d: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
 }
 
 fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
-    let body = kd_helper_body(arity, 8)?;
+    let body = kd_helper_body(arity)?;
     let mut sites: Vec<&DirectCall> = Vec::new();
     let (a, b, c, d) = bw_xiprod_spine(body, &mut sites)?;
     // A=(nth (nth al tt) i), B=(nth (nth a i) j).
@@ -5562,7 +5552,7 @@ fn kd_helpers(
 /// Match `(if (:leaf n) [(:pt n)] (vec (concat (rep (:left
 /// n)) (rep (:right n)))))`: field keywords plus op sites.
 fn kd_rep_shape(arity: &Arity, rep_id: u64) -> Option<(KdRepKws, Vec<&DirectCall>)> {
-    let body = kd_helper_body(arity, 1)?;
+    let body = kd_helper_body(arity)?;
     let Expr::If { test, then, els } = body else {
         return None;
     };
@@ -5745,11 +5735,11 @@ fn kd_visit_inner(
     if matches!(leaf, Value::Nil | Value::Bool(false)) {
         return kd_visit_split(ev, ctx, node, b, out);
     }
-    let Some(pt) = crate::vm_intrinsics::get_of(node, &ctx.pt, None) else {
-        return kd_body_fallback(ev, ctx, node, b, out);
-    };
-    let Value::Vector(ptv) = &pt else {
-        return kd_body_fallback(ev, ctx, node, b, out);
+    // The leaf read proved an unsorted map, so this lookup always
+    // answers; a missing or exotic point still falls back.
+    let ptv = match crate::vm_intrinsics::get_of(node, &ctx.pt, None) {
+        Some(Value::Vector(ptv)) => ptv,
+        _ => return kd_body_fallback(ev, ctx, node, b, out),
     };
     let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
         return kd_body_fallback(ev, ctx, node, b, out);
@@ -5775,13 +5765,12 @@ fn kd_visit_split(
     b: [Option<i64>; 4],
     out: &mut Vec<Value>,
 ) -> Result<(), Signal> {
-    let Some(split) = crate::vm_intrinsics::get_of(node, &ctx.split, None) else {
-        return kd_body_fallback(ev, ctx, node, b, out);
-    };
-    let Some(axis) = crate::vm_intrinsics::get_of(node, &ctx.axis, None) else {
-        return kd_body_fallback(ev, ctx, node, b, out);
-    };
-    let (Value::Int(split), Value::Int(axis)) = (split, axis) else {
+    // The leaf read proved an unsorted map, so both lookups always
+    // answer; missing or exotic coordinates still fall back.
+    let (Some(Value::Int(split)), Some(Value::Int(axis))) = (
+        crate::vm_intrinsics::get_of(node, &ctx.split, None),
+        crate::vm_intrinsics::get_of(node, &ctx.axis, None),
+    ) else {
         return kd_body_fallback(ev, ctx, node, b, out);
     };
     let Some(s2) = split.checked_mul(2) else {
@@ -5789,9 +5778,10 @@ fn kd_visit_split(
     };
     let arm = if axis == 0 { 0 } else { 1 };
     for kid in &ctx.arms[arm] {
-        let Some(kid_node) = crate::vm_intrinsics::get_of(node, &kid.kid, None) else {
-            return kd_body_fallback(ev, ctx, node, b, out);
-        };
+        // The coordinate reads proved an unsorted map, so this
+        // lookup always answers (a missing child reads nil).
+        let kid_node =
+            crate::vm_intrinsics::get_of(node, &kid.kid, None).expect("kd unsorted child lookup");
         let mut nb = b;
         // `s2` is even and below max (its double never overflowed),
         // so `inc` never overflows either.
@@ -5844,17 +5834,17 @@ fn kd_report_inner(
     let Some(leaf) = crate::vm_intrinsics::get_of(node, &ctx.rep.leaf, None) else {
         return kd_report_exotic(ev, ctx, node, out);
     };
+    // The leaf read proved an unsorted map, so these lookups
+    // always answer (missing fields read nil).
     if !matches!(leaf, Value::Nil | Value::Bool(false)) {
-        let Some(pt) = crate::vm_intrinsics::get_of(node, &ctx.rep.pt, None) else {
-            return kd_report_exotic(ev, ctx, node, out);
-        };
+        let pt = crate::vm_intrinsics::get_of(node, &ctx.rep.pt, None)
+            .expect("kd unsorted report point");
         out.push(pt);
         return Ok(());
     }
     for kid in [&ctx.rep.left, &ctx.rep.right] {
-        let Some(kid_node) = crate::vm_intrinsics::get_of(node, kid, None) else {
-            return kd_report_exotic(ev, ctx, node, out);
-        };
+        let kid_node =
+            crate::vm_intrinsics::get_of(node, kid, None).expect("kd unsorted report child");
         kd_report(ev, ctx, &kid_node, out)?;
     }
     Ok(())
@@ -22597,6 +22587,1229 @@ mod tests {
         assert!(after > before, "kd shape never fused");
         let ran_after = super::KD_RAN.load(std::sync::atomic::Ordering::Relaxed);
         assert!(ran_after > ran_before, "kd shape never ran natively");
+    }
+
+    /// The canonical kd helpers (disjoint, inside, report).
+    const KD_HELPERS_277: &str = "(defn kd-d [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh)))) (defn kd-i [lo hi rl rh] (and (some? lo) (some? hi) (>= lo rl) (<= hi rh))) (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node))))))";
+    /// The canonical kd prune/inside tests.
+    const KD_T1_277: &str = "(or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh))";
+    const KD_T2_277: &str = "(and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh))";
+    /// The canonical kd point leaf.
+    const KD_LEAF_277: &str =
+        "(let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))";
+
+    /// The canonical kd split visit over self-call name.
+    fn kd_else_277(name: &str) -> String {
+        format!(
+            "(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) \
+             (vec (concat ({name} (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                              ({name} (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+             (vec (concat ({name} (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                              ({name} (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi)))))"
+        )
+    }
+
+    /// A kd-visit skeleton over tests, report, leaf, and else.
+    fn kd_defn_277(
+        name: &str,
+        t1: &str,
+        t2: &str,
+        rep: &str,
+        t3: &str,
+        leaf: &str,
+        els: &str,
+    ) -> String {
+        format!(
+            "(defn {name} [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+             (cond {t1} [] {t2} {rep} {t3} {leaf} :else {els}))"
+        )
+    }
+
+    /// The canonical kd-visit skeleton with one part replaced.
+    fn kd_canon_277(name: &str) -> String {
+        kd_defn_277(
+            name,
+            KD_T1_277,
+            KD_T2_277,
+            "(kd-r node)",
+            "(:leaf node)",
+            KD_LEAF_277,
+            &kd_else_277(name),
+        )
+    }
+
+    #[test]
+    fn kd_field_axis_declines_277() {
+        // Near-miss fields and axis tests decline (a disjoint query
+        // answers `[]` without visiting).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        // A disjoint query: `[100 200]` never meets `[0 10]`.
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        // A covering query for tests that fall through (prune hits
+        // answer `[]`, the rest report both points).
+        let prune = |name: &str| format!("(= ({name} {tree} 0 10 0 10 0 10 0 10) [])");
+        let report = |name: &str| format!("(= ({name} {tree} 0 10 0 10 0 10 0 10) [[3 7] [8 1]])");
+        for (defn_src, call_src) in [
+            // Fields: shapes, heads, arities, and slots.
+            (
+                kd_defn_277(
+                    "kf1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] 42] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf1"),
+                ),
+                disj("kf1"),
+            ),
+            (
+                kd_defn_277(
+                    "kf2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (node :pt)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf2"),
+                ),
+                disj("kf2"),
+            ),
+            (
+                kd_defn_277(
+                    "kf3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt node :dflt)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf3"),
+                ),
+                disj("kf3"),
+            ),
+            (
+                kd_defn_277(
+                    "kf4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt qxl)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf4"),
+                ),
+                disj("kf4"),
+            ),
+            // Axis calls: shapes, vars, arities, and slots.
+            (
+                kd_defn_277(
+                    "kx1",
+                    "(or 42 (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx1"),
+                ),
+                prune("kx1"),
+            ),
+            (
+                kd_defn_277(
+                    "kx2",
+                    "(or ((fn [a b c d] true) xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx2"),
+                ),
+                prune("kx2"),
+            ),
+            (
+                kd_defn_277(
+                    "kx3",
+                    "(or (kd-d xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx3"),
+                ),
+                prune("kx3"),
+            ),
+            (
+                kd_defn_277(
+                    "kx4",
+                    "(or (kd-d xlo xhi qxl) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx4"),
+                ),
+                "ERR".to_string(),
+            ),
+            (
+                kd_defn_277(
+                    "kx5",
+                    "(or (kd-d 0 xhi qxl qxr) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx5"),
+                ),
+                report("kx5"),
+            ),
+            (
+                kd_defn_277(
+                    "kx6",
+                    "(or (kd-d ylo yhi qxl qxr) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx6"),
+                ),
+                report("kx6"),
+            ),
+            // Axis tests: terminals and arities.
+            (
+                kd_defn_277(
+                    "kt1",
+                    "(let [g (kd-d xlo xhi qxl qxr)] (if g g g))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kt1"),
+                ),
+                report("kt1"),
+            ),
+            (
+                kd_defn_277(
+                    "kt2",
+                    "(kd-d xlo xhi qxl qxr)",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kt2"),
+                ),
+                report("kt2"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            if call_src == "ERR" {
+                assert!(
+                    eval.eval_source(&format!("(kx4 {tree} 0 10 0 10 0 10 0 10)"))
+                        .is_err(),
+                    "{defn_src}"
+                );
+            } else {
+                assert_eq!(
+                    eval.eval_source(&call_src).unwrap().last(),
+                    Some(&Value::Bool(true)),
+                    "{defn_src} / {call_src}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kd_leaf_declines_277() {
+        // Near-miss point leaves decline (a disjoint query answers
+        // `[]` without visiting).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        let leaf = |init: &str, test: &str, then: &str, els: &str| {
+            format!("(let [[x y] {init}] (if {test} {then} {els}))")
+        };
+        let axes = "(and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh))";
+        for (defn_src, call_src) in [
+            // Axis checks: slots, multipliers, and locals.
+            (
+                kd_defn_277(
+                    "kl1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxr (* 2 x) qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl1"),
+                ),
+                disj("kl1"),
+            ),
+            (
+                kd_defn_277(
+                    "kl2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl (* 3 x) qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl2"),
+                ),
+                disj("kl2"),
+            ),
+            (
+                kd_defn_277(
+                    "kl3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl (* 2 qxl) qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl3"),
+                ),
+                disj("kl3"),
+            ),
+            (
+                kd_defn_277(
+                    "kl4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl 42 qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl4"),
+                ),
+                disj("kl4"),
+            ),
+            // Emits: hits and misses.
+            (
+                kd_defn_277(
+                    "ke1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "42", "[]"),
+                    &kd_else_277("ke1"),
+                ),
+                disj("ke1"),
+            ),
+            (
+                kd_defn_277(
+                    "ke2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[]", "[]"),
+                    &kd_else_277("ke2"),
+                ),
+                disj("ke2"),
+            ),
+            (
+                kd_defn_277(
+                    "ke3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[42 y]]", "[]"),
+                    &kd_else_277("ke3"),
+                ),
+                disj("ke3"),
+            ),
+            (
+                kd_defn_277(
+                    "ke4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[y x]]", "[]"),
+                    &kd_else_277("ke4"),
+                ),
+                disj("ke4"),
+            ),
+            (
+                kd_defn_277(
+                    "ke5",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[x y]]", "42"),
+                    &kd_else_277("ke5"),
+                ),
+                disj("ke5"),
+            ),
+            (
+                kd_defn_277(
+                    "ke6",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[x y]]", "[42]"),
+                    &kd_else_277("ke6"),
+                ),
+                disj("ke6"),
+            ),
+            // Leaf shapes: lets, bodies, and tests.
+            (
+                kd_defn_277(
+                    "ks1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "42",
+                    &kd_else_277("ks1"),
+                ),
+                disj("ks1"),
+            ),
+            (
+                kd_defn_277(
+                    "ks2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [x 1] x)",
+                    &kd_else_277("ks2"),
+                ),
+                disj("ks2"),
+            ),
+            (
+                kd_defn_277(
+                    "ks3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x] (:pt node)] x)",
+                    &kd_else_277("ks3"),
+                ),
+                disj("ks3"),
+            ),
+            (
+                kd_defn_277(
+                    "ks4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y & r] (:pt node)] x)",
+                    &kd_else_277("ks4"),
+                ),
+                disj("ks4"),
+            ),
+            (
+                kd_defn_277(
+                    "ks5",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt node)] 1 2)",
+                    &kd_else_277("ks5"),
+                ),
+                disj("ks5"),
+            ),
+            (
+                kd_defn_277(
+                    "ks6",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt node)] 42)",
+                    &kd_else_277("ks6"),
+                ),
+                disj("ks6"),
+            ),
+            (
+                kd_defn_277(
+                    "ks7",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", "42", "[[x y]]", "[]"),
+                    &kd_else_277("ks7"),
+                ),
+                disj("ks7"),
+            ),
+            // Both axes over one slot.
+            (
+                kd_defn_277(
+                    "ks8",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl (* 2 x) qxr) (<= qyl (* 2 x) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("ks8"),
+                ),
+                disj("ks8"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+        // The canonical skeleton fuses and visits.
+        eval.eval_source(&kd_canon_277("kcanon")).unwrap();
+        assert_eq!(
+            eval.eval_source(&format!(
+                "(= (kcanon {tree} 0 10 0 10 0 10 0 10) [[3 7] [8 1]])"
+            ))
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn kd_arm_else_declines_277() {
+        // Near-miss arms and split visits decline.
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        // A split visit over arm bodies.
+        let els = |arm0: &str, arm1: &str| {
+            format!("(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) {arm0} {arm1}))")
+        };
+        let canon0 = "(vec (concat (KC (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) (KC (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))";
+        let canon1 = "(vec (concat (KC (:left node) qxl qxr qyl qyh xlo xhi ylo s2) (KC (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi)))";
+        let arm = |name: &str, template: &str| template.replace("KC", name);
+        // A child call over kid and bounds.
+        let child = |name: &str, kid: &str, b: &str| format!("({name} {kid} qxl qxr qyl qyh {b})");
+        for (defn_src, call_src) in [
+            // Arm children: shapes, vars, arities, and queries.
+            (
+                kd_defn_277(
+                    "ka1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &arm("ka1", canon0).replacen("(:left node)", "42", 1),
+                        &arm("ka1", canon1),
+                    ),
+                ),
+                disj("ka1"),
+            ),
+            (
+                kd_defn_277(
+                    "ka2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} ((fn [a b c d e f g h i] a) (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))",
+                            child("ka2", "(:left node)", "xlo s2 ylo yhi")
+                        ),
+                        &arm("ka2", canon1),
+                    ),
+                ),
+                disj("ka2"),
+            ),
+            (
+                kd_defn_277(
+                    "ka3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} (kd-r (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))",
+                            child("ka3", "(:left node)", "xlo s2 ylo yhi")
+                        ),
+                        &arm("ka3", canon1),
+                    ),
+                ),
+                disj("ka3"),
+            ),
+            (
+                kd_defn_277(
+                    "ka4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        "(vec (concat (ka4 (:left node)) (ka4 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))",
+                        &arm("ka4", canon1),
+                    ),
+                ),
+                disj("ka4"),
+            ),
+            (
+                kd_defn_277(
+                    "ka5",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ka5", "(:left node)", "xlo s2 ylo yhi").replacen(
+                                "qxl qxr qyl qyh",
+                                "xlo qxr qyl qyh",
+                                1
+                            ),
+                            child("ka5", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("ka5", canon1),
+                    ),
+                ),
+                disj("ka5"),
+            ),
+            // Arm bounds: slots and increments.
+            (
+                kd_defn_277(
+                    "kb1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("kb1", "(:left node)", "qxl s2 ylo yhi"),
+                            child("kb1", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("kb1", canon1),
+                    ),
+                ),
+                disj("kb1"),
+            ),
+            (
+                kd_defn_277(
+                    "kb2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("kb2", "(:left node)", "42 s2 ylo yhi"),
+                            child("kb2", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("kb2", canon1),
+                    ),
+                ),
+                disj("kb2"),
+            ),
+            (
+                kd_defn_277(
+                    "kc4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} 42))",
+                            child("kc4", "(:left node)", "xlo s2 ylo yhi")
+                        ),
+                        &arm("kc4", canon1),
+                    ),
+                ),
+                disj("kc4"),
+            ),
+            // Arm shapes: `vec` over `concat` pairs.
+            // (Non-`vec`/`concat` arm0 declines in `kd_self_var` first;
+            // not repeated.)
+            (
+                kd_defn_277(
+                    "kc3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat 42 {}))",
+                            child("kc3", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("kc3", canon1),
+                    ),
+                ),
+                disj("kc3"),
+            ),
+            // Bound slots: increments and fresh locals.
+            (
+                kd_defn_277(
+                    "ko1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ko1", "(:left node)", "(inc 42) s2 ylo yhi"),
+                            child("ko1", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("ko1", canon1),
+                    ),
+                ),
+                disj("ko1"),
+            ),
+            (
+                kd_defn_277(
+                    "ko2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &arm("ko2", canon0),
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ko2", "(:left node)", "xlo xhi ylo s2"),
+                            child("ko2", "(:right node)", "xlo xhi (inc xlo) yhi")
+                        ),
+                    ),
+                ),
+                disj("ko2"),
+            ),
+            (
+                kd_defn_277(
+                    "ko3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ko3", "(:left node)", "(inc xlo) s2 ylo yhi"),
+                            child("ko3", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("ko3", canon1),
+                    ),
+                ),
+                disj("ko3"),
+            ),
+            // Split visits: lets, inits, bodies, and tests.
+            (
+                kd_defn_277(
+                    "kv2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &format!(
+                        "(let [s2 (* 2 (:split node)) t 1] {})",
+                        "(if (zero? (:axis node)) ARM0 ARM1)"
+                    )
+                    .replace("ARM0", &arm("kv2", canon0))
+                    .replace("ARM1", &arm("kv2", canon1)),
+                ),
+                disj("kv2"),
+            ),
+            (
+                kd_defn_277(
+                    "kv3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &format!(
+                        "(let [s2 (* 3 (:split node))] {})",
+                        "(if (zero? (:axis node)) ARM0 ARM1)"
+                    )
+                    .replace("ARM0", &arm("kv3", canon0))
+                    .replace("ARM1", &arm("kv3", canon1)),
+                ),
+                disj("kv3"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn kd_visit_self_declines_277() {
+        // Near-miss visit nests and self vars decline.
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        // A hand-written visit nest (cond cannot spell these).
+        let nest = |e1: &str, r1: &str| format!("(if {t1} {e1} {r1})", t1 = KD_T1_277);
+        let nest2 = |e2: &str, r2: &str| format!("(if {t2} {e2} {r2})", t2 = KD_T2_277);
+        let nest3 = |leaf: &str, els: &str| format!("(if (:leaf node) {leaf} {els})");
+        for (defn_src, call_src) in [
+            // Visit nests: arities, bodies, and branches.
+            (
+                "(defn kvn1 [n a b c d e f g h] (if 1 2 3) 4)".to_string(),
+                "(= (kvn1 0 0 0 0 0 0 0 0 0) 4)".to_string(),
+            ),
+            (
+                format!(
+                    "(defn kvn2 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "42",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, &kd_else_277("kvn2")))
+                    )
+                ),
+                format!("(= (kvn2 {tree} 100 200 100 200 0 10 0 10) 42)"),
+            ),
+            (
+                format!(
+                    "(defn kvn3 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[42]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, &kd_else_277("kvn3")))
+                    )
+                ),
+                format!("(= (kvn3 {tree} 100 200 100 200 0 10 0 10) [42])"),
+            ),
+            (
+                format!(
+                    "(defn kvn4 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest("[]", "42")
+                ),
+                disj("kvn4"),
+            ),
+            (
+                format!(
+                    "(defn kvn5 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest("[]", &nest2("(kd-r node)", "42"))
+                ),
+                disj("kvn5"),
+            ),
+            (
+                format!(
+                    "(defn kvn6 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest("[]", &nest2("(kd-r node)", &nest3(KD_LEAF_277, "42")))
+                ),
+                disj("kvn6"),
+            ),
+            (
+                format!(
+                    "(defn kvn7 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, "(if node 1 nil)"))
+                    )
+                ),
+                disj("kvn7"),
+            ),
+            (
+                format!(
+                    "(defn kvn8 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, "(if nil 1 nil)"))
+                    )
+                ),
+                disj("kvn8"),
+            ),
+            (
+                format!(
+                    "(defn kvn9 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, "(if :else 1 42)"))
+                    )
+                ),
+                disj("kvn9"),
+            ),
+            // Reports: shapes, heads, arities, and slots.
+            (
+                format!(
+                    "(defn kvr1 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "42",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr1"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr1"),
+            ),
+            (
+                format!(
+                    "(defn kvr2 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "(node)",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr2"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr2"),
+            ),
+            (
+                format!(
+                    "(defn kvr3 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "(kd-r node 1)",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr3"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr3"),
+            ),
+            (
+                format!(
+                    "(defn kvr4 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "(kd-r qxl)",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr4"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr4"),
+            ),
+            // (kvr5 leaf-miss declines like ks1; not repeated.)
+            // Self vars: lets, bodies, and first calls.
+            (
+                kd_defn_277(
+                    "kw1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "42",
+                ),
+                disj("kw1"),
+            ),
+            (
+                kd_defn_277(
+                    "kw2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] 1 2)",
+                ),
+                disj("kw2"),
+            ),
+            (
+                kd_defn_277(
+                    "kw3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] 42)",
+                ),
+                disj("kw3"),
+            ),
+            (
+                kd_defn_277(
+                    "kw4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) 42 43))",
+                ),
+                disj("kw4"),
+            ),
+            (
+                kd_defn_277(
+                    "kw6",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) (vec (concat (node) 43)) 44))",
+                ),
+                disj("kw6"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn kd_helpers_decline_277() {
+        // Near-miss disjoint/inside helpers decline at runtime
+        // resolution (each mutant gets a fresh evaluator).
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let setup = |eval: &mut crate::Evaluator, disj: &str, ins: &str| {
+            eval.eval_source(&format!(
+                "(defn kd-dh [lo hi rl rh] {disj}) \
+                 (defn kd-ih [lo hi rl rh] {ins}) \
+                 (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node)))))) \
+                 (defn kd-vh [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-dh xlo xhi qxl qxr) (kd-dh ylo yhi qyl qyh)) [] \
+                         (and (kd-ih xlo xhi qxl qxr) (kd-ih ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) {leaf} \
+                         :else {els}))",
+                leaf = KD_LEAF_277,
+                els = kd_else_277("kd-vh"),
+            ))
+            .unwrap();
+        };
+        let ins = "(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))";
+        for (d, i, want) in [
+            // A three-arm inside (padded past the call-inline
+            // threshold so the visit still fuses).
+            (
+                "(or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh)))",
+                "(and (some? lo) (>= lo rl) (<= (max (min hi 100) 0) rh))",
+                "[[3 7] [8 1]]",
+            ),
+            // A single-arm disjoint terminal (padded past the
+            // call-inline threshold so the visit still fuses).
+            (
+                "(let [t (and (some? hi) (< hi rl) (> lo -999) (< hi 999) (>= lo lo) (<= hi hi) (= lo lo) (not= hi 999))] (if t t t))",
+                ins,
+                "[[3 7] [8 1]]",
+            ),
+            // Wrong slots (prunes or reports per ordinary truth).
+            (
+                "(or (and (some? lo) (< hi rl)) (and (some? lo) (> lo rh)))",
+                ins,
+                "[[3 7] [8 1]]",
+            ),
+            (
+                "(or (and (some? hi) (< rl hi)) (and (some? lo) (> lo rh)))",
+                ins,
+                "[]",
+            ),
+        ] {
+            let mut eval = crate::boot();
+            setup(&mut eval, d, i);
+            assert_eq!(
+                eval.eval_source(&format!("(= (kd-vh {tree} 0 10 0 10 0 10 0 10) {want})"))
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+                "{d} / {i}"
+            );
+        }
+        // A two-body helper declines resolution too (arities and
+        // patterns filter in `kd_find_arity` first; the first body
+        // is too big to inline away the call shape).
+        {
+            let helper = "(defn kd-dh [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh))) 2)";
+            let mut eval = crate::boot();
+            eval.eval_source(&format!(
+                "{helper} \
+                 (defn kd-ih [lo hi rl rh] {ins}) \
+                 (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node)))))) \
+                 (defn kd-vh [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-dh xlo xhi qxl qxr) (kd-dh ylo yhi qyl qyh)) [] \
+                         (and (kd-ih xlo xhi qxl qxr) (kd-ih ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) {leaf} \
+                         :else {els}))",
+                leaf = KD_LEAF_277,
+                els = kd_else_277("kd-vh"),
+            ))
+            .unwrap();
+            assert_eq!(
+                eval.eval_source(&format!("(= (kd-vh {tree} 0 10 0 10 0 10 0 10) [])"))
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+                "{helper}"
+            );
+        }
+    }
+
+    #[test]
+    fn kd_exotic_fallbacks_277() {
+        // Exotic nodes fall back per node (a narrow query forces
+        // the split descent; the ordinary replay throws past the
+        // missing field).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        eval.eval_source(&kd_canon_277("kdx")).unwrap();
+        for tree in [
+            // A pt-less leaf under a split.
+            "{:leaf false :axis 0 :split 5 :left {:leaf true} :right {:leaf true :pt [8 1]}}",
+            // A split without `:split`, without `:axis`, without a child.
+            "{:leaf false :axis 0 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}",
+            "{:leaf false :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}",
+            "{:leaf false :axis 0 :split 5 :right {:leaf true :pt [8 1]}}",
+        ] {
+            assert!(
+                eval.eval_source(&format!("(kdx {tree} 0 4 0 10 0 10 0 10)"))
+                    .is_err(),
+                "{tree}"
+            );
+        }
+        // An inside report over a `:leaf`-less branch splices the
+        // ordinary report; a pt-less leaf reports nil.
+        assert_eq!(
+            eval.eval_source("(= (kdx {:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:left {:leaf true :pt [1 2]} :right {:leaf true :pt [3 4]}}} 0 10 0 10 0 10 0 10) [[3 7] [1 2] [3 4]])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        assert_eq!(
+            eval.eval_source("(= (kdx {:leaf true} 0 10 0 10 0 10 0 10) [nil])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        // A sorted-map node reports through the ordinary root.
+        assert_eq!(
+            eval.eval_source(
+                "(= (kdx (sorted-map :leaf true :pt [3 7]) 0 10 0 10 0 10 0 10) [[3 7]])"
+            )
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn kd_report_childless_exhausts_depth_277() {
+        // A report branch without a child replays an ordinary
+        // report that never bottoms out (depth-capped, like the
+        // interpreter's own stack guard).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        eval.eval_source(&kd_canon_277("kdx")).unwrap();
+        assert!(
+            eval.eval_source(
+                "(kdx {:leaf false :right {:leaf true :pt [8 1]}} 0 10 0 10 0 10 0 10)"
+            )
+            .is_err()
+        );
+    }
+
+    fn kd_panic_ctx_277(body: super::Exec, root: Value) -> super::KdCtx {
+        let kw = |n: &str| Value::Keyword(clj_value::Keyword::new(None, n));
+        let arm = |n: &str| super::KdArmRt {
+            kid: kw(n),
+            updates: Vec::new(),
+        };
+        super::KdCtx {
+            q: [0, 10, 0, 10],
+            leaf: kw("leaf"),
+            pt: kw("pt"),
+            split: kw("split"),
+            axis: kw("axis"),
+            arms: [[arm("left"), arm("right")], [arm("left"), arm("right")]],
+            rep: super::KdRepRt {
+                leaf: kw("leaf"),
+                pt: kw("pt"),
+                left: kw("left"),
+                right: kw("right"),
+                root,
+            },
+            body: std::sync::Arc::new(body),
+            nregs: 9,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "kd body vector")]
+    fn kd_body_fallback_rejects_non_vectors_277() {
+        // The ordinary body always answers a vector (pristine
+        // sites); a hostile one trips the invariant.
+        let mut eval = crate::boot();
+        let ctx = kd_panic_ctx_277(Box::new(|_, _| Ok(Value::Int(1))), Value::Nil);
+        let mut out = Vec::new();
+        let _ = super::kd_body_fallback(
+            &mut eval,
+            &ctx,
+            &Value::Nil,
+            [None, None, None, None],
+            &mut out,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "kd report vector")]
+    fn kd_report_exotic_rejects_non_vectors_277() {
+        // The ordinary report always answers a vector; a hostile
+        // root trips the invariant.
+        let mut eval = crate::boot();
+        let root = eval.eval_source("(fn [_] 42)").unwrap().pop().unwrap();
+        let ctx = kd_panic_ctx_277(Box::new(|_, _| Ok(Value::Nil)), root);
+        let mut out = Vec::new();
+        let _ = super::kd_report_exotic(&mut eval, &ctx, &Value::Nil, &mut out);
     }
 
     #[test]
