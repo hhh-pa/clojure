@@ -8108,9 +8108,10 @@ fn ts_walk(
             if uv.len() != 3 {
                 return ts_seed(ev, f, fallback, queue, acc);
             }
-            let (Some(v), Some(l), Some(r)) = (uv.get(0), uv.get(1), uv.get(2)) else {
-                return ts_seed(ev, f, fallback, queue, acc);
-            };
+            // `len` is 3: every `get` lands.
+            let v = uv.get(0).expect("len checked");
+            let l = uv.get(1).expect("len checked");
+            let r = uv.get(2).expect("len checked");
             let Value::Int(n) = v else {
                 return ts_seed(ev, f, fallback, queue, acc);
             };
@@ -17617,9 +17618,8 @@ fn ts_head<'e>(
     };
     let empty = core_call(test, "empty?", 1)?;
     sites.push(site_of(empty));
-    let [q_e] = empty.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let q_e = &empty.args[0];
     if fill_local(q_e)? != base || fill_local(then)? != base + 1 {
         return None;
     }
@@ -17643,9 +17643,8 @@ fn ts_peek<'e>(inner: &'e Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -
     }
     let peek = core_call(peek_e, "peek", 1)?;
     sites.push(site_of(peek));
-    let [q_e] = peek.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let q_e = &peek.args[0];
     if fill_local(q_e)? != base {
         return None;
     }
@@ -17666,9 +17665,8 @@ fn ts_nil<'e>(
     };
     let nilp = core_call(test, "nil?", 1)?;
     sites.push(site_of(nilp));
-    let [u_e] = nilp.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let u_e = &nilp.args[0];
     if fill_local(u_e)? != base + 2 {
         return None;
     }
@@ -17681,22 +17679,20 @@ fn ts_drop(drop: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option
     let Expr::Recur(args) = drop else {
         return None;
     };
-    let [pop_e, conj_e] = args.as_slice() else {
-        return None;
-    };
+    // Two args: the recur targets this loop, and anything else is
+    // an analyze-time arity error, never a shape.
+    let (pop_e, conj_e) = (&args[0], &args[1]);
     let pop = core_call(pop_e, "pop", 1)?;
     sites.push(site_of(pop));
-    let [q_e] = pop.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let q_e = &pop.args[0];
     if fill_local(q_e)? != base {
         return None;
     }
     let conj = core_call(conj_e, "conj", 2)?;
     sites.push(site_of(conj));
-    let [acc_e, tomb_e] = conj.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (acc_e, tomb_e) = (&conj.args[0], &conj.args[1]);
     if fill_local(acc_e)? != base + 1 {
         return None;
     }
@@ -17712,23 +17708,21 @@ fn ts_node(node: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option
     let Expr::Recur(args) = node else {
         return None;
     };
-    let [q_e, acc_e] = args.as_slice() else {
-        return None;
-    };
+    // Two args: the recur targets this loop, and anything else is
+    // an analyze-time arity error, never a shape.
+    let (q_e, acc_e) = (&args[0], &args[1]);
     ts_queue_step(q_e, base, sites)?;
     let conj = core_call(acc_e, "conj", 2)?;
     sites.push(site_of(conj));
-    let [acc_e, str_e] = conj.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (acc_e, str_e) = (&conj.args[0], &conj.args[1]);
     if fill_local(acc_e)? != base + 1 {
         return None;
     }
     let str = core_call(str_e, "str", 1)?;
     sites.push(site_of(str));
-    let [nth_e] = str.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let nth_e = &str.args[0];
     ts_nth(nth_e, base, 0, sites)
 }
 
@@ -17736,14 +17730,12 @@ fn ts_node(node: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option
 fn ts_queue_step(q_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
     let conj = core_call(q_e, "conj", 3)?;
     sites.push(site_of(conj));
-    let [pop_e, l_e, r_e] = conj.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned three args.
+    let (pop_e, l_e, r_e) = (&conj.args[0], &conj.args[1], &conj.args[2]);
     let pop = core_call(pop_e, "pop", 1)?;
     sites.push(site_of(pop));
-    let [q_e] = pop.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let q_e = &pop.args[0];
     if fill_local(q_e)? != base {
         return None;
     }
@@ -17755,9 +17747,8 @@ fn ts_queue_step(q_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> O
 fn ts_nth(nth_e: &Expr, base: usize, idx: i64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
     let nth = core_call(nth_e, "nth", 2)?;
     sites.push(site_of(nth));
-    let [u_e, idx_e] = nth.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (u_e, idx_e) = (&nth.args[0], &nth.args[1]);
     if fill_local(u_e)? != base + 2 {
         return None;
     }
@@ -17812,9 +17803,8 @@ fn ts_build_null(
 ) -> Option<()> {
     let eq = core_call(test, "=", 2)?;
     sites.push(site_of(eq));
-    let [nth_e, hash_e] = eq.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (nth_e, hash_e) = (&eq.args[0], &eq.args[1]);
     ts_build_nth(nth_e, base, sites)?;
     if !matches!(hash_e, Expr::Literal(Value::Str(s)) if s.as_ref() == "#") {
         return None;
@@ -17830,9 +17820,8 @@ fn ts_build_null(
     }
     let inc = core_call(inc_e, "inc", 1)?;
     sites.push(site_of(inc));
-    let [pos_e] = inc.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let pos_e = &inc.args[0];
     if fill_local(pos_e)? != base + 1 {
         return None;
     }
@@ -17843,9 +17832,8 @@ fn ts_build_null(
 fn ts_build_nth(nth_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
     let nth = core_call(nth_e, "nth", 2)?;
     sites.push(site_of(nth));
-    let [toks_e, pos_e] = nth.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned two args.
+    let (toks_e, pos_e) = (&nth.args[0], &nth.args[1]);
     if fill_local(toks_e)? != base || fill_local(pos_e)? != base + 1 {
         return None;
     }
@@ -17909,10 +17897,10 @@ fn ts_build_parse(parse_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>)
     let [class_e, member_e, nth_e] = args.as_slice() else {
         return None;
     };
-    let (Some(class), Some(member)) = (str_const(class_e), str_const(member_e)) else {
-        return None;
-    };
-    if &class[..] != "java.lang.Long" || &member[..] != "parseLong" {
+    // The quotes always hold strings (see `static_call`):
+    // anything else fails the class check like a foreign static.
+    let (class, member) = (str_const(class_e), str_const(member_e));
+    if class.as_deref() != Some("java.lang.Long") || member.as_deref() != Some("parseLong") {
         return None;
     }
     ts_build_nth(nth_e, base, sites)?;
@@ -17935,9 +17923,8 @@ fn ts_build_left(left_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -
     }
     let inc = core_call(inc_e, "inc", 1)?;
     sites.push(site_of(inc));
-    let [pos_e] = inc.args.as_slice() else {
-        return None;
-    };
+    // `core_call` pinned one arg.
+    let pos_e = &inc.args[0];
     if fill_local(pos_e)? != base + 1 {
         return None;
     }
@@ -20646,6 +20633,31 @@ mod tests {
                 "{src}"
             );
         }
+        // Near-miss loops decline every matcher arm.
+        for src in [
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? acc) acc (recur (pop q) (conj acc 1))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc 42))) 42)",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q) v 1] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [\"1\" \"#\" \"#\"])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [[x] (peek q)] (if (nil? x) (recur (pop q) (conj acc \"#\")) (recur (pop q) (conj acc (str x)))))))) [\"1\"])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] u (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [\"1\" \"#\" \"#\"])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] u)))) [1 nil nil])",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? q) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY nil)] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) 42 (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) 42)",
+            "(= (try (let [q0 (conj clojure.lang.PersistentQueue/EMPTY nil)] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop acc) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) (catch IllegalStateException _ :err)) :err)",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj q \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY nil)] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc u)) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [nil])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) 42))))) 42)",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj q (str (nth u 0)))))))) [])",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop acc) (nth u 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth acc 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek acc)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [\"#\"])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
     }
 
     #[test]
@@ -20699,10 +20711,101 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(native.last(), ordinary.last());
+        // Past the depth cap the native run declines to the
+        // ordinary recursion with the same value.
+        let mut deep: Vec<String> = (1..=1001).map(|n| format!("\"{n}\"")).collect();
+        deep.extend(vec!["\"#\"".to_owned(); 1002]);
+        let chain = format!("(ts-build [{}] 0)", deep.join(" "));
+        let native = eval.eval_source(&chain).unwrap();
+        let ordinary = eval
+            .eval_source(&format!(
+                "(with-redefs [nth (fn [c i] (tsop c i))] {chain})"
+            ))
+            .unwrap();
+        assert_eq!(native.last(), ordinary.last());
         let after = super::TSBUILD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "tsbuild shape never fused");
         let ran_after = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
         assert!(ran_after > ran_before, "tsbuild shape never ran natively");
+        // Near-miss builders decline every matcher arm.
+        eval.eval_source(
+            "(do (defn tsb-at [toks pos] (if (= (nth toks pos) \"@\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-at toks (inc pos)) [r p2] (tsb-at toks p1)] [[v l r] p2]))) \
+             (defn tsb-nil [toks pos] (if (= (nth toks pos) \"#\") nil (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-nil toks (inc pos)) [r p2] (tsb-nil toks p1)] [[v l r] p2]))) \
+             (defn tsb-3 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos) 0] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-3 toks (inc pos)) [r p2] (tsb-3 toks p1)] [[v l r] p2]))) \
+             (defn tsb-0 [toks pos] (if (= (nth toks pos) \"#\") [0 (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-0 toks (inc pos)) [r p2] (tsb-0 toks p1)] [[v l r] p2]))) \
+             (defn tsb-1pos [toks pos] (if (= (nth toks pos) \"#\") [nil (inc toks)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-1pos toks (inc pos)) [r p2] (tsb-1pos toks p1)] [[v l r] p2]))) \
+             (defn tsb-nt [toks pos] (if (= (nth toks toks) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-nt toks (inc pos)) [r p2] (tsb-nt toks p1)] [[v l r] p2]))) \
+             (defn tsb-e42 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] 42)) \
+             (defn tsb-2b [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-2b toks (inc pos))] [v l]))) \
+             (defn tsb-dv [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [[[x] v] [(Long/parseLong (nth toks pos))] [l p1] (tsb-dv toks (inc pos)) [r p2] (tsb-dv toks p1)] [[v l r] p2]))) \
+             (defn tsb-2f [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-2f toks (inc pos)) [r p2] (tsb-2f toks p1)] pos [[v l r] p2]))) \
+             (defn tsb-v [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-v toks (inc pos)) [r p2] (tsb-v toks p1)] v))) \
+             (defn tsb-3r [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-3r toks (inc pos)) [r p2] (tsb-3r toks p1)] [[v l r] p2 0]))) \
+             (defn tsb-nv [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-nv toks (inc pos)) [r p2] (tsb-nv toks p1)] [v p2]))) \
+             (defn tsb-n2 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-n2 toks (inc pos)) [r p2] (tsb-n2 toks p1)] [[v l] p2]))) \
+             (defn tsb-sl [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-sl toks (inc pos)) [r p2] (tsb-sl toks p1)] [[l l r] p2]))) \
+             (defn tsb-p1 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v 1 [l p1] (tsb-p1 toks (inc pos)) [r p2] (tsb-p1 toks p1)] [[v l r] p2]))) \
+             (defn tsb-12 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (1 2) [l p1] (tsb-12 toks (inc pos)) [r p2] (tsb-12 toks p1)] [[v l r] p2]))) \
+             (defn id2 ([x] x) ([x y] [x y])) \
+             (defn tsb-id [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (id2 (nth toks pos)) [l p1] (tsb-id toks (inc pos)) [r p2] (tsb-id toks p1)] [[v l r] p2]))) \
+             (defn tsb-rad [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos) 16) [l p1] (tsb-rad toks (inc pos)) [r p2] (tsb-rad toks p1)] [[v l r] p2]))) \
+             (defn tsb-int [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Integer/parseInt (nth toks pos)) [l p1] (tsb-int toks (inc pos)) [r p2] (tsb-int toks p1)] [[v l r] p2]))) \
+             (defn tsb-L1 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] [nil 1] [r p2] (tsb-L1 toks p1)] [[v l r] p2]))) \
+             (defn tsb-L42 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (42 toks (inc pos)) [r p2] (tsb-L42 toks p1)] [[v l r] p2]))) \
+             (defn tsb-L1a [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-L1a toks) [r p2] (tsb-L1a toks p1)] [[v l r] p2]))) \
+             (defn tsb-Ltp [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-Ltp pos (inc pos)) [r p2] (tsb-Ltp toks p1)] [[v l r] p2]))) \
+             (defn tsb-Lpt [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-Lpt toks (inc toks)) [r p2] (tsb-Lpt toks p1)] [[v l r] p2]))) \
+             (defn tsb-R1 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-R1 toks (inc pos)) [r p2] [nil 2]] [[v l r] p2]))) \
+             (defn tsb-R42 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-R42 toks (inc pos)) [r p2] (42 toks p1)] [[v l r] p2]))) \
+             (defn other ([t p] [nil 9]) ([t] [nil 0])) \
+             (defn tsb-other [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-other toks (inc pos)) [r p2] (other toks p1)] [[v l r] p2]))) \
+             (defn tsb-R1a [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-R1a toks (inc pos)) [r p2] (tsb-R1a toks)] [[v l r] p2]))) \
+             (defn tsb-Rpt [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-Rpt toks (inc pos)) [r p2] (tsb-Rpt toks toks)] [[v l r] p2]))) \
+            )",
+        )
+        .unwrap();
+        for src in [
+            "(= (tsb-at [\"1\" \"@\" \"@\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-nil [\"#\"] 0) nil)",
+            "(= (tsb-3 [\"#\"] 0) [nil 1 0])",
+            "(= (tsb-0 [\"#\"] 0) [0 1])",
+            "(= (tsb-e42 [\"1\"] 0) 42)",
+            "(= (tsb-2b [\"1\" \"#\"] 0) [1 nil])",
+            "(= (tsb-2f [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-v [\"1\" \"#\" \"#\"] 0) 1)",
+            "(= (tsb-3r [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3 0])",
+            "(= (tsb-nv [\"1\" \"#\" \"#\"] 0) [1 3])",
+            "(= (tsb-n2 [\"1\" \"#\" \"#\"] 0) [[1 nil] 3])",
+            "(= (tsb-sl [\"1\" \"#\" \"#\"] 0) [[nil nil nil] 3])",
+            "(= (tsb-p1 [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-id [\"1\" \"#\" \"#\"] 0) [[\"1\" nil nil] 3])",
+            "(= (tsb-rad [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-int [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-L1 [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 2])",
+            "(= (tsb-R1 [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 2])",
+            "(= (tsb-other [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 9])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        for src in [
+            "(tsb-1pos [\"#\"] 0)",
+            "(tsb-dv [\"1\" \"#\"] 0)",
+            "(tsb-nt [\"#\"] 0)",
+            "(tsb-12 [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-L42 [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-L1a [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-Ltp [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-Lpt [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-R42 [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-R1a [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-Rpt [\"1\" \"#\" \"#\"] 0)",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
     }
 
     #[test]
