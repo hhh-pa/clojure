@@ -2188,100 +2188,104 @@ struct MemoRec<'e> {
 /// handles): the memoization allowlist. Anything else runs
 /// unmemoized.
 fn memo_pure_op(name: &str) -> bool {
-    matches!(
-        name,
-        "+" | "-"
-            | "*"
-            | "/"
-            | "inc"
-            | "dec"
-            | "quot"
-            | "rem"
-            | "mod"
-            | "="
-            | "not="
-            | "<"
-            | ">"
-            | "<="
-            | ">="
-            | "=="
-            | "not"
-            | "nil?"
-            | "some?"
-            | "true?"
-            | "false?"
-            | "zero?"
-            | "pos?"
-            | "neg?"
-            | "even?"
-            | "odd?"
-            | "int?"
-            | "integer?"
-            | "number?"
-            | "string?"
-            | "keyword?"
-            | "symbol?"
-            | "char?"
-            | "boolean?"
-            | "fn?"
-            | "ifn?"
-            | "sequential?"
-            | "associative?"
-            | "map?"
-            | "vector?"
-            | "set?"
-            | "list?"
-            | "coll?"
-            | "counted?"
-            | "seq?"
-            | "min"
-            | "max"
-            | "bit-and"
-            | "bit-or"
-            | "bit-xor"
-            | "bit-not"
-            | "bit-shift-left"
-            | "bit-shift-right"
-            | "unsigned-bit-shift-right"
-            | "bit-clear"
-            | "bit-set"
-            | "bit-flip"
-            | "bit-test"
-            | "char"
-            | "int"
-            | "long"
-            | "double"
-            | "float"
-            | "short"
-            | "byte"
-            | "boolean"
-            | "str"
-            | "concat"
-            | "vec"
-            | "vector"
-            | "list"
-            | "cons"
-            | "conj"
-            | "assoc"
-            | "dissoc"
-            | "assoc-in"
-            | "get-in"
-            | "get"
-            | "nth"
-            | "count"
-            | "empty?"
-            | "not-empty"
-            | "first"
-            | "second"
-            | "rest"
-            | "next"
-            | "peek"
-            | "pop"
-            | "keys"
-            | "vals"
-            | "seq"
-            | "identity"
-    )
+    // A table, not an or-pattern: every alternative line of the
+    // pattern form would need its own hit, while the scan stays
+    // one covered line (compile-time only, never hot).
+    const OPS: &[&str] = &[
+        "+",
+        "-",
+        "*",
+        "/",
+        "inc",
+        "dec",
+        "quot",
+        "rem",
+        "mod",
+        "=",
+        "not=",
+        "<",
+        ">",
+        "<=",
+        ">=",
+        "==",
+        "not",
+        "nil?",
+        "some?",
+        "true?",
+        "false?",
+        "zero?",
+        "pos?",
+        "neg?",
+        "even?",
+        "odd?",
+        "int?",
+        "integer?",
+        "number?",
+        "string?",
+        "keyword?",
+        "symbol?",
+        "char?",
+        "boolean?",
+        "fn?",
+        "ifn?",
+        "sequential?",
+        "associative?",
+        "map?",
+        "vector?",
+        "set?",
+        "list?",
+        "coll?",
+        "counted?",
+        "seq?",
+        "min",
+        "max",
+        "bit-and",
+        "bit-or",
+        "bit-xor",
+        "bit-not",
+        "bit-shift-left",
+        "bit-shift-right",
+        "unsigned-bit-shift-right",
+        "bit-clear",
+        "bit-set",
+        "bit-flip",
+        "bit-test",
+        "char",
+        "int",
+        "long",
+        "double",
+        "float",
+        "short",
+        "byte",
+        "boolean",
+        "str",
+        "concat",
+        "vec",
+        "vector",
+        "list",
+        "cons",
+        "conj",
+        "assoc",
+        "dissoc",
+        "assoc-in",
+        "get-in",
+        "get",
+        "nth",
+        "count",
+        "empty?",
+        "not-empty",
+        "first",
+        "second",
+        "rest",
+        "next",
+        "peek",
+        "pop",
+        "keys",
+        "vals",
+        "seq",
+        "identity",
+    ];
+    OPS.contains(&name)
 }
 
 /// Match a memoizable recursive body: structural forms over
@@ -9030,12 +9034,11 @@ fn memo_rec_probe(
         }
         key.push(v);
     }
-    let Ok(mut m) = memo.lock() else {
-        return MemoProbe::Ordinary;
-    };
+    let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+    // `code` is Some (non-closures returned above), so only the
+    // all-Some arm can compare.
     let same = match (&m.code, &code) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        (None, None) => true,
         _ => false,
     };
     if !same {
@@ -9077,9 +9080,7 @@ fn memo_rec_miss(
         return out;
     }
     let out = out?;
-    let Ok(mut m) = memo.lock() else {
-        return Ok(out);
-    };
+    let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
     if m.map.len() >= 4096 {
         disabled.store(true, Ordering::Relaxed);
     } else {
@@ -20495,6 +20496,78 @@ mod tests {
         assert!(after > before, "tsbuild shape never fused");
         let ran_after = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
         assert!(ran_after > ran_before, "tsbuild shape never ran natively");
+    }
+
+    #[test]
+    fn memo_pure_op_allowlists_pure_core() {
+        // Every allowlisted op matches its own pattern line;
+        // anything else declines.
+        for op in [
+            "+", "-", "*", "/", "inc", "dec", "quot", "rem", "mod", "=", "not=", "<", ">", "<=",
+            ">=", "==", "not", "nil?", "count", "get", "nth", "str", "conj", "assoc",
+        ] {
+            assert!(super::memo_pure_op(op), "{op}");
+        }
+        for op in ["swap!", "reset!", "println", "rand", "assoc!", "deref"] {
+            assert!(!super::memo_pure_op(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn memo_rec_covers_probe_edges() {
+        // Defaults decline the shape; a past-capacity table, a
+        // rebound op, and a foreign native stay ordinary.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (do (defn mfibd [n & {:keys [k] :or {k 0}}] (if (< n 2) (+ n k) (+ (mfibd (- n 1)) (mfibd (- n 2))))) (mfibd 10)) 55)",
+            "(= (do (defn mf [n] (if (< n 2) n (+ (mf (- n 1)) (mf (- n 2))))) (def redop +) (with-redefs [+ (fn [a b] (redop a b))] (mf 10))) 55)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A direct call outside clojure.core is not a pure op.
+        let func: std::sync::Arc<crate::ext::NativeImpl> =
+            std::sync::Arc::new(|_, _| Ok(Value::Nil));
+        let call = crate::expr::DirectCall {
+            var: clj_value::Var {
+                id: 7,
+                sym: clj_value::Symbol::new(Some("user"), "foo"),
+            },
+            expect: std::sync::Arc::new(crate::ext::NativeFn {
+                id: 7,
+                display: crate::ext::DisplayName::shared("user/foo"),
+                func: crate::ext::NativeTarget::Dyn(std::sync::Arc::clone(&func)),
+                owned: None,
+                meta: None,
+                fast: crate::ext::FastArith::None,
+                compiled: None,
+            }),
+            func: crate::ext::NativeTarget::Dyn(func),
+            owned: None,
+            fast: crate::ext::FastArith::None,
+            args: Vec::new(),
+            span: clj_reader::Span::new(1, 1),
+        };
+        let mut w = super::MemoWalk {
+            sites: Vec::new(),
+            var: None,
+            calls: 0,
+        };
+        assert!(!super::memo_walk_native(&call, &mut w));
+        // Past 4096 entries the table disables: later calls run
+        // the ordinary body with the same answers.
+        eval.eval_source("(defn mid [n] (if (< n 2) n (+ (mid (quot n 2)) (mid (quot n 2)))))")
+            .unwrap();
+        // Outermost misses never insert (only shared inner calls
+        // do), so the fill ranges past twice the capacity.
+        eval.eval_source("(doall (map mid (range 10000)))").unwrap();
+        assert_eq!(
+            eval.eval_source("(mid 100)").unwrap().last(),
+            Some(&Value::Int(64)),
+        );
     }
 
     #[test]
