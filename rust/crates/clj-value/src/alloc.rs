@@ -141,11 +141,14 @@ unsafe fn set_word(at: usize, i: usize, value: usize) {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClassAlloc;
 
+// Out of line: inlined into every allocation site, the fast paths
+// add about a megabyte of text (resident, so peak RSS) for no
+// measurable speed.
 // SAFETY: small blocks are distinct `CLASS_SIZES[c] >= size` spans of
 // slabs, 16-byte aligned (slabs are; every class is a multiple of 16),
 // handed out once until freed; everything else is `System`'s.
 unsafe impl GlobalAlloc for ClassAlloc {
-    #[inline]
+    #[inline(never)]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         match class(layout) {
             Some(c) => alloc_small(c) as *mut u8,
@@ -154,7 +157,7 @@ unsafe impl GlobalAlloc for ClassAlloc {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         match class(layout) {
             // SAFETY: `block` came from `alloc_small(c)` (same layout).
