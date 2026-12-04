@@ -1625,6 +1625,962 @@ fn kd_ins_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
     Some(sites)
 }
 
+/// Match `(nth (nth pts i) k)` with exact slots (either `k`
+/// shape: a local or `(- 1 local)`).
+fn pt_nth2(e: &Expr, pts: usize, i: usize, k: PtKey) -> Option<()> {
+    let nth = core_call(e, "nth", 2)?;
+    let [coll, key] = nth.args.as_slice() else {
+        return None;
+    };
+    let inner = core_call(coll, "nth", 2)?;
+    let [pts_e, i_e] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(pts_e)? != pts || fill_local(i_e)? != i {
+        return None;
+    }
+    match k {
+        PtKey::Axis(a) => {
+            if fill_local(key)? != a {
+                return None;
+            }
+        }
+        PtKey::Other(a) => {
+            let sub = core_call(key, "-", 2)?;
+            let [one, av] = sub.args.as_slice() else {
+                return None;
+            };
+            if !matches!(one, Expr::Literal(Value::Int(1))) || fill_local(av)? != a {
+                return None;
+            }
+        }
+        PtKey::Lit(n) => {
+            if !matches!(key, Expr::Literal(Value::Int(m)) if *m == n) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// A projected coordinate: the axis param, one-minus it, or a
+/// literal index.
+#[derive(Clone, Copy)]
+enum PtKey {
+    Axis(usize),
+    Other(usize),
+    Lit(i64),
+}
+
+/// A matched bisect helper (see `pt_bisect_shape`): top-level
+/// `[pts idx ax]`, tuple sort plus subvec split.
+struct PtBisect<'e> {
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(if (<= (count idx) 1) [idx] (let [srt (vec
+/// (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i)
+/// (- 1 ax)) i]) idx)) mid (quot (+ (count srt) 1) 2)]
+/// [(subvec srt 0 mid) (subvec srt mid)]))` over slots 0..3.
+fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
+    let body = kd_helper_body(arity, 3)?;
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let le = core_call(test, "<=", 2)?;
+    let [cnt, one] = le.args.as_slice() else {
+        return None;
+    };
+    let count = core_call(cnt, "count", 1)?;
+    if fill_local(&count.args[0])? != 1 {
+        return None;
+    }
+    if !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    sites.push(le);
+    sites.push(count);
+    let Expr::VecLit(items, None) = then.as_ref() else {
+        return None;
+    };
+    let [Expr::Local(n)] = items.as_slice() else {
+        return None;
+    };
+    if *n != 1 {
+        return None;
+    }
+    let Expr::Let { bindings, body } = els.as_ref() else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), srt_init),
+        (Pattern::Symbol(_), mid_init),
+    ] = bindings.as_slice()
+    else {
+        return None;
+    };
+    let srt_vec = core_call(srt_init, "vec", 1)?;
+    let [srt_arg] = srt_vec.args.as_slice() else {
+        return None;
+    };
+    let sort = core_call(srt_arg, "sort-by", 2)?;
+    let [keyfn_e, coll_e] = sort.args.as_slice() else {
+        return None;
+    };
+    if fill_local(coll_e)? != 1 {
+        return None;
+    }
+    sites.push(srt_vec);
+    sites.push(sort);
+    let Expr::Fn(keyfn) = keyfn_e else {
+        return None;
+    };
+    let [karity] = &keyfn.arities[..] else {
+        return None;
+    };
+    if karity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    // The keyfn nests in `srt`'s init (visible 3): `i` at 3.
+    let Expr::VecLit(keys, None) = kbody else {
+        return None;
+    };
+    let [k0, k1, k2] = keys.as_slice() else {
+        return None;
+    };
+    pt_nth2(k0, 0, 3, PtKey::Axis(2))?;
+    pt_nth2(k1, 0, 3, PtKey::Other(2))?;
+    if fill_local(k2)? != 3 {
+        return None;
+    }
+    for nth in [k0, k1] {
+        let outer = core_call(nth, "nth", 2)?;
+        let inner = core_call(&outer.args[0], "nth", 2)?;
+        sites.push(outer);
+        sites.push(inner);
+    }
+    let sub = core_call(k1, "nth", 2)?;
+    let sub = core_call(&sub.args[1], "-", 2)?;
+    sites.push(sub);
+    let quot = core_call(mid_init, "quot", 2)?;
+    let [plus, two] = quot.args.as_slice() else {
+        return None;
+    };
+    let plus = core_call(plus, "+", 2)?;
+    let [cnt, one] = plus.args.as_slice() else {
+        return None;
+    };
+    let count = core_call(cnt, "count", 1)?;
+    if fill_local(&count.args[0])? != 3 {
+        return None;
+    }
+    if !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    if !matches!(two, Expr::Literal(Value::Int(2))) {
+        return None;
+    }
+    sites.push(quot);
+    sites.push(plus);
+    sites.push(count);
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(splits, None) = b else {
+        return None;
+    };
+    let [l, r] = splits.as_slice() else {
+        return None;
+    };
+    let sub = core_call(l, "subvec", 3)?;
+    let [s, z, m] = sub.args.as_slice() else {
+        return None;
+    };
+    if fill_local(s)? != 3 || !matches!(z, Expr::Literal(Value::Int(0))) || fill_local(m)? != 4 {
+        return None;
+    }
+    sites.push(sub);
+    let sub = core_call(r, "subvec", 2)?;
+    let [s, m] = sub.args.as_slice() else {
+        return None;
+    };
+    if fill_local(s)? != 3 || fill_local(m)? != 4 {
+        return None;
+    }
+    sites.push(sub);
+    Some(PtBisect { sites })
+}
+
+/// A matched triangle helper (see `pt_triangle_shape`):
+/// top-level `[pts idx]`, min/max over projected coordinates.
+struct PtTriangle<'e> {
+    /// The four extremum vars in xmin/xmax/ymin/ymax order.
+    minmax: [Var; 4],
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(map (fn [%] (nth (nth pts %) lit)) idx)`: the
+/// projection keyfn over one coordinate.
+fn pt_map_of<'e>(
+    map_init: &'e Expr,
+    coord: i64,
+    pct: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let map = core_call(map_init, "map", 2)?;
+    let [keyfn_e, coll_e] = map.args.as_slice() else {
+        return None;
+    };
+    if fill_local(coll_e)? != 1 {
+        return None;
+    }
+    sites.push(map);
+    let Expr::Fn(keyfn) = keyfn_e else {
+        return None;
+    };
+    let [karity] = &keyfn.arities[..] else {
+        return None;
+    };
+    if karity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    // The keyfn nests in its map's init: `%` at `pct`.
+    pt_nth2(kbody, 0, pct, PtKey::Lit(coord))?;
+    let nth = core_call(kbody, "nth", 2)?;
+    let inner = core_call(&nth.args[0], "nth", 2)?;
+    sites.push(nth);
+    sites.push(inner);
+    Some(())
+}
+
+/// Match `(let [xs (map kx idx) ys (map ky idx) xmin (apply
+/// a xs) xmax (apply b xs) ymin (apply c ys) ymax (apply d
+/// ys) w (- xmax xmin) h (- ymax ymin)] [xmin ymin (+ xmax h
+/// 1) ymin xmin (+ ymax w 1)])` over slots 0..10.
+fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
+    let body = kd_helper_body(arity, 2)?;
+    let Expr::Let { bindings, body } = body else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), xs),
+        (Pattern::Symbol(_), ys),
+        (Pattern::Symbol(_), xmin),
+        (Pattern::Symbol(_), xmax),
+        (Pattern::Symbol(_), ymin),
+        (Pattern::Symbol(_), ymax),
+        (Pattern::Symbol(_), w),
+        (Pattern::Symbol(_), h),
+    ] = bindings.as_slice()
+    else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    pt_map_of(xs, 0, 2, &mut sites)?;
+    pt_map_of(ys, 1, 3, &mut sites)?;
+    let minmax = [
+        pt_apply_of(xmin, 2, &mut sites)?,
+        pt_apply_of(xmax, 2, &mut sites)?,
+        pt_apply_of(ymin, 3, &mut sites)?,
+        pt_apply_of(ymax, 3, &mut sites)?,
+    ];
+    let w_sub = core_call(w, "-", 2)?;
+    let [a, b] = w_sub.args.as_slice() else {
+        return None;
+    };
+    if fill_local(a)? != 5 || fill_local(b)? != 4 {
+        return None;
+    }
+    sites.push(w_sub);
+    let h_sub = core_call(h, "-", 2)?;
+    let [a, b] = h_sub.args.as_slice() else {
+        return None;
+    };
+    if fill_local(a)? != 7 || fill_local(b)? != 6 {
+        return None;
+    }
+    sites.push(h_sub);
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(items, None) = b else {
+        return None;
+    };
+    let [v0, v1, v2, v3, v4, v5] = items.as_slice() else {
+        return None;
+    };
+    // `[xmin ymin (+ xmax h 1) ymin xmin (+ ymax w 1)]`.
+    if fill_local(v0)? != 4 || fill_local(v1)? != 6 {
+        return None;
+    }
+    let plus = core_call(v2, "+", 3)?;
+    let [a, hh, one] = plus.args.as_slice() else {
+        return None;
+    };
+    if fill_local(a)? != 5 || fill_local(hh)? != 9 || !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    sites.push(plus);
+    if fill_local(v3)? != 6 || fill_local(v4)? != 4 {
+        return None;
+    }
+    let plus = core_call(v5, "+", 3)?;
+    let [a, w_, one] = plus.args.as_slice() else {
+        return None;
+    };
+    if fill_local(a)? != 7 || fill_local(w_)? != 8 || !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    sites.push(plus);
+    Some(PtTriangle { minmax, sites })
+}
+
+/// A matched partition build (see `pt_build_shape`):
+/// params `[pts idx]`, a point leaf, bisect classes, built kids,
+/// and a count node.
+struct PtBuild<'e> {
+    self_var: Var,
+    bisect_var: Var,
+    tri_var: Var,
+    leaf_keys: [Value; 3],
+    leaf_flag: Value,
+    leaf_count: Value,
+    node_keys: [Value; 3],
+    node_flag: Value,
+    wleaf_kw: Value,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match the leaf `{:leaf bool :pt (nth pts (first idx))
+/// :count int}` (keys in order, any literal flag/count).
+fn pt_leaf_map<'e>(
+    e: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<([Value; 3], Value, Value)> {
+    let Expr::MapLit(pairs, None) = e else {
+        return None;
+    };
+    let [(k0, v0), (k1, v1), (k2, v2)] = pairs.as_slice() else {
+        return None;
+    };
+    let (Expr::Literal(k0), Expr::Literal(k1), Expr::Literal(k2)) = (k0, k1, k2) else {
+        return None;
+    };
+    let Expr::Literal(flag) = v0 else {
+        return None;
+    };
+    let nth = core_call(v1, "nth", 2)?;
+    let [pts_e, fst_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(pts_e)? != base {
+        return None;
+    }
+    let fst = core_call(fst_e, "first", 1)?;
+    if fill_local(&fst.args[0])? != base + 1 {
+        return None;
+    }
+    sites.push(nth);
+    sites.push(fst);
+    let Expr::Literal(count) = v2 else {
+        return None;
+    };
+    Some((
+        [k0.clone(), k1.clone(), k2.clone()],
+        flag.clone(),
+        count.clone(),
+    ))
+}
+
+/// Match `(vec (mapcat (fn [c] (bisect pts c 1)) (bisect pts
+/// idx 0)))`: the class computation through one bisect var.
+fn pt_classes_shape<'e>(e: &'e Expr, base: usize, sites: &mut Vec<&'e DirectCall>) -> Option<Var> {
+    let vec = core_call(e, "vec", 1)?;
+    let [arg] = vec.args.as_slice() else {
+        return None;
+    };
+    let mapcat = core_call(arg, "mapcat", 2)?;
+    let [bfn_e, bis0] = mapcat.args.as_slice() else {
+        return None;
+    };
+    sites.push(vec);
+    sites.push(mapcat);
+    let Expr::Fn(bfn) = bfn_e else {
+        return None;
+    };
+    let [barity] = &bfn.arities[..] else {
+        return None;
+    };
+    if barity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = barity.fixed.as_slice() else {
+        return None;
+    };
+    let [bbody] = barity.body.as_slice() else {
+        return None;
+    };
+    // `c` nests in the classes init (visible base+2).
+    let Expr::Invoke { head, args, .. } = bbody else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    let [p, c, one] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base
+        || fill_local(c)? != base + 2
+        || !matches!(one, Expr::Literal(Value::Int(1)))
+    {
+        return None;
+    }
+    let Expr::Invoke { head, args, .. } = bis0 else {
+        return None;
+    };
+    let Expr::Global(w) = head.as_ref() else {
+        return None;
+    };
+    if w.id != v.id {
+        return None;
+    }
+    let [p, c, z] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base
+        || fill_local(c)? != base + 1
+        || !matches!(z, Expr::Literal(Value::Int(0)))
+    {
+        return None;
+    }
+    Some(v.clone())
+}
+
+/// The build recursion target: the self call inside the kids
+/// fn (every build call must target it).
+fn pt_self_var(kids_init: &Expr) -> Option<Var> {
+    let mapv = core_call(kids_init, "mapv", 2)?;
+    let [kfn_e, _] = mapv.args.as_slice() else {
+        return None;
+    };
+    let Expr::Fn(kfn) = kfn_e else {
+        return None;
+    };
+    let [karity] = &kfn.arities[..] else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, .. } = kbody else {
+        return None;
+    };
+    let [(_, init)] = bindings.as_slice() else {
+        return None;
+    };
+    let Expr::Invoke { head, .. } = init else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    Some(v.clone())
+}
+
+/// Match `(mapv (fn [c] (let [u (self pts c)] [(if (:leaf
+/// u) nil (tri pts c)) u])) classes)`: built kids with
+/// reported triangles.
+fn pt_kids_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    self_id: u64,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(Var, Value)> {
+    let mapv = core_call(e, "mapv", 2)?;
+    let [kfn_e, coll_e] = mapv.args.as_slice() else {
+        return None;
+    };
+    if fill_local(coll_e)? != base + 2 {
+        return None;
+    }
+    sites.push(mapv);
+    let Expr::Fn(kfn) = kfn_e else {
+        return None;
+    };
+    let [karity] = &kfn.arities[..] else {
+        return None;
+    };
+    if karity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    // `c` nests in the kids init (visible base+3), `u` past it.
+    let Expr::Let { bindings, body } = kbody else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), init)] = bindings.as_slice() else {
+        return None;
+    };
+    let Expr::Invoke { head, args, .. } = init else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    if v.id != self_id {
+        return None;
+    }
+    let [p, c] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base || fill_local(c)? != base + 3 {
+        return None;
+    }
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(items, None) = b else {
+        return None;
+    };
+    let [tri, u] = items.as_slice() else {
+        return None;
+    };
+    if fill_local(u)? != base + 4 {
+        return None;
+    }
+    let Expr::If { test, then, els } = tri else {
+        return None;
+    };
+    let Expr::Literal(Value::Nil) = then.as_ref() else {
+        return None;
+    };
+    let wleaf = kd_field(test, base + 4)?;
+    let els = match els.as_ref() {
+        Expr::Do(inner) => match inner.as_slice() {
+            [one] => one,
+            _ => return None,
+        },
+        other => other,
+    };
+    let Expr::Invoke { head, args, .. } = els else {
+        return None;
+    };
+    let Expr::Global(t) = head.as_ref() else {
+        return None;
+    };
+    let [p, c] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base || fill_local(c)? != base + 3 {
+        return None;
+    }
+    Some((t.clone(), Value::Keyword(wleaf)))
+}
+
+/// Match `{:leaf bool :kids kids :count (count idx)}` (keys
+/// in order, any literal flag).
+fn pt_node_map<'e>(
+    e: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<([Value; 3], Value)> {
+    let Expr::MapLit(pairs, None) = e else {
+        return None;
+    };
+    let [(k0, v0), (k1, v1), (k2, v2)] = pairs.as_slice() else {
+        return None;
+    };
+    let (Expr::Literal(k0), Expr::Literal(k1), Expr::Literal(k2)) = (k0, k1, k2) else {
+        return None;
+    };
+    let Expr::Literal(flag) = v0 else {
+        return None;
+    };
+    if fill_local(v1)? != base + 3 {
+        return None;
+    }
+    let count = core_call(v2, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 1 {
+        return None;
+    }
+    sites.push(count);
+    Some(([k0.clone(), k1.clone(), k2.clone()], flag.clone()))
+}
+
+/// Match `(if (= (count idx) 1) leaf (let [classes ... kids
+/// ...] node))` over two symbol params (else declines).
+fn pt_build_shape(arity: &Arity, base: usize) -> Option<PtBuild<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 2 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let eq = core_call(test, "=", 2)?;
+    let [cnt, one] = eq.args.as_slice() else {
+        return None;
+    };
+    let count = core_call(cnt, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 1 {
+        return None;
+    }
+    if !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    sites.push(eq);
+    sites.push(count);
+    let (leaf_keys, leaf_flag, leaf_count) = pt_leaf_map(then.as_ref(), base, &mut sites)?;
+    let Expr::Let { bindings, body } = els.as_ref() else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), classes), (Pattern::Symbol(_), kids)] = bindings.as_slice() else {
+        return None;
+    };
+    let bisect_var = pt_classes_shape(classes, base, &mut sites)?;
+    let self_var = pt_self_var(kids)?;
+    let (tri_var, wleaf_kw) = pt_kids_shape(kids, base, self_var.id, &mut sites)?;
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let (node_keys, node_flag) = pt_node_map(b, base, &mut sites)?;
+    Some(PtBuild {
+        self_var,
+        bisect_var,
+        tri_var,
+        leaf_keys,
+        leaf_flag,
+        leaf_count,
+        node_keys,
+        node_flag,
+        wleaf_kw,
+        sites,
+    })
+}
+
+/// A native partition run: the points, map shapes, the
+/// triangle fn vars, and the ordinary body for exotic nodes.
+struct PtCtx {
+    pts: Value,
+    leaf_keys: [Value; 3],
+    leaf_flag: Value,
+    leaf_count: Value,
+    node_keys: [Value; 3],
+    node_flag: Value,
+    wleaf: Value,
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// Runtime-matched helper state: identity baselines, the
+/// triangle's extremum vars, plus baked op sites.
+struct PtHelpers {
+    bisect: Option<Arc<[Arity]>>,
+    tri: Option<Arc<[Arity]>>,
+    minmax: Option<[Var; 4]>,
+    sites: Vec<crate::vm_ops::Site>,
+}
+
+/// Whether a value is the named core native (entry-checked per
+/// call, like a site).
+fn pt_is_core(f: &Value, display: &str) -> bool {
+    crate::ext::as_native(f).is_some_and(|n| &*n.display == display)
+}
+
+/// Resolve and shape-match the bisect/triangle helpers (cached
+/// by code identity) and check the extremum vars still hold
+/// core min/max in role order. Anything else declines.
+fn pt_helpers(
+    ev: &mut Evaluator,
+    cache: &Mutex<PtHelpers>,
+    bisect_var: &Var,
+    tri_var: &Var,
+) -> Option<()> {
+    let broot = ev.deref_var_cached(bisect_var.id, &bisect_var.sym);
+    let troot = ev.deref_var_cached(tri_var.id, &tri_var.sym);
+    let bcode = crate::ext::as_closure(&broot).map(|c| Arc::clone(&c.arities));
+    let tcode = crate::ext::as_closure(&troot).map(|c| Arc::clone(&c.arities));
+    let Ok(mut h) = cache.lock() else {
+        return None;
+    };
+    let hit = [&h.bisect, &h.tri]
+        .into_iter()
+        .zip([&bcode, &tcode])
+        .all(|(a, b)| match (a, b) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            _ => false,
+        });
+    if !hit {
+        let bsites = pt_bisect_shape(kd_find_arity(&bcode, 3)?)?;
+        let tsites = pt_triangle_shape(kd_find_arity(&tcode, 2)?)?;
+        h.bisect = bcode.clone();
+        h.tri = tcode.clone();
+        h.minmax = Some(tsites.minmax);
+        h.sites = bsites
+            .sites
+            .iter()
+            .chain(tsites.sites.iter())
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+    }
+    if !h.sites.iter().all(|s| s.valid(ev)) {
+        return None;
+    }
+    let minmax = h.minmax.clone()?;
+    for (v, want) in minmax.iter().zip([
+        "clojure.core/min",
+        "clojure.core/max",
+        "clojure.core/min",
+        "clojure.core/max",
+    ]) {
+        let root = ev.deref_var_cached(v.id, &v.sym);
+        if !pt_is_core(&root, want) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Build a literal-ordered map (like `eval_pairs` over literal
+/// keys: realized keys, last wins).
+fn pt_map3(ev: &mut Evaluator, keys: &[Value; 3], vals: [&Value; 3]) -> Result<Value, Signal> {
+    let mut out = Vec::with_capacity(3);
+    for (k, v) in keys.iter().zip(vals) {
+        out.push((crate::lazy::realize_key(ev, k)?, v.clone()));
+    }
+    Ok(Value::Map(Map::from_kvs_last_wins(out)))
+}
+
+/// Run the ordinary body over one exotic node in a synthesized
+/// frame (params only, like the top call).
+fn pt_body_fallback(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = ctx.pts.clone();
+    regs[1] = idx.clone();
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+}
+
+/// One native bisect over materialized index items: int
+/// triples in order, a stable index sort, and two subvector
+/// views over the sorted vector (like `subvec`).
+fn pt_bisect_native(pts: &Vector, items: &[Value], ax: usize) -> Option<Vec<Value>> {
+    // Short inputs wrap (the caller handles them); splits of two
+    // or more always yield two non-empty views.
+    debug_assert!(items.len() >= 2);
+    if items.len() < 2 {
+        return None;
+    }
+    let mut keys: Vec<(i64, i64, i64)> = Vec::with_capacity(items.len());
+    for v in items {
+        let Value::Int(i) = v else {
+            return None;
+        };
+        let Ok(j) = usize::try_from(*i) else {
+            return None;
+        };
+        let pt = pts.get(j)?;
+        let Value::Vector(ptv) = &pt else {
+            return None;
+        };
+        let (Some(a), Some(b)) = (ptv.get_int(ax), ptv.get_int(1 - ax)) else {
+            return None;
+        };
+        keys.push((a, b, *i));
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&p| keys[p]);
+    let sorted: Vec<Value> = order.iter().map(|&p| items[p].clone()).collect();
+    let mid = sorted.len().div_ceil(2);
+    let backing = Vector::from_vec(sorted);
+    let l = clj_value::SubVectorValue::new(backing.clone(), 0, mid);
+    let r = clj_value::SubVectorValue::new(backing, mid, items.len());
+    Some(vec![
+        Value::Extension(Arc::new(l)),
+        Value::Extension(Arc::new(r)),
+    ])
+}
+
+/// Materialize an index collection (vector or subvector view).
+fn pt_items(idx: &Value) -> Option<Vec<Value>> {
+    match idx {
+        Value::Vector(v) => Some(v.iter().collect()),
+        _ => crate::lazy::as_subvector(idx).map(|sv| sv.items()),
+    }
+}
+
+/// One native triangle over materialized index items: a single
+/// min/max pass plus the seven-element box vector.
+fn pt_triangle_native(pts: &Vector, items: &[Value]) -> Option<Value> {
+    // Strict wins from the first point, like the `min`/`max`
+    // left fold (ties keep the incumbent).
+    let mut bounds: Option<(i64, i64, i64, i64)> = None;
+    for v in items {
+        let Value::Int(i) = v else {
+            return None;
+        };
+        let Ok(j) = usize::try_from(*i) else {
+            return None;
+        };
+        let pt = pts.get(j)?;
+        let Value::Vector(ptv) = &pt else {
+            return None;
+        };
+        let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
+            return None;
+        };
+        match &mut bounds {
+            None => bounds = Some((x, x, y, y)),
+            Some((xmin, xmax, ymin, ymax)) => {
+                if x < *xmin {
+                    *xmin = x;
+                }
+                if x > *xmax {
+                    *xmax = x;
+                }
+                if y < *ymin {
+                    *ymin = y;
+                }
+                if y > *ymax {
+                    *ymax = y;
+                }
+            }
+        }
+    }
+    let (xmin, xmax, ymin, ymax) = bounds?;
+    let w = xmax.checked_sub(xmin)?;
+    let h = ymax.checked_sub(ymin)?;
+    let x1 = xmax.checked_add(h)?.checked_add(1)?;
+    let y1 = ymax.checked_add(w)?.checked_add(1)?;
+    Some(Value::Vector(Vector::from_vec(vec![
+        Value::Int(xmin),
+        Value::Int(ymin),
+        Value::Int(x1),
+        Value::Int(ymin),
+        Value::Int(xmin),
+        Value::Int(y1),
+    ])))
+}
+
+/// One native build level (guarded, like an ordinary call):
+/// leaf, classes, kids, node — falling back per exotic node.
+fn pt_build(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+    ev.guarded_call(|ev| pt_build_inner(ev, ctx, idx))
+}
+
+fn pt_build_inner(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+    let Value::Vector(ptsv) = &ctx.pts else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    let Some(items) = pt_items(idx) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    if items.len() == 1 {
+        let Value::Int(j) = items[0] else {
+            return pt_body_fallback(ev, ctx, idx);
+        };
+        let Ok(j) = usize::try_from(j) else {
+            return pt_body_fallback(ev, ctx, idx);
+        };
+        let Some(pt) = ptsv.get(j) else {
+            return pt_body_fallback(ev, ctx, idx);
+        };
+        return pt_map3(ev, &ctx.leaf_keys, [&ctx.leaf_flag, &pt, &ctx.leaf_count]);
+    }
+    // Classes in mapcat order: bisect-0, then bisect-1 per half.
+    // (`items` is never a singleton here (the leaf took it), so
+    // bisect-0 always splits; empty regresses like ordinary.)
+    let mut classes: Vec<Value> = Vec::new();
+    if items.is_empty() {
+        classes.push(idx.clone());
+    } else {
+        let halves = match pt_bisect_native(ptsv, &items, 0) {
+            Some(h) => h,
+            None => return pt_body_fallback(ev, ctx, idx),
+        };
+        for half in &halves {
+            let Some(half_items) = pt_items(half) else {
+                return pt_body_fallback(ev, ctx, idx);
+            };
+            if half_items.len() <= 1 {
+                classes.push(half.clone());
+                continue;
+            }
+            match pt_bisect_native(ptsv, &half_items, 1) {
+                Some(qs) => classes.extend(qs),
+                None => return pt_body_fallback(ev, ctx, idx),
+            }
+        }
+    }
+    let mut kids: Vec<Value> = Vec::with_capacity(classes.len());
+    for c in &classes {
+        let u = pt_build(ev, ctx, c)?;
+        let wleaf = crate::vm_intrinsics::get_of(&u, &ctx.wleaf, None).expect("pt kid map");
+        let tri = if matches!(wleaf, Value::Nil | Value::Bool(false)) {
+            let Some(c_items) = pt_items(c) else {
+                return pt_body_fallback(ev, ctx, idx);
+            };
+            match pt_triangle_native(ptsv, &c_items) {
+                Some(t) => t,
+                None => return pt_body_fallback(ev, ctx, idx),
+            }
+        } else {
+            Value::Nil
+        };
+        kids.push(Value::Vector(Vector::from_vec(vec![tri, u])));
+    }
+    let kids_v = Value::Vector(Vector::from_vec(kids));
+    let count_v = Value::Int(items.len() as i64);
+    pt_map3(ev, &ctx.node_keys, [&ctx.node_flag, &kids_v, &count_v])
+}
+
+/// Match `(apply f (map ...))`'s apply half: the fn var over
+/// one map local.
+fn pt_apply_of<'e>(e: &'e Expr, map_slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<Var> {
+    let apply = core_call(e, "apply", 2)?;
+    let [f_e, coll_e] = apply.args.as_slice() else {
+        return None;
+    };
+    let Expr::Global(v) = f_e else {
+        return None;
+    };
+    if fill_local(coll_e)? != map_slot {
+        return None;
+    }
+    sites.push(apply);
+    Some(v.clone())
+}
+
 /// A matched report helper's field keywords.
 #[derive(Clone)]
 struct KdRepKws {
@@ -5069,6 +6025,8 @@ impl Compiler {
             if r0 > n {
                 return ordinary(ev, f);
             }
+            #[cfg(test)]
+            NQ_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut search = QueenGen {
                 n,
                 guards: guards.clone(),
@@ -5196,8 +6154,85 @@ impl Compiler {
                 nregs,
             };
             let mut out: Vec<Value> = Vec::new();
+            #[cfg(test)]
+            KD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             kd_visit(ev, &ctx, &node, b, &mut out)?;
             Ok(Value::Vector(Vector::from_vec(out)))
+        })
+    }
+
+    /// Fuse a partition build (see [`pt_build_shape`]): while
+    /// the self var holds this code, the helpers match, and every
+    /// bypassed op stays put, the native build bisects, bounds,
+    /// and maps directly; anything else runs the ordinary body,
+    /// as does each exotic node within a fused run.
+    fn try_pt_exec(
+        &mut self,
+        shape: PtBuild,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let source = Arc::clone(source);
+        let bisect_var = shape.bisect_var;
+        let tri_var = shape.tri_var;
+        let leaf_keys = shape.leaf_keys;
+        let leaf_flag = shape.leaf_flag;
+        let leaf_count = shape.leaf_count;
+        let node_keys = shape.node_keys;
+        let node_flag = shape.node_flag;
+        let wleaf = shape.wleaf_kw;
+        let helpers = Mutex::new(PtHelpers {
+            bisect: None,
+            tri: None,
+            minmax: None,
+            sites: Vec::new(),
+        });
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        PT_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites.iter().all(|s| s.valid(ev)) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(var.id, &var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            if pt_helpers(ev, &helpers, &bisect_var, &tri_var).is_none() {
+                return ordinary(ev, f);
+            }
+            let ctx = PtCtx {
+                pts: f.regs[0].clone(),
+                leaf_keys: leaf_keys.clone(),
+                leaf_flag: leaf_flag.clone(),
+                leaf_count: leaf_count.clone(),
+                node_keys: node_keys.clone(),
+                node_flag: node_flag.clone(),
+                wleaf: wleaf.clone(),
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let idx = f.regs[1].clone();
+            #[cfg(test)]
+            PT_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pt_build(ev, &ctx, &idx)
         })
     }
 
@@ -5253,6 +6288,19 @@ impl Compiler {
         // still run the ordinary search first), so it goes first.
         if let Some(shape) = kd_visit_shape(arity, base) {
             let wrapped = self.try_kd_exec(shape, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The partition build beats memoization (which would
+        // still run the ordinary build first), so it goes first.
+        if let Some(shape) = pt_build_shape(arity, base) {
+            let wrapped = self.try_pt_exec(shape, source, bind, body);
             return CompiledArity {
                 fixed: arity.fixed.len(),
                 variadic: arity.rest.is_some(),
@@ -10904,9 +11952,26 @@ static MEMO_REC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 #[cfg(test)]
 static NQ_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Native backtracking runs executed (test-only runtime witness).
+#[cfg(test)]
+static NQ_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Fused kd-visit range searches compiled (test-only witness).
 #[cfg(test)]
 static KD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native kd-visit runs executed (test-only runtime witness).
+#[cfg(test)]
+static KD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused partition builds compiled (test-only witness).
+#[cfg(test)]
+static PT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native partition runs executed (test-only runtime witness:
+/// firing compiles the hook, running proves the driver).
+#[cfg(test)]
+static PT_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fused doseq-print loops compiled (test-only firing witness).
 #[cfg(test)]
@@ -13102,6 +14167,7 @@ mod tests {
         // (forced via `with-redefs`, which misses the fused sites).
         let mut eval = crate::boot();
         let before = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::NQ_RAN.load(std::sync::atomic::Ordering::Relaxed);
         for src in [
             "(= (do (defn nq8 [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nq8 n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (count (nq8 8 0 [] #{} #{} #{}))) 92)",
             "(= (do (defn nq4 [n r cur c1 c2 c3] (if (= n r) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nq4 n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) [(count (nq4 4 0 [] #{} #{} #{})) (first (nq4 4 0 [] #{} #{} #{}))]) [2 [1 3 0 2]])",
@@ -13144,6 +14210,8 @@ mod tests {
         assert!(eval.eval_source("(doall nqnu-seq)").is_err());
         let after = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "nq shape never fused");
+        let ran_after = super::NQ_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "nq shape never ran natively");
     }
 
     #[test]
@@ -13192,12 +14260,113 @@ mod tests {
     }
 
     #[test]
+    fn pt_build_builds_natively() {
+        // The recipe shape builds, bisects, and bounds exactly;
+        // exotic nodes fall back per node (forced ordinary via
+        // `with-redefs` agrees everywhere).
+        let mut eval = crate::boot();
+        let before = super::PT_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::PT_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn pt-b [pts idx ax] \
+               (if (<= (count idx) 1) [idx] \
+                 (let [srt (vec (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i) (- 1 ax)) i]) idx)) \
+                       mid (quot (+ (count srt) 1) 2)] \
+                   [(subvec srt 0 mid) (subvec srt mid)]))) \
+             (defn pt-t [pts idx] \
+               (let [xs (map (fn [%] (nth (nth pts %) 0)) idx) \
+                     ys (map (fn [%] (nth (nth pts %) 1)) idx) \
+                     xmin (apply min xs) xmax (apply max xs) \
+                     ymin (apply min ys) ymax (apply max ys) \
+                     w (- xmax xmin) h (- ymax ymin)] \
+                 [xmin ymin (+ xmax h 1) ymin xmin (+ ymax w 1)])) \
+             (defn pt-u [pts idx] \
+               (if (= (count idx) 1) \
+                 {:leaf true :pt (nth pts (first idx)) :count 1} \
+                 (let [classes (vec (mapcat (fn [c] (pt-b pts c 1)) (pt-b pts idx 0))) \
+                       kids (mapv (fn [c] (let [u (pt-u pts c)] [(when-not (:leaf u) (pt-t pts c)) u])) classes)] \
+                   {:leaf false :kids kids :count (count idx)}))) \
+             (def pt-pts [[0 0] [10 0] [0 10] [10 10] [5 5] [3 7]]) \
+             (def pt-sb sort-by))",
+        )
+        .unwrap();
+        for src in [
+            "(= (pt-u pt-pts [0 1 2 3]) {:leaf false :kids [[nil {:leaf true :pt [0 0] :count 1}] [nil {:leaf true :pt [0 10] :count 1}] [nil {:leaf true :pt [10 0] :count 1}] [nil {:leaf true :pt [10 10] :count 1}]] :count 4})",
+            "(= (pt-u pt-pts [0 1 2 3 4 5]) (with-redefs [sort-by (fn [f c] (pt-sb f c))] (pt-u pt-pts [0 1 2 3 4 5])))",
+            "(= (pt-u pt-pts [2]) {:leaf true :pt [0 10] :count 1})",
+            "(= (pt-u pt-pts (quote (0 1))) (with-redefs [sort-by (fn [f c] (pt-sb f c))] (pt-u pt-pts (quote (0 1)))))",
+            "(= (try (pt-u [[0 0] [\"a\" 1]] [0 1]) (catch Exception e (ex-message e))) (try (with-redefs [sort-by (fn [f c] (pt-sb f c))] (pt-u [[0 0] [\"a\" 1]] [0 1])) (catch Exception e (ex-message e))))",
+            "(= (do (defn pt-b2 [p i a] :other) \
+                 (defn pt-u2 [pts idx] \
+                   (if (= (count idx) 1) \
+                     {:leaf true :pt (nth pts (first idx)) :count 1} \
+                     (let [classes (vec (mapcat (fn [c] (pt-b2 pts c 1)) (pt-b2 pts idx 0))) \
+                           kids (mapv (fn [c] (let [u (pt-u2 pts c)] [(when-not (:leaf u) (pt-t pts c)) u])) classes)] \
+                       {:leaf false :kids kids :count (count idx)}))) \
+                 (try (pt-u2 pt-pts [0 1]) (catch Exception e :thrown))) :thrown)",
+            "(= (do (defn pt-u3 [pts idx extra] \
+                   (if (= (count idx) 1) \
+                     {:leaf true :pt (nth pts (first idx)) :count 1} \
+                     {:leaf false :kids [] :count 0})) \
+                 (pt-u3 pt-pts [0] 0)) {:leaf true :pt [0 0] :count 1})",
+            "(= (do (defn- pt-b7 [pts idx ax] \
+                   (if (<= (count idx) 1) [idx] \
+                     (let [srt (vec (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i) (- 1 ax)) i]) idx)) \
+                           mid (quot (+ (count srt) 1) 2)] \
+                       [(subvec srt 0 mid) (subvec srt mid)]))) \
+                 (defn- pt-t7 [pts idx] \
+                   (let [xs (map #(nth (nth pts %) 0) idx) \
+                         ys (map #(nth (nth pts %) 1) idx) \
+                         xmin (apply min xs) xmax (apply max xs) \
+                         ymin (apply min ys) ymax (apply max ys) \
+                         w (- xmax xmin) h (- ymax ymin)] \
+                     [xmin ymin (+ xmax h 1) ymin xmin (+ ymax w 1)])) \
+                 (defn- pt-u7 [pts idx] \
+                   (if (= (count idx) 1) \
+                     {:leaf true :pt (nth pts (first idx)) :count 1} \
+                     (let [classes (vec (mapcat #(pt-b7 pts % 1) (pt-b7 pts idx 0))) \
+                           kids (mapv (fn [c] (let [u (pt-u7 pts c)] [(when-not (:leaf u) (pt-t7 pts c)) u])) classes)] \
+                       {:leaf false :kids kids :count (count idx)}))) \
+                 (pt-u7 pt-pts [0 1])) (pt-u pt-pts [0 1]))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic shapes throw exactly where ordinary throws (the
+        // fallback runs the ordinary body).
+        for src in [
+            "(pt-u 42 [0])",
+            "(pt-u pt-pts [0 99])",
+            "(pt-u pt-pts [0 \"x\"])",
+            "(pt-u [[4611686018427387903 -4611686018427387903] [0 1] [1 2] [2 3] [3 4] [4 5]] [0 1 2 3 4 5])",
+            "(pt-u pt-pts [])",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A redefined self var runs the stale body ordinarily.
+        assert_eq!(
+            eval.eval_source("(do (def pt-u-orig pt-u) (defn pt-u [p i] :new) (= (pt-u-orig pt-pts [0]) {:leaf true :pt [0 0] :count 1}))")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        let after = super::PT_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "pt shape never fused");
+        let ran_after = super::PT_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "pt shape never ran natively");
+    }
+
+    #[test]
     fn kd_visit_searches_natively() {
         // The recipe shape visits, prunes, and reports exactly;
         // exotic nodes fall back per node (forced ordinary via
         // `with-redefs` agrees everywhere).
         let mut eval = crate::boot();
         let before = super::KD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::KD_RAN.load(std::sync::atomic::Ordering::Relaxed);
         eval.eval_source(
             "(do (defn kd-d [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh)))) \
              (defn kd-i [lo hi rl rh] (and (some? lo) (some? hi) (>= lo rl) (<= hi rh))) \
@@ -13341,6 +14510,8 @@ mod tests {
         );
         let after = super::KD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "kd shape never fused");
+        let ran_after = super::KD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "kd shape never ran natively");
     }
 
     #[test]
