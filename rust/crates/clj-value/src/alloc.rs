@@ -360,6 +360,33 @@ mod tests {
         Layout::from_size_align(size, 8).unwrap()
     }
 
+    // The allocator's entry points by address, so the tests stay safe
+    // code (each test frees only its own live blocks, at their sizes).
+    fn alloc(l: Layout) -> usize {
+        // SAFETY: a valid non-zero layout.
+        unsafe { ClassAlloc.alloc(l) as usize }
+    }
+
+    fn zeroed(l: Layout) -> usize {
+        // SAFETY: as `alloc`.
+        unsafe { ClassAlloc.alloc_zeroed(l) as usize }
+    }
+
+    fn free(p: usize, l: Layout) {
+        // SAFETY: a live block of this layout.
+        unsafe { ClassAlloc.dealloc(p as *mut u8, l) }
+    }
+
+    fn resize(p: usize, l: Layout, size: usize) -> usize {
+        // SAFETY: a live block of this layout, to a valid size.
+        unsafe { ClassAlloc.realloc(p as *mut u8, l, size) as usize }
+    }
+
+    fn bytes(p: usize, n: usize) -> &'static mut [u8] {
+        // SAFETY: a live block of at least `n` bytes, used only while live.
+        unsafe { std::slice::from_raw_parts_mut(p as *mut u8, n) }
+    }
+
     #[test]
     fn classes_fit_every_small_size() {
         assert_eq!(class_table(), CLASS_OF);
@@ -374,21 +401,14 @@ mod tests {
 
     #[test]
     fn large_and_over_aligned_blocks_use_the_system() {
-        let a = ClassAlloc;
         let big = layout(1 << 16);
         let wide = Layout::from_size_align(64, 64).unwrap();
-        unsafe {
-            let z = a.alloc_zeroed(big);
-            assert!(
-                std::slice::from_raw_parts(z, 1 << 16)
-                    .iter()
-                    .all(|&b| b == 0)
-            );
-            a.dealloc(z, big);
-            let w = a.alloc(wide);
-            assert_eq!(w as usize % 64, 0);
-            a.dealloc(w, wide);
-        }
+        let z = zeroed(big);
+        assert!(bytes(z, 1 << 16).iter().all(|&b| b == 0));
+        free(z, big);
+        let w = alloc(wide);
+        assert_eq!(w % 64, 0);
+        free(w, wide);
     }
 
     /// The pool is process-wide and test threads donate to it when
@@ -413,82 +433,63 @@ mod tests {
     }
 
     fn reuse_and_zeroing() {
-        let a = ClassAlloc;
-        unsafe {
-            let p = a.alloc(layout(24));
-            assert_eq!(p as usize % 16, 0);
-            p.write_bytes(0xAB, 24);
-            a.dealloc(p, layout(24));
-            assert_eq!(a.alloc(layout(20)), p, "same class, last freed first");
-            a.dealloc(p, layout(20));
-            let z = a.alloc_zeroed(layout(32));
-            assert_eq!(z, p);
-            assert!(std::slice::from_raw_parts(z, 32).iter().all(|&b| b == 0));
-            a.dealloc(z, layout(32));
-        }
+        let p = alloc(layout(24));
+        assert_eq!(p % 16, 0);
+        bytes(p, 24).fill(0xAB);
+        free(p, layout(24));
+        assert_eq!(alloc(layout(20)), p, "same class, last freed first");
+        free(p, layout(20));
+        let z = zeroed(layout(32));
+        assert_eq!(z, p);
+        assert!(bytes(z, 32).iter().all(|&b| b == 0));
+        free(z, layout(32));
     }
 
     fn realloc_moves() {
-        let a = ClassAlloc;
-        unsafe {
-            let p = a.alloc(layout(17));
-            p.write_bytes(7, 17);
-            assert_eq!(a.realloc(p, layout(17), 30), p, "same class");
-            let q = a.realloc(p, layout(30), 100);
-            assert_ne!(q, p);
-            let r = a.realloc(q, layout(100), 5000);
-            let s = a.realloc(r, layout(5000), 9000);
-            let t = a.realloc(s, layout(9000), 10);
-            assert!(std::slice::from_raw_parts(t, 10).iter().all(|&b| b == 7));
-            a.dealloc(t, layout(10));
-        }
+        let p = alloc(layout(17));
+        bytes(p, 17).fill(7);
+        assert_eq!(resize(p, layout(17), 30), p, "same class");
+        let q = resize(p, layout(30), 100);
+        assert_ne!(q, p);
+        let r = resize(q, layout(100), 5000);
+        let s = resize(r, layout(5000), 9000);
+        let t = resize(s, layout(9000), 10);
+        assert!(bytes(t, 10).iter().all(|&b| b == 7));
+        free(t, layout(10));
     }
 
     fn heavy_freeing_donates() {
-        let a = ClassAlloc;
         let n = DONATE_BYTES / 64;
-        let blocks: Vec<*mut u8> = (0..n).map(|_| unsafe { a.alloc(layout(64)) }).collect();
-        blocks
-            .iter()
-            .for_each(|&p| unsafe { a.dealloc(p, layout(64)) });
+        let blocks: Vec<usize> = (0..n).map(|_| alloc(layout(64))).collect();
+        blocks.iter().for_each(|&p| free(p, layout(64)));
         assert_ne!(POOL_MASK.load(Ordering::Relaxed) & (1 << 3), 0);
         HEAP.with(|heap| assert_eq!(heap.free[3].get(), 0));
         // The dry list takes the whole donated chain back, in order.
-        let again: Vec<*mut u8> = (0..n).map(|_| unsafe { a.alloc(layout(64)) }).collect();
+        let again: Vec<usize> = (0..n).map(|_| alloc(layout(64))).collect();
         assert_eq!(POOL_MASK.load(Ordering::Relaxed) & (1 << 3), 0);
         assert_eq!(again, blocks.iter().rev().copied().collect::<Vec<_>>());
-        again
-            .iter()
-            .for_each(|&p| unsafe { a.dealloc(p, layout(64)) });
+        again.iter().for_each(|&p| free(p, layout(64)));
     }
 
     fn exiting_threads_donate() {
         let freed = std::thread::spawn(|| {
-            let a = ClassAlloc;
-            unsafe {
-                let p = a.alloc(layout(180));
-                a.dealloc(p, layout(180));
-                p as usize
-            }
+            let p = alloc(layout(180));
+            free(p, layout(180));
+            p
         })
         .join()
         .unwrap();
         let mask = POOL_MASK.load(Ordering::Relaxed);
         assert_ne!(mask & (1 << 9), 0, "class 192 list");
         assert_ne!(mask & TAILS_BIT, 0, "slab tail");
-        let a = ClassAlloc;
-        unsafe {
-            assert_eq!(a.alloc(layout(192)) as usize, freed);
-            a.dealloc(freed as *mut u8, layout(192));
-        }
+        assert_eq!(alloc(layout(192)), freed);
+        free(freed, layout(192));
         // An exhausted span picks up the donated tail next (class 320:
         // an empty list here).
         HEAP.with(|heap| heap.end.set(heap.bump.get()));
         let tail = freed + 192;
-        unsafe {
-            assert_eq!(a.alloc(layout(300)) as usize, tail);
-            a.dealloc(tail as *mut u8, layout(300));
-        }
+        assert_eq!(alloc(layout(300)), tail);
+        free(tail, layout(300));
         assert_eq!(POOL_MASK.load(Ordering::Relaxed) & TAILS_BIT, 0);
     }
 
