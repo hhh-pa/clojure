@@ -382,5 +382,17 @@ mod tests {
         )
         .expect("native lazy-throw sort runs");
         assert_eq!(lazyboom, 1);
+        // Under eight items the cached-keys entry declines and the
+        // general path answers (same keyfn as the small sort).
+        let tiny = super::run_native_str(
+            "(let [xs (vec (range 100 0 -1)) \
+                   values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101))) \
+                   s (sort-by (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1) i i i]) (take 3 xs))] \
+               (if (= (take 3 s) [98 99 100]) (print :ok) (quot 1 0)))",
+            "f.clj",
+            &[],
+        )
+        .expect("native tiny sort falls back");
+        assert_eq!(tiny, 0);
     }
 }
