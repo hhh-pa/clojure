@@ -10001,6 +10001,8 @@ impl Compiler {
         let sites = shape_sites(&shape.sites);
         let group = next_site();
         self.reset(mark);
+        #[cfg(test)]
+        BFS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
             if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
                 return run_loop(ev, f, &fallback);
@@ -14785,9 +14787,8 @@ fn bfs_head<'e>(
     let Expr::Recur(args) = rec else {
         return None;
     };
-    let [a, b] = args.as_slice() else {
-        return None;
-    };
+    // Two args: the analyzer pins `recur` to the loop's two bindings.
+    let (a, b) = (&args[0], &args[1]);
     let (Expr::Local(a), Expr::Local(b)) = (a, b) else {
         return None;
     };
@@ -14820,9 +14821,8 @@ fn step_adj<'e>(
 ) -> Option<&'e Expr> {
     let call = core_call(red, "reduce", 3)?;
     sites.push(site_of(call));
-    let [rfn, init, coll] = call.args.as_slice() else {
-        return None;
-    };
+    // Three args: `core_call` pinned the arity.
+    let (rfn, init, coll) = (&call.args[0], &call.args[1], &call.args[2]);
     let Expr::VecLit(inits, None) = init else {
         return None;
     };
@@ -14866,9 +14866,8 @@ fn bfs_take_conj(
 ) -> Option<()> {
     let conj = core_call(conj_qw, "conj", 2)?;
     sites.push(site_of(conj));
-    let [qq, ww] = conj.args.as_slice() else {
-        return None;
-    };
+    // Two args: `core_call` pinned the arity.
+    let (qq, ww) = (&conj.args[0], &conj.args[1]);
     if fill_local(qq)? != rq || fill_local(ww)? != rw {
         return None;
     }
@@ -14885,9 +14884,8 @@ fn bfs_take_assoc<'e>(
 ) -> Option<&'e Expr> {
     let assoc = core_call(assoc_dw, "assoc", 3)?;
     sites.push(site_of(assoc));
-    let [ddd, www, inc_du] = assoc.args.as_slice() else {
-        return None;
-    };
+    // Three args: `core_call` pinned the arity.
+    let (ddd, www, inc_du) = (&assoc.args[0], &assoc.args[1], &assoc.args[2]);
     if fill_local(ddd)? != rd || fill_local(www)? != rw {
         return None;
     }
@@ -14938,12 +14936,12 @@ fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()>
     let Expr::Fn(fun) = rfn else {
         return None;
     };
-    if !fun.display.contains("/fn--") {
+    // An anonymous single-arity closure (named literals wrap in
+    // `LetFn`, so only multi-arity fns take this decline).
+    if !fun.display.contains("/fn--") || fun.arities.len() != 1 {
         return None;
     }
-    let [arity] = &fun.arities[..] else {
-        return None;
-    };
+    let arity = &fun.arities[0];
     if arity.rest.is_some() {
         return None;
     }
@@ -16534,6 +16532,10 @@ static REDGW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// Native RED-gateway walks executed (test-only runtime witness).
 #[cfg(test)]
 static REDGW_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Fused BFS loops compiled (test-only witness).
+#[cfg(test)]
+static BFS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Fused level-order queue loops compiled (test-only witness).
 #[cfg(test)]
@@ -21506,6 +21508,535 @@ mod tests {
         }
         let ran_after = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
         assert!(ran_after > ran_before, "recipe shape never ran natively");
+    }
+
+    #[test]
+    fn bfs_loop_fuses_distances_277() {
+        // The adjacency-BFS fuses and answers distances.
+        let mut eval = crate::boot();
+        let before = super::BFS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(defn bfs277 [adj q0 d0] (loop [q q0 d d0] (if (empty? q) d (let [u (peek q) [q2 d2] (reduce (fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (inc (nth rd u)))] [rq rd])) [(pop q) d] (nth adj u))] (recur q2 d2)))))",
+        )
+        .unwrap();
+        for src in [
+            "(= (bfs277 [[1] [0 2] [1]] (conj clojure.lang.PersistentQueue/EMPTY 0) [0 -1 -1]) [0 1 2])",
+            "(= (bfs277 [[1] [0 2] [1]] clojure.lang.PersistentQueue/EMPTY [7 7 7]) [7 7 7])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::BFS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "bfs shape never fused");
+    }
+
+    /// The canonical BFS neighbor step.
+    const BFS_RFN_277: &str = "(fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (inc (nth rd u)))] [rq rd]))";
+
+    /// A BFS reduce over a step fn, inits, and neighbor coll.
+    fn bfs_red_277(rfn: &str, init: &str, coll: &str) -> String {
+        format!("(reduce {rfn} {init} {coll})")
+    }
+
+    /// The canonical BFS reduce.
+    fn bfs_red_canon_277() -> String {
+        bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth adj u)")
+    }
+
+    /// A BFS loop body over a custom else branch.
+    fn bfs_loop_277(els: &str) -> String {
+        format!("(loop [q q0 d d0] (if (empty? q) d {els}))")
+    }
+
+    /// A BFS step `let` (an empty queue answers the seeds, so
+    /// near-misses decline statically without running the step).
+    fn bfs_let_277(u_init: &str, pat: &str, red: &str, lbody: &str) -> String {
+        format!("(let [u {u_init} [{pat}] {red}] {lbody})")
+    }
+
+    /// A BFS backtracker skeleton.
+    fn bfs_defn_277(name: &str, loop_src: &str) -> String {
+        format!("(defn {name} [adj q0 d0] {loop_src})")
+    }
+
+    #[test]
+    fn bfs_head_adj_declines_277() {
+        // Near-miss heads and adjacency reduces decline statically.
+        let mut eval = crate::boot();
+        let red = bfs_red_canon_277();
+        let defn = |name: &str, els: &str| bfs_defn_277(name, &bfs_loop_277(els));
+        let call = |name: &str| {
+            format!(
+                "(= ({name} [[1] [0 2] [1]] clojure.lang.PersistentQueue/EMPTY [0 -1 -1]) [0 -1 -1])"
+            )
+        };
+        for (defn_src, call_src) in [
+            // Head: bindings, bodies, and branches.
+            (
+                "(defn bh1 [a b] (loop [q a] (if (empty? q) 1 2)))".to_string(),
+                "(= (bh1 clojure.lang.PersistentQueue/EMPTY 0) 1)".to_string(),
+            ),
+            (
+                "(defn bh2 [a b c] (loop [[x y] a d b] (if (empty? d) 1 2)))".to_string(),
+                "(= (bh2 [1 2] clojure.lang.PersistentQueue/EMPTY 0) 1)".to_string(),
+            ),
+            (
+                "(defn bh3 [a b] (loop [q a d b] 1 2))".to_string(),
+                "(= (bh3 0 0) 2)".to_string(),
+            ),
+            (
+                "(defn bh4 [a b] (loop [q a d b] 42))".to_string(),
+                "(= (bh4 0 0) 42)".to_string(),
+            ),
+            (
+                bfs_defn_277("bh5", "(loop [q q0 d d0] (if (empty? q) q (let [u 1] u)))"),
+                "(empty? (bh5 0 clojure.lang.PersistentQueue/EMPTY 0))".to_string(),
+            ),
+            (
+                bfs_defn_277("bh6", "(loop [q q0 d d0] (if (empty? q) d 42))"),
+                "(= (bh6 0 clojure.lang.PersistentQueue/EMPTY [0 -1 -1]) [0 -1 -1])".to_string(),
+            ),
+            // Step lets: shapes, bodies, and recurs.
+            (defn("bl1", "(let [u (peek q)] (recur q d))"), call("bl1")),
+            (
+                defn(
+                    "bl2",
+                    &bfs_let_277("(peek q)", "q2 d2 e3", &red, "(recur q2 d2)"),
+                ),
+                call("bl2"),
+            ),
+            (
+                defn("bl3", &bfs_let_277("(peek q)", "q2 d2", &red, "1 2")),
+                call("bl3"),
+            ),
+            (
+                defn("bl4", &bfs_let_277("(peek q)", "q2 d2", &red, "42")),
+                call("bl4"),
+            ),
+            (
+                defn(
+                    "bl5",
+                    &bfs_let_277("(peek q)", "q2 d2", &red, "(recur (pop q) d2)"),
+                ),
+                call("bl5"),
+            ),
+            (
+                defn(
+                    "bl6",
+                    &bfs_let_277("(peek q)", "q2 d2", &red, "(recur q2 q2)"),
+                ),
+                call("bl6"),
+            ),
+            (
+                defn(
+                    "bl7",
+                    &bfs_let_277("(peek q)", "q2 d2", &red, "(recur q q2)"),
+                ),
+                call("bl7"),
+            ),
+            (
+                defn("bl8", &bfs_let_277("q", "q2 d2", &red, "(recur q2 d2)")),
+                call("bl8"),
+            ),
+            (
+                defn(
+                    "bl9",
+                    &bfs_let_277("(peek d)", "q2 d2", &red, "(recur q2 d2)"),
+                ),
+                call("bl9"),
+            ),
+            // Adjacency: inits and neighbor colls.
+            (
+                defn(
+                    "ba1",
+                    &bfs_let_277("(peek q)", "q2 d2", "42", "(recur q2 d2)"),
+                ),
+                call("ba1"),
+            ),
+            (
+                defn(
+                    "ba2",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "42", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba2"),
+            ),
+            (
+                defn(
+                    "ba3",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q)]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba3"),
+            ),
+            (
+                defn(
+                    "ba4",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[42 d]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba4"),
+            ),
+            (
+                defn(
+                    "ba5",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop d) d]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba5"),
+            ),
+            (
+                defn(
+                    "ba6",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) q]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba6"),
+            ),
+            (
+                defn(
+                    "ba7",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "42"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba7"),
+            ),
+            (
+                defn(
+                    "ba8",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth adj q)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba8"),
+            ),
+            (
+                defn(
+                    "ba9",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth [1] u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba9"),
+            ),
+            // An enclosed adjacency declines the shape.
+            (
+                defn(
+                    "ba10",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth d u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba10"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn bfs_rfn_take_declines_277() {
+        // Near-miss step fns and take branches decline statically.
+        let mut eval = crate::boot();
+        let defn = |name: &str, rfn: &str| {
+            bfs_defn_277(
+                name,
+                &bfs_loop_277(&bfs_let_277(
+                    "(peek q)",
+                    "q2 d2",
+                    &bfs_red_277(rfn, "[(pop q) d]", "(nth adj u)"),
+                    "(recur q2 d2)",
+                )),
+            )
+        };
+        let call = |name: &str| {
+            format!(
+                "(= ({name} [[1] [0 2] [1]] clojure.lang.PersistentQueue/EMPTY [0 -1 -1]) [0 -1 -1])"
+            )
+        };
+        // A step fn over params, test, take, and keep branches.
+        let rfn = |params: &str, test: &str, then: &str, els: &str| {
+            format!("(fn [{params}] (if {test} {then} {els}))")
+        };
+        let test = "(neg? (nth rd w))";
+        let take = "[(conj rq w) (assoc rd w (inc (nth rd u)))]";
+        let keep = "[rq rd]";
+        for (defn_src, call_src) in [
+            // Step fns: shapes and arities.
+            (defn("br1", "conj"), call("br1")),
+            (defn("br2", "(fn ([[rq rd] w] 1) ([x] 2))"), call("br2")),
+            (defn("br3", "(fn [[rq rd] & w] 1)"), call("br3")),
+            (defn("br4", "(fn [[rq rd]] 1)"), call("br4")),
+            (
+                defn(
+                    "br5",
+                    &rfn("rq w", "(neg? (nth rq w))", "[(conj rq w) rq]", "[rq rq]"),
+                ),
+                call("br5"),
+            ),
+            (
+                defn(
+                    "br6",
+                    &rfn(
+                        "[rq rd] [x]",
+                        "(neg? (nth rd x))",
+                        "[(conj rq x) (assoc rd x (inc (nth rd u)))]",
+                        "[rq rd]",
+                    ),
+                ),
+                call("br6"),
+            ),
+            (defn("br7", "(fn [[rq rd] w] 1 2)"), call("br7")),
+            (defn("br8", "(fn [[rq rd] w] 42)"), call("br8")),
+            (
+                defn("br9", &rfn("[rq rd] w", test, take, "42")),
+                call("br9"),
+            ),
+            (
+                defn("br10", &rfn("[rq rd] w", test, take, "[rq]")),
+                call("br10"),
+            ),
+            (
+                defn("br11", &rfn("[rq rd] w", test, take, "[rd rd]")),
+                call("br11"),
+            ),
+            (
+                defn("br12", &rfn("[rq rd] w", test, take, "[rq rq]")),
+                call("br12"),
+            ),
+            // Tests: `neg?` over the distance row.
+            (
+                defn("bt1", &rfn("[rq rd] w", "(odd? (nth rd w))", take, keep)),
+                call("bt1"),
+            ),
+            (
+                defn("bt2", &rfn("[rq rd] w", "(neg? 42)", take, keep)),
+                call("bt2"),
+            ),
+            (
+                defn("bt3", &rfn("[rq rd] w", "(neg? (nth rq w))", take, keep)),
+                call("bt3"),
+            ),
+            (
+                defn("bt4", &rfn("[rq rd] w", "(neg? (nth rd rq))", take, keep)),
+                call("bt4"),
+            ),
+            // Takes: shapes and queue conjs.
+            (
+                defn("bk1", &rfn("[rq rd] w", test, "42", keep)),
+                call("bk1"),
+            ),
+            (
+                defn("bk2", &rfn("[rq rd] w", test, "[(conj rq w)]", keep)),
+                call("bk2"),
+            ),
+            (
+                defn(
+                    "bk3",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[42 (assoc rd w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bk3"),
+            ),
+            (
+                defn(
+                    "bk4",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rd w) (assoc rd w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bk4"),
+            ),
+            (
+                defn(
+                    "bk5",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq rq) (assoc rd w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bk5"),
+            ),
+            // Takes: distance assocs and increments.
+            (
+                defn("bs1", &rfn("[rq rd] w", test, "[(conj rq w) 42]", keep)),
+                call("bs1"),
+            ),
+            (
+                defn(
+                    "bs2",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rq w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bs2"),
+            ),
+            (
+                defn(
+                    "bs3",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd rd (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bs3"),
+            ),
+            (
+                defn(
+                    "bs4",
+                    &rfn("[rq rd] w", test, "[(conj rq w) (assoc rd w 42)]", keep),
+                ),
+                call("bs4"),
+            ),
+            (
+                defn(
+                    "bs5",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd w (inc 42))]",
+                        keep,
+                    ),
+                ),
+                call("bs5"),
+            ),
+            (
+                defn(
+                    "bs6",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd w (inc (nth rq u)))]",
+                        keep,
+                    ),
+                ),
+                call("bs6"),
+            ),
+            (
+                defn(
+                    "bs7",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd w (inc (nth rd w)))]",
+                        keep,
+                    ),
+                ),
+                call("bs7"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn bfs_kernel_guards_decline_277() {
+        // A fused search with hostile buffers runs the ordinary
+        // loop (which throws past the same bad value).
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn bfs277k [adj q0 d0] (loop [q q0 d d0] (if (empty? q) d (let [u (peek q) [q2 d2] (reduce (fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (inc (nth rd u)))] [rq rd])) [(pop q) d] (nth adj u))] (recur q2 d2))))) (def EK clojure.lang.PersistentQueue/EMPTY)",
+        )
+        .unwrap();
+        // A vector queue runs ordinary and still answers.
+        assert_eq!(
+            eval.eval_source("(= (bfs277k [[1] [0 2] [1]] [0] [0 -1 -1]) [0 1 2])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        // Distances keep their metadata.
+        assert_eq!(
+            eval.eval_source("(= (meta (bfs277k [[1] [0 2] [1]] (conj EK 0) (with-meta [0 -1 -1] {:a 1}))) {:a 1})")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        for src in [
+            // Hostile seeds and buffers.
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0) 5)",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0 \"x\") [0 -1 -1])",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0 -1) [0 -1 -1])",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0) [0 \"x\" -1])",
+            "(bfs277k 5 (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[1]] (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 5) [0 -1 -1])",
+            "(bfs277k [[1] 5 [1]] (conj EK 0) [0 -1 -1])",
+            // Hostile neighbors.
+            "(bfs277k [[\"x\"] [0 2] [1]] (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[-1] [0 2] [1]] (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[9] [0 2] [1]] (conj EK 0) [0 -1 -1])",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A rebound step fn misses the sites; the ordinary loop
+        // answers with distances unvisited.
+        assert_eq!(
+            eval.eval_source("(= (with-redefs [neg? (fn [_] false)] (bfs277k [[1] [0 2] [1]] (conj EK 0) [0 -1 -1])) [0 -1 -1])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
     }
 
     #[test]
