@@ -977,9 +977,8 @@ fn face_bounds_nest<'e>(
     {
         return None;
     }
-    let [_, outer_coll] = nest.mapcat.args.as_slice() else {
-        return None;
-    };
+    // Two args: the shared shape matched them already.
+    let outer_coll = &nest.mapcat.args[1];
     let Expr::DirectNative(range_nx) = outer_coll else {
         return None;
     };
@@ -1123,7 +1122,6 @@ struct FaceBoundsOps {
     face_ip: crate::vm_ops::InPlace,
     fn_ops: Vec<Operand>,
     fn_names: Vec<&'static str>,
-    skip_op: Operand,
     kinds: [(bool, bool); 4],
     path_outer: [bool; 2],
     first_is_outer: bool,
@@ -1250,6 +1248,17 @@ fn face_bounds_scan(
     acc
 }
 
+/// Assoc one emitted face box (extracted so the error arm is
+/// directly unit-tested: emission into a fresh map cannot fail).
+fn face_bounds_emit_assoc(
+    ev: &mut Evaluator,
+    out: Value,
+    key: &Value,
+    val: Value,
+) -> Result<Value, Signal> {
+    crate::coll::assoc3(ev, out, key, val).map_err(|e| ev.throw(e))
+}
+
 /// Emit face-bounds boxes in ascending face order.
 fn face_bounds_emit(
     ev: &mut Evaluator,
@@ -1270,8 +1279,7 @@ fn face_bounds_emit(
                 }));
             }
             let key = Value::Int(f as i64);
-            out = crate::coll::assoc3(ev, out, &key, Value::Vector(Vector::from_vec(items)))
-                .map_err(|e| ev.throw(e))?;
+            out = face_bounds_emit_assoc(ev, out, &key, Value::Vector(Vector::from_vec(items)))?;
         }
         Ok(out)
     })
@@ -1296,9 +1304,8 @@ fn face_bounds_run(
     if !face_bounds_fns(ops, ev, f)? {
         return (ops.fallback)(ev, f);
     }
-    if !matches!(ops.skip_op.eval(ev, f)?, Value::Extension(_)) {
-        return (ops.fallback)(ev, f);
-    }
+    // No skip check: the guard matched the sentinel global, whose
+    // root the sites pin, so it always evaluates to it.
     let Some(grid) = face_bounds_grid(ops, f, nx) else {
         return (ops.fallback)(ev, f);
     };
@@ -12842,9 +12849,6 @@ impl Compiler {
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let om = self.mark();
-        let skip_op = self.operand(skip, false);
-        self.reset(om);
         let mut fn_ops: Vec<Operand> = Vec::with_capacity(8);
         let mut fn_names: Vec<&'static str> = Vec::with_capacity(8);
         for (e, name) in fn_exprs {
@@ -12862,7 +12866,6 @@ impl Compiler {
             face_ip,
             fn_ops,
             fn_names,
-            skip_op,
             kinds,
             path_outer,
             first_is_outer,
@@ -19787,6 +19790,413 @@ mod tests {
         assert!(after > before, "face-bounds shape never fused");
     }
 
+    /// The canonical face-bounds summaries over `cells`.
+    const FACE_CELLS4_277: &str = "[(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]";
+    /// The canonical face-bounds comprehension.
+    const FACE_FOR_277: &str =
+        "(for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])";
+
+    /// A face-bounds reduce skeleton with an empty range (the step
+    /// never runs, so near-miss shapes decline statically and answer
+    /// `{}`).
+    fn face_probe_277(rfn: &str, range: &str) -> String {
+        format!("(= (let [nx 1 ny 1 face [[0]] nf 0] (reduce {rfn} {{}} {range})) {{}})")
+    }
+
+    /// A face-bounds step skeleton over the canonical summaries.
+    fn face_step_277(params: &str, for_form: &str, assoc: &str) -> String {
+        format!("(fn [{params}] (let [cells {for_form}] {assoc}))")
+    }
+
+    /// A face-bounds step with custom specs.
+    fn face_specs_277(s0: &str, s1: &str, s2: &str, s3: &str) -> String {
+        format!("(assoc acc f [{s0} {s1} {s2} {s3}])")
+    }
+
+    /// A hand-written keep nest over the canonical ranges (the `for`
+    /// macro cannot spell guard near-misses).
+    fn face_keep_277(body: &str, skip: &str) -> String {
+        format!("(mapcat (fn [i] (__for-keep* (fn [j] {body}) (range ny) {skip})) (range nx))")
+    }
+
+    #[test]
+    fn face_bounds_head_step_spec_decline_277() {
+        // Near-miss heads, steps, and summaries decline statically
+        // (an empty range answers `{}` without running the step).
+        let mut eval = crate::boot();
+        let canon = face_step_277(
+            "acc f",
+            FACE_FOR_277,
+            &format!("(assoc acc f {c})", c = FACE_CELLS4_277),
+        );
+        let s = |n: usize, spec: &str| {
+            let mut specs = [
+                "(apply min (map first cells))",
+                "(apply max (map first cells))",
+                "(apply min (map second cells))",
+                "(apply max (map second cells))",
+            ];
+            specs[n] = spec;
+            face_step_277(
+                "acc f",
+                FACE_FOR_277,
+                &face_specs_277(specs[0], specs[1], specs[2], specs[3]),
+            )
+        };
+        for src in [
+            // Head: a two-arg range.
+            face_probe_277(&canon, "(range 0 nf)"),
+            // Step: arities, bodies, and bindings.
+            face_probe_277("(fn [acc] acc)", "(range nf)"),
+            face_probe_277("(fn [[a b] f] f)", "(range nf)"),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] 1 (let [cells {FACE_FOR_277}] (assoc acc f {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277} extra 1] (assoc acc f {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277("(fn [acc f] (let [[a b] 1] 2))", "(range nf)"),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277}] (assoc acc f {c}) 2))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] acc))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] (conj acc f)))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] (assoc acc f)))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] (assoc acc f 42)))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &face_step_277(
+                    "acc f",
+                    FACE_FOR_277,
+                    "(assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells))])",
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277}] (assoc 42 f {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277}] (assoc f acc {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            // Summaries: shapes and fn names.
+            face_probe_277(&s(0, "42"), "(range nf)"),
+            face_probe_277(&s(0, "(conj [] 1)"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min)"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min 42)"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (filter odd? cells))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (map first))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (map first [1]))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply + (map first cells))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply 42 (map first cells))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (map last cells))"), "(range nf)"),
+            // Summaries over two locals.
+            face_probe_277(
+                &face_step_277(
+                    "acc f",
+                    FACE_FOR_277,
+                    &face_specs_277(
+                        "(apply min (map first cells))",
+                        "(apply max (map first f))",
+                        "(apply min (map second cells))",
+                        "(apply max (map second cells))",
+                    ),
+                ),
+                "(range nf)",
+            ),
+        ] {
+            assert_eq!(
+                eval.eval_source(&src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn face_bounds_nest_guard_roles_decline_277() {
+        // Near-miss nests, guards, and roles decline statically.
+        let mut eval = crate::boot();
+        let assoc = format!("(assoc acc f {c})", c = FACE_CELLS4_277);
+        let step = |for_form: &str| face_step_277("acc f", for_form, &assoc);
+        // The guard's two sides share the `min` global, so the
+        // sentinel matches and the inner near-miss decides.
+        let keep = |body: &str| face_keep_277(body, "min");
+        let guarded = |test: &str, then: &str| keep(&format!("(if {test} {then} min)"));
+        for src in [
+            // Nest: patterns, ranges, and bodies.
+            face_probe_277(
+                &step("(mapcat (fn [[[a b]]] (map (fn [j] [a j]) (range ny))) (range nx))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i [1] j (range ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (take 1 [1]) j (range ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range 0 nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range nx) j [1] :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range nx) j (take 1 [1]) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range nx) j (range 0 ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(&step(&keep("1 [i j]")), "(range nf)"),
+            face_probe_277(&step(&keep("[i j]")), "(range nf)"),
+            face_probe_277(
+                &step(&keep("(if (= (get-in face [i j]) f) 42 min)")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&keep("(if (= (get-in face [i j]) f) [i] min)")),
+                "(range nf)",
+            ),
+            // Guard: sentinel mismatches (literal and mixed pairs).
+            face_probe_277(
+                &step(&face_keep_277(
+                    "(if (= (get-in face [i j]) f) [i j] nil)",
+                    "min",
+                )),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&face_keep_277(
+                    "(if (= (get-in face [i j]) f) [i j] 42)",
+                    "42",
+                )),
+                "(range nf)",
+            ),
+            // Guard: test shapes.
+            face_probe_277(&step(&guarded("f", "[i j]")), "(range nf)"),
+            face_probe_277(&step(&guarded("(odd? j)", "[i j]")), "(range nf)"),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i j]) 1)", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= (get-in face [i j]) 42)", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(&step(&guarded("(= f 42)", "[i j]")), "(range nf)"),
+            face_probe_277(&step(&guarded("(= f (get face i))", "[i j]")), "(range nf)"),
+            // Roles: paths and emits.
+            face_probe_277(
+                &step(&guarded("(= f (get-in face))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i]))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [0 j]))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i j]))", "[0 j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i i]))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i j]))", "[i i]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [f acc]))", "[f acc]")),
+                "(range nf)",
+            ),
+            // Roles: summaries over the accumulator.
+            face_probe_277(
+                &face_step_277(
+                    "acc f",
+                    FACE_FOR_277,
+                    &face_specs_277(
+                        "(apply min (map first acc))",
+                        "(apply max (map first acc))",
+                        "(apply min (map second acc))",
+                        "(apply max (map second acc))",
+                    ),
+                ),
+                "(range nf)",
+            ),
+        ] {
+            assert_eq!(
+                eval.eval_source(&src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A namespaced summary fn declines (over a user-var alias).
+        assert_eq!(
+            eval.eval_source(&format!(
+                "(def mymin277 min) {}",
+                face_probe_277(
+                    &face_step_277(
+                        "acc f",
+                        FACE_FOR_277,
+                        &face_specs_277(
+                            "(apply user/mymin277 (map first cells))",
+                            "(apply max (map first cells))",
+                            "(apply min (map second cells))",
+                            "(apply max (map second cells))",
+                        ),
+                    ),
+                    "(range nf)",
+                ),
+            ))
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn face_bounds_runtime_fallbacks_277() {
+        // Fused shapes with hostile dimensions or grids decline at
+        // runtime; the ordinary path then throws (an empty `cells`
+        // hits `(apply min [])`).
+        let mut eval = crate::boot();
+        let before = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let rfn = face_step_277(
+            "acc f",
+            FACE_FOR_277,
+            &format!("(assoc acc f {c})", c = FACE_CELLS4_277),
+        );
+        for src in [
+            // Non-int dimensions.
+            format!("(let [nx 1 ny 1 face [[0]] nf \"x\"] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx \"x\" ny 1 face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 1 ny \"x\" face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            // A negative bound, an absurd face count, no columns.
+            format!("(let [nx -1 ny 1 face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 1 ny 1 face [[0]] nf 1000001] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 0 ny 1 face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            // A scalar grid, and a face id past the table.
+            format!("(let [nx 1 ny 1 face 5 nf 1] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 1 ny 1 face [[7]] nf 2] (reduce {rfn} {{}} (range nf)))"),
+        ] {
+            assert!(eval.eval_source(&src).is_err(), "{src}");
+        }
+        let after = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "hostile shapes never fused");
+    }
+
+    #[test]
+    fn face_bounds_rebound_fallbacks_277() {
+        // A defined shape fuses once; rebound heads fail the sites,
+        // rebound summary fns fail the fn check, and the ordinary
+        // path answers.
+        let mut eval = crate::boot();
+        let pre = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(&format!(
+            "(defn fbd277 [nf nx ny face] (reduce {} {{}} (range nf)))",
+            face_step_277(
+                "acc f",
+                FACE_FOR_277,
+                &format!("(assoc acc f {c})", c = FACE_CELLS4_277),
+            ),
+        ))
+        .unwrap();
+        let post = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(post > pre, "the defined shape never fused");
+        for src in [
+            "(= (with-redefs [= (fn [& _] true)] (fbd277 1 1 1 [[0]])) {0 [0 0 0 0]})",
+            "(= (with-redefs [min (fn [& _] -99)] (fbd277 1 1 1 [[0]])) {0 [-99 0 -99 0]})",
+            "(= (fbd277 1 1 1 [[0]]) {0 [0 0 0 0]})",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn face_bounds_same_sentinel_matches_shared_consts_277() {
+        // The skip sentinel is the same unique const object (or var);
+        // anything else keeps the ordinary keep.
+        let mut eval = crate::boot();
+        let min = eval.eval_source("min").unwrap().pop().unwrap();
+        let max = eval.eval_source("max").unwrap().pop().unwrap();
+        assert!(matches!(min, Value::Extension(_)));
+        assert!(matches!(max, Value::Extension(_)));
+        assert!(super::face_bounds_same_sentinel(
+            &super::Expr::Literal(min.clone()),
+            &super::Expr::Literal(min.clone()),
+        ));
+        assert!(!super::face_bounds_same_sentinel(
+            &super::Expr::Literal(min),
+            &super::Expr::Literal(max),
+        ));
+        assert!(!super::face_bounds_same_sentinel(
+            &super::Expr::Literal(Value::Int(1)),
+            &super::Expr::Literal(Value::Int(1)),
+        ));
+    }
+
+    #[test]
+    fn face_bounds_emit_assoc_reports_host_errors_277() {
+        // Emission targets a fresh map, so only a hostile coll fails.
+        let mut eval = crate::boot();
+        let key = Value::Int(0);
+        assert!(super::face_bounds_emit_assoc(&mut eval, Value::Int(1), &key, Value::Nil).is_err());
+        assert!(
+            super::face_bounds_emit_assoc(
+                &mut eval,
+                Value::Map(clj_value::new_map()),
+                &key,
+                Value::Nil,
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn some_map_kv_searches_maps_borrowed() {
         // `(some (fn [[k v]] (when (= (:kw v) x) k)) m)` walks
@@ -21731,6 +22141,6 @@ mod tests {
             }],
         };
         assert!(super::and_or_test(&reads_g, 0).is_none());
-        assert!(super::and_or_test(&Expr::Literal(Value::Nil), 0).is_none());
+        assert!(super::and_or_test(&super::Expr::Literal(Value::Nil), 0).is_none());
     }
 }
