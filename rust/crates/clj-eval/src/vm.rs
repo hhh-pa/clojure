@@ -275,7 +275,7 @@ fn for_nest_shape(for_form: &Expr) -> Option<ForNest<'_>> {
                 return None;
             };
             let inner_arity = fn_arity_shape(inner_fn)?;
-            let (inlineable, _) = mapv_inlineable(&inner_arity.body);
+            let (inlineable, _) = mapv_inlineable_strict(&inner_arity.body);
             if !inlineable {
                 return None;
             }
@@ -300,7 +300,7 @@ fn for_nest_shape(for_form: &Expr) -> Option<ForNest<'_>> {
                 return None;
             }
             let inner_arity = fn_arity_shape(inner_fn)?;
-            let (inlineable, _) = mapv_inlineable(&inner_arity.body);
+            let (inlineable, _) = mapv_inlineable_strict(&inner_arity.body);
             if !inlineable {
                 return None;
             }
@@ -2581,6 +2581,1105 @@ fn pt_apply_of<'e>(e: &'e Expr, map_slot: usize, sites: &mut Vec<&'e DirectCall>
     Some(v.clone())
 }
 
+/// A matched accumulate (see `bw_accumulate_shape`): five
+/// symbol params, pi/a/b writes with exact paths and sources.
+struct BwAccumulate<'e> {
+    /// Acc keys in pi/a-den/a-num/b-den/b-num order.
+    keys: [Value; 5],
+    /// The `+` vars (verified core at entry).
+    plus_vars: Vec<Var>,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(reduce (fn [a x] BODY) INIT COLL)` with two symbol
+/// params: the body plus init/coll.
+fn bw_reduce<'e>(
+    e: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e Expr, &'e Expr, &'e Expr)> {
+    let red = core_call(e, "reduce", 3)?;
+    let [f_e, init_e, coll_e] = red.args.as_slice() else {
+        return None;
+    };
+    sites.push(red);
+    let Expr::Fn(fun) = f_e else {
+        return None;
+    };
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_), Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let [fbody] = arity.body.as_slice() else {
+        return None;
+    };
+    Some((fbody, init_e, coll_e))
+}
+
+/// Match `(nth (nth gam tt) i)` (`j` none) / `(nth (nth
+/// (nth xi tt) i) j)` over known slots.
+fn bw_gamut(e: &Expr, base: usize, tt: usize, i: usize, j: Option<usize>) -> Option<()> {
+    let nth = core_call(e, "nth", 2)?;
+    let [coll, last] = nth.args.as_slice() else {
+        return None;
+    };
+    match j {
+        None => {
+            // `(nth gam-coll i)`: coll must be `(nth gam tt)`.
+            if fill_local(last)? != i {
+                return None;
+            }
+            let inner = core_call(coll, "nth", 2)?;
+            let [g, t] = inner.args.as_slice() else {
+                return None;
+            };
+            if fill_local(g)? != base + 3 || fill_local(t)? != tt {
+                return None;
+            }
+            Some(())
+        }
+        Some(j) => {
+            // `(nth xi-coll j)`: coll must be `(nth (nth xi tt) i)`.
+            if fill_local(last)? != j {
+                return None;
+            }
+            let mid = core_call(coll, "nth", 2)?;
+            let [coll2, ii] = mid.args.as_slice() else {
+                return None;
+            };
+            if fill_local(ii)? != i {
+                return None;
+            }
+            let inner = core_call(coll2, "nth", 2)?;
+            let [x, t] = inner.args.as_slice() else {
+                return None;
+            };
+            if fill_local(x)? != base + 4 || fill_local(t)? != tt {
+                return None;
+            }
+            Some(())
+        }
+    }
+}
+
+/// Match `(update ac kw (fn [v] (mapv + v (nth gam 0))))`.
+fn bw_pi_update<'e>(
+    e: &'e Expr,
+    base: usize,
+    ac: usize,
+    gam: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(Value, Var)> {
+    let upd = core_call(e, "update", 3)?;
+    let [who, kw_e, f_e] = upd.args.as_slice() else {
+        return None;
+    };
+    if fill_local(who)? != ac {
+        return None;
+    }
+    let Expr::Literal(kw) = kw_e else {
+        return None;
+    };
+    sites.push(upd);
+    let Expr::Fn(fun) = f_e else {
+        return None;
+    };
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let [fbody] = arity.body.as_slice() else {
+        return None;
+    };
+    // `v` nests in the update (visible base+6).
+    let mapv = core_call(fbody, "mapv", 3)?;
+    let [plus_e, v_e, gam0] = mapv.args.as_slice() else {
+        return None;
+    };
+    let Expr::Global(p) = plus_e else {
+        return None;
+    };
+    if p.sym.namespace() != Some("clojure.core") || p.sym.name() != "+" {
+        return None;
+    }
+    let plus_var = p.clone();
+    if fill_local(v_e)? != base + 6 {
+        return None;
+    }
+    let nth = core_call(gam0, "nth", 2)?;
+    let [g, z] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(g)? != gam || !matches!(z, Expr::Literal(Value::Int(0))) {
+        return None;
+    }
+    sites.push(mapv);
+    sites.push(nth);
+    Some((kw.clone(), plus_var))
+}
+
+/// Match `(update-in base [kw idx...] + val)`: the key plus
+/// index/value exprs (checked by the caller).
+fn bw_update_in<'e>(
+    e: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e Expr, &'e Value, &'e [Expr], &'e Expr, Var)> {
+    let upd = core_call(e, "update-in", 4)?;
+    let [who, path_e, f_e, val] = upd.args.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(items, None) = path_e else {
+        return None;
+    };
+    let [kw_e, idx @ ..] = items.as_slice() else {
+        return None;
+    };
+    let Expr::Literal(kw) = kw_e else {
+        return None;
+    };
+    let Expr::Global(p) = f_e else {
+        return None;
+    };
+    if p.sym.namespace() != Some("clojure.core") || p.sym.name() != "+" {
+        return None;
+    }
+    let plus_var = p.clone();
+    sites.push(upd);
+    Some((who, kw, idx, val, plus_var))
+}
+
+/// Match the accumulate triple nest plus b nest (see
+/// `bw_accumulate_shape` for slots): keys and plus vars.
+fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 5 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let {
+        bindings,
+        body: lbody,
+    } = body
+    else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), t_init),
+        (Pattern::Symbol(_), ac1_init),
+        (Pattern::Symbol(_), ac2_init),
+    ] = bindings.as_slice()
+    else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let mut plus_vars: Vec<Var> = Vec::new();
+    let count = core_call(t_init, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 2 {
+        return None;
+    }
+    sites.push(count);
+    let (k_pi, p_pi) = bw_pi_update(ac1_init, base, base, base + 3, &mut sites)?;
+    plus_vars.push(p_pi);
+    // a-outer: RFN [ac tt] at base+7 over `(range (dec t))`.
+    let (abody, ainit, acoll) = bw_reduce(ac2_init, &mut sites)?;
+    if fill_local(ainit)? != base + 6 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(acoll, &mut sites)?;
+    if bslot != base + 5 || !dec {
+        return None;
+    }
+    // a-mid: RFN2 [ac2 i] at base+9 over `(range s)`.
+    let (mbody, minit, mcoll) = bw_reduce(abody, &mut sites)?;
+    if fill_local(minit)? != base + 7 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(mcoll, &mut sites)?;
+    if bslot != base + 1 || dec {
+        return None;
+    }
+    let Expr::Let { bindings, body } = mbody else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), upd1)] = bindings.as_slice() else {
+        return None;
+    };
+    let [inner] = body.as_slice() else {
+        return None;
+    };
+    let (who, k_aden, idx, val, p_aden) = bw_update_in(upd1, &mut sites)?;
+    plus_vars.push(p_aden);
+    if fill_local(who)? != base + 9 {
+        return None;
+    }
+    let [i_e] = idx else {
+        return None;
+    };
+    if fill_local(i_e)? != base + 10 {
+        return None;
+    }
+    bw_gamut(val, base, base + 8, base + 10, None)?;
+    // a-inner: RFN3 [mm j] at base+12 over `(range s)`.
+    let (nbody, ninit, ncoll) = bw_reduce(inner, &mut sites)?;
+    if fill_local(ninit)? != base + 11 {
+        return None;
+    };
+    let (bslot, dec) = bw_range(ncoll, &mut sites)?;
+    if bslot != base + 1 || dec {
+        return None;
+    }
+    let (who, k_anum, idx, val, p_anum) = bw_update_in(nbody, &mut sites)?;
+    plus_vars.push(p_anum);
+    if fill_local(who)? != base + 12 {
+        return None;
+    }
+    let [i_e, j_e] = idx else {
+        return None;
+    };
+    if fill_local(i_e)? != base + 10 || fill_local(j_e)? != base + 13 {
+        return None;
+    }
+    bw_gamut(val, base, base + 8, base + 10, Some(base + 13))?;
+    // b-outer: BFN [ac tt] at base+8 over `(range t)`.
+    let [b] = lbody.as_slice() else {
+        return None;
+    };
+    let (bbody, binit, bcoll) = bw_reduce(b, &mut sites)?;
+    if fill_local(binit)? != base + 7 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(bcoll, &mut sites)?;
+    if bslot != base + 5 || dec {
+        return None;
+    }
+    // b-mid: BFN2 [ac2 j] at base+10 over `(range s)`.
+    let (mbody, minit, mcoll) = bw_reduce(bbody, &mut sites)?;
+    if fill_local(minit)? != base + 8 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(mcoll, &mut sites)?;
+    if bslot != base + 1 || dec {
+        return None;
+    }
+    let (who, k_bnum, idx, val, p_bnum) = bw_update_in(mbody, &mut sites)?;
+    plus_vars.push(p_bnum);
+    let [j_e, o_e] = idx else {
+        return None;
+    };
+    if fill_local(j_e)? != base + 11 {
+        return None;
+    }
+    let nth = core_call(o_e, "nth", 2)?;
+    let [oo, tt_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(oo)? != base + 2 || fill_local(tt_e)? != base + 9 {
+        return None;
+    }
+    sites.push(nth);
+    bw_gamut(val, base, base + 9, base + 11, None)?;
+    let (who, k_bden, idx, val, p_bden) = bw_update_in(who, &mut sites)?;
+    plus_vars.push(p_bden);
+    if fill_local(who)? != base + 10 {
+        return None;
+    }
+    let [j_e] = idx else {
+        return None;
+    };
+    if fill_local(j_e)? != base + 11 {
+        return None;
+    }
+    bw_gamut(val, base, base + 9, base + 11, None)?;
+    Some(BwAccumulate {
+        keys: [
+            k_pi.clone(),
+            k_aden.clone(),
+            k_anum.clone(),
+            k_bden.clone(),
+            k_bnum.clone(),
+        ],
+        plus_vars,
+        sites,
+    })
+}
+
+/// A native accumulate run: acc keys, plus vars, and the
+/// ordinary body for exotic inputs.
+struct BwAccCtx {
+    keys: [Value; 5],
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// Read a double-or-int value as f64 (ratios and big numbers
+/// stay ordinary).
+fn bw_num(v: &Value) -> Option<f64> {
+    match v {
+        Value::Double(x) => Some(*x),
+        Value::Int(n) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+/// Read a vector of doubles-or-ints into a flat buffer.
+fn bw_row(v: &Value) -> Option<Vec<f64>> {
+    let Value::Vector(vec) = v else {
+        return None;
+    };
+    vec.iter().map(|x| bw_num(&x)).collect()
+}
+
+/// Run the ordinary body over exotic inputs in a synthesized
+/// frame (params only, like the top call).
+fn bw_body_fallback(
+    ev: &mut Evaluator,
+    ctx: &BwAccCtx,
+    ac: &Value,
+    s: &Value,
+    obs: &Value,
+    gam: &Value,
+    xi: &Value,
+) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = ac.clone();
+    regs[1] = s.clone();
+    regs[2] = obs.clone();
+    regs[3] = gam.clone();
+    regs[4] = xi.clone();
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+}
+
+/// Read a matrix (vector of double rows) into nested buffers.
+fn bw_matrix(v: &Value) -> Option<Vec<Vec<f64>>> {
+    let Value::Vector(outer) = v else {
+        return None;
+    };
+    outer.iter().map(|row| bw_row(&row)).collect()
+}
+
+/// One native accumulate: validated buffers, direct writes,
+/// and an ordinary-shaped acc map back.
+fn bw_accumulate_run(
+    ev: &mut Evaluator,
+    ctx: &BwAccCtx,
+    ac: &Value,
+    s: &Value,
+    obs: &Value,
+    gam: &Value,
+    xi: &Value,
+) -> Result<Value, Signal> {
+    macro_rules! ordinary {
+        () => {
+            bw_body_fallback(ev, ctx, ac, s, obs, gam, xi)
+        };
+    }
+    let Value::Int(s) = s else {
+        return ordinary!();
+    };
+    let Ok(s) = usize::try_from(*s) else {
+        return ordinary!();
+    };
+    let Value::Vector(obsv) = obs else {
+        return ordinary!();
+    };
+    let t = obsv.len();
+    let mut obs_idx: Vec<usize> = Vec::with_capacity(t);
+    for o in obsv.iter() {
+        let Value::Int(i) = o else {
+            return ordinary!();
+        };
+        let Ok(j) = usize::try_from(i) else {
+            return ordinary!();
+        };
+        obs_idx.push(j);
+    }
+    let Value::Map(acm) = ac else {
+        return ordinary!();
+    };
+    let get = |k: &Value| acm.get(k).cloned();
+    let (Some(pi0), Some(aden0), Some(anum0), Some(bden0), Some(bnum0)) = (
+        get(&ctx.keys[0]),
+        get(&ctx.keys[1]),
+        get(&ctx.keys[2]),
+        get(&ctx.keys[3]),
+        get(&ctx.keys[4]),
+    ) else {
+        return ordinary!();
+    };
+    let (Some(mut pi), Some(mut aden), Some(mut bden)) =
+        (bw_row(&pi0), bw_row(&aden0), bw_row(&bden0))
+    else {
+        return ordinary!();
+    };
+    if aden.len() < s || bden.len() < s {
+        return ordinary!();
+    }
+    let Some(mut anum) = bw_matrix(&anum0) else {
+        return ordinary!();
+    };
+    let Some(mut bnum) = bw_matrix(&bnum0) else {
+        return ordinary!();
+    };
+    if anum.len() < s || bnum.len() < s {
+        return ordinary!();
+    }
+    if anum.iter().any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    if bnum
+        .iter()
+        .any(|r| r.len() <= obs_idx.iter().copied().max().unwrap_or(0))
+    {
+        return ordinary!();
+    }
+    let Some(gam_m) = bw_matrix(gam) else {
+        return ordinary!();
+    };
+    if gam_m.len() < t.max(1) || gam_m.iter().any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    let Value::Vector(xi_v) = xi else {
+        return ordinary!();
+    };
+    if t >= 2 && xi_v.len() < t - 1 {
+        return ordinary!();
+    }
+    let mut xi_m: Vec<Vec<Vec<f64>>> = Vec::with_capacity(xi_v.len());
+    for tt in xi_v.iter() {
+        let Some(m) = bw_matrix(&tt) else {
+            return ordinary!();
+        };
+        if m.len() < s || m.iter().any(|r| r.len() < s) {
+            return ordinary!();
+        }
+        xi_m.push(m);
+    }
+    // pi phase (mapv-2 shortest).
+    let n = pi.len().min(gam_m.first().map_or(0, Vec::len));
+    pi.truncate(n);
+    for (i, p) in pi.iter_mut().enumerate() {
+        *p += gam_m[0][i];
+    }
+    // a phase (triple loop).
+    for tt in 0..t.saturating_sub(1) {
+        for i in 0..s {
+            aden[i] += gam_m[tt][i];
+            for j in 0..s {
+                anum[i][j] += xi_m[tt][i][j];
+            }
+        }
+    }
+    // b phase (double loop).
+    for tt in 0..t {
+        let o = obs_idx[tt];
+        for j in 0..s {
+            let g = gam_m[tt][j];
+            bden[j] += g;
+            bnum[j][o] += g;
+        }
+    }
+    let pi_v = Value::Vector(Vector::from_vec(
+        pi.into_iter().map(Value::Double).collect(),
+    ));
+    let aden_v = Value::Vector(Vector::from_vec(
+        aden.into_iter().map(Value::Double).collect(),
+    ));
+    let bden_v = Value::Vector(Vector::from_vec(
+        bden.into_iter().map(Value::Double).collect(),
+    ));
+    let anum_v = Value::Vector(Vector::from_vec(
+        anum.into_iter()
+            .map(|r| Value::Vector(Vector::from_vec(r.into_iter().map(Value::Double).collect())))
+            .collect(),
+    ));
+    let bnum_v = Value::Vector(Vector::from_vec(
+        bnum.into_iter()
+            .map(|r| Value::Vector(Vector::from_vec(r.into_iter().map(Value::Double).collect())))
+            .collect(),
+    ));
+    // The map keeps every other entry (update only touches the
+    // five keys); assoc3 carries full maplike semantics.
+    let mut out = Value::Map(acm.clone());
+    for (k, v) in [
+        (&ctx.keys[0], pi_v),
+        (&ctx.keys[1], aden_v),
+        (&ctx.keys[2], anum_v),
+        (&ctx.keys[3], bden_v),
+        (&ctx.keys[4], bnum_v),
+    ] {
+        out = crate::coll::assoc3(ev, out, k, v).map_err(|e| ev.throw(e))?;
+    }
+    Ok(out)
+}
+
+/// Match `(range e)` / `(range (dec e))` bounds.
+fn bw_range<'e>(e: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<(usize, bool)> {
+    let range = core_call(e, "range", 1)?;
+    let [arg] = range.args.as_slice() else {
+        return None;
+    };
+    sites.push(range);
+    if let Some(slot) = fill_local(arg) {
+        return Some((slot, false));
+    }
+    if let Some(dec) = core_call(arg, "dec", 1) {
+        let [inner] = dec.args.as_slice() else {
+            return None;
+        };
+        sites.push(dec);
+        return Some((fill_local(inner)?, true));
+    }
+    if let Some(sub) = core_call(arg, "-", 2) {
+        let [inner, one] = sub.args.as_slice() else {
+            return None;
+        };
+        if !matches!(one, Expr::Literal(Value::Int(1))) {
+            return None;
+        }
+        sites.push(sub);
+        return Some((fill_local(inner)?, true));
+    }
+    None
+}
+
+/// A matched xi-prod helper (see `bw_xiprod_shape`):
+/// eight params, one nested product over matrix reads.
+struct BwXiProd<'e> {
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(* (* (* A B) C) D)` with A/B/C/D the four matrix
+/// reads over `[al be a b obs tt i j]` (slots 0..8).
+fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
+    let body = kd_helper_body(arity, 8)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let m3 = core_call(body, "*", 2)?;
+    let [m2e, d] = m3.args.as_slice() else {
+        return None;
+    };
+    sites.push(m3);
+    let m2 = core_call(m2e, "*", 2)?;
+    let [m1e, c] = m2.args.as_slice() else {
+        return None;
+    };
+    sites.push(m2);
+    let m1 = core_call(m1e, "*", 2)?;
+    let [a, b] = m1.args.as_slice() else {
+        return None;
+    };
+    sites.push(m1);
+    // A=(nth (nth al tt) i), B=(nth (nth a i) j).
+    for (e, m, x, y) in [(a, 0, 5, 6), (b, 2, 6, 7)] {
+        let nth = core_call(e, "nth", 2)?;
+        let [coll, jj] = nth.args.as_slice() else {
+            return None;
+        };
+        if fill_local(jj)? != y {
+            return None;
+        }
+        let inner = core_call(coll, "nth", 2)?;
+        let [mm, ii] = inner.args.as_slice() else {
+            return None;
+        };
+        if fill_local(mm)? != m || fill_local(ii)? != x {
+            return None;
+        }
+        sites.push(nth);
+        sites.push(inner);
+    }
+    // C=(nth (nth b j) (nth obs (inc tt))).
+    let couter = core_call(c, "nth", 2)?;
+    let [coll, o_e] = couter.args.as_slice() else {
+        return None;
+    };
+    let inner = core_call(coll, "nth", 2)?;
+    let [bb, jj] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(bb)? != 3 || fill_local(jj)? != 7 {
+        return None;
+    }
+    let nth = core_call(o_e, "nth", 2)?;
+    let [oo, inc_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(oo)? != 4 {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    if fill_local(&inc.args[0])? != 5 {
+        return None;
+    }
+    sites.push(couter);
+    sites.push(nth);
+    sites.push(inner);
+    sites.push(inc);
+    // D=(nth (nth be (inc tt)) j).
+    let nth = core_call(d, "nth", 2)?;
+    let [coll, jj] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(jj)? != 7 {
+        return None;
+    }
+    let inner = core_call(coll, "nth", 2)?;
+    let [bb, inc_e] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(bb)? != 1 {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    if fill_local(&inc.args[0])? != 5 {
+        return None;
+    }
+    sites.push(nth);
+    sites.push(inner);
+    sites.push(inc);
+    Some(BwXiProd { sites })
+}
+
+/// A matched xis (see `bw_xis_shape`): five params, per-row
+/// totals plus normalized matrices over xi-prod calls.
+struct BwXis<'e> {
+    xiprod_var: Var,
+    plus_var: Var,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(reduce + (for [i (range s) j (range s)] (prod al
+/// be a b obs tt i j)))`: the total over one xi-prod var.
+fn bw_xis_total<'e>(
+    e: &'e Expr,
+    base: usize,
+    tt: usize,
+    s_slot: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(Var, Var)> {
+    let red = core_call(e, "reduce", 2)?;
+    let [plus_e, for_e] = red.args.as_slice() else {
+        return None;
+    };
+    let Expr::Global(p) = plus_e else {
+        return None;
+    };
+    if p.sym.namespace() != Some("clojure.core") || p.sym.name() != "+" {
+        return None;
+    }
+    let plus_var = p.clone();
+    sites.push(red);
+    let mapcat = core_call(for_e, "mapcat", 2)?;
+    let [ofn_e, r1] = mapcat.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapcat);
+    let orange = core_call(r1, "range", 1)?;
+    if fill_local(&orange.args[0])? != s_slot {
+        return None;
+    }
+    sites.push(orange);
+    let oarity = fn_arity_shape(ofn_e)?;
+    let [Pattern::Symbol(_)] = oarity.fixed.as_slice() else {
+        return None;
+    };
+    let [obody] = oarity.body.as_slice() else {
+        return None;
+    };
+    let map = core_call(obody, "map", 2)?;
+    let [ifn_e, r2] = map.args.as_slice() else {
+        return None;
+    };
+    sites.push(map);
+    let irange = core_call(r2, "range", 1)?;
+    if fill_local(&irange.args[0])? != s_slot {
+        return None;
+    }
+    sites.push(irange);
+    let iarity = fn_arity_shape(ifn_e)?;
+    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
+        return None;
+    };
+    let [ibody] = iarity.body.as_slice() else {
+        return None;
+    };
+    // `i`/`j` nest in the fors (`tot` unbound in its own
+    // init: visible base+8/+9).
+    let Expr::Invoke { head, args, .. } = ibody else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = args.as_slice() else {
+        return None;
+    };
+    let slots: Vec<Option<usize>> = [a0, a1, a2, a3, a4, a5, a6, a7]
+        .iter()
+        .map(|a| fill_local(a))
+        .collect();
+    let expected = [
+        Some(base),
+        Some(base + 1),
+        Some(base + 2),
+        Some(base + 3),
+        Some(base + 4),
+        Some(tt),
+        Some(base + 8),
+        Some(base + 9),
+    ];
+    if slots.as_slice() != expected.as_slice() {
+        return None;
+    }
+    Some((v.clone(), plus_var))
+}
+
+/// Match `(mapv (fn [i] (mapv (fn [j] (/ (prod ...) tot))
+/// (range s))) (range s))`: the normalized matrix.
+fn bw_xis_mat<'e>(
+    e: &'e Expr,
+    base: usize,
+    tt: usize,
+    tot: usize,
+    s_slot: usize,
+    prod_id: u64,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let mapv = core_call(e, "mapv", 2)?;
+    let [ifn_e, r1] = mapv.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapv);
+    let orange = core_call(r1, "range", 1)?;
+    if fill_local(&orange.args[0])? != s_slot {
+        return None;
+    }
+    sites.push(orange);
+    let iarity = fn_arity_shape(ifn_e)?;
+    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
+        return None;
+    };
+    let [ibody] = iarity.body.as_slice() else {
+        return None;
+    };
+    let mapv = core_call(ibody, "mapv", 2)?;
+    let [jfn_e, r2] = mapv.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapv);
+    let irange = core_call(r2, "range", 1)?;
+    if fill_local(&irange.args[0])? != s_slot {
+        return None;
+    }
+    sites.push(irange);
+    let iarity = fn_arity_shape(jfn_e)?;
+    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
+        return None;
+    };
+    let [jbody] = iarity.body.as_slice() else {
+        return None;
+    };
+    let div = core_call(jbody, "/", 2)?;
+    let [prod_e, tot_e] = div.args.as_slice() else {
+        return None;
+    };
+    sites.push(div);
+    if fill_local(tot_e)? != tot {
+        return None;
+    }
+    let Expr::Invoke { head, args, .. } = prod_e else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    if v.id != prod_id {
+        return None;
+    }
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = args.as_slice() else {
+        return None;
+    };
+    let slots: Vec<Option<usize>> = [a0, a1, a2, a3, a4, a5, a6, a7]
+        .iter()
+        .map(|a| fill_local(a))
+        .collect();
+    let expected = [
+        Some(base),
+        Some(base + 1),
+        Some(base + 2),
+        Some(base + 3),
+        Some(base + 4),
+        Some(tt),
+        Some(base + 9),
+        Some(base + 10),
+    ];
+    if slots.as_slice() != expected.as_slice() {
+        return None;
+    }
+    Some(())
+}
+
+/// Match `(let [s (count a) t (count obs)] (mapv (fn [tt]
+/// (let [tot TOTAL] MAT)) (range (dec t))))`.
+fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 5 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, body } = body else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), s_init), (Pattern::Symbol(_), t_init)] = bindings.as_slice() else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let count = core_call(s_init, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 2 {
+        return None;
+    }
+    sites.push(count);
+    let count = core_call(t_init, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 4 {
+        return None;
+    }
+    sites.push(count);
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let mapv = core_call(b, "mapv", 2)?;
+    let [tfn_e, trange] = mapv.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapv);
+    let (tslot, dec) = bw_range(trange, &mut sites)?;
+    if tslot != base + 6 || !dec {
+        return None;
+    }
+    let tarity = fn_arity_shape(tfn_e)?;
+    let [Pattern::Symbol(_)] = tarity.fixed.as_slice() else {
+        return None;
+    };
+    let [tbody] = tarity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, body } = tbody else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), tot_init)] = bindings.as_slice() else {
+        return None;
+    };
+    let [mat_e] = body.as_slice() else {
+        return None;
+    };
+    let (prod_var, plus_var) = bw_xis_total(tot_init, base, base + 7, base + 5, &mut sites)?;
+    bw_xis_mat(
+        mat_e,
+        base,
+        base + 7,
+        base + 8,
+        base + 5,
+        prod_var.id,
+        &mut sites,
+    )?;
+    Some(BwXis {
+        xiprod_var: prod_var,
+        plus_var,
+        sites,
+    })
+}
+
+/// A native xis run: the ordinary body for exotic inputs.
+struct BwXisCtx {
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// Runtime-matched xi-prod state: identity baseline plus the
+/// helper's baked op sites.
+struct BwXisHelpers {
+    code: Option<Arc<[Arity]>>,
+    sites: Vec<crate::vm_ops::Site>,
+}
+
+/// Resolve and shape-match xi-prod (cached by code identity).
+fn bw_xis_helper(ev: &mut Evaluator, cache: &Mutex<BwXisHelpers>, xiprod_var: &Var) -> Option<()> {
+    let root = ev.deref_var_cached(xiprod_var.id, &xiprod_var.sym);
+    let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
+    let Ok(mut h) = cache.lock() else {
+        return None;
+    };
+    let hit = match (&h.code, &code) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    };
+    if !hit {
+        let psites = bw_xiprod_shape(kd_find_arity(&code, 8)?)?;
+        h.code = code.clone();
+        h.sites = psites
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+    }
+    if !h.sites.iter().all(|s| s.valid(ev)) {
+        return None;
+    }
+    Some(())
+}
+
+/// One native xis: validated matrices, per-row totals plus
+/// normalized matrices, ordinary-shaped vectors back.
+fn bw_xis_run(
+    ev: &mut Evaluator,
+    ctx: &BwXisCtx,
+    al: &Value,
+    be: &Value,
+    a: &Value,
+    b: &Value,
+    obs: &Value,
+) -> Result<Value, Signal> {
+    macro_rules! ordinary {
+        () => {
+            bw_xis_fallback(ev, ctx, al, be, a, b, obs)
+        };
+    }
+    let Value::Vector(a_v) = a else {
+        return ordinary!();
+    };
+    let s = a_v.len();
+    let Value::Vector(obs_v) = obs else {
+        return ordinary!();
+    };
+    let t = obs_v.len();
+    let mut obs_idx: Vec<usize> = Vec::with_capacity(t);
+    for o in obs_v.iter() {
+        let Value::Int(i) = o else {
+            return ordinary!();
+        };
+        let Ok(j) = usize::try_from(i) else {
+            return ordinary!();
+        };
+        obs_idx.push(j);
+    }
+    let Some(a_m) = bw_matrix(a) else {
+        return ordinary!();
+    };
+    if a_m.iter().any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    let Some(b_m) = bw_matrix(b) else {
+        return ordinary!();
+    };
+    if b_m.len() != s {
+        return ordinary!();
+    }
+    if b_m
+        .iter()
+        .any(|r| r.len() <= obs_idx.iter().copied().max().unwrap_or(0))
+    {
+        return ordinary!();
+    }
+    let Some(al_m) = bw_matrix(al) else {
+        return ordinary!();
+    };
+    let Some(be_m) = bw_matrix(be) else {
+        return ordinary!();
+    };
+    if al_m.len() < t || be_m.len() < t {
+        return ordinary!();
+    }
+    if al_m.iter().chain(be_m.iter()).any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(t.saturating_sub(1));
+    for tt in 0..t.saturating_sub(1) {
+        // Total in for order (row-major), folded from the first.
+        let mut tot: Option<f64> = None;
+        for i in 0..s {
+            for j in 0..s {
+                let p = bw_prod(&al_m, &a_m, &b_m, &be_m, &obs_idx, tt, i, j);
+                tot = Some(tot.map_or(p, |t| t + p));
+            }
+        }
+        let mut mat: Vec<Value> = Vec::with_capacity(s);
+        for i in 0..s {
+            let mut row: Vec<Value> = Vec::with_capacity(s);
+            for j in 0..s {
+                let p = bw_prod(&al_m, &a_m, &b_m, &be_m, &obs_idx, tt, i, j);
+                row.push(Value::Double(p / tot.unwrap_or(0.0)));
+            }
+            mat.push(Value::Vector(Vector::from_vec(row)));
+        }
+        out.push(Value::Vector(Vector::from_vec(mat)));
+    }
+    Ok(Value::Vector(Vector::from_vec(out)))
+}
+
+/// `(* (* (* A B) C) D)` in source nesting order over flat
+/// buffers (identical bits to the ordinary nesting).
+#[allow(clippy::too_many_arguments)]
+fn bw_prod(
+    al: &[Vec<f64>],
+    a: &[Vec<f64>],
+    b: &[Vec<f64>],
+    be: &[Vec<f64>],
+    obs: &[usize],
+    tt: usize,
+    i: usize,
+    j: usize,
+) -> f64 {
+    let m1 = al[tt][i] * a[i][j];
+    let m2 = m1 * b[j][obs[tt + 1]];
+    m2 * be[tt + 1][j]
+}
+
+/// Run the ordinary body over exotic inputs in a synthesized
+/// frame (params only, like the top call).
+fn bw_xis_fallback(
+    ev: &mut Evaluator,
+    ctx: &BwXisCtx,
+    al: &Value,
+    be: &Value,
+    a: &Value,
+    b: &Value,
+    obs: &Value,
+) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = al.clone();
+    regs[1] = be.clone();
+    regs[2] = a.clone();
+    regs[3] = b.clone();
+    regs[4] = obs.clone();
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+}
+
 /// A matched report helper's field keywords.
 #[derive(Clone)]
 struct KdRepKws {
@@ -3727,10 +4826,451 @@ enum UpdRedState {
     Vals(Value),
 }
 
+/// A RED-gateway reduce's params: the seven arrival re-reads plus
+/// the two scale globals (see [`redgw_shape`]).
+struct RedParams {
+    wqn: i64,
+    wqd: i64,
+    mn: i64,
+    mx: i64,
+    pn: i64,
+    pd: i64,
+    cap: i64,
+    scale: i64,
+    m: i64,
+}
+
+/// The five fields `red-advance`/`red-arrive` thread through `st`.
+#[derive(Clone, Copy)]
+struct RedState {
+    q: i64,
+    avg: i64,
+    now: i64,
+    count: i64,
+    rng: i64,
+}
+
+/// A RED-gateway walk's state: native fields plus the pending
+/// lines, or the materialized accumulator once an item needs the
+/// ordinary road (exactly like [`UpdRedState`]).
+enum RedWalk {
+    Native {
+        acc: Value,
+        st: Map,
+        st_meta: Option<Map>,
+        params: RedParams,
+        state: RedState,
+        o_base: Vec<Value>,
+        o_meta: Option<Map>,
+        lines: Vec<Value>,
+        touched: bool,
+    },
+    Vals(Value),
+}
+
+/// Floored `mod` (the sign follows the divisor; `b != 0`): the
+/// correction adds `b` to a remainder strictly inside `(-|b|,
+/// |b|)` of the opposite sign, so `r + b` stays inside
+/// `(-|b|, |b|)` and cannot overflow.
+fn red_mod(a: i64, b: i64) -> i64 {
+    let r = a.wrapping_rem(b);
+    if r != 0 && (r < 0) != (b < 0) {
+        r + b
+    } else {
+        r
+    }
+}
+
+/// One `red-advance` tick loop over `t`, in evaluation order (the
+/// `quot` wraps `MIN / -1` like the native; anything else checked
+/// throws the native's error).
+fn red_advance(p: &RedParams, s: &mut RedState, t: i64) -> Result<(), NativeError> {
+    let over = || NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned());
+    let div0 = || NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned());
+    while s.now <= t {
+        if s.q > 0 {
+            s.q -= 1;
+        } else {
+            let d = p.wqd.checked_sub(p.wqn).ok_or_else(over)?;
+            let num = s.avg.checked_mul(d).ok_or_else(over)?;
+            if p.wqd == 0 {
+                return Err(div0());
+            }
+            s.avg = num.wrapping_div(p.wqd);
+        }
+        s.now = s.now.checked_add(1).ok_or_else(over)?;
+    }
+    Ok(())
+}
+
+/// The checked `long overflow` (C1: always checked, never wraps).
+fn red_over() -> NativeError {
+    NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned())
+}
+
+/// The integer `/ by zero` (`quot` int path) and `Divide by zero`
+/// (`mod` int path).
+fn red_div0() -> NativeError {
+    NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned())
+}
+
+fn red_divz() -> NativeError {
+    NativeError::new(ThrowClass::ArithmeticException, "Divide by zero".to_owned())
+}
+
+/// One `red-arrive` step: `Ok(true)` enqueues, `Ok(false)` drops
+/// (checked in evaluation order, like [`red_advance`]).
+fn red_arrive(p: &RedParams, s: &mut RedState) -> Result<bool, NativeError> {
+    match red_arrive_head(p, s)? {
+        RedHead::Done(enq) => Ok(enq),
+        RedHead::Else(mns) => match red_arrive_else(p, s, mns)? {
+            RedElse::Done(enq) => Ok(enq),
+            RedElse::Rng { cpa, pdr, a } => red_arrive_rng(p, s, cpa, pdr, a),
+        },
+    }
+}
+
+/// An arrive head's verdict: decided, or falling to `:else` with
+/// the already-evaluated `(* mn SCALE)` (threading it through is
+/// pure — the branch test evaluated it before any `else`).
+enum RedHead {
+    Done(bool),
+    Else(i64),
+}
+
+/// The arrive head: the averaged `avg` plus the `cap`/`mn`/`mx`
+/// guards.
+fn red_arrive_head(p: &RedParams, s: &mut RedState) -> Result<RedHead, NativeError> {
+    let d = p.wqd.checked_sub(p.wqn).ok_or_else(red_over)?;
+    let left = s.avg.checked_mul(d).ok_or_else(red_over)?;
+    let wq = p.wqn.checked_mul(s.q).ok_or_else(red_over)?;
+    let wqs = wq.checked_mul(p.scale).ok_or_else(red_over)?;
+    let num = left.checked_add(wqs).ok_or_else(red_over)?;
+    if p.wqd == 0 {
+        return Err(red_div0());
+    }
+    s.avg = num.wrapping_div(p.wqd);
+    if s.q == p.cap {
+        s.count = 0;
+        return Ok(RedHead::Done(false));
+    }
+    let mns = p.mn.checked_mul(p.scale).ok_or_else(red_over)?;
+    if s.avg < mns {
+        s.q = s.q.checked_add(1).ok_or_else(red_over)?;
+        s.count = 0;
+        return Ok(RedHead::Done(true));
+    }
+    let mxs = p.mx.checked_mul(p.scale).ok_or_else(red_over)?;
+    if s.avg >= mxs {
+        s.count = 0;
+        return Ok(RedHead::Done(false));
+    }
+    Ok(RedHead::Else(mns))
+}
+
+/// An arrive `:else` verdict: decided, or falling to the rng draw
+/// with the already-evaluated products (pure, like [`RedHead`]).
+enum RedElse {
+    Done(bool),
+    Rng { cpa: i64, pdr: i64, a: i64 },
+}
+
+/// The arrive `:else`: the count/a/r let plus the
+/// `(>= (* count pn a) (* pd r))` guard.
+fn red_arrive_else(p: &RedParams, s: &mut RedState, mns: i64) -> Result<RedElse, NativeError> {
+    s.count = s.count.checked_add(1).ok_or_else(red_over)?;
+    let a = s.avg.checked_sub(mns).ok_or_else(red_over)?;
+    let mm = p.mx.checked_sub(p.mn).ok_or_else(red_over)?;
+    let r = mm.checked_mul(p.scale).ok_or_else(red_over)?;
+    let cp = s.count.checked_mul(p.pn).ok_or_else(red_over)?;
+    let cpa = cp.checked_mul(a).ok_or_else(red_over)?;
+    let pdr = p.pd.checked_mul(r).ok_or_else(red_over)?;
+    if cpa >= pdr {
+        s.count = 0;
+        return Ok(RedElse::Done(false));
+    }
+    Ok(RedElse::Rng { cpa, pdr, a })
+}
+
+/// The arrive rng draw: the LCG `mod` (its own `Divide by zero`
+/// text) plus the final probabilistic guard.
+fn red_arrive_rng(
+    p: &RedParams,
+    s: &mut RedState,
+    cpa: i64,
+    pdr: i64,
+    a: i64,
+) -> Result<bool, NativeError> {
+    let g = 1103515245i64
+        .checked_mul(s.rng)
+        .ok_or_else(red_over)?
+        .checked_add(12345)
+        .ok_or_else(red_over)?;
+    if p.m == 0 {
+        return Err(red_divz());
+    }
+    s.rng = red_mod(g, p.m);
+    let diff = pdr.checked_sub(cpa).ok_or_else(red_over)?;
+    let l = s.rng.checked_mul(diff).ok_or_else(red_over)?;
+    let mp = p.m.checked_mul(p.pn).ok_or_else(red_over)?;
+    let mpa = mp.checked_mul(a).ok_or_else(red_over)?;
+    if l < mpa {
+        s.count = 0;
+        Ok(false)
+    } else {
+        s.q = s.q.checked_add(1).ok_or_else(red_over)?;
+        Ok(true)
+    }
+}
+
+/// A RED-gateway accumulator's validated parts: the state map plus
+/// the output vector's items (extra map keys ride along opaquely;
+/// a sorted map stays ordinary — `insert_mut` keeps no order).
+struct RedInit {
+    st: Map,
+    st_meta: Option<Map>,
+    params: RedParams,
+    state: RedState,
+    o_base: Vec<Value>,
+    o_meta: Option<Map>,
+}
+
+fn redgw_init(acc: &Value, keys: &[Value], scale: i64, m: i64) -> Option<RedInit> {
+    let Value::Vector(acc_v) = acc else {
+        return None;
+    };
+    if acc_v.len() != 2 {
+        return None;
+    }
+    let (Some(st_v), Some(o_v)) = (acc_v.get(0), acc_v.get(1)) else {
+        return None;
+    };
+    let (Value::Map(st), Value::Vector(o)) = (&st_v, &o_v) else {
+        return None;
+    };
+    if st.is_sorted() {
+        return None;
+    }
+    let mut ints = [0i64; 12];
+    for (slot, key) in keys.iter().enumerate() {
+        let Value::Int(n) = st.get(key)? else {
+            return None;
+        };
+        ints[slot] = *n;
+    }
+    let [wqn, wqd, mn, mx, pn, pd, cap, q, avg, count, rng, now] = ints;
+    Some(RedInit {
+        st: st.clone(),
+        st_meta: st.meta().cloned(),
+        params: RedParams {
+            wqn,
+            wqd,
+            mn,
+            mx,
+            pn,
+            pd,
+            cap,
+            scale,
+            m,
+        },
+        state: RedState {
+            q,
+            avg,
+            now,
+            count,
+            rng,
+        },
+        o_base: o.iter().collect(),
+        o_meta: o.meta().cloned(),
+    })
+}
+
+/// Rebuild the accumulator a native walk leaves behind: the five
+/// threaded fields assoc'd back over the original state map (extra
+/// keys and both metas preserved, like the assoc/`conj` chain).
+fn red_materialize(
+    st: Map,
+    st_meta: Option<Map>,
+    state: &RedState,
+    keys: &[Value],
+    mut o_base: Vec<Value>,
+    o_meta: Option<Map>,
+    lines: Vec<Value>,
+) -> Value {
+    let mut st = st;
+    let vals = [state.q, state.avg, state.now, state.count, state.rng];
+    for (key, val) in [7usize, 8, 11, 9, 10].iter().zip(vals) {
+        st.insert_mut(keys[*key].clone(), Value::Int(val));
+    }
+    o_base.extend(lines);
+    Value::Vector(clj_value::Vector::from_vec(vec![
+        Value::Map(st.with_meta(st_meta)),
+        Value::Vector(clj_value::Vector::from_vec(o_base).with_meta(o_meta)),
+    ]))
+}
+
+/// One ordinary driver step over the suffix (see [`redgw_walk`]):
+/// `reduced` short-circuits like the source walk.
+fn redgw_step_vals(
+    ev: &mut Evaluator,
+    f: &Value,
+    prepared: Option<&Prepared<'_>>,
+    cur: &mut Value,
+    head: &Value,
+) -> Result<crate::seqs::Walk, NativeError> {
+    use crate::core::as_reduced;
+    use crate::seqs::{Walk, reduce_step};
+    let acc_taken = std::mem::replace(cur, Value::Nil);
+    let out = reduce_step(ev, f, prepared, acc_taken, head)?;
+    if let Some(inner) = as_reduced(&out) {
+        *cur = inner.clone();
+        return Ok(Walk::Stop);
+    }
+    *cur = out;
+    Ok(Walk::Continue)
+}
+
+/// Run a validated RED-gateway reduce (see [`try_redgw_reduce`]):
+/// a closure driver over a non-eduction walks natively with
+/// integer scales; anything else runs the ordinary reduce over
+/// the evaluated values.
+#[allow(clippy::too_many_arguments)]
+fn redgw_run(
+    ev: &mut Evaluator,
+    span: clj_reader::Span,
+    keys: &[Value],
+    drop_s: &Value,
+    enq_s: &Value,
+    match_: RedMatch,
+    fv: Value,
+    acc: Value,
+    coll: Value,
+) -> Result<Value, Signal> {
+    let ordinary = |ev: &mut Evaluator, fv: Value, acc: Value, coll: Value| {
+        ev.with_native_span(span, |ev| {
+            let args: SmallVec<[Value; 4]> = [fv, acc, coll].into_iter().collect();
+            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+        })
+    };
+    if crate::ext::as_closure(&fv).is_none() {
+        return ordinary(ev, fv, acc, coll);
+    }
+    if crate::xform::Eduction::parts(&coll).is_some() {
+        return ordinary(ev, fv, acc, coll);
+    }
+    let Value::Int(scale) = ev.deref_var_cached(match_.scale.id, &match_.scale.sym) else {
+        return ordinary(ev, fv, acc, coll);
+    };
+    let Value::Int(m) = ev.deref_var_cached(match_.m.id, &match_.m.sym) else {
+        return ordinary(ev, fv, acc, coll);
+    };
+    let Some(init) = redgw_init(&acc, keys, scale, m) else {
+        return ordinary(ev, fv, acc, coll);
+    };
+    #[cfg(test)]
+    REDGW_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ev.with_native_span(span, |ev| {
+        redgw_walk(ev, &fv, acc, coll, init, keys, drop_s, enq_s).map_err(|e| ev.throw(e))
+    })
+}
+
+/// Fold a RED-gateway reduce (see [`try_redgw_reduce`]): integer
+/// arrivals step the native advance/arrive machine; the first
+/// anything-else materializes the accumulator and steps the
+/// driver ordinarily over the rest — each item forces exactly
+/// once, in order, like the source walk.
+#[allow(clippy::too_many_arguments)]
+fn redgw_walk(
+    ev: &mut Evaluator,
+    f: &Value,
+    acc: Value,
+    coll: Value,
+    init: RedInit,
+    keys: &[Value],
+    drop_s: &Value,
+    enq_s: &Value,
+) -> Result<Value, NativeError> {
+    use crate::seqs::{Walk, walk_seq};
+    let prepared = Prepared::of(f, 2);
+    let mut state = RedWalk::Native {
+        acc,
+        st: init.st,
+        st_meta: init.st_meta,
+        params: init.params,
+        state: init.state,
+        o_base: init.o_base,
+        o_meta: init.o_meta,
+        lines: Vec::new(),
+        touched: false,
+    };
+    walk_seq(ev, coll, |ev, head| {
+        if let RedWalk::Native {
+            params,
+            state: st,
+            lines,
+            touched,
+            ..
+        } = &mut state
+        {
+            if let Value::Int(t) = head {
+                *touched = true;
+                red_advance(params, st, *t)?;
+                lines.push(if red_arrive(params, st)? {
+                    enq_s.clone()
+                } else {
+                    drop_s.clone()
+                });
+                return Ok(Walk::Continue);
+            }
+        }
+        // A non-int under `Native`, or any item under `Vals`.
+        match std::mem::replace(&mut state, RedWalk::Vals(Value::Nil)) {
+            RedWalk::Native {
+                st,
+                st_meta,
+                state: stt,
+                o_base,
+                o_meta,
+                lines,
+                ..
+            } => {
+                state = RedWalk::Vals(red_materialize(
+                    st, st_meta, &stt, keys, o_base, o_meta, lines,
+                ));
+            }
+            other => state = other,
+        }
+        if let RedWalk::Vals(cur) = &mut state {
+            return redgw_step_vals(ev, f, prepared.as_ref(), cur, head);
+        }
+        Ok(Walk::Continue)
+    })?;
+    match state {
+        RedWalk::Native {
+            acc,
+            touched: false,
+            ..
+        } => Ok(acc),
+        RedWalk::Native {
+            st,
+            st_meta,
+            state: stt,
+            o_base,
+            o_meta,
+            lines,
+            ..
+        } => Ok(red_materialize(
+            st, st_meta, &stt, keys, o_base, o_meta, lines,
+        )),
+        RedWalk::Vals(v) => Ok(v),
+    }
+}
+
 /// Compile one analyzed top-level form.
 pub(crate) fn compile_top(expr: &Expr) -> TopCode {
     let mut c = Compiler {
         scopes: vec![Scope::new(0, Vec::new())],
+        in_inline_body: false,
     };
     c.scopes[0].last = crate::vm_live::last_uses(std::slice::from_ref(expr), 0, 0);
     let exec = c.compile(expr);
@@ -3750,6 +5290,135 @@ pub(crate) fn run_top(eval: &mut Evaluator, code: &TopCode) -> Result<Value, Sig
         rec: &[],
     };
     (code.exec)(eval, &mut frame)
+}
+
+/// The native preorder depth cap (see [`ts_build_run`]): past
+/// it the ordinary recursion answers (whatever it does, including
+/// running fine — the abort only costs speed, never exactness).
+const TS_DEPTH_MAX: usize = 1000;
+
+/// One `[v left right]` node value.
+fn ts_vec3(v: i64, l: Value, r: Value) -> Value {
+    Value::Vector(clj_value::Vector::from_vec(vec![Value::Int(v), l, r]))
+}
+
+/// Build `[node next-pos]` natively over the token vector
+/// (preorder, iterative): `None` (out of bounds, a non-string or
+/// unparsable token, past the depth cap) runs the ordinary body
+/// over the same args — the scan is pure, so the abort answers
+/// exactly like the source call, errors included.
+fn ts_build_run(toks: &Vector, mut idx: usize) -> Option<Value> {
+    let mut stack: Vec<(i64, Option<Value>)> = Vec::new();
+    let mut node: Option<Value> = None;
+    loop {
+        while let Some(n) = node.take() {
+            match stack.pop() {
+                None => {
+                    let end = i64::try_from(idx).ok()?;
+                    return Some(Value::Vector(clj_value::Vector::from_vec(vec![
+                        n,
+                        Value::Int(end),
+                    ])));
+                }
+                Some((v, None)) => {
+                    stack.push((v, Some(n)));
+                    break;
+                }
+                Some((v, Some(l))) => {
+                    node = Some(ts_vec3(v, l, n));
+                }
+            }
+        }
+        let tok = toks.get(idx)?;
+        let Value::Str(s) = &tok else {
+            return None;
+        };
+        if s.as_ref() == "#" {
+            node = Some(Value::Nil);
+        } else {
+            let v = crate::core::parse_long_str(s)?;
+            if stack.len() >= TS_DEPTH_MAX {
+                return None;
+            }
+            stack.push((v, None));
+        }
+        idx += 1;
+    }
+}
+
+/// Drain a level-order queue loop (see [`try_ts_level`]): nils
+/// push the tombstone, `[v left right]` int-nodes push their
+/// children plus `(str v)`; the first anything-else seeds the
+/// ordinary loop with the queue and accumulator as they stand —
+/// exactly the state the source walk holds there.
+fn ts_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    q0: Value,
+    acc0: Value,
+    fallback: &LoopCode,
+    tomb: &Value,
+) -> Result<Value, Signal> {
+    use crate::coll::as_queue;
+    let (Some(q), Value::Vector(acc_v)) = (as_queue(&q0), &acc0) else {
+        return run_loop_seeded2(ev, f, fallback, q0, acc0);
+    };
+    #[cfg(test)]
+    TSLEVEL_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut queue = q.clone();
+    // The accumulator grows through the owned `push_back` (never a
+    // side buffer plus `from_vec`, whose transient doubles a long
+    // level order): the same peak the `conj` chain holds.
+    let mut acc = acc_v.clone();
+    let mut touched = false;
+    while !queue.is_empty() {
+        let u = queue.peek();
+        if matches!(u, Value::Nil) {
+            queue.pop_mut();
+            acc = acc.push_back(tomb.clone());
+        } else {
+            let Value::Vector(uv) = &u else {
+                return ts_seed(ev, f, fallback, queue, acc);
+            };
+            if uv.len() != 3 {
+                return ts_seed(ev, f, fallback, queue, acc);
+            }
+            let (Some(v), Some(l), Some(r)) = (uv.get(0), uv.get(1), uv.get(2)) else {
+                return ts_seed(ev, f, fallback, queue, acc);
+            };
+            let Value::Int(n) = v else {
+                return ts_seed(ev, f, fallback, queue, acc);
+            };
+            queue.pop_mut();
+            queue.push_mut(l);
+            queue.push_mut(r);
+            acc = acc.push_back(Value::Str(format!("{n}").into()));
+        }
+        touched = true;
+    }
+    if touched {
+        Ok(Value::Vector(acc))
+    } else {
+        Ok(acc0)
+    }
+}
+
+/// Seed the ordinary loop with a half-drained queue plus the
+/// accumulator so far (see [`ts_walk`]).
+fn ts_seed(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    fallback: &LoopCode,
+    queue: clj_value::QueueValue,
+    acc: clj_value::Vector,
+) -> Result<Value, Signal> {
+    run_loop_seeded2(
+        ev,
+        f,
+        fallback,
+        Value::Extension(Arc::new(queue)),
+        Value::Vector(acc),
+    )
 }
 
 /// The arity a call with `argc` args runs (an exact fixed arity
@@ -4305,6 +5974,9 @@ struct Mark {
 
 struct Compiler {
     scopes: Vec<Scope>,
+    /// Inside an inlined loop body (nested closures must clone
+    /// captures: moves would drain frozen regs for later items).
+    in_inline_body: bool,
 }
 
 /// A `loop`'s scalar program (see [`crate::vm_scalar`]), compiled
@@ -5245,6 +6917,9 @@ impl Compiler {
         if let Some(code) = self.try_bfs_loop(bindings, body) {
             return code;
         }
+        if let Some(code) = self.try_ts_level(bindings, body) {
+            return code;
+        }
         if let Some(code) = self.try_matrix_row(bindings, body) {
             return code;
         }
@@ -5394,6 +7069,37 @@ impl Compiler {
                 Some(v) => Ok(v),
                 None => run_loop_seeded2(ev, f, &fallback, q0, d0),
             }
+        }))
+    }
+
+    /// A level-order queue loop (see [`ts_shape`]): a FIFO of
+    /// nils and `[v left right]` int-nodes drains natively into
+    /// the accumulator; anything else seeds the ordinary loop.
+    /// The inits evaluate once, in order, as the loop's own
+    /// would.
+    fn try_ts_level(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = ts_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let q_op = self.operand(shape.q_init, true);
+        let acc_op = self.operand(shape.acc_init, true);
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
+            .collect();
+        let tomb = shape.tomb.clone();
+        let group = next_site();
+        self.reset(mark);
+        #[cfg(test)]
+        TSLEVEL_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites.iter().all(|s| s.valid(ev))) {
+                return run_loop(ev, f, &fallback);
+            }
+            let q0 = q_op.eval(ev, f)?;
+            let acc0 = acc_op.eval(ev, f)?;
+            ts_walk(ev, f, q0, acc0, &fallback, &tomb)
         }))
     }
 
@@ -5873,6 +7579,66 @@ impl Compiler {
     /// per distinct args). Anything else runs the ordinary body —
     /// directly past capacity, and without storing on a site miss,
     /// a transient param, or an error.
+    /// Fuse a preorder tree build (see [`ts_build_shape`]): the
+    /// self and static globals resolve per call, so redefs stay
+    /// ordinary; token vectors with integer positions build
+    /// natively, and anything else runs the ordinary body over
+    /// the same args.
+    fn try_ts_build_exec(
+        shape: TsBuild,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
+            .collect();
+        let self_var = shape.self_var;
+        let static_var = shape.static_var;
+        let source = Arc::clone(source);
+        let body = Arc::new(body);
+        #[cfg(test)]
+        TSBUILD_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites.iter().all(|s| s.valid(ev)) {
+                return ordinary(ev, f);
+            }
+            if !is_native_static(ev, &static_var) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(self_var.id, &self_var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            let Value::Vector(toks) = &f.regs[0] else {
+                return ordinary(ev, f);
+            };
+            let Value::Int(pos) = &f.regs[1] else {
+                return ordinary(ev, f);
+            };
+            let Ok(idx) = usize::try_from(*pos) else {
+                return ordinary(ev, f);
+            };
+            #[cfg(test)]
+            TSBUILD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match ts_build_run(toks, idx) {
+                Some(v) => Ok(v),
+                None => ordinary(ev, f),
+            }
+        })
+    }
+
     fn try_memo_rec(shape: MemoRec, nargs: usize, bind: Option<Exec>, body: Exec) -> Exec {
         let sites: Vec<crate::vm_ops::Site> = shape
             .sites
@@ -6236,6 +8002,106 @@ impl Compiler {
         })
     }
 
+    /// Fuse an accumulate loop (see [`bw_accumulate_shape`]):
+    /// while every bypassed op stays put and the `+` vars hold
+    /// core addition, validated doubles run the native triple
+    /// loop; anything else runs the ordinary body.
+    fn try_bw_acc_exec(&mut self, shape: BwAccumulate, bind: Option<Exec>, body: Exec) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let keys = shape.keys;
+        let plus_vars = shape.plus_vars;
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        BWACC_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites.iter().all(|s| s.valid(ev)) {
+                return ordinary(ev, f);
+            }
+            for v in &plus_vars {
+                let root = ev.deref_var_cached(v.id, &v.sym);
+                if !pt_is_core(&root, "clojure.core/+") {
+                    return ordinary(ev, f);
+                }
+            }
+            let ctx = BwAccCtx {
+                keys: keys.clone(),
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let ac = f.regs[0].clone();
+            let s = f.regs[1].clone();
+            let obs = f.regs[2].clone();
+            let gam = f.regs[3].clone();
+            let xi = f.regs[4].clone();
+            #[cfg(test)]
+            BWACC_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bw_accumulate_run(ev, &ctx, &ac, &s, &obs, &gam, &xi)
+        })
+    }
+
+    /// Fuse an xis loop (see [`bw_xis_shape`]): while the
+    /// xi-prod helper matches and every bypassed op stays put,
+    /// validated doubles run the native double loops; anything
+    /// else runs the ordinary body.
+    fn try_bw_xis_exec(&mut self, shape: BwXis, bind: Option<Exec>, body: Exec) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let xiprod_var = shape.xiprod_var;
+        let plus_var = shape.plus_var;
+        let helpers = Mutex::new(BwXisHelpers {
+            code: None,
+            sites: Vec::new(),
+        });
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        BWXIS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites.iter().all(|s| s.valid(ev)) {
+                return ordinary(ev, f);
+            }
+            if bw_xis_helper(ev, &helpers, &xiprod_var).is_none() {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(plus_var.id, &plus_var.sym);
+            if !pt_is_core(&root, "clojure.core/+") {
+                return ordinary(ev, f);
+            }
+            let ctx = BwXisCtx {
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let al = f.regs[0].clone();
+            let be = f.regs[1].clone();
+            let a = f.regs[2].clone();
+            let b = f.regs[3].clone();
+            let obs = f.regs[4].clone();
+            #[cfg(test)]
+            BWXIS_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bw_xis_run(ev, &ctx, &al, &be, &a, &b, &obs)
+        })
+    }
+
     fn compile_arity(
         &mut self,
         index: usize,
@@ -6310,6 +8176,45 @@ impl Compiler {
                 scalar: None,
             };
         }
+        // The xis beats memoization (which would still run the
+        // ordinary loops first), so it goes first.
+        if let Some(shape) = bw_xis_shape(arity, base) {
+            let wrapped = self.try_bw_xis_exec(shape, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The accumulator beats memoization (which would still
+        // run the ordinary loops first), so it goes first.
+        if let Some(shape) = bw_accumulate_shape(arity, base) {
+            let wrapped = self.try_bw_acc_exec(shape, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The preorder build beats memoization (which would
+        // still run the ordinary build first), so it goes first.
+        if let Some(shape) = ts_build_shape(arity, base) {
+            let wrapped = Self::try_ts_build_exec(shape, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
         if let Some(shape) = memo_rec_match(arity, base) {
             // The memo absorbs binding (keys read raw args first);
             // tier-up would bypass it, so it stays off.
@@ -6350,11 +8255,13 @@ impl Compiler {
     fn compile_closure(&mut self, expr: &Expr, fun: &FunExpr) -> (Exec, Arc<CompiledFun>) {
         let base = self.visible();
         let (compiled, captures) = self.compile_fun(fun, base, Vec::new());
+        let inline_body = self.in_inline_body;
         let scope = self.scope();
         let captures: Vec<_> = captures
             .into_iter()
             .map(|(lexical, loc)| {
                 let moved = matches!(loc, Loc::Reg(_))
+                    && !inline_body
                     && scope.last.can_move_capture(expr, lexical - scope.base);
                 (loc, moved)
             })
@@ -6691,6 +8598,9 @@ impl Compiler {
         if let Some(code) = self.try_mapv_multi(call) {
             return code;
         }
+        if let Some(code) = self.try_redgw_reduce(call) {
+            return code;
+        }
         if let Some(code) = self.try_update_reduce(call) {
             return code;
         }
@@ -6866,7 +8776,7 @@ impl Compiler {
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        let (inlineable, has_call) = mapv_inlineable_nested(&arity.body);
         if !inlineable {
             return None;
         }
@@ -6939,7 +8849,9 @@ impl Compiler {
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let was_inline_body = std::mem::replace(&mut self.in_inline_body, true);
         let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.in_inline_body = was_inline_body;
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -7023,7 +8935,7 @@ impl Compiler {
         if arity.rest.is_some() || arity.fixed.len() != colls.len() {
             return None;
         }
-        let (inlineable, _) = mapv_inlineable(&arity.body);
+        let (inlineable, _) = mapv_inlineable_nested(&arity.body);
         if !inlineable {
             return None;
         }
@@ -7062,7 +8974,9 @@ impl Compiler {
         }
         let nlocals = self.visible() - base;
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let was_inline_body = std::mem::replace(&mut self.in_inline_body, true);
         let body: Vec<Exec> = arity.body.iter().map(|e| self.compile(e)).collect();
+        self.in_inline_body = was_inline_body;
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -7170,7 +9084,7 @@ impl Compiler {
         let [acc_pat, elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        let (inlineable, has_call) = mapv_inlineable_strict(&arity.body);
         if !inlineable {
             return None;
         }
@@ -7357,7 +9271,7 @@ impl Compiler {
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        let (inlineable, _) = mapv_inlineable(&arity.body);
+        let (inlineable, _) = mapv_inlineable_strict(&arity.body);
         if !inlineable {
             return None;
         }
@@ -8073,7 +9987,7 @@ impl Compiler {
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        let (inlineable, has_call) = mapv_inlineable_strict(&arity.body);
         if !inlineable {
             return None;
         }
@@ -8209,7 +10123,7 @@ impl Compiler {
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        let (inlineable, has_call) = mapv_inlineable(&arity.body);
+        let (inlineable, has_call) = mapv_inlineable_strict(&arity.body);
         if !inlineable {
             return None;
         }
@@ -8421,7 +10335,7 @@ impl Compiler {
         let [elem_pat] = arity.fixed.as_slice() else {
             return None;
         };
-        let (inlineable, _) = mapv_inlineable(&arity.body);
+        let (inlineable, _) = mapv_inlineable_strict(&arity.body);
         if !inlineable {
             return None;
         }
@@ -8568,6 +10482,52 @@ impl Compiler {
                     None => fallback(ev, f),
                 }
             })
+        }))
+    }
+
+    /// Fuse a RED-gateway reduce (see [`redgw_shape`]): the
+    /// driver's callee globals resolve at run time and shape-check
+    /// against the current roots, so redefs and `with-redefs` stay
+    /// ordinary; validated integers walk the native advance/arrive
+    /// machine, and anything else runs the ordinary reduce over the
+    /// evaluated values.
+    fn try_redgw_reduce(&mut self, call: &DirectCall) -> Option<Exec> {
+        let shape = redgw_shape(call)?;
+        let red_site = crate::vm_ops::Site::new(site_of(call));
+        let conj_site = crate::vm_ops::Site::new(shape.conj);
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let f_op = self.operand(&call.args[0], true);
+        let acc_op = self.operand(&call.args[1], true);
+        let coll_op = self.operand(&call.args[2], true);
+        self.reset(mark);
+        let advance_var = shape.advance_var;
+        let arrive_var = shape.arrive_var;
+        let keys: Vec<Value> = [
+            "wqn", "wqd", "mn", "mx", "pn", "pd", "cap", "q", "avg", "count", "rng", "now",
+        ]
+        .iter()
+        .map(|n| Value::Keyword(clj_value::Keyword::new(None, n)))
+        .collect();
+        let drop_s = Value::Str("DROP".into());
+        let enq_s = Value::Str("ENQUEUE".into());
+        #[cfg(test)]
+        REDGW_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !red_site.valid(ev) || !conj_site.valid(ev) {
+                return fallback(ev, f);
+            }
+            let Some(match_) = redgw_match_callees(ev, &advance_var, &arrive_var) else {
+                return fallback(ev, f);
+            };
+            if !match_.sites.iter().all(|s| s.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let fv = f_op.eval(ev, f)?;
+            let acc = acc_op.eval(ev, f)?;
+            let coll = coll_op.eval(ev, f)?;
+            redgw_run(ev, span, &keys, &drop_s, &enq_s, match_, fv, acc, coll)
         }))
     }
 
@@ -11859,6 +13819,910 @@ fn updred_shape<'e>(call: &'e DirectCall, base: usize) -> Option<UpdRed<'e>> {
     })
 }
 
+/// A RED-gateway reduce's matched parts (see [`try_redgw_reduce`]):
+/// the driver's two callee globals plus the `conj` site (the
+/// callees' bodies match at run time, against the current roots).
+struct RedGw {
+    advance_var: Var,
+    arrive_var: Var,
+    conj: Arc<DirectCall>,
+}
+
+/// A `DirectNative` core call's args (its site pushed): `None`
+/// unless the head still names core `name` at `argc`.
+fn red_dn<'e>(
+    e: &'e Expr,
+    name: &str,
+    argc: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e [Expr]> {
+    let c = core_call(e, name, argc)?;
+    sites.push(site_of(c));
+    Some(&c.args)
+}
+
+/// A local pinned to its slot, keyword, int, or string literal.
+fn red_loc(e: &Expr, want: usize) -> Option<()> {
+    if fill_local(e)? == want {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn red_kw(e: &Expr, want: &str) -> Option<()> {
+    let Expr::Literal(Value::Keyword(k)) = e else {
+        return None;
+    };
+    if k.namespace().is_none() && k.name() == want {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn red_int(e: &Expr, want: i64) -> Option<()> {
+    if matches!(e, Expr::Literal(Value::Int(n)) if *n == want) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn red_str(e: &Expr, want: &str) -> Option<()> {
+    if matches!(e, Expr::Literal(Value::Str(s)) if s.as_ref() == want) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// `(:name slot)`: a literal-keyword invoke of one local.
+fn red_kw_call(e: &Expr, want: &str, slot: usize) -> Option<()> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    red_kw(head, want)?;
+    red_loc(arg, slot)
+}
+
+/// A strict `:keys` destructure: exactly `names` in order, no
+/// defaults or extras, the whole map bound (`:as`).
+fn redgw_keys(mp: &crate::expr::MapPattern, names: &[&str]) -> Option<()> {
+    redgw_keys_plain(mp)?;
+    if mp.keys.len() != names.len() {
+        return None;
+    }
+    for (kb, want) in mp.keys.iter().zip(names.iter()) {
+        let Value::Keyword(k) = &kb.key else {
+            return None;
+        };
+        if kb.required || k.namespace().is_some() || k.name() != *want {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// A `:keys` destructure with no defaults, extras, or outlets.
+fn redgw_keys_plain(mp: &crate::expr::MapPattern) -> Option<()> {
+    if !mp.entries.is_empty()
+        || !mp.extra_keys.is_empty()
+        || mp.as_sym.is_none()
+        || !mp.or.is_empty()
+        || mp.select.is_some()
+        || mp.all.is_some()
+        || mp.excess.is_some()
+        || mp.missing.is_some()
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// A strict two-symbol sequential destructure.
+fn redgw_pair(pat: &Pattern) -> Option<()> {
+    let Pattern::Vec(vp) = pat else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() {
+        return None;
+    }
+    if vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) && vp.fixed.len() == 2 {
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// The RED driver: `(fn [[st o] t] (let [[st2 line]
+/// (arrive (advance st t))] [st2 (conj o line)]))`. Locals number
+/// per top-level form, so the frame floats with `st` (`o`, `t`,
+/// `st2`, `line` follow consecutively). A call argument always
+/// analyzes natively (no `fn` destructure expansion), so only this
+/// shape reaches the hook.
+fn redgw_driver_shape(fun: &FunExpr) -> Option<(Var, Var, Arc<DirectCall>)> {
+    let inner = redgw_driver_head(fun)?;
+    let ((advance, arrive), st, ret) = redgw_driver_call(inner)?;
+    let conj = redgw_driver_ret(ret, st)?;
+    Some((advance, arrive, conj))
+}
+
+/// The driver's params plus the outer accumulator destructure.
+fn redgw_driver_head(fun: &FunExpr) -> Option<&Expr> {
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [acc_pat, t_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    redgw_pair(acc_pat)?;
+    if !matches!(t_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [inner] = arity.body.as_slice() else {
+        return None;
+    };
+    Some(inner)
+}
+
+/// The driver's `(arrive (advance st t))` call pair.
+fn redgw_driver_call(inner: &Expr) -> Option<((Var, Var), usize, &Expr)> {
+    let Expr::Let { bindings, body } = inner else {
+        return None;
+    };
+    let [(res_bpat, res_init)] = bindings.as_slice() else {
+        return None;
+    };
+    redgw_pair(res_bpat)?;
+    let Expr::Invoke { head, args, .. } = res_init else {
+        return None;
+    };
+    let Expr::Global(arrive) = head.as_ref() else {
+        return None;
+    };
+    let [adv_call] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Invoke { head, args, .. } = adv_call else {
+        return None;
+    };
+    let Expr::Global(advance) = head.as_ref() else {
+        return None;
+    };
+    let [st_e, t_e] = args.as_slice() else {
+        return None;
+    };
+    // Locals number per top-level form, so the frame floats: `st`
+    // anchors it (`o`, `t`, `st2`, `line` follow consecutively).
+    let st = fill_local(st_e)?;
+    red_loc(t_e, st + 2)?;
+    let [ret] = body.as_slice() else {
+        return None;
+    };
+    Some(((advance.clone(), arrive.clone()), st, ret))
+}
+
+/// The driver's `[st2 (conj o line)]` return (the `conj` site).
+fn redgw_driver_ret(ret: &Expr, st: usize) -> Option<Arc<DirectCall>> {
+    let Expr::VecLit(pair, None) = ret else {
+        return None;
+    };
+    let [st2_e, conj_e] = pair.as_slice() else {
+        return None;
+    };
+    red_loc(st2_e, st + 3)?;
+    let conj = core_call(conj_e, "conj", 2)?;
+    let [o_e, line_e] = conj.args.as_slice() else {
+        return None;
+    };
+    red_loc(o_e, st + 1)?;
+    red_loc(line_e, st + 4)?;
+    Some(site_of(conj))
+}
+
+/// The advance tick loop: `(loop [q (:q st) avg (:avg st) now
+/// (:now st)] (if (> now t) (assoc st :q q :avg avg :now now)
+/// (if (pos? q) (recur (dec q) avg (inc now)) (recur q (quot (*
+/// avg (- wqd wqn)) wqd) (inc now)))))`.
+fn redgw_advance_shape(arity: &Arity, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let ife = redgw_advance_head(arity)?;
+    let tick = redgw_advance_exit(ife, sites)?;
+    redgw_advance_tick(tick, sites)
+}
+
+/// Three plain-symbol loop bindings.
+fn redgw_sym3(pq: &Pattern, pa: &Pattern, pn: &Pattern) -> Option<()> {
+    if !matches!(pq, Pattern::Symbol(_))
+        || !matches!(pa, Pattern::Symbol(_))
+        || !matches!(pn, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// The advance params plus the tick-loop bindings.
+fn redgw_advance_head(arity: &Arity) -> Option<&Expr> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [map_pat, t_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Map(mp) = map_pat else {
+        return None;
+    };
+    if !matches!(t_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    redgw_keys(mp, &["wqn", "wqd"])?;
+    let [loope] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Loop { bindings, body } = loope else {
+        return None;
+    };
+    let [(pq, iq), (pa, ia), (pn, ine)] = bindings.as_slice() else {
+        return None;
+    };
+    redgw_sym3(pq, pa, pn)?;
+    red_kw_call(iq, "q", 2)?;
+    red_kw_call(ia, "avg", 2)?;
+    red_kw_call(ine, "now", 2)?;
+    let [ife] = &body[..] else {
+        return None;
+    };
+    Some(ife)
+}
+
+/// The advance exit: `(> now t)` plus the state `assoc`.
+fn redgw_advance_exit<'e>(ife: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    redgw_advance_gt(test, sites)?;
+    redgw_advance_assoc(then, sites)?;
+    Some(els)
+}
+
+/// The `(> now t)` exit test.
+fn redgw_advance_gt(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let gt = red_dn(test, ">", 2, sites)?;
+    let [now_e, t_e] = gt else {
+        return None;
+    };
+    red_loc(now_e, 6)?;
+    red_loc(t_e, 3)?;
+    Some(())
+}
+
+/// The exit `(assoc st :q q :avg avg :now now)`.
+fn redgw_advance_assoc(then: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let assoc = red_dn(then, "assoc", 7, sites)?;
+    let [st_e, qk, q_e, avgk, avg_e, nowk, now_e] = assoc else {
+        return None;
+    };
+    red_loc(st_e, 2)?;
+    red_kw(qk, "q")?;
+    red_loc(q_e, 4)?;
+    red_kw(avgk, "avg")?;
+    red_loc(avg_e, 5)?;
+    red_kw(nowk, "now")?;
+    red_loc(now_e, 6)?;
+    Some(())
+}
+
+/// The advance tick: the `(pos? q)` split plus both `recur`s.
+fn redgw_advance_tick(tick: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::If { test, then, els } = tick else {
+        return None;
+    };
+    redgw_advance_pos(test, sites)?;
+    let Expr::Recur(r1) = then.as_ref() else {
+        return None;
+    };
+    let [dec_e, avg_e, inc_e] = r1.as_slice() else {
+        return None;
+    };
+    redgw_advance_dec(dec_e, avg_e, inc_e, sites)?;
+    let Expr::Recur(r2) = els.as_ref() else {
+        return None;
+    };
+    let [q_e, quot_e, inc_e] = r2.as_slice() else {
+        return None;
+    };
+    red_loc(q_e, 4)?;
+    redgw_advance_quot(quot_e, sites)?;
+    redgw_advance_inc(inc_e, sites)
+}
+
+/// The `(pos? q)` serving test.
+fn redgw_advance_pos(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let pos = red_dn(test, "pos?", 1, sites)?;
+    let [q_e] = pos else {
+        return None;
+    };
+    red_loc(q_e, 4)?;
+    Some(())
+}
+
+/// The decay `(quot (* avg (- wqd wqn)) wqd)`.
+fn redgw_advance_quot(quot_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let quot = red_dn(quot_e, "quot", 2, sites)?;
+    let [mul_e, wqd_e] = quot else {
+        return None;
+    };
+    let mul = red_dn(mul_e, "*", 2, sites)?;
+    let [avg_e, sub_e] = mul else {
+        return None;
+    };
+    red_loc(avg_e, 5)?;
+    redgw_advance_sub(sub_e, sites)?;
+    red_loc(wqd_e, 1)?;
+    Some(())
+}
+
+/// The serving tick's `(recur (dec q) avg (inc now))`.
+fn redgw_advance_dec(
+    dec_e: &Expr,
+    avg_e: &Expr,
+    inc_e: &Expr,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let dec = red_dn(dec_e, "dec", 1, sites)?;
+    let [q_e] = dec else {
+        return None;
+    };
+    red_loc(q_e, 4)?;
+    red_loc(avg_e, 5)?;
+    redgw_advance_inc(inc_e, sites)
+}
+
+/// The shared `(- wqd wqn)` decay factor.
+fn redgw_advance_sub(sub_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let sub = red_dn(sub_e, "-", 2, sites)?;
+    let [wqd_e, wqn_e] = sub else {
+        return None;
+    };
+    red_loc(wqd_e, 1)?;
+    red_loc(wqn_e, 0)?;
+    Some(())
+}
+
+/// The shared `(inc now)` clock step.
+fn redgw_advance_inc(inc_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let inc = red_dn(inc_e, "inc", 1, sites)?;
+    let [now_e] = inc else {
+        return None;
+    };
+    red_loc(now_e, 6)?;
+    Some(())
+}
+
+/// An arrive assoc value: a local, a literal int, or the one
+/// `(inc q)` queue step.
+#[derive(Clone, Copy)]
+enum RedVal {
+    Loc(usize),
+    Int(i64),
+    IncQ,
+}
+
+/// An arrive `[(assoc st ...) line]` return: the assoc's pairs
+/// after the state local (its site pushed), then the line string.
+fn redgw_ret(
+    e: &Expr,
+    pairs: &[(&str, RedVal)],
+    line: &str,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let Expr::VecLit(pair, None) = e else {
+        return None;
+    };
+    let [assoc_e, line_e] = pair.as_slice() else {
+        return None;
+    };
+    red_str(line_e, line)?;
+    let assoc = red_dn(assoc_e, "assoc", 1 + pairs.len() * 2, sites)?;
+    red_loc(&assoc[0], 11)?;
+    for (chunk, (want_kw, want)) in assoc[1..].chunks_exact(2).zip(pairs.iter()) {
+        red_kw(&chunk[0], want_kw)?;
+        match (want, &chunk[1]) {
+            (RedVal::Loc(slot), v) => red_loc(v, *slot)?,
+            (RedVal::Int(n), v) => red_int(v, *n)?,
+            (RedVal::IncQ, v) => redgw_incq(v, sites)?,
+        }
+    }
+    Some(())
+}
+
+/// The queue `(inc q)` assoc value.
+fn redgw_incq(v: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let inc = red_dn(v, "inc", 1, sites)?;
+    let [q_e] = inc else {
+        return None;
+    };
+    red_loc(q_e, 7)?;
+    Some(())
+}
+
+/// The arrive cond: the averaged `avg` let, the `cap`/`mn`/`mx`
+/// guards, and the `:else` count/rng lets (the two scale globals
+/// thread through by identity; `q`/`avg`/`count`/`rng` rebind in
+/// order at slots 12-16).
+fn redgw_arrive_shape(arity: &Arity, sites: &mut Vec<Arc<DirectCall>>) -> Option<(Var, Var)> {
+    let (scale_var, if1) = redgw_arrive_avg(arity, sites)?;
+    let scale_id = scale_var.id;
+    let els = redgw_arrive_cap(if1, sites)?;
+    let els = redgw_arrive_mn(els, scale_id, sites)?;
+    let els = redgw_arrive_mx(els, scale_id, sites)?;
+    let if5 = redgw_arrive_car(els, scale_id, sites)?;
+    let rnglet = redgw_arrive_cpa(if5, sites)?;
+    let (mod_var, if6) = redgw_arrive_rng(rnglet, sites)?;
+    redgw_arrive_draw(if6, mod_var.id, sites)?;
+    Some((scale_var, mod_var))
+}
+
+/// The arrive params plus the averaged-`avg` let (slots: the
+/// eleven keys at 0-10, `st` at 11, the lets below).
+fn redgw_arrive_avg<'e>(
+    arity: &'e Arity,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(Var, &'e Expr)> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [map_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Map(mp) = map_pat else {
+        return None;
+    };
+    redgw_keys(
+        mp,
+        &[
+            "wqn", "wqd", "mn", "mx", "pn", "pd", "cap", "q", "avg", "count", "rng",
+        ],
+    )?;
+    let [lete] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, body } = lete else {
+        return None;
+    };
+    let [(avg_pat, avg_init)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(avg_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let scale_var = redgw_arrive_avg_init(avg_init, sites)?;
+    let [if1] = body.as_slice() else {
+        return None;
+    };
+    Some((scale_var, if1))
+}
+
+/// The averaged `avg`: `(quot (+ (* avg (- wqd wqn)) (* wqn q
+/// SCALE)) wqd)` (binds the scale global).
+fn redgw_arrive_avg_init(avg_init: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let quot = red_dn(avg_init, "quot", 2, sites)?;
+    let [add_e, wqd_e] = quot else {
+        return None;
+    };
+    let add = red_dn(add_e, "+", 2, sites)?;
+    let [mul_e, wqs_e] = add else {
+        return None;
+    };
+    redgw_arrive_decayed(mul_e, sites)?;
+    let scale_var = redgw_arrive_queued(wqs_e, sites)?;
+    red_loc(wqd_e, 1)?;
+    Some(scale_var)
+}
+
+/// The decayed `(* avg (- wqd wqn))` half.
+fn redgw_arrive_decayed(mul_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let mul = red_dn(mul_e, "*", 2, sites)?;
+    let [avg_e, sub_e] = mul else {
+        return None;
+    };
+    red_loc(avg_e, 8)?;
+    let sub = red_dn(sub_e, "-", 2, sites)?;
+    let [wqd_e, wqn_e] = sub else {
+        return None;
+    };
+    red_loc(wqd_e, 1)?;
+    red_loc(wqn_e, 0)?;
+    Some(())
+}
+
+/// The queued `(* wqn q SCALE)` half (binds the scale global).
+fn redgw_arrive_queued(wqs_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let wqs = red_dn(wqs_e, "*", 3, sites)?;
+    let [wqn_e, q_e, scale_e] = wqs else {
+        return None;
+    };
+    red_loc(wqn_e, 0)?;
+    red_loc(q_e, 7)?;
+    let Expr::Global(scale_var) = scale_e else {
+        return None;
+    };
+    Some(scale_var.clone())
+}
+
+/// The `(= q cap)` guard plus its DROP return.
+fn redgw_arrive_cap<'e>(ife: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    let eq = red_dn(test, "=", 2, sites)?;
+    let [q_e, cap_e] = eq else {
+        return None;
+    };
+    red_loc(q_e, 7)?;
+    red_loc(cap_e, 6)?;
+    redgw_ret(
+        then,
+        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
+        "DROP",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The `(< avg (* mn SCALE))` guard plus its ENQUEUE return.
+fn redgw_arrive_mn<'e>(
+    els: &'e Expr,
+    scale_id: u64,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = els else {
+        return None;
+    };
+    let lt = red_dn(test, "<", 2, sites)?;
+    let [avg_e, mns_e] = lt else {
+        return None;
+    };
+    red_loc(avg_e, 12)?;
+    let mns = red_dn(mns_e, "*", 2, sites)?;
+    let [mn_e, s_e] = mns else {
+        return None;
+    };
+    red_loc(mn_e, 2)?;
+    redgw_global(s_e, scale_id)?;
+    redgw_ret(
+        then,
+        &[
+            ("avg", RedVal::Loc(12)),
+            ("q", RedVal::IncQ),
+            ("count", RedVal::Int(0)),
+        ],
+        "ENQUEUE",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The `(>= avg (* mx SCALE))` guard plus its DROP return.
+fn redgw_arrive_mx<'e>(
+    els: &'e Expr,
+    scale_id: u64,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = els else {
+        return None;
+    };
+    let ge = red_dn(test, ">=", 2, sites)?;
+    let [avg_e, mxs_e] = ge else {
+        return None;
+    };
+    red_loc(avg_e, 12)?;
+    let mxs = red_dn(mxs_e, "*", 2, sites)?;
+    let [mx_e, s_e] = mxs else {
+        return None;
+    };
+    red_loc(mx_e, 3)?;
+    redgw_global(s_e, scale_id)?;
+    redgw_ret(
+        then,
+        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
+        "DROP",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The `:else` count/a/r let.
+fn redgw_arrive_car<'e>(
+    els: &'e Expr,
+    scale_id: u64,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = els else {
+        return None;
+    };
+    red_kw(test, "else")?;
+    if !matches!(els.as_ref(), Expr::Literal(Value::Nil)) {
+        return None;
+    }
+    let Expr::Let { bindings, body } = then.as_ref() else {
+        return None;
+    };
+    let [(cp, ci), (ap, ai), (rp, ri)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(cp, Pattern::Symbol(_))
+        || !matches!(ap, Pattern::Symbol(_))
+        || !matches!(rp, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    redgw_arrive_count(ci, sites)?;
+    redgw_arrive_a(ai, scale_id, sites)?;
+    redgw_arrive_r(ri, scale_id, sites)?;
+    let [if5] = body.as_slice() else {
+        return None;
+    };
+    Some(if5)
+}
+
+/// The `:else` `(inc count)` and `(- avg (* mn SCALE))` lets.
+fn redgw_arrive_count(ci: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let inc = red_dn(ci, "inc", 1, sites)?;
+    let [count_e] = inc else {
+        return None;
+    };
+    red_loc(count_e, 9)?;
+    Some(())
+}
+
+fn redgw_arrive_a(ai: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let sub = red_dn(ai, "-", 2, sites)?;
+    let [avg_e, mns_e] = sub else {
+        return None;
+    };
+    red_loc(avg_e, 12)?;
+    let mns = red_dn(mns_e, "*", 2, sites)?;
+    let [mn_e, s_e] = mns else {
+        return None;
+    };
+    red_loc(mn_e, 2)?;
+    redgw_global(s_e, scale_id)?;
+    Some(())
+}
+
+/// The `:else` `(* (- mx mn) SCALE)` let.
+fn redgw_arrive_r(ri: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let rstar = red_dn(ri, "*", 2, sites)?;
+    let [mm_e, s_e] = rstar else {
+        return None;
+    };
+    let mm = red_dn(mm_e, "-", 2, sites)?;
+    let [mx_e, mn_e] = mm else {
+        return None;
+    };
+    red_loc(mx_e, 3)?;
+    red_loc(mn_e, 2)?;
+    redgw_global(s_e, scale_id)?;
+    Some(())
+}
+
+/// The `(>= (* count pn a) (* pd r))` guard plus its DROP return.
+fn redgw_arrive_cpa<'e>(if5: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = if5 else {
+        return None;
+    };
+    let ge = red_dn(test, ">=", 2, sites)?;
+    let [cpa_e, pdr_e] = ge else {
+        return None;
+    };
+    redgw_cpa(cpa_e, sites)?;
+    redgw_pdr(pdr_e, sites)?;
+    redgw_ret(
+        then,
+        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
+        "DROP",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The shared `(* count pn a)` and `(* pd r)` products.
+fn redgw_cpa(cpa_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let cpa = red_dn(cpa_e, "*", 3, sites)?;
+    let [count_e, pn_e, a_e] = cpa else {
+        return None;
+    };
+    red_loc(count_e, 13)?;
+    red_loc(pn_e, 4)?;
+    red_loc(a_e, 14)?;
+    Some(())
+}
+
+fn redgw_pdr(pdr_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let pdr = red_dn(pdr_e, "*", 2, sites)?;
+    let [pd_e, r_e] = pdr else {
+        return None;
+    };
+    red_loc(pd_e, 5)?;
+    red_loc(r_e, 15)?;
+    Some(())
+}
+
+/// The rng let: `(mod (+ (* 1103515245 rng) 12345) MOD)` (binds
+/// the mod global).
+fn redgw_arrive_rng<'e>(
+    rnglet: &'e Expr,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(Var, &'e Expr)> {
+    let Expr::Let { bindings, body } = rnglet else {
+        return None;
+    };
+    let [(rp, ri)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(rp, Pattern::Symbol(_)) {
+        return None;
+    }
+    let modu = red_dn(ri, "mod", 2, sites)?;
+    let [add_e, mod_e] = modu else {
+        return None;
+    };
+    redgw_arrive_lcg(add_e, sites)?;
+    let Expr::Global(mod_var) = mod_e else {
+        return None;
+    };
+    let [if6] = body.as_slice() else {
+        return None;
+    };
+    Some((mod_var.clone(), if6))
+}
+
+/// The LCG `(+ (* 1103515245 rng) 12345)` step.
+fn redgw_arrive_lcg(add_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let add = red_dn(add_e, "+", 2, sites)?;
+    let [g_e, c_e] = add else {
+        return None;
+    };
+    let gstar = red_dn(g_e, "*", 2, sites)?;
+    let [lcg_e, rng_e] = gstar else {
+        return None;
+    };
+    red_int(lcg_e, 1103515245)?;
+    red_loc(rng_e, 10)?;
+    red_int(c_e, 12345)?;
+    Some(())
+}
+
+/// The final draw: `(< (* rng (- (* pd r) (* count pn a)))
+/// (* MOD pn a))` plus the DROP/ENQUEUE returns.
+fn redgw_arrive_draw(if6: &Expr, mod_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::If { test, then, els } = if6 else {
+        return None;
+    };
+    let lt = red_dn(test, "<", 2, sites)?;
+    let [l_e, r_e] = lt else {
+        return None;
+    };
+    redgw_draw_left(l_e, sites)?;
+    redgw_draw_right(r_e, mod_id, sites)?;
+    redgw_ret(
+        then,
+        &[
+            ("avg", RedVal::Loc(12)),
+            ("count", RedVal::Int(0)),
+            ("rng", RedVal::Loc(16)),
+        ],
+        "DROP",
+        sites,
+    )?;
+    redgw_ret(
+        els,
+        &[
+            ("avg", RedVal::Loc(12)),
+            ("q", RedVal::IncQ),
+            ("count", RedVal::Loc(13)),
+            ("rng", RedVal::Loc(16)),
+        ],
+        "ENQUEUE",
+        sites,
+    )
+}
+
+/// The draw's `(* rng (- (* pd r) (* count pn a)))` half.
+fn redgw_draw_left(l_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let lstar = red_dn(l_e, "*", 2, sites)?;
+    let [rng_e, diff_e] = lstar else {
+        return None;
+    };
+    red_loc(rng_e, 16)?;
+    let diff = red_dn(diff_e, "-", 2, sites)?;
+    let [pdr_e, cpa_e] = diff else {
+        return None;
+    };
+    redgw_pdr(pdr_e, sites)?;
+    redgw_cpa(cpa_e, sites)?;
+    Some(())
+}
+
+/// The draw's `(* MOD pn a)` half.
+fn redgw_draw_right(r_e: &Expr, mod_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let mpa = red_dn(r_e, "*", 3, sites)?;
+    let [m_e, pn_e, a_e] = mpa else {
+        return None;
+    };
+    redgw_global(m_e, mod_id)?;
+    red_loc(pn_e, 4)?;
+    red_loc(a_e, 14)?;
+    Some(())
+}
+
+/// A global pinned to its resolved id.
+fn redgw_global(e: &Expr, want: u64) -> Option<()> {
+    let Expr::Global(v) = e else {
+        return None;
+    };
+    if v.id == want { Some(()) } else { None }
+}
+
+/// A RED-gateway reduce's run-time callee match: the bypassed
+/// sites plus the two scale globals.
+struct RedMatch {
+    sites: Vec<crate::vm_ops::Site>,
+    scale: Var,
+    m: Var,
+}
+
+/// Resolve the driver's callee globals against the current roots
+/// and shape-check their bodies (see [`redgw_advance_shape`],
+/// [`redgw_arrive_shape`]).
+fn redgw_match_callees(ev: &mut Evaluator, advance: &Var, arrive: &Var) -> Option<RedMatch> {
+    let adv_root = ev.deref_var_cached(advance.id, &advance.sym);
+    let adv_c = crate::ext::as_closure(&adv_root)?;
+    if adv_c.conveyed.is_some() || adv_c.arities.len() != 1 {
+        return None;
+    }
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    redgw_advance_shape(&adv_c.arities[0], &mut sites)?;
+    let arr_root = ev.deref_var_cached(arrive.id, &arrive.sym);
+    let arr_c = crate::ext::as_closure(&arr_root)?;
+    if arr_c.conveyed.is_some() || arr_c.arities.len() != 1 {
+        return None;
+    }
+    let (scale, m) = redgw_arrive_shape(&arr_c.arities[0], &mut sites)?;
+    Some(RedMatch {
+        sites: sites.into_iter().map(crate::vm_ops::Site::new).collect(),
+        scale,
+        m,
+    })
+}
+
+/// Match `(reduce DRIVER INIT COLL)` over the RED driver (see
+/// [`redgw_driver_shape`]).
+fn redgw_shape(call: &DirectCall) -> Option<RedGw> {
+    let ([f, _init, _coll], Some("reduce")) =
+        (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::Fn(fun) = f else {
+        return None;
+    };
+    let (advance_var, arrive_var, conj) = redgw_driver_shape(fun)?;
+    Some(RedGw {
+        advance_var,
+        arrive_var,
+        conj,
+    })
+}
+
 /// A some-compare operand: a destructure part, an outer local, a
 /// literal, or `(nth v k)` over outer locals.
 enum CmpOperand<'e> {
@@ -11972,6 +14836,46 @@ static PT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// firing compiles the hook, running proves the driver).
 #[cfg(test)]
 static PT_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused accumulates compiled (test-only witness).
+#[cfg(test)]
+static BWACC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native accumulate runs executed (test-only runtime witness).
+#[cfg(test)]
+static BWACC_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused RED-gateway reduces compiled (test-only witness).
+#[cfg(test)]
+static REDGW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native RED-gateway walks executed (test-only runtime witness).
+#[cfg(test)]
+static REDGW_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Fused level-order queue loops compiled (test-only witness).
+#[cfg(test)]
+static TSLEVEL_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native level-order drains executed (test-only runtime witness).
+#[cfg(test)]
+static TSLEVEL_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Fused preorder tree builds compiled (test-only witness).
+#[cfg(test)]
+static TSBUILD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native preorder builds executed (test-only runtime witness).
+#[cfg(test)]
+static TSBUILD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused xis compiled (test-only witness).
+#[cfg(test)]
+static BWXIS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native xis runs executed (test-only runtime witness).
+#[cfg(test)]
+static BWXIS_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fused doseq-print loops compiled (test-only firing witness).
 #[cfg(test)]
@@ -12577,6 +15481,419 @@ fn cmp_parts(
 /// A BFS loop (see `try_bfs_loop`), with the queue at lexical
 /// index `q`. Every direct call in the shape joins `sites`, so a
 /// rebound core op falls back.
+/// A level-order queue loop's matched parts (see [`try_ts_level`]).
+struct TsLevel<'e> {
+    q_init: &'e Expr,
+    acc_init: &'e Expr,
+    tomb: Value,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// Match `(loop [q Q acc A] (if (empty? q) acc (let [u (peek q)]
+/// (if (nil? u) (recur (pop q) (conj acc TOMB)) (recur (conj
+/// (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))`
+/// with `q`/`acc`/`u` consecutive at `base` (every direct call
+/// joins `sites`, so a rebound core op falls back).
+fn ts_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    base: usize,
+) -> Option<TsLevel<'e>> {
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = ts_head(bindings, body, base, &mut sites)?;
+    let inner = ts_peek(head.inner, base, &mut sites)?;
+    let (drop, node) = ts_nil(inner, base, &mut sites)?;
+    let tomb = ts_drop(drop, base, &mut sites)?;
+    ts_node(node, base, &mut sites)?;
+    Some(TsLevel {
+        q_init: head.q_init,
+        acc_init: head.acc_init,
+        tomb,
+        sites,
+    })
+}
+
+/// A level-order loop's head: the two plain bindings plus the
+/// `(empty? q)` exit to `acc`.
+struct TsHead<'e> {
+    q_init: &'e Expr,
+    acc_init: &'e Expr,
+    inner: &'e Expr,
+}
+
+fn ts_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<TsHead<'e>> {
+    let [(qp, q_init), (ap, acc_init)] = bindings else {
+        return None;
+    };
+    if !matches!(qp, Pattern::Symbol(_)) || !matches!(ap, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [ife] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    let empty = core_call(test, "empty?", 1)?;
+    sites.push(site_of(empty));
+    let [q_e] = empty.args.as_slice() else {
+        return None;
+    };
+    if fill_local(q_e)? != base || fill_local(then)? != base + 1 {
+        return None;
+    }
+    Some(TsHead {
+        q_init,
+        acc_init,
+        inner: els,
+    })
+}
+
+/// The peek let: `(let [u (peek q)] ?)`.
+fn ts_peek<'e>(inner: &'e Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::Let { bindings, body } = inner else {
+        return None;
+    };
+    let [(up, peek_e)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(up, Pattern::Symbol(_)) {
+        return None;
+    }
+    let peek = core_call(peek_e, "peek", 1)?;
+    sites.push(site_of(peek));
+    let [q_e] = peek.args.as_slice() else {
+        return None;
+    };
+    if fill_local(q_e)? != base {
+        return None;
+    }
+    let [ife] = body.as_slice() else {
+        return None;
+    };
+    Some(ife)
+}
+
+/// The `(nil? u)` split into the drop and node recurs.
+fn ts_nil<'e>(
+    ife: &'e Expr,
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr)> {
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    let nilp = core_call(test, "nil?", 1)?;
+    sites.push(site_of(nilp));
+    let [u_e] = nilp.args.as_slice() else {
+        return None;
+    };
+    if fill_local(u_e)? != base + 2 {
+        return None;
+    }
+    Some((then, els))
+}
+
+/// The nil arm: `(recur (pop q) (conj acc TOMB))` (binds the
+/// tombstone literal).
+fn ts_drop(drop: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Value> {
+    let Expr::Recur(args) = drop else {
+        return None;
+    };
+    let [pop_e, conj_e] = args.as_slice() else {
+        return None;
+    };
+    let pop = core_call(pop_e, "pop", 1)?;
+    sites.push(site_of(pop));
+    let [q_e] = pop.args.as_slice() else {
+        return None;
+    };
+    if fill_local(q_e)? != base {
+        return None;
+    }
+    let conj = core_call(conj_e, "conj", 2)?;
+    sites.push(site_of(conj));
+    let [acc_e, tomb_e] = conj.args.as_slice() else {
+        return None;
+    };
+    if fill_local(acc_e)? != base + 1 {
+        return None;
+    }
+    let Expr::Literal(tomb) = tomb_e else {
+        return None;
+    };
+    Some(tomb.clone())
+}
+
+/// The node arm: `(recur (conj (pop q) (nth u 1) (nth u 2))
+/// (conj acc (str (nth u 0))))`.
+fn ts_node(node: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::Recur(args) = node else {
+        return None;
+    };
+    let [q_e, acc_e] = args.as_slice() else {
+        return None;
+    };
+    ts_queue_step(q_e, base, sites)?;
+    let conj = core_call(acc_e, "conj", 2)?;
+    sites.push(site_of(conj));
+    let [acc_e, str_e] = conj.args.as_slice() else {
+        return None;
+    };
+    if fill_local(acc_e)? != base + 1 {
+        return None;
+    }
+    let str = core_call(str_e, "str", 1)?;
+    sites.push(site_of(str));
+    let [nth_e] = str.args.as_slice() else {
+        return None;
+    };
+    ts_nth(nth_e, base, 0, sites)
+}
+
+/// The node arm's `(conj (pop q) (nth u 1) (nth u 2))` queue step.
+fn ts_queue_step(q_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let conj = core_call(q_e, "conj", 3)?;
+    sites.push(site_of(conj));
+    let [pop_e, l_e, r_e] = conj.args.as_slice() else {
+        return None;
+    };
+    let pop = core_call(pop_e, "pop", 1)?;
+    sites.push(site_of(pop));
+    let [q_e] = pop.args.as_slice() else {
+        return None;
+    };
+    if fill_local(q_e)? != base {
+        return None;
+    }
+    ts_nth(l_e, base, 1, sites)?;
+    ts_nth(r_e, base, 2, sites)
+}
+
+/// An `(nth u IDX)` child/value read.
+fn ts_nth(nth_e: &Expr, base: usize, idx: i64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let nth = core_call(nth_e, "nth", 2)?;
+    sites.push(site_of(nth));
+    let [u_e, idx_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(u_e)? != base + 2 {
+        return None;
+    }
+    if matches!(idx_e, Expr::Literal(Value::Int(n)) if *n == idx) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// A preorder tree build's matched parts (see [`ts_build_shape`]).
+struct TsBuild {
+    sites: Vec<Arc<DirectCall>>,
+    self_var: Var,
+    static_var: Var,
+}
+
+/// Match `(fn [toks pos] (if (= (nth toks pos) "#") [nil (inc
+/// pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (SELF
+/// toks (inc pos)) [r p2] (SELF toks p1)] [[v l r] p2])))` with
+/// the params at `base` (every direct call joins `sites`, so a
+/// rebound core op falls back; the two self-calls name one var).
+fn ts_build_shape(arity: &Arity, base: usize) -> Option<TsBuild> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 2 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    ts_build_null(test, then, base, &mut sites)?;
+    let (self_var, static_var) = ts_build_node(els, base, &mut sites)?;
+    Some(TsBuild {
+        sites,
+        self_var,
+        static_var,
+    })
+}
+
+/// The null arm: `(= (nth toks pos) "#")` plus `[nil (inc pos)]`.
+fn ts_build_null(
+    test: &Expr,
+    then: &Expr,
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let eq = core_call(test, "=", 2)?;
+    sites.push(site_of(eq));
+    let [nth_e, hash_e] = eq.args.as_slice() else {
+        return None;
+    };
+    ts_build_nth(nth_e, base, sites)?;
+    if !matches!(hash_e, Expr::Literal(Value::Str(s)) if s.as_ref() == "#") {
+        return None;
+    }
+    let Expr::VecLit(pair, None) = then else {
+        return None;
+    };
+    let [nil_e, inc_e] = pair.as_slice() else {
+        return None;
+    };
+    if !matches!(nil_e, Expr::Literal(Value::Nil)) {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    sites.push(site_of(inc));
+    let [pos_e] = inc.args.as_slice() else {
+        return None;
+    };
+    if fill_local(pos_e)? != base + 1 {
+        return None;
+    }
+    Some(())
+}
+
+/// An `(nth toks pos)` token read.
+fn ts_build_nth(nth_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let nth = core_call(nth_e, "nth", 2)?;
+    sites.push(site_of(nth));
+    let [toks_e, pos_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(toks_e)? != base || fill_local(pos_e)? != base + 1 {
+        return None;
+    }
+    Some(())
+}
+
+/// The node arm: the parse plus the two self-calls (binds the
+/// self var and the static head var).
+fn ts_build_node(els: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<(Var, Var)> {
+    let Expr::Let { bindings, body } = els else {
+        return None;
+    };
+    let [(vp, parse_e), (lp, left_e), (rp, right_e)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(vp, Pattern::Symbol(_)) {
+        return None;
+    }
+    redgw_pair(lp)?;
+    redgw_pair(rp)?;
+    let static_var = ts_build_parse(parse_e, base, sites)?;
+    let self_var = ts_build_left(left_e, base, sites)?;
+    ts_build_right(right_e, base, &self_var, sites)?;
+    let [ret] = body.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(pair, None) = ret else {
+        return None;
+    };
+    let [node_e, p2_e] = pair.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(node, None) = node_e else {
+        return None;
+    };
+    let [v_e, l_e, r_e] = node.as_slice() else {
+        return None;
+    };
+    if fill_local(v_e)? != base + 2
+        || fill_local(l_e)? != base + 3
+        || fill_local(r_e)? != base + 5
+        || fill_local(p2_e)? != base + 6
+    {
+        return None;
+    }
+    Some((self_var, static_var))
+}
+
+/// The `(Long/parseLong (nth toks pos))` value (binds the static
+/// head var).
+fn ts_build_parse(parse_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let Expr::Invoke { head, args, .. } = parse_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    if var.sym.namespace() != Some("clojure.core") || var.sym.name() != "__static*" {
+        return None;
+    }
+    let [class_e, member_e, nth_e] = args.as_slice() else {
+        return None;
+    };
+    let (Some(class), Some(member)) = (str_const(class_e), str_const(member_e)) else {
+        return None;
+    };
+    if &class[..] != "java.lang.Long" || &member[..] != "parseLong" {
+        return None;
+    }
+    ts_build_nth(nth_e, base, sites)?;
+    Some(var.clone())
+}
+
+/// The left self-call: `(SELF toks (inc pos))` (binds SELF).
+fn ts_build_left(left_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let Expr::Invoke { head, args, .. } = left_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    let [toks_e, inc_e] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(toks_e)? != base {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    sites.push(site_of(inc));
+    let [pos_e] = inc.args.as_slice() else {
+        return None;
+    };
+    if fill_local(pos_e)? != base + 1 {
+        return None;
+    }
+    Some(var.clone())
+}
+
+/// The right self-call: `(SELF toks p1)` over the same var.
+fn ts_build_right(
+    right_e: &Expr,
+    base: usize,
+    self_var: &Var,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let _ = sites;
+    let Expr::Invoke { head, args, .. } = right_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    if var.id != self_var.id {
+        return None;
+    }
+    let [toks_e, p1_e] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(toks_e)? != base || fill_local(p1_e)? != base + 4 {
+        return None;
+    }
+    Some(())
+}
+
 fn bfs_shape<'e>(bindings: &'e [(Pattern, Expr)], body: &'e [Expr], q: usize) -> Option<Bfs<'e>> {
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
     let head = bfs_head(bindings, body, q, &mut sites)?;
@@ -13198,8 +16515,23 @@ fn mapv_static_parse_shape(arity: &Arity) -> bool {
 /// reports a call anywhere under the body — a general `Invoke`
 /// or an analyzer-inlined `InlineCall` (the scalar tier-up
 /// signal: only fused callees beat the boxed walk).
-fn mapv_inlineable(body: &[Expr]) -> (bool, bool) {
-    body.iter().map(mapv_inlineable_one).fold(ok(), both)
+fn mapv_inlineable(body: &[Expr], nested: bool) -> (bool, bool) {
+    body.iter()
+        .map(|e| mapv_inlineable_one(e, nested))
+        .fold(ok(), both)
+}
+
+/// [`mapv_inlineable`] declining any nested fn (the historical
+/// gate for most builders).
+fn mapv_inlineable_strict(body: &[Expr]) -> (bool, bool) {
+    mapv_inlineable(body, false)
+}
+
+/// [`mapv_inlineable`] over bodies with nested fns (each must
+/// inline recursively): mapv builders compile nested fusible
+/// shapes inline, other nested fns as ordinary closures.
+fn mapv_inlineable_nested(body: &[Expr]) -> (bool, bool) {
+    mapv_inlineable(body, true)
 }
 
 /// Combine two [`mapv_inlineable`] answers.
@@ -13212,11 +16544,10 @@ fn ok() -> (bool, bool) {
     (true, false)
 }
 
-fn mapv_inlineable_one(e: &Expr) -> (bool, bool) {
+fn mapv_inlineable_one(e: &Expr, nested: bool) -> (bool, bool) {
     match e {
         Expr::Recur(_)
         | Expr::Loop { .. }
-        | Expr::Fn(_)
         | Expr::BoundFn { .. }
         | Expr::LetFn { .. }
         | Expr::Try { .. }
@@ -13224,6 +16555,18 @@ fn mapv_inlineable_one(e: &Expr) -> (bool, bool) {
         | Expr::DefMacro { .. }
         | Expr::Ns { .. }
         | Expr::Declare { .. } => (false, false),
+        Expr::Fn(fun) if nested => {
+            // A nested fn whose every body inlines (checked
+            // recursively, to any depth): the builders compile it
+            // inline when its shape fuses, else as an ordinary
+            // closure value per item (slower but correct, like an
+            // unfused loop). Calls propagate (tiering sees them).
+            fun.arities
+                .iter()
+                .map(|a| mapv_inlineable(&a.body, true))
+                .fold(ok(), both)
+        }
+        Expr::Fn(_) => (false, false),
         Expr::Literal(_)
         | Expr::Quote(_)
         | Expr::VarRef(_)
@@ -13231,72 +16574,98 @@ fn mapv_inlineable_one(e: &Expr) -> (bool, bool) {
         | Expr::Local(_)
         | Expr::NewThrowable { .. } => ok(),
         Expr::If { test, then, els } => both(
-            mapv_inlineable_one(test),
-            both(mapv_inlineable_one(then), mapv_inlineable_one(els)),
+            mapv_inlineable_one(test, nested),
+            both(
+                mapv_inlineable_one(then, nested),
+                mapv_inlineable_one(els, nested),
+            ),
         ),
-        Expr::Do(body) => mapv_inlineable(body),
+        Expr::Do(body) => mapv_inlineable(body, nested),
         Expr::Let { bindings, body } => both(
             bindings
                 .iter()
-                .map(|(_, init)| mapv_inlineable_one(init))
+                .map(|(_, init)| mapv_inlineable_one(init, nested))
                 .fold(ok(), both),
-            mapv_inlineable(body),
+            mapv_inlineable(body, nested),
         ),
-        Expr::Throw(inner) => mapv_inlineable_one(inner),
-        Expr::Set { val, .. } => mapv_inlineable_one(val),
+        Expr::Throw(inner) => mapv_inlineable_one(inner, nested),
+        Expr::Set { val, .. } => mapv_inlineable_one(val, nested),
         Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => both(
             pairs
                 .iter()
-                .map(|(_, init)| mapv_inlineable_one(init))
+                .map(|(_, init)| mapv_inlineable_one(init, nested))
                 .fold(ok(), both),
-            mapv_inlineable(body),
+            mapv_inlineable(body, nested),
         ),
-        Expr::WithBindings { map, body } => both(mapv_inlineable_one(map), mapv_inlineable(body)),
+        Expr::WithBindings { map, body } => both(
+            mapv_inlineable_one(map, nested),
+            mapv_inlineable(body, nested),
+        ),
         Expr::Assert { test, message, .. } => both(
-            mapv_inlineable_one(test),
+            mapv_inlineable_one(test, nested),
             message
                 .as_ref()
-                .map(|m| mapv_inlineable_one(m))
+                .map(|m| mapv_inlineable_one(m, nested))
                 .unwrap_or_else(ok),
         ),
-        Expr::Time { expr } => mapv_inlineable_one(expr),
-        Expr::WithOutStr { body, .. } => mapv_inlineable(body),
-        Expr::WithInStr { s, body, .. } => both(mapv_inlineable_one(s), mapv_inlineable(body)),
-        Expr::LazySeqStar { body } => mapv_inlineable(body),
-        Expr::DelayStar { body, .. } => mapv_inlineable(body),
-        Expr::Locking { lockee, body } => both(mapv_inlineable_one(lockee), mapv_inlineable(body)),
-        Expr::Sync { body } | Expr::Io { body } => mapv_inlineable(body),
+        Expr::Time { expr } => mapv_inlineable_one(expr, nested),
+        Expr::WithOutStr { body, .. } => mapv_inlineable(body, nested),
+        Expr::WithInStr { s, body, .. } => both(
+            mapv_inlineable_one(s, nested),
+            mapv_inlineable(body, nested),
+        ),
+        Expr::LazySeqStar { body } => mapv_inlineable(body, nested),
+        Expr::DelayStar { body, .. } => mapv_inlineable(body, nested),
+        Expr::Locking { lockee, body } => both(
+            mapv_inlineable_one(lockee, nested),
+            mapv_inlineable(body, nested),
+        ),
+        Expr::Sync { body } | Expr::Io { body } => mapv_inlineable(body, nested),
         Expr::CaseStar {
             expr,
             default,
             cases,
             ..
         } => both(
-            mapv_inlineable_one(expr),
+            mapv_inlineable_one(expr, nested),
             both(
-                mapv_inlineable_one(default),
+                mapv_inlineable_one(default, nested),
                 cases
                     .iter()
                     .map(|(_, test, then)| {
-                        both(mapv_inlineable_one(test), mapv_inlineable_one(then))
+                        both(
+                            mapv_inlineable_one(test, nested),
+                            mapv_inlineable_one(then, nested),
+                        )
                     })
                     .fold(ok(), both),
             ),
         ),
         Expr::Invoke { head, args, .. } => {
-            let (kids_ok, _) = both(mapv_inlineable_one(head), mapv_inlineable(args));
+            let (kids_ok, _) = both(
+                mapv_inlineable_one(head, nested),
+                mapv_inlineable(args, nested),
+            );
             (kids_ok, true)
         }
-        Expr::DirectNative(call) => mapv_inlineable(&call.args),
+        Expr::DirectNative(call) => mapv_inlineable(&call.args, nested),
         Expr::InlineCall(inner) => {
-            let (kids_ok, _) = both(mapv_inlineable(&inner.args), mapv_inlineable(&inner.body));
+            let (kids_ok, _) = both(
+                mapv_inlineable(&inner.args, nested),
+                mapv_inlineable(&inner.body, nested),
+            );
             (kids_ok, true)
         }
-        Expr::VecLit(items, _) => mapv_inlineable(items),
-        Expr::SetLit(items, _) => mapv_inlineable(items),
+        Expr::VecLit(items, _) => mapv_inlineable(items, nested),
+        Expr::SetLit(items, _) => mapv_inlineable(items, nested),
         Expr::MapLit(pairs, _) => pairs
             .iter()
-            .map(|(k, v)| both(mapv_inlineable_one(k), mapv_inlineable_one(v)))
+            .map(|(k, v)| {
+                both(
+                    mapv_inlineable_one(k, nested),
+                    mapv_inlineable_one(v, nested),
+                )
+            })
             .fold(ok(), both),
     }
 }
@@ -14360,6 +17729,374 @@ mod tests {
     }
 
     #[test]
+    fn bw_accumulate_runs_natively() {
+        // The recipe shape accumulates exactly (hand-computed
+        // small case plus oracle agrees); exotic inputs fall back
+        // per call (forced ordinary via `with-redefs` agrees).
+        let mut eval = crate::boot();
+        let before = super::BWACC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::BWACC_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn bwac [ac s obs gam xi] \
+               (let [t (count obs) \
+                     ac (update ac :pi (fn [v] (mapv + v (nth gam 0)))) \
+                     ac (reduce (fn [ac tt] \
+                                  (reduce (fn [ac2 i] \
+                                            (let [m (update-in ac2 [:ad i] + (nth (nth gam tt) i))] \
+                                              (reduce (fn [mm j] \
+                                                        (update-in mm [:an i j] + (nth (nth (nth xi tt) i) j))) \
+                                                      m (range s)))) \
+                                          ac (range s))) \
+                                ac (range (dec t)))] \
+                 (reduce (fn [ac tt] \
+                           (reduce (fn [ac2 j] \
+                                     (-> ac2 \
+                                         (update-in [:bd j] + (nth (nth gam tt) j)) \
+                                         (update-in [:bn j (nth obs tt)] + (nth (nth gam tt) j)))) \
+                                   ac (range s))) \
+                         ac (range t)))) \
+             (def bwac0 {:pi [0.0 0.0] :ad [0.0 0.0] :an [[0.0 0.0] [0.0 0.0]] \
+                         :bd [0.0 0.0] :bn [[0.0 0.0 0.0] [0.0 0.0 0.0]]}) \
+             (def bwop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) {:pi [0.5 0.5] :ad [0.5 0.5] :an [[0.1 0.2] [0.3 0.4]] :bd [0.75 1.25] :bn [[0.5 0.25 0.0] [0.5 0.75 0.0]]})",
+            "(= (bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) (with-redefs [+ (fn [a b] (bwop a b))] (bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])))",
+            "(= (bwac {:pi [1.0] :ad [2.0] :an [[3.0]] :bd [4.0] :bn [[5.0 6.0]] :extra :kept} 1 [1 0] [[0.5] [1.5]] [[[2.5]]]) {:pi [1.5] :ad [2.5] :an [[5.5]] :bd [6.0] :bn [[6.5 6.5]] :extra :kept})",
+            "(= (do (defn bwac4 [ac s obs gam] \
+                   (let [t (count obs)] \
+                     (reduce (fn [ac tt] ac) ac (range t)))) \
+                 (bwac4 bwac0 2 [0 1] [[0.5 0.5]])) bwac0)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic inputs run the ordinary body (same values or same
+        // errors as forced ordinary).
+        for src in [
+            "(= (try (bwac [1 2] 2 [0 1] [[0.5 0.5]] [[[0.1]]]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac [1 2] 2 [0 1] [[0.5 0.5]] [[[0.1]]])) (catch Exception e :thrown)))",
+            "(= (try (bwac bwac0 2 [0 5] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac bwac0 2 [0 5] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])) (catch Exception e :thrown)))",
+            "(= (try (bwac (dissoc bwac0 :ad) 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac (dissoc bwac0 :ad) 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])) (catch Exception e :thrown)))",
+            "(= (try (bwac bwac0 2 [] [] []) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac bwac0 2 [] [] [])) (catch Exception e :thrown)))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::BWACC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "bwacc shape never fused");
+        let ran_after = super::BWACC_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "bwacc shape never ran natively");
+    }
+
+    #[test]
+    fn bw_xis_runs_natively() {
+        // The recipe shape totals and normalizes exactly;
+        // exotic inputs fall back per call (forced ordinary via
+        // `with-redefs` agrees everywhere).
+        let mut eval = crate::boot();
+        let before = super::BWXIS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::BWXIS_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn bwxp [al be a b obs tt i j] \
+               (* (* (* (nth (nth al tt) i) (nth (nth a i) j)) \
+                     (nth (nth b j) (nth obs (inc tt)))) \
+                  (nth (nth be (inc tt)) j))) \
+             (defn bwxs [al be a b obs] \
+               (let [s (count a) \
+                     t (count obs)] \
+                 (mapv (fn [tt] \
+                         (let [tot (reduce + (for [i (range s) j (range s)] \
+                                                      (bwxp al be a b obs tt i j)))] \
+                           (mapv (fn [i] \
+                                   (mapv (fn [j] \
+                                           (/ (bwxp al be a b obs tt i j) tot)) \
+                                         (range s))) \
+                                 (range s)))) \
+                       (range (dec t))))) \
+             (def bwop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (bwxs [[0.5 0.5] [0.5 0.5]] [[1.0 1.0] [1.0 1.0]] [[0.5 0.5] [0.5 0.5]] [[0.5 0.5] [0.5 0.5]] [0 1]) [[[0.25 0.25] [0.25 0.25]]])",
+            "(= (bwxs [[0.5 0.25] [1.0 2.0]] [[1.0 1.5] [2.0 2.5]] [[0.5 1.5] [2.5 3.5]] [[1.5 2.5 3.5] [4.5 5.5 6.5]] [2 0]) (with-redefs [+ (fn [a b] (bwop a b))] (bwxs [[0.5 0.25] [1.0 2.0]] [[1.0 1.5] [2.0 2.5]] [[0.5 1.5] [2.5 3.5]] [[1.5 2.5 3.5] [4.5 5.5 6.5]] [2 0])))",
+            "(= (bwxs [] [] [] [] []) [])",
+            "(= (do (defn bwxs4 [al be a b] \
+                   (let [s (count a)] \
+                     (mapv (fn [tt] tt) (range s)))) \
+                 (bwxs4 [] [] [[1]] [])) [0])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic inputs run the ordinary body (same values or same
+        // errors as forced ordinary).
+        for src in [
+            "(= (try (bwxs [[\"a\"]] [[1.0]] [[1.0]] [[1.0]] [0 1]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwxs [[\"a\"]] [[1.0]] [[1.0]] [[1.0]] [0 1])) (catch Exception e :thrown)))",
+            "(= (try (bwxs [[0.5]] [[1.0]] [[0.5]] [[0.5]] [0 9]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwxs [[0.5]] [[1.0]] [[0.5]] [[0.5]] [0 9])) (catch Exception e :thrown)))",
+            "(= (do (defn bwxp2 [al be a b obs tt i j] :other) \
+                 (defn bwxs2 [al be a b obs] \
+                   (let [s (count a) \
+                         t (count obs)] \
+                     (mapv (fn [tt] \
+                             (let [tot (reduce + (for [i (range s) j (range s)] \
+                                                          (bwxp2 al be a b obs tt i j)))] \
+                               (mapv (fn [i] \
+                                       (mapv (fn [j] \
+                                               (/ (bwxp2 al be a b obs tt i j) tot)) \
+                                             (range s))) \
+                                     (range s)))) \
+                           (range (dec t))))) \
+                 (try (bwxs2 [[0.5]] [[1.0]] [[0.5]] [[0.5]] [0 1]) (catch Exception e :thrown))) :thrown)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::BWXIS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "bwxis shape never fused");
+        let ran_after = super::BWXIS_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "bwxis shape never ran natively");
+    }
+
+    #[test]
+    fn redgw_folds_natively() {
+        // The recipe shape folds exactly; forced ordinary (a `+`
+        // wrapper breaks every bypassed site) agrees everywhere.
+        let mut eval = crate::boot();
+        let before = super::REDGW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (def SCALE 1000)                (def MOD 2147483648)                (defn red-advance [{:keys [wqn wqd] :as st} t]                  (loop [q (:q st) avg (:avg st) now (:now st)]                    (if (> now t)                      (assoc st :q q :avg avg :now now)                      (if (pos? q)                        (recur (dec q) avg (inc now))                        (recur q (quot (* avg (- wqd wqn)) wqd) (inc now))))))                (defn red-arrive [{:keys [wqn wqd mn mx pn pd cap q avg count rng] :as st}]                  (let [avg (quot (+ (* avg (- wqd wqn)) (* wqn q SCALE)) wqd)]                    (cond                      (= q cap) [(assoc st :avg avg :count 0) \"DROP\"]                      (< avg (* mn SCALE)) [(assoc st :avg avg :q (inc q) :count 0) \"ENQUEUE\"]                      (>= avg (* mx SCALE)) [(assoc st :avg avg :count 0) \"DROP\"]                      :else (let [count (inc count)                                  a (- avg (* mn SCALE))                                  r (* (- mx mn) SCALE)]                              (if (>= (* count pn a) (* pd r))                                [(assoc st :avg avg :count 0) \"DROP\"]                                (let [rng (mod (+ (* 1103515245 rng) 12345) MOD)]                                  (if (< (* rng (- (* pd r) (* count pn a))) (* MOD pn a))                                    [(assoc st :avg avg :count 0 :rng rng) \"DROP\"]                                    [(assoc st :avg avg :q (inc q) :count count :rng rng) \"ENQUEUE\"])))))))                (def redst {:wqn 1 :wqd 64 :mn 10 :mx 40 :pn 1 :pd 20 :cap 100                            :q 0 :avg 0 :count 0 :rng 4242 :now 0})                (defn redrun [st arrivals]                  (reduce (fn [[st o] t]                            (let [[st2 line] (red-arrive (red-advance st t))]                              [st2 (conj o line)]))                          [st []] arrivals))                (def redop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (redrun redst [0 1 1 1 2 5 8]) (with-redefs [+ (fn [a b] (redop a b))] (redrun redst [0 1 1 1 2 5 8])))",
+            "(= (redrun redst []) [redst []])",
+            "(= (redrun (assoc redst :cap 0) [0 0 0]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (assoc redst :cap 0) [0 0 0])))",
+            "(= (redrun (assoc redst :q 30 :avg 90000 :mx 1000 :cap 1000) [0 1 2 3]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (assoc redst :q 30 :avg 90000 :mx 1000 :cap 1000) [0 1 2 3])))",
+            "(= (redrun (assoc redst :zzz 9) [0 1]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (assoc redst :zzz 9) [0 1])))",
+            "(= (:zzz (first (redrun (assoc redst :zzz 9) [0 1]))) 9)",
+            "(= (redrun redst (take 4 (drop 1 [0 1 1 1 2 5 8]))) (with-redefs [+ (fn [a b] (redop a b))] (redrun redst (take 4 (drop 1 [0 1 1 1 2 5 8])))))",
+            "(= (with-redefs [MOD -100] (redrun redst [0 1 2])) (with-redefs [MOD -100 + (fn [a b] (redop a b))] (redrun redst [0 1 2])))",
+            "(= (with-redefs [MOD 0] (try (redrun (assoc redst :q 3 :avg 50000 :mx 1000000 :cap 1000) [0]) (catch ArithmeticException e :divz))) (with-redefs [MOD 0 + (fn [a b] (redop a b))] (try (redrun (assoc redst :q 3 :avg 50000 :mx 1000000 :cap 1000) [0]) (catch ArithmeticException e :divz))))",
+            "(= (try (redrun (assoc redst :wqd 0) [0]) (catch ArithmeticException e :div0)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun (assoc redst :wqd 0) [0]) (catch ArithmeticException e :div0))))",
+            "(= (try (redrun (assoc redst :wqn 9223372036854775807 :q 5) [0]) (catch ArithmeticException e :over)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun (assoc redst :wqn 9223372036854775807 :q 5) [0]) (catch ArithmeticException e :over))))",
+            "(= (try (redrun redst [0 \"x\" 1]) (catch Exception e :thrown)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun redst [0 \"x\" 1]) (catch Exception e :thrown))))",
+            "(= (do (def redlog (atom [])) [(try (redrun redst (map (fn [t] (do (swap! redlog conj t) t)) [0 1 \"x\" 2])) (catch Exception e :thrown)) @redlog]) (with-redefs [+ (fn [a b] (redop a b))] (do (reset! redlog []) [(try (redrun redst (map (fn [t] (do (swap! redlog conj t) t)) [0 1 \"x\" 2])) (catch Exception e :thrown)) @redlog])))",
+            "(= (let [[fin out] (redrun (with-meta redst {:a 1}) [0 1])] [(meta fin) out]) [{:a 1} (second (with-redefs [+ (fn [a b] (redop a b))] (redrun (with-meta redst {:a 1}) [0 1])))])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::REDGW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "redgw shape never fused");
+        let ran_after = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "redgw shape never ran natively");
+        // Redefined callees, scales, eductions, and sorted maps
+        // stay ordinary (agreeing with forced ordinary proves the
+        // fallback: native would answer otherwise).
+        for src in [
+            "(= (with-redefs [red-advance (fn [st t] st)] (redrun redst [0 1])) (with-redefs [red-advance (fn [st t] st) + (fn [a b] (redop a b))] (redrun redst [0 1])))",
+            "(= (with-redefs [red-arrive (fn [st] [st \"D\"])] (redrun redst [0 1])) (with-redefs [red-arrive (fn [st] [st \"D\"]) + (fn [a b] (redop a b))] (redrun redst [0 1])))",
+            "(= (try (with-redefs [SCALE \"x\"] (redrun redst [0])) (catch Exception e :thrown)) :thrown)",
+            "(= (redrun redst (eduction (map inc) [0 1])) (with-redefs [+ (fn [a b] (redop a b))] (redrun redst (eduction (map inc) [0 1]))))",
+            "(= (redrun (into (sorted-map) redst) [0 1]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (into (sorted-map) redst) [0 1])))",
+            "(= (try (redrun {:q 0} [0 1]) (catch Exception e :thrown)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun {:q 0} [0 1]) (catch Exception e :thrown))))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn redgw_folds_recipe_shape() {
+        // The recipe's exact structure (`defn-`, `^:const`,
+        // computed `MOD`, top-level lets, lazy take/drop
+        // arrivals): the frame floats, and native still agrees
+        // with forced ordinary.
+        let mut eval = crate::boot();
+        let ran_before = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (def ^:const SCALE 1000) \
+               (def ^:const MOD (bit-shift-left 1 31)) \
+               (defn- red-advance [{:keys [wqn wqd] :as st} t] \
+                 (loop [q (:q st) avg (:avg st) now (:now st)] \
+                   (if (> now t) \
+                     (assoc st :q q :avg avg :now now) \
+                     (if (pos? q) \
+                       (recur (dec q) avg (inc now)) \
+                       (recur q (quot (* avg (- wqd wqn)) wqd) (inc now)))))) \
+               (defn- red-arrive [{:keys [wqn wqd mn mx pn pd cap q avg count rng] :as st}] \
+                 (let [avg (quot (+ (* avg (- wqd wqn)) (* wqn q SCALE)) wqd)] \
+                   (cond                      (= q cap) [(assoc st :avg avg :count 0) \"DROP\"]                      (< avg (* mn SCALE)) [(assoc st :avg avg :q (inc q) :count 0) \"ENQUEUE\"]                      (>= avg (* mx SCALE)) [(assoc st :avg avg :count 0) \"DROP\"]                      :else (let [count (inc count)                                  a (- avg (* mn SCALE))                                  r (* (- mx mn) SCALE)]                              (if (>= (* count pn a) (* pd r))                                [(assoc st :avg avg :count 0) \"DROP\"]                                (let [rng (mod (+ (* 1103515245 rng) 12345) MOD)]                                  (if (< (* rng (- (* pd r) (* count pn a))) (* MOD pn a))                                    [(assoc st :avg avg :count 0 :rng rng) \"DROP\"]                                    [(assoc st :avg avg :q (inc q) :count count :rng rng) \"ENQUEUE\"]))))))) \
+               (def nums [1 64 10 40 1 20 100 4242 7 0 1 1 1 2 5 8]) (def redop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (let [[wqn wqd mn mx pn pd cap seed] (take 8 nums) m (nth nums 8) arrivals (take m (drop 9 nums)) st {:wqn wqn :wqd wqd :mn mn :mx mx :pn pn :pd pd :cap cap :q 0 :avg 0 :count 0 :rng seed :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] arrivals)] [fin out]) (with-redefs [+ (fn [a b] (redop a b))] (let [[wqn wqd mn mx pn pd cap seed] (take 8 nums) m (nth nums 8) arrivals (take m (drop 9 nums)) st {:wqn wqn :wqd wqd :mn mn :mx mx :pn pn :pd pd :cap cap :q 0 :avg 0 :count 0 :rng seed :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] arrivals)] [fin out])))",
+            "(= (let [st {:wqn 2 :wqd 16 :mn 5 :mx 50 :pn 3 :pd 7 :cap 4 :q 1 :avg 100 :count 0 :rng 7 :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] (range 0 20 3))] [fin out]) (with-redefs [+ (fn [a b] (redop a b))] (let [st {:wqn 2 :wqd 16 :mn 5 :mx 50 :pn 3 :pd 7 :cap 4 :q 1 :avg 100 :count 0 :rng 7 :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] (range 0 20 3))] [fin out])))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let ran_after = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "recipe shape never ran natively");
+    }
+
+    #[test]
+    fn ts_level_drains_natively() {
+        // The recipe BFS drains exactly; forced ordinary (a
+        // `conj` wrapper breaks every bypassed site) agrees
+        // everywhere, including exotic items mid-drain.
+        let mut eval = crate::boot();
+        let before = super::TSLEVEL_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::TSLEVEL_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn tsbfs [root]                  (loop [q (conj clojure.lang.PersistentQueue/EMPTY root) acc []]                    (if (empty? q) acc                      (let [u (peek q)]                        (if (nil? u)                          (recur (pop q) (conj acc \"#\"))                          (recur (conj (pop q) (nth u 1) (nth u 2))                                 (conj acc (str (nth u 0)))))))))                (defn tsbfs2 [q0 a0]                  (loop [q q0 acc a0]                    (if (empty? q) acc                      (let [u (peek q)]                        (if (nil? u)                          (recur (pop q) (conj acc \"#\"))                          (recur (conj (pop q) (nth u 1) (nth u 2))                                 (conj acc (str (nth u 0)))))))))                (def tsop conj))",
+        )
+        .unwrap();
+        for src in [
+            "(= (tsbfs [1 [2 nil nil] [3 nil nil]]) [\"1\" \"2\" \"3\" \"#\" \"#\" \"#\" \"#\"])",
+            "(= (tsbfs nil) [\"#\"])",
+            "(= (tsbfs [1 [2 [4 nil nil] nil] [3 nil [5 nil nil]]]) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (tsbfs [1 [2 [4 nil nil] nil] [3 nil [5 nil nil]]])))",
+            "(= (try (tsbfs [[1 2] 3 4]) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs [[1 2] 3 4]) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (tsbfs [\"s\" nil nil]) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (tsbfs [\"s\" nil nil])))",
+            "(= (try (tsbfs [1 2]) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs [1 2]) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil] :kw) []) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil] :kw) []) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (let [r (tsbfs2 clojure.lang.PersistentQueue/EMPTY (with-meta [] {:a 1}))] [(meta r) r]) [{:a 1} []])",
+            "(= (meta (tsbfs2 (with-meta (conj clojure.lang.PersistentQueue/EMPTY nil) {:q 1}) [])) nil)",
+            "(= (meta (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil]) (with-meta [] {:a 1}))) {:a 1})",
+            "(= (meta (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [\"s\" nil nil]) (with-meta [] {:a 1}))) {:a 1})",
+            "(= (try (tsbfs2 [1 2 3] []) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs2 [1 2 3] []) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY 1) '(9)) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY 1) '(9)) (catch Exception e [(str (type e)) (ex-message e)]))))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::TSLEVEL_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "tslevel shape never fused");
+        let ran_after = super::TSLEVEL_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "tslevel shape never ran natively");
+        // Non-queue/non-vector inits stay ordinary.
+        for src in [
+            "(= (try (tsbfs2 [1 2 3] []) (catch Exception e :thrown)) :thrown)",
+            "(= (tsbfs2 nil []) [])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn ts_build_builds_natively() {
+        // The recipe preorder build answers exactly; forced
+        // ordinary (an `nth` wrapper breaks every bypassed site)
+        // agrees everywhere, errors included.
+        let mut eval = crate::boot();
+        let before = super::TSBUILD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn ts-build [toks pos] \
+                 (if (= (nth toks pos) \"#\") \
+                   [nil (inc pos)] \
+                   (let [v (Long/parseLong (nth toks pos)) \
+                         [l p1] (ts-build toks (inc pos)) \
+                         [r p2] (ts-build toks p1)] \
+                     [[v l r] p2]))) \
+               (def tsop nth))",
+        )
+        .unwrap();
+        for src in [
+            "(= (ts-build [\"1\" \"2\" \"#\" \"#\" \"3\" \"#\" \"#\"] 0) [[1 [2 nil nil] [3 nil nil]] 7])",
+            "(= (ts-build [\"#\"] 0) [nil 1])",
+            "(= (ts-build [\"1\" \"2\" \"4\" \"#\" \"#\" \"#\" \"3\" \"#\" \"5\" \"#\" \"#\"] 0) (with-redefs [nth (fn [c i] (tsop c i))] (ts-build [\"1\" \"2\" \"4\" \"#\" \"#\" \"#\" \"3\" \"#\" \"5\" \"#\" \"#\"] 0)))",
+            "(= (ts-build [\"-7\" \"+8\" \"#\" \"#\" \"#\"] 0) (with-redefs [nth (fn [c i] (tsop c i))] (ts-build [\"-7\" \"+8\" \"#\" \"#\" \"#\"] 0)))",
+            "(= (try (ts-build [\"1\" \"x\" \"#\" \"#\" \"#\"] 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\" \"x\" \"#\" \"#\" \"#\"] 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [[1 2]] 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [[1 2]] 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [] 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [] 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [\"1\"] 5) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\"] 5) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [\"1\"] -1) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\"] -1) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [\"1\"] \"0\") (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\"] \"0\") (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build \"abc\" 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build \"abc\" 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (with-redefs [ts-build (fn [t p] :other)] (ts-build [\"1\"] 0)) :other)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A 500-deep left chain builds natively and exactly (the
+        // ordinary leg would recurse just as deep).
+        let mut toks: Vec<String> = (1..=500).map(|n| format!("\"{n}\"")).collect();
+        toks.extend(vec!["\"#\"".to_owned(); 501]);
+        let chain = format!("(ts-build [{}] 0)", toks.join(" "));
+        let native = eval.eval_source(&chain).unwrap();
+        let ordinary = eval
+            .eval_source(&format!(
+                "(with-redefs [nth (fn [c i] (tsop c i))] {chain})"
+            ))
+            .unwrap();
+        assert_eq!(native.last(), ordinary.last());
+        let after = super::TSBUILD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "tsbuild shape never fused");
+        let ran_after = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "tsbuild shape never ran natively");
+    }
+
+    #[test]
+    fn mapv_inline_nests_fns() {
+        // mapv/mapv-multi inline bodies with nested fns (dot
+        // products, matrix nests, two-collection walks); effects
+        // run in order, exotic nests stay ordinary.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (mapv (fn [j] (* 2.0 (reduce + (map (fn [i] (* i j)) (range 4))))) (range 3)) [0.0 12.0 24.0])",
+            "(= (mapv (fn [i] (mapv (fn [j] (+ (* i 10) j)) (range 3))) (range 2)) [[0 1 2] [10 11 12]])",
+            "(= (mapv (fn [a b] (+ a (* 2 b))) [1 2] [10 20]) [21 42])",
+            "(= (mapv (fn [r c] (reduce + (map (fn [k] (* (nth r k) (nth c k))) (range 2)))) [[1.0 2.0] [3.0 4.0]] [[5.0 6.0] [7.0 8.0]]) [17.0 53.0])",
+            "(= (do (def nlog (atom [])) (mapv (fn [j] (reduce + (map (fn [i] (do (swap! nlog conj [j i]) (* i j))) (range 2)))) (range 2)) @nlog) [[0 0] [0 1] [1 0] [1 1]])",
+            "(= (mapv (fn [j] (try (reduce + (map (fn [i] (quot i j)) (range 1 3))) (catch ArithmeticException _ :div0))) [4 0]) [0 :div0])",
+            "(= (do (def nmapv mapv) (with-redefs [mapv (fn [f c] (nmapv f c))] (mapv (fn [j] (reduce + (map (fn [i] (* i j)) (range 3)))) (range 2)))) [0 3])",
+            "(= (do (defn ncap [f b coll] (mapv (fn [c] ((fn [] (reduce f b c)))) coll)) (ncap + 0 [[1 2] [3 4] [5]])) [3 7 5])",
+            "(= (do (defn nfut [f b coll] (mapv (fn [c] (future (reduce f b c))) coll)) (mapv deref (nfut + 0 [[1 2] [3 4]]))) [3 7])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
     fn kd_visit_searches_natively() {
         // The recipe shape visits, prunes, and reports exactly;
         // exotic nodes fall back per node (forced ordinary via
@@ -14875,7 +18612,7 @@ mod tests {
         };
         let sym = clj_value::Symbol::new(None, "s");
         assert!(
-            super::mapv_inlineable(&[
+            super::mapv_inlineable_strict(&[
                 Expr::Set {
                     var: var.clone(),
                     val: Box::new(local.clone()),
@@ -14926,7 +18663,7 @@ mod tests {
             ])
             .0
         );
-        assert!(!super::mapv_inlineable(&[Expr::Recur(vec![local])]).0);
+        assert!(!super::mapv_inlineable_strict(&[Expr::Recur(vec![local])]).0);
     }
 
     #[test]
