@@ -28,7 +28,7 @@
 //! vector (no allocation).
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use clj_value::{Map, Symbol, ThrowClass, Throwable, Value, Var, Vector};
@@ -751,6 +751,215 @@ fn table_probe_scan(j0: i64, q: i64, c0: i64, g: i64, p: i64, target: i64) -> Op
         j += 1;
     }
     hit
+}
+
+/// A matched memoizable recursion (see `memo_rec_shape`): a pure
+/// body over params that re-enters through one var.
+struct MemoRec<'e> {
+    self_var: clj_value::Var,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Whether a core op is pure (total over values, no effects, no
+/// handles): the memoization allowlist. Anything else runs
+/// unmemoized.
+fn memo_pure_op(name: &str) -> bool {
+    matches!(
+        name,
+        "+" | "-"
+            | "*"
+            | "/"
+            | "inc"
+            | "dec"
+            | "quot"
+            | "rem"
+            | "mod"
+            | "="
+            | "not="
+            | "<"
+            | ">"
+            | "<="
+            | ">="
+            | "=="
+            | "not"
+            | "nil?"
+            | "some?"
+            | "true?"
+            | "false?"
+            | "zero?"
+            | "pos?"
+            | "neg?"
+            | "even?"
+            | "odd?"
+            | "int?"
+            | "integer?"
+            | "number?"
+            | "string?"
+            | "keyword?"
+            | "symbol?"
+            | "char?"
+            | "boolean?"
+            | "fn?"
+            | "ifn?"
+            | "sequential?"
+            | "associative?"
+            | "map?"
+            | "vector?"
+            | "set?"
+            | "list?"
+            | "coll?"
+            | "counted?"
+            | "seq?"
+            | "min"
+            | "max"
+            | "bit-and"
+            | "bit-or"
+            | "bit-xor"
+            | "bit-not"
+            | "bit-shift-left"
+            | "bit-shift-right"
+            | "unsigned-bit-shift-right"
+            | "bit-clear"
+            | "bit-set"
+            | "bit-flip"
+            | "bit-test"
+            | "char"
+            | "int"
+            | "long"
+            | "double"
+            | "float"
+            | "short"
+            | "byte"
+            | "boolean"
+            | "str"
+            | "concat"
+            | "vec"
+            | "vector"
+            | "list"
+            | "cons"
+            | "conj"
+            | "assoc"
+            | "dissoc"
+            | "assoc-in"
+            | "get-in"
+            | "get"
+            | "nth"
+            | "count"
+            | "empty?"
+            | "not-empty"
+            | "first"
+            | "second"
+            | "rest"
+            | "next"
+            | "peek"
+            | "pop"
+            | "keys"
+            | "vals"
+            | "seq"
+            | "identity"
+    )
+}
+
+/// Match a memoizable recursive body: structural forms over
+/// locals and literals, pure core calls (collected as sites),
+/// and general invokes through exactly one var with at least
+/// two call sites (branching recursion recomputes). Anything
+/// else — host calls, higher-order natives, closed-over fns,
+/// mutation, IO, time, randomness, bindings, traps — declines.
+fn memo_rec_shape<'e>(body: &'e [Expr]) -> Option<MemoRec<'e>> {
+    struct Walk<'e> {
+        sites: Vec<&'e DirectCall>,
+        var: Option<&'e clj_value::Var>,
+        calls: usize,
+    }
+    fn walk<'e>(e: &'e Expr, w: &mut Walk<'e>) -> bool {
+        match e {
+            Expr::Local(_) | Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) => true,
+            Expr::If { test, then, els } => walk(test, w) && walk(then, w) && walk(els, w),
+            Expr::Do(body) => body.iter().all(|e| walk(e, w)),
+            Expr::Let { bindings, body } => {
+                bindings.iter().all(|(_, init)| walk(init, w)) && body.iter().all(|e| walk(e, w))
+            }
+            Expr::Loop { bindings, body } => {
+                bindings.iter().all(|(_, init)| walk(init, w)) && body.iter().all(|e| walk(e, w))
+            }
+            Expr::Recur(args) => args.iter().all(|e| walk(e, w)),
+            Expr::VecLit(items, None) => items.iter().all(|e| walk(e, w)),
+            Expr::SetLit(items, None) => items.iter().all(|e| walk(e, w)),
+            Expr::MapLit(pairs, None) => pairs.iter().all(|(k, v)| walk(k, w) && walk(v, w)),
+            Expr::DirectNative(call) => {
+                let Some(name) = crate::vm_ops::core_name(call) else {
+                    return false;
+                };
+                if !memo_pure_op(name) {
+                    return false;
+                }
+                w.sites.push(call);
+                call.args.iter().all(|e| walk(e, w))
+            }
+            Expr::Invoke { head, args, .. } => {
+                let Expr::Global(v) = head.as_ref() else {
+                    return false;
+                };
+                match w.var {
+                    None => w.var = Some(v),
+                    Some(u) if u.id == v.id => {}
+                    Some(_) => return false,
+                }
+                w.calls += 1;
+                args.iter().all(|e| walk(e, w))
+            }
+            _ => false,
+        }
+    }
+    let mut w = Walk {
+        sites: Vec::new(),
+        var: None,
+        calls: 0,
+    };
+    if !body.iter().all(|e| walk(e, &mut w)) {
+        return None;
+    }
+    if w.calls < 2 {
+        return None;
+    }
+    Some(MemoRec {
+        self_var: w.var?.clone(),
+        sites: w.sites,
+    })
+}
+
+/// Match a memoizable arity: a pure branching body with no
+/// enclosing reads and no `:or` defaults (whose effects would
+/// skip on hits).
+fn memo_rec_match(arity: &Arity, base: usize) -> Option<MemoRec<'_>> {
+    let shape = memo_rec_shape(&arity.body)?;
+    let pats: Vec<&Pattern> = arity.fixed.iter().chain(arity.rest.iter()).collect();
+    let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
+    if !crate::vm_live::free_enclosing(&arity.body, &pats, total, base).is_empty() {
+        return None;
+    }
+    if pats.iter().any(|p| crate::vm_live::has_defaults(p)) {
+        return None;
+    }
+    Some(shape)
+}
+
+/// A memoized recursion's table: results by params under the
+/// recorded code, disabled past capacity (bounded waste for
+/// recomputation-free shapes).
+struct MemoRecTable {
+    map: std::collections::HashMap<Vec<Value>, Value, clj_value::FxBuildHasher>,
+    code: Option<Arc<[Arity]>>,
+}
+
+impl MemoRecTable {
+    fn new() -> Self {
+        MemoRecTable {
+            map: std::collections::HashMap::with_hasher(clj_value::FxBuildHasher::default()),
+            code: None,
+        }
+    }
 }
 
 /// An inlined call site's scalar tier-up state: the boxed walk
@@ -3247,6 +3456,80 @@ impl Compiler {
         (Arc::new(compiled), scope.captures)
     }
 
+    /// Memoize a pure branching recursion (see [`memo_rec_shape`]):
+    /// results key by params while the self var holds this code and
+    /// every core op stays put, like `clojure.core/memoize`
+    /// (effects, if any escape the allowlist's reasoning, run once
+    /// per distinct args). Anything else runs the ordinary body —
+    /// directly past capacity, and without storing on a site miss,
+    /// a transient param, or an error.
+    fn try_memo_rec(shape: MemoRec, nargs: usize, bind: Option<Exec>, body: Exec) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let memo = Mutex::new(MemoRecTable::new());
+        let disabled = AtomicBool::new(false);
+        #[cfg(test)]
+        MEMO_REC_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                body(ev, f)
+            };
+            if disabled.load(Ordering::Relaxed) {
+                return ordinary(ev, f);
+            }
+            if !sites.iter().all(|s| s.valid(ev)) {
+                if let Ok(mut m) = memo.lock() {
+                    m.map.clear();
+                    m.code = None;
+                }
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(var.id, &var.sym);
+            let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
+            let mut key: SmallVec<[Value; 8]> = SmallVec::new();
+            for r in 0..nargs {
+                let v = f.regs[r].clone();
+                if matches!(v, Value::Transient(_)) {
+                    return ordinary(ev, f);
+                }
+                key.push(v);
+            }
+            let Ok(mut m) = memo.lock() else {
+                return ordinary(ev, f);
+            };
+            let same = match (&m.code, &code) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                m.map.clear();
+                m.code = code;
+            }
+            if let Some(hit) = m.map.get(key.as_slice()) {
+                return Ok(hit.clone());
+            }
+            drop(m);
+            let out = ordinary(ev, f)?;
+            let Ok(mut m) = memo.lock() else {
+                return Ok(out);
+            };
+            if m.map.len() >= 4096 {
+                disabled.store(true, Ordering::Relaxed);
+            } else {
+                m.map.insert(key.into_vec(), out.clone());
+            }
+            Ok(out)
+        })
+    }
+
     fn compile_arity(&mut self, index: usize, arity: &Arity) -> CompiledArity {
         let pats: Vec<&Pattern> = arity.fixed.iter().chain(arity.rest.iter()).collect();
         let s = self.scope();
@@ -3277,6 +3560,19 @@ impl Compiler {
                 Ok(Value::Nil)
             })),
         };
+        if let Some(shape) = memo_rec_match(arity, base) {
+            // The memo absorbs binding (keys read raw args first);
+            // tier-up would bypass it, so it stays off.
+            let wrapped = Self::try_memo_rec(shape, pats.len(), bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
         let scalar = (bind.is_none() && arity.rest.is_none() && (1..=8).contains(&pats.len()))
             .then(|| {
                 Box::new(ScalarArity {
@@ -3625,6 +3921,9 @@ impl Compiler {
             return code;
         }
         if let Some(code) = self.try_for_reduce(call) {
+            return code;
+        }
+        if let Some(code) = self.try_doseq_print(call) {
             return code;
         }
         if let Some(code) = self.try_face_bounds(call) {
@@ -5909,6 +6208,154 @@ impl Compiler {
                     Some(v) => Ok(v),
                     None => crate::seqs::call_checked(ev, &f_val, &[]).map_err(|e| ev.throw(e)),
                 }
+            })
+        }))
+    }
+
+    /// Print `(doseq [x coll] (print (str part ...)))` without the
+    /// per-item closure call: the walk borrows items in order and
+    /// pushes each part — the item or a hoisted local or literal —
+    /// through the same `str` builder into a reused line buffer,
+    /// printed line by line like the ordinary calls (same bytes,
+    /// same order, same partial output on error). Anything else
+    /// runs the ordinary call.
+    fn try_doseq_print(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([for_form], Some("dorun")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let Expr::DirectNative(map) = for_form else {
+            return None;
+        };
+        if crate::vm_ops::core_name(map) != Some("map") {
+            return None;
+        };
+        let [pred, coll] = map.args.as_slice() else {
+            return None;
+        };
+        let arity = fn_arity_shape(pred)?;
+        let [pat] = arity.fixed.as_slice() else {
+            return None;
+        };
+        if !matches!(pat, Pattern::Symbol(_)) {
+            return None;
+        }
+        let [body] = arity.body.as_slice() else {
+            return None;
+        };
+        // The expansion wraps the body in a `do`.
+        let body = match body {
+            Expr::Do(inner) => match inner.as_slice() {
+                [one] => one,
+                _ => return None,
+            },
+            other => other,
+        };
+        let Expr::DirectNative(print) = body else {
+            return None;
+        };
+        if crate::vm_ops::core_name(print) != Some("print") {
+            return None;
+        };
+        let [arg] = print.args.as_slice() else {
+            return None;
+        };
+        let base = self.visible();
+        enum Part {
+            Item,
+            Hoist(crate::vm_ops::InPlace),
+        }
+        let mut parts: Vec<Part> = Vec::new();
+        let mut str_call: Option<&DirectCall> = None;
+        if let Expr::DirectNative(scall) = arg {
+            if crate::vm_ops::core_name(scall) != Some("str") {
+                return None;
+            }
+            str_call = Some(scall);
+            for p in &scall.args {
+                if let Expr::Local(i) = p {
+                    if *i == base {
+                        parts.push(Part::Item);
+                        continue;
+                    }
+                }
+                parts.push(Part::Hoist(self.in_place(p)?));
+            }
+        } else if let Expr::Local(i) = arg {
+            if *i != base {
+                return None;
+            }
+            parts.push(Part::Item);
+        } else {
+            return None;
+        }
+        let mut site_calls: Vec<&DirectCall> = vec![call, map, print];
+        if let Some(str) = str_call {
+            site_calls.push(str);
+        }
+        let sites: Vec<crate::vm_ops::Site> = site_calls
+            .into_iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        self.reset(mark);
+        #[cfg(test)]
+        DOSEQ_PRINT_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !sites.iter().all(|site| site.valid(ev)) {
+                return fallback(ev, f);
+            }
+            let coll = input.eval(ev, f)?;
+            // Hoisted values in part order (items resolve per row).
+            let mut hov: Vec<Option<Value>> = Vec::with_capacity(parts.len());
+            for p in &parts {
+                match p {
+                    Part::Item => hov.push(None),
+                    Part::Hoist(ip) => hov.push(Some(ip.get(f).clone())),
+                }
+            }
+            let do_print = !parts.is_empty();
+            ev.with_native_span(span, |ev| {
+                use crate::seqs::{Walk, walk_seq};
+                let mut line = String::new();
+                let mut push_row = |ev: &mut Evaluator, head: &Value| -> Result<(), Signal> {
+                    line.clear();
+                    for pv in &hov {
+                        let v = match pv {
+                            None => head,
+                            Some(v) => v,
+                        };
+                        crate::core::str_push(&mut line, ev, v).map_err(|e| ev.throw(e))?;
+                    }
+                    if do_print {
+                        crate::io::print_str(ev, &line).map_err(|e| ev.throw(e))?;
+                    }
+                    Ok(())
+                };
+                if let Value::Vector(v) = &coll {
+                    let len = v.len();
+                    let mut i = 0;
+                    while i < len {
+                        let step = v.read_at(i, |entry| Some(push_row(ev, entry)));
+                        if let Some(r) = step {
+                            r?;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    use crate::ns::signal_to_native;
+                    walk_seq(ev, coll, |ev, head| {
+                        push_row(ev, head).map_err(signal_to_native)?;
+                        Ok(Walk::Continue)
+                    })
+                    .map_err(|e| ev.throw(e))?;
+                }
+                Ok(Value::Nil)
             })
         }))
     }
@@ -8715,6 +9162,14 @@ static MAPV_MAP_STR_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 #[cfg(test)]
 static TABLE_PROBES_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Memoized recursions compiled (test-only firing witness).
+#[cfg(test)]
+static MEMO_REC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused doseq-print loops compiled (test-only firing witness).
+#[cfg(test)]
+static DOSEQ_PRINT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Memoized some-compare scans: the test is pure over the
 /// collection plus its per-call outer/`nth` values, and scans
 /// like flood fill re-check each edge twice, so a
@@ -10852,6 +11307,78 @@ mod tests {
         }
         let after = super::TABLE_PROBES_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "table-probes shape never fused");
+    }
+
+    #[test]
+    fn memo_rec_memoizes_pure_recursion() {
+        // Branching pure recursion memoizes by params; impure
+        // shapes run ordinarily.
+        let mut eval = crate::boot();
+        let before = super::MEMO_REC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (do (defn mfib [n] (if (< n 2) n (+ (mfib (dec n)) (mfib (- n 2))))) (mfib 20)) 6765)",
+            "(= (do (defn mhn [k s d a] (if (zero? k) [] (concat (mhn (dec k) s a d) [(str s d)] (mhn (dec k) a d s)))) (count (mhn 3 \"A\" \"C\" \"B\"))) 7)",
+            "(= (do (defn mlin [n] (if (zero? n) 0 (+ 1 (mlin (dec n))))) (mlin 100)) 100)",
+            "(= (do (def a (atom [])) (defn meff [n] (if (zero? n) 0 (do (swap! a conj n) (+ (meff (dec n)) (meff (dec n)))))) [(meff 3) (sort @a)]) [0 [1 1 1 1 2 2 3]])",
+            "(= (do (defn mhelp2 [x] (* x 2)) (defn mhelp [n] (if (zero? n) 0 (+ (mhelp2 n) (mhelp (dec n))))) (mhelp 5)) 30)",
+            "(= (do (defn mtrans [t n] (if (zero? n) (count t) (+ (mtrans t (dec n)) (mtrans t (dec n))))) (mtrans (transient [1 2]) 3)) 16)",
+            "(= (do (defn mreb [n] (if (zero? n) 0 (+ (mreb (dec n)) (mreb (dec n))))) (with-redefs [mreb (fn [n] 100)] (mreb 5))) 100)",
+            "(= (do (defn mcap [n] (if (zero? n) 0 (+ (mcap (dec n)) (mcap (dec n))))) (def mcap-orig mcap) (with-redefs [mcap (fn [n] 100)] (mcap-orig 3))) 200)",
+            "(= (do (defn mmulti ([n] (mmulti n 0)) ([n m] (if (zero? n) m (+ (mmulti (dec n) m) (mmulti (dec n) m))))) (mmulti 3)) 0)",
+            "(= (do (defn mmapf [n] (if (zero? n) [] (map mmapf [(dec n) (dec n)]))) (mmapf 2)) [[[] []] [[] []]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Division by zero throws without poisoning later calls.
+        assert!(eval
+            .eval_source("(do (defn mdiv [n] (if (zero? n) (quot 1 0) (+ (mdiv (dec n)) (mdiv (dec n))))) (mdiv 0))")
+            .is_err());
+        assert!(eval
+            .eval_source("(do (defn mdiv2 [n] (if (zero? n) (quot 1 0) (+ (mdiv2 (dec n)) (mdiv2 (dec n))))) (mdiv2 1))")
+            .is_err());
+        // A closure over enclosing state runs ordinarily.
+        eval.eval_source(
+            "(let [c 10] (defn mclo [n] (if (zero? n) c (+ (mclo (dec n)) (mclo (dec n))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            eval.eval_source("(mclo 3)").unwrap().last(),
+            Some(&Value::Int(80)),
+        );
+        let after = super::MEMO_REC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "memo-rec shape never fused");
+    }
+
+    #[test]
+    fn doseq_print_walks_without_calls() {
+        // `(doseq [x coll] (print (str part ...)))` prints row by
+        // row with no per-item closure call. (`with-out-str`
+        // escapes compilation, so output bytes are covered by the
+        // recipe diff; here the return value, edges, and the
+        // rebind guard.)
+        let mut eval = crate::boot();
+        let before = super::DOSEQ_PRINT_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(do (defn dq1 [xs] (doseq [x xs] (print (str \"\\n\" x)))) (= (dq1 [1 2]) nil))",
+            "(do (defn dq2 [xs] (doseq [x xs] (print x))) (= (dq2 [1 2]) nil))",
+            "(do (defn dq3 [xs s] (doseq [x xs] (print (str x s)))) (= (dq3 [1 2] \"!\") nil))",
+            "(do (defn dq4 [xs] (doseq [x xs] (print (str x)))) (= (dq4 []) nil))",
+            "(do (defn dq5 [n] (doseq [x (range n)] (print (str x \",\")))) (= (dq5 3) nil))",
+            "(do (defn dq6 [m] (doseq [x m] (print (str (first x) (second x))))) (= (dq6 {:a 1}) nil))",
+            "(do (defn dq7 [xs] (doseq [x xs] (print (str x)))) (def dqlog (atom [])) (with-redefs [print (fn [& xs] (swap! dqlog into xs))] (dq7 [1 2])) (= @dqlog [\"1\" \"2\"]))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::DOSEQ_PRINT_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "doseq-print shape never fused");
     }
 
     #[test]

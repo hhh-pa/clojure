@@ -876,6 +876,17 @@ fn native_prn(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError
     print_impl(eval, args, None, true)
 }
 
+/// Print one prebuilt line (`print`, human-readable, no newline).
+pub(crate) fn print_str(eval: &mut Evaluator, line: &str) -> Result<(), NativeError> {
+    print_impl(
+        eval,
+        std::slice::from_ref(&Value::Str(Arc::from(line))),
+        Some(false),
+        false,
+    )?;
+    Ok(())
+}
+
 /// `time`: `prn` one prebuilt line (readable + newline, like the
 /// JVM `(prn (str ...))`).
 pub(crate) fn prn_str(eval: &mut Evaluator, line: &str) -> Result<(), NativeError> {
