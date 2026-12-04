@@ -7639,13 +7639,20 @@ impl Compiler {
         })
     }
 
-    fn try_memo_rec(shape: MemoRec, nargs: usize, bind: Option<Exec>, body: Exec) -> Exec {
+    fn try_memo_rec(
+        shape: MemoRec,
+        nargs: usize,
+        bind: Option<Exec>,
+        body: Exec,
+        source: &Arc<[Arity]>,
+    ) -> Exec {
         let sites: Vec<crate::vm_ops::Site> = shape
             .sites
             .iter()
             .map(|c| crate::vm_ops::Site::new(site_of(c)))
             .collect();
         let var = shape.self_var;
+        let source = Arc::clone(source);
         let memo = Mutex::new(MemoRecTable::new());
         let disabled = AtomicBool::new(false);
         #[cfg(test)]
@@ -7668,6 +7675,17 @@ impl Compiler {
                 return ordinary(ev, f);
             }
             let root = ev.deref_var_cached(var.id, &var.sym);
+            // The shape pins one repeated global; only memoize when
+            // it holds this closure (true self-recursion). A helper
+            // (two calls, never self) must stay ordinary:
+            // memoizing would cache another fn's answers — and wrong
+            // ones when it reads mutable state.
+            let is_self = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !is_self {
+                return ordinary(ev, f);
+            }
             let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
             let mut key: SmallVec<[Value; 8]> = SmallVec::new();
             for r in 0..nargs {
@@ -8218,7 +8236,7 @@ impl Compiler {
         if let Some(shape) = memo_rec_match(arity, base) {
             // The memo absorbs binding (keys read raw args first);
             // tier-up would bypass it, so it stays off.
-            let wrapped = Self::try_memo_rec(shape, pats.len(), bind, body);
+            let wrapped = Self::try_memo_rec(shape, pats.len(), bind, body, source);
             return CompiledArity {
                 fixed: arity.fixed.len(),
                 variadic: arity.rest.is_some(),
@@ -18069,6 +18087,25 @@ mod tests {
         assert!(after > before, "tsbuild shape never fused");
         let ran_after = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
         assert!(ran_after > ran_before, "tsbuild shape never ran natively");
+    }
+
+    #[test]
+    fn memo_rec_skips_helpers() {
+        // Only true self-recursion memoizes: a fn calling one
+        // helper twice (never itself) stays ordinary, even when
+        // the helper reads mutable state.
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(do (def ^:const MOD (bit-shift-left 1 31))                (defn- gen-draw [rng upper]                  (let [nr (mod (+ (* 1103515245 @rng) 12345) MOD)]                    (reset! rng nr)                    (mod nr upper)))                (defn- gen-select [pop fit total rng]                  (if (zero? total)                    (vec (nth pop (gen-draw rng (count pop))))                    (let [w (gen-draw rng total)]                      (loop [i 0 acc 0]                        (let [na (+ acc (nth fit i))]                          (if (< w na)                            (vec (nth pop i))                            (recur (inc i) na))))))))",
+        )
+        .unwrap();
+        let v = eval
+            .eval_source(
+                "(let [rng (atom 42) pop [[1 2] [3 4] [5 6]] fit [10 20 30]]                    [(gen-select pop fit 60 rng) (gen-select pop fit 60 rng)])",
+            )
+            .unwrap();
+        let w = eval.eval_source("[[3 4] [5 6]]").unwrap();
+        assert_eq!(v.last(), w.last());
     }
 
     #[test]
