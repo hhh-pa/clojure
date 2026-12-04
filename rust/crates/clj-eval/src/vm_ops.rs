@@ -2051,9 +2051,9 @@ fn mat_row_apply(
     for j in j0..m {
         let (a, b) = (r1[j], r2[j]);
         let inner = if f_first {
-            op2.apply(b, f)
-        } else {
             op2.apply(f, b)
+        } else {
+            op2.apply(b, f)
         };
         row[j] = if a_first {
             op.apply(a, inner)

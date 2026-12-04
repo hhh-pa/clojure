@@ -2334,14 +2334,13 @@ fn memo_walk_branch<'e>(e: &'e Expr, w: &mut MemoWalk<'e>) -> Option<bool> {
 
 /// One `memo_walk` direct call: a pure core op over clean args.
 fn memo_walk_native<'e>(call: &'e DirectCall, w: &mut MemoWalk<'e>) -> bool {
-    let Some(name) = crate::vm_ops::core_name(call) else {
-        return false;
-    };
-    if !memo_pure_op(name) {
-        return false;
+    match crate::vm_ops::core_name(call) {
+        Some(name) if memo_pure_op(name) => {
+            w.sites.push(call);
+            memo_all(&call.args, w)
+        }
+        _ => false,
     }
-    w.sites.push(call);
-    memo_all(&call.args, w)
 }
 
 /// One `memo_walk` invoke: the single self var over clean args.
@@ -6659,7 +6658,11 @@ fn mapv_multi_walk(
         for coll in colls {
             if let Value::Vector(v) = coll {
                 inputs.push(MultiInput::Vec(v.clone(), v.len()));
-            } else if let Some((cur, step, n)) = crate::seqs::long_range(coll) {
+            } else {
+                // Non-vectors are counted ranges here (the direct
+                // check is total): the default only satisfies the
+                // type, like the assert below.
+                let (cur, step, n) = crate::seqs::long_range(coll).unwrap_or((0, 1, 0));
                 inputs.push(MultiInput::Range(
                     cur,
                     step,
@@ -7460,15 +7463,13 @@ fn updred_step_vals(
     cur: &mut Value,
     r: Value,
     raw: usize,
-    bind: Option<&Exec>,
+    bind: &Exec,
     r_raw: usize,
     body: &[Exec],
 ) -> Result<(), crate::error::NativeError> {
     use crate::ns::signal_to_native;
     set_reg(&mut f.regs[raw], std::mem::replace(cur, Value::Nil));
-    if let Some(bind) = bind {
-        bind(ev, f).map_err(signal_to_native)?;
-    }
+    bind(ev, f).map_err(signal_to_native)?;
     set_reg(&mut f.regs[r_raw], r);
     let mut out = Value::Nil;
     for step in body.iter() {
@@ -7489,7 +7490,7 @@ fn update_reduce_walk(
     va: Value,
     vb: Value,
     raw: usize,
-    bind: Option<&Exec>,
+    bind: &Exec,
     r_raw: usize,
     body: &[Exec],
     swap: bool,
@@ -9006,10 +9007,9 @@ fn memo_rec_probe(
         return MemoProbe::Ordinary;
     }
     if !sites_ok(sites, ev) {
-        if let Ok(mut m) = memo.lock() {
-            m.map.clear();
-            m.code = None;
-        }
+        let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+        m.map.clear();
+        m.code = None;
         return MemoProbe::Ordinary;
     }
     let root = ev.deref_var_cached(var.id, &var.sym);
@@ -9073,9 +9073,10 @@ fn memo_rec_miss(
     if depth.fetch_sub(1, Ordering::Relaxed) == 1 {
         // Evicting is always sound (later calls just miss and
         // recompute), including under concurrent interleavings.
-        if let Ok(mut m) = memo.lock() {
-            m.map.retain(|_, v| crate::lazy::as_pending(v).is_none());
-        }
+        memo.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .retain(|_, v| crate::lazy::as_pending(v).is_none());
         return out;
     }
     let out = out?;
@@ -12445,7 +12446,9 @@ impl Compiler {
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
-        let bind = elem.bind;
+        // The acc pattern is always a vector destructure (see the
+        // shape), so the bind step always exists.
+        let bind = elem.bind.unwrap();
         let raw = elem.raw;
         let r_raw = r_elem.raw;
         let swap = shape.swap;
@@ -12462,19 +12465,7 @@ impl Compiler {
             let vb = vb_op.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
                 match update_reduce_walk(
-                    ev,
-                    f,
-                    a0v,
-                    b0v,
-                    idxs,
-                    nt,
-                    va,
-                    vb,
-                    raw,
-                    bind.as_ref(),
-                    r_raw,
-                    &body,
-                    swap,
+                    ev, f, a0v, b0v, idxs, nt, va, vb, raw, &bind, r_raw, &body, swap,
                 )
                 .map_err(|e| ev.throw(e))?
                 {
@@ -17177,11 +17168,7 @@ fn some_cmp_memo_lookup(
     let klen = ovals.len() + nvals.len();
     key[..ovals.len()].copy_from_slice(ovals);
     key[ovals.len()..klen].copy_from_slice(nvals);
-    let remembered = if let Ok(mut m) = memo.lock() {
-        m.lookup(v, &key[..klen])
-    } else {
-        None
-    };
+    let remembered = memo.lock().ok().and_then(|mut m| m.lookup(v, &key[..klen]));
     (true, klen, remembered)
 }
 
@@ -17214,7 +17201,9 @@ fn some_cmp_vec(
     let len = v.len();
     let mut i = 0;
     while i < len && !found {
-        let step = v.read_at(i, |entry| {
+        // `i < len`, so the read always lands: the `Option` only
+        // threads the entry error outward.
+        v.read_at(i, |entry| {
             Some(
                 some_cmp_entry(
                     ev, f, entry, ops, parts, pmemo, ovals, nvals, ps, resolved, outers, rows,
@@ -17223,16 +17212,15 @@ fn some_cmp_vec(
                     found = hit;
                 }),
             )
-        });
-        if let Some(r) = step {
-            r.map_err(|e| ev.throw(e))?;
-        }
+        })
+        .map(|r| r.map_err(|e| ev.throw(e)))
+        .transpose()?;
         i += 1;
     }
     if memo_on {
-        if let Ok(mut m) = memo.lock() {
-            m.store(v, &key[..klen], found);
-        }
+        memo.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .store(v, &key[..klen], found);
     }
     Ok(found)
 }
@@ -19443,6 +19431,14 @@ mod tests {
             .last(),
             Some(&Value::Bool(true)),
         );
+        // A scalar row and a negative index throw exactly like the
+        // source steps.
+        for src in [
+            "(let [nt [1 1] a0 [0 0] b0 [0 [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 1]))",
+            "(let [nt [1 1] a0 [0] b0 [[0 0] [2 2]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 -1]))",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
     }
 
     #[test]
@@ -19691,6 +19687,12 @@ mod tests {
             "(= (some (fn [[a b]] (let [g (= a 1)] (if g g g))) [[1 0]]) true)",
             // Road: nine parts skip the flat skeleton.
             "(= (some (fn [[a b c d e f g h i]] (= a 999)) [[1 2 3 4 5 6 7 8 9]]) nil)",
+            // Road: general junctions over strings.
+            "(= (let [s \"b\"] (some (fn [[a b]] (or (= a s) (= b 1))) [[\"a\" 0] [\"b\" 1]])) true)",
+            "(= (let [s \"b\"] (some (fn [[a b]] (not (= a s))) [[\"a\" 0]])) true)",
+            "(= (let [s \"b\"] (some (fn [[a b]] (and (= a s) (= b 1))) [[\"a\" 0] [\"b\" 1]])) true)",
+            // Road: map misses keep walking.
+            "(= (some (fn [[a b]] (= a :y)) {:x [1 2]}) nil)",
             // Road: string operands per operator.
             "(= (let [s \"b\"] (some (fn [[a b]] (not= a s)) [[\"a\" 0] [\"b\" 1]])) true)",
             "(= (let [s \"b\"] (some (fn [[a b]] (< a s)) [[\"a\" 0]])) true)",
@@ -19719,6 +19721,7 @@ mod tests {
             "(let [v [1] k \"x\"] (some (fn [[a b]] (= a (nth v k))) [[0 0]]))",
             "(let [s \"b\" ys [7 8]] (some (fn [[a b]] (and (= a s) (= b (nth ys 5)))) [[\"b\" 7]]))",
             "(some (fn [x y] (= x 1)) [0 1])",
+            "(some (fn [[a b]] (= a 1)) '([1] [2 3]))",
         ] {
             assert!(eval.eval_source(src).is_err(), "{src}");
         }
@@ -19901,6 +19904,12 @@ mod tests {
             "(= (let [a [[1.0 2.0] [3.0 4.0]] b1 [[10.0 20.0] [30.0 40.0]] b2 [[1.0 1.0] [1.0 1.0]] i 0 k 1 f 2.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth b1 i) j) (* (nth (nth b2 k) j) f))))))) [[12.0 22.0] [3.0 4.0]])",
             // Match: integer rows decline the kernel, run plain.
             "(= (let [a [[1 2] [3 4]] i 0 k 1 f 10] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31 42] [3 4]])",
+            // Match: subtract and divide steps.
+            "(= (let [a [[31.0 42.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (- (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 2.0] [3.0 4.0]])",
+            "(= (let [a [[11.0 21.0] [3.0 4.0]] i 0 k 1 f 4.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (/ (nth (nth r k) j) f))))))) [[11.75 22.0] [3.0 4.0]])",
+            // Match: factor-first divide and nested subtract.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 12.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (/ f (nth (nth r k) j)))))))) [[5.0 5.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (- (nth (nth r k) j) f))))))) [[-6.0 -4.0] [3.0 4.0]])",
             // Decline: destructured counter.
             "(= (loop [[x] [0] r [[1.0]]] (if (>= x 1) r (recur [(inc x)] r))) [[1.0]])",
             // Decline: counter seeds from a local.
@@ -19998,6 +20007,8 @@ mod tests {
             "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] dk (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
             // Probe let holds two probes.
             "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) dk2 (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Probe sibling reads with a default.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) x (get table hcur :nf)] (recur (inc k) (+ xi (* dk qk) x) hcur (* qk q)))))) 6)",
             // Probe reads a scalar binding.
             "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get hi hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
             // Table loop binds two vars.
@@ -20753,6 +20764,13 @@ mod tests {
             calls: 0,
         };
         assert!(!super::memo_walk_native(&call, &mut w));
+        // Destructured params unpack through the bind step.
+        assert_eq!(
+            eval.eval_source("(do (defn mfp [[a b]] (if (zero? a) b (+ (mfp [(dec a) b]) (mfp [(dec a) b])))) (mfp [3 5]))")
+                .unwrap()
+                .last(),
+            Some(&Value::Int(40)),
+        );
         // Past 4096 entries the table disables: later calls run
         // the ordinary body with the same answers.
         eval.eval_source("(defn mid [n] (if (< n 2) n (+ (mid (quot n 2)) (mid (quot n 2)))))")
@@ -21398,6 +21416,8 @@ mod tests {
             "(= (mapv (fn [x y] ((fn [z] (loop [i 0] (if (= i z) i (recur (inc i))))) x)) [1 2] [3 4]) [1 2])",
             // inline: multi-arity fn.
             "(= (mapv (fn ([x] x) ([x y] [x y])) [1 2]) [1 2])",
+            // inline: body with its own loop.
+            "(= (mapv (fn [x] (loop [i 0] (if (= i x) i (recur (inc i))))) [1 2]) [1 2])",
             // inline: global call stays tiered.
             "(= (do (defn mfoo ([x] x) ([x y] [x y])) (mapv (fn [x] (mfoo x)) [1 2])) [1 2])",
             // inline: static parse defers to its native.
