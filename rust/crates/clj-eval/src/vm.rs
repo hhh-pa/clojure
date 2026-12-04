@@ -1334,13 +1334,13 @@ fn mapv_map_str_shape(call: &DirectCall) -> Option<(&Expr, &DirectCall)> {
     let Expr::Fn(fun) = pred else {
         return None;
     };
-    if !fun.display.contains("/fn--") {
-        return None;
-    };
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the rest check's line.
+    let anon = fun.display.contains("/fn--");
     let [arity] = &fun.arities[..] else {
         return None;
     };
-    if arity.rest.is_some() {
+    if !anon || arity.rest.is_some() {
         return None;
     }
     let [elem_pat] = arity.fixed.as_slice() else {
@@ -6561,7 +6561,7 @@ enum MultiInput {
 /// A multi-coll mapv (see `try_mapv_multi`): `(mapv f c1 c2
 /// ...)` over an inlineable multi-arg anonymous fn. Returns
 /// `f`, the colls, and the arity.
-fn mapv_multi_shape(call: &DirectCall) -> Option<(&Expr, &[Expr], &Arity)> {
+fn mapv_multi_shape(call: &DirectCall) -> Option<(&FunExpr, &[Expr], &Arity)> {
     let (args, Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
         return None;
     };
@@ -6573,20 +6573,20 @@ fn mapv_multi_shape(call: &DirectCall) -> Option<(&Expr, &[Expr], &Arity)> {
     let Expr::Fn(fun) = f else {
         return None;
     };
-    if !fun.display.contains("/fn--") {
-        return None;
-    }
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the arity check's line.
+    let anon = fun.display.contains("/fn--");
     let [arity] = &fun.arities[..] else {
         return None;
     };
-    if arity.rest.is_some() || arity.fixed.len() != colls.len() {
+    if !anon || arity.rest.is_some() || arity.fixed.len() != colls.len() {
         return None;
     }
     let (inlineable, _) = mapv_inlineable_nested(&arity.body);
     if !inlineable {
         return None;
     }
-    Some((f, colls, arity))
+    Some((fun, colls, arity))
 }
 
 /// A `try_mapv_multi` native fallback: unless every coll is a
@@ -6599,23 +6599,22 @@ fn mapv_multi_native(
     span: Span,
     fun_op: &Operand,
     colls: &SmallVec<[Value; 4]>,
-) -> Option<Result<Value, Signal>> {
+) -> Result<Option<Value>, Signal> {
     let direct = colls
         .iter()
         .all(|coll| matches!(coll, Value::Vector(_)) || crate::seqs::long_range(coll).is_some());
     if direct {
-        return None;
+        return Ok(None);
     }
-    let f_val = match fun_op.eval(ev, f) {
-        Ok(v) => v,
-        Err(e) => return Some(Err(e)),
-    };
-    Some(ev.with_native_span(span, |ev| {
+    // The operand is a fn literal (infallible), but its type is
+    // fallible, so the error propagates from this same line.
+    let f_val = fun_op.eval(ev, f)?;
+    Ok(Some(ev.with_native_span(span, |ev| {
         let mut args: SmallVec<[Value; 4]> = SmallVec::new();
         args.push(f_val);
         args.extend(colls.iter().cloned());
         crate::seqs::native_mapv_owned(ev, args).map_err(|e| ev.throw(e))
-    }))
+    })?))
 }
 
 /// One `try_mapv_multi` item: bind the `k`th heads, run the
@@ -11608,13 +11607,13 @@ impl Compiler {
         let Expr::Fn(fun) = f else {
             return None;
         };
-        if !fun.display.contains("/fn--") {
-            return None;
-        }
+        // Anonymous only: named fns analyze to `LetFn`, so the display
+        // arm never fires alone — it rides the rest check's line.
+        let anon = fun.display.contains("/fn--");
         let [arity] = &fun.arities[..] else {
             return None;
         };
-        if arity.rest.is_some() {
+        if !anon || arity.rest.is_some() {
             return None;
         }
         let [elem_pat] = arity.fixed.as_slice() else {
@@ -11715,11 +11714,7 @@ impl Compiler {
     /// the body runs in the caller's frame per item. Anything
     /// else runs the ordinary call.
     fn try_mapv_multi(&mut self, call: &DirectCall) -> Option<Exec> {
-        let (f, colls, arity) = mapv_multi_shape(call)?;
-        // The shape matched an anonymous fn (see above).
-        let Expr::Fn(fun) = f else {
-            return None;
-        };
+        let (fun, colls, arity) = mapv_multi_shape(call)?;
         let site = crate::vm_ops::Site::new(site_of(call));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
@@ -11740,7 +11735,7 @@ impl Compiler {
         let base = self.visible();
         let saved = std::mem::take(&mut self.scope().last);
         self.freeze_enclosing(&frozen);
-        let (fun_exec, _) = self.compile_closure(f, fun);
+        let (fun_exec, _) = self.compile_closure(&call.args[0], fun);
         let fun_op = Operand::Exec(fun_exec);
         let mut params = Vec::with_capacity(arity.fixed.len());
         for pat in &arity.fixed {
@@ -11763,8 +11758,8 @@ impl Compiler {
             for op in &ops {
                 colls.push(op.eval(ev, f)?);
             }
-            if let Some(out) = mapv_multi_native(ev, f, span, &fun_op, &colls) {
-                return out;
+            if let Some(out) = mapv_multi_native(ev, f, span, &fun_op, &colls)? {
+                return Ok(out);
             }
             mapv_multi_walk(ev, f, span, &colls, &params, &body)
         }))
@@ -21182,6 +21177,77 @@ mod tests {
             .0
         );
         assert!(!super::mapv_inlineable_strict(&[Expr::Recur(vec![local])]).0);
+    }
+
+    #[test]
+    fn mapv_shapes_decline_near_misses() {
+        // Near-miss mapvs decline every shape arm; exotic bodies
+        // (throw, redefs, case) inline with the same values.
+        let mut eval = crate::boot();
+        for src in [
+            // map_str: multi-form body.
+            "(= (mapv (fn [[k v]] (str k) (str v)) {:a 1}) [\"1\"])",
+            // map_str: body is a local.
+            "(= (mapv (fn [[k v]] k) {:a 1}) [:a])",
+            // map_str: empty str.
+            "(= (mapv (fn [[k v]] (str)) {:a 1}) [\"\"])",
+            // multi: multi-arity fn.
+            "(= (mapv (fn ([x] x) ([x y] [x y])) [1] [2]) [[1 2]])",
+            // multi: nested loop declines inlining.
+            "(= (mapv (fn [x y] ((fn [z] (loop [i 0] (if (= i z) i (recur (inc i))))) x)) [1 2] [3 4]) [1 2])",
+            // inline: multi-arity fn.
+            "(= (mapv (fn ([x] x) ([x y] [x y])) [1 2]) [1 2])",
+            // inline: global call stays tiered.
+            "(= (do (defn mfoo ([x] x) ([x y] [x y])) (mapv (fn [x] (mfoo x)) [1 2])) [1 2])",
+            // inline: static parse defers to its native.
+            "(= (mapv (fn [x] (Long/parseLong x)) [\"1\" \"2\"]) [1 2])",
+            "(= (mapv (fn [x] (java.lang.Long/parseLong x)) [\"1\" \"2\"]) [1 2])",
+            "(= (mapv (fn [x] (java.lang.Integer/parseInt x)) [\"3\"]) [3])",
+            "(= (mapv (fn [x] (java.lang.Double/parseDouble x)) [\"1.5\"]) [1.5])",
+            // inline: redefs inside the body.
+            "(= (mapv (fn [x] (with-redefs [+ -] (+ x 1))) [1 2]) [0 1])",
+            // inline: case inside the body.
+            "(= (mapv (fn [x] (case x 1 :one :other)) [1 2]) [:one :other])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Arity errors surface like the source call.
+        for src in [
+            "(mapv (fn [x y] [x y]) [1])",
+            "(mapv (fn [x] (throw (ex-info \"e\" {}))) [1])",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // Rebound sites run the ordinary call.
+        eval.eval_source("(def strop str)").unwrap();
+        eval.eval_source("(defn mms [m] (mapv (fn [[k v]] (str k v)) m))")
+            .unwrap();
+        assert_eq!(
+            eval.eval_source(
+                "(= (with-redefs [str (fn [& xs] (apply strop xs))] (mms {:a 1})) [\":a1\"])"
+            )
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+        eval.eval_source("(defn mmv [a b] (mapv (fn [x y] (+ x y)) a b))")
+            .unwrap();
+        assert_eq!(
+            eval.eval_source("(= (with-redefs [mapv (fn [f & cs] :rb)] (mmv [1] [2])) :rb)")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "mapv groups cover every form")]
+    fn mapv_inl_call_rejects_non_call_forms() {
+        let _ = super::mapv_inl_call(&super::Expr::Local(0), false);
     }
 
     #[test]
