@@ -1500,12 +1500,13 @@ fn some_map_kv_shape(
     let Expr::Fn(fun) = pred else {
         return None;
     };
-    if !fun.display.contains("/fn--") {
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the arity check's line.
+    let anon = fun.display.contains("/fn--");
+    if !anon || fun.arities.len() != 1 {
         return None;
     }
-    let [arity] = &fun.arities[..] else {
-        return None;
-    };
+    let arity = &fun.arities[0];
     if arity.rest.is_some() {
         return None;
     }
@@ -14936,9 +14937,10 @@ fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()>
     let Expr::Fn(fun) = rfn else {
         return None;
     };
-    // An anonymous single-arity closure (named literals wrap in
-    // `LetFn`, so only multi-arity fns take this decline).
-    if !fun.display.contains("/fn--") || fun.arities.len() != 1 {
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the arity check's line.
+    let anon = fun.display.contains("/fn--");
+    if !anon || fun.arities.len() != 1 {
         return None;
     }
     let arity = &fun.arities[0];
@@ -20225,6 +20227,63 @@ mod tests {
         }
         let after = super::SOME_MAP_KV_FIRED.load(std::sync::atomic::Ordering::Relaxed);
         assert!(after > before, "some-map-kv shape never fused");
+    }
+
+    #[test]
+    fn some_map_kv_shapes_and_scalars_277() {
+        // Near-miss branches and keyword targets decline; fused
+        // walks compare every same-variant scalar pair.
+        let mut eval = crate::boot();
+        for src in [
+            // A bare-`if` return fuses; exotic branches decline.
+            r#"(= (some (fn [[k v]] (if (= (:s v) 1) k nil)) {1 {:s 1}}) 1)"#,
+            r#"(= (some (fn [[k v]] (if (= (:s v) 1) 42 nil)) {1 {:s 1}}) 42)"#,
+            r#"(= (some (fn [[k v]] (if (= (:s v) 1) k 42)) {1 {:s 1}}) 1)"#,
+            r#"(= (some (fn [[k v]] (if k k nil)) {1 {:s 1}}) 1)"#,
+            r#"(= (some (fn [[k v]] (if (nil? v) k nil)) {1 {:s 1}}) nil)"#,
+            r#"(= (some (fn [[k v]] (if (= (:s v) 1 2) k nil)) {1 {:s 1}}) nil)"#,
+            // Keyword targets: heads, arities, and slots.
+            r#"(= (some (fn [[k v]] (when (= (v :s) 1) k)) {1 {:s 1}}) 1)"#,
+            r#"(= (some (fn [[k v]] (when (= (:s v :dflt) 1) k)) {1 {:s 1}}) 1)"#,
+            r#"(= (some (fn [[k v]] (when (= (:s 42) 1) k)) {1 {:s 1}}) nil)"#,
+            r#"(= (some (fn [[k v]] (when (= (:s k) 1) k)) {1 {:s 1}}) nil)"#,
+            // Multi-arity preds decline.
+            r#"(= (some (fn ([[k v]] (= (:s v) 1)) ([x y] x)) {1 {:s 1}}) true)"#,
+            // Same-variant scalars compare inline.
+            r#"(= (some (fn [[k v]] (when (= (:n v) 1.5) k)) {1 {:n 1.5}}) 1)"#,
+            r#"(= (some (fn [[k v]] (when (= (:b v) true) k)) {1 {:b true}}) 1)"#,
+            r#"(= (some (fn [[k v]] (when (= (:c v) \a) k)) {1 {:c \a}}) 1)"#,
+            r#"(= (some (fn [[k v]] (when (= (:k v) :yes) k)) {1 {:k :yes}}) 1)"#,
+            r#"(= (let [s 'yes] (some (fn [[k v]] (when (= (:s v) s) k)) {1 {:s 'yes}})) 1)"#,
+            r#"(= (some (fn [[k v]] (when (= (:m v) nil) k)) {1 {}}) 1)"#,
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn some_compare_misses_and_throws_277() {
+        // A fused map walk with no hit answers nil; entry errors
+        // fail the force through map and seq walks alike.
+        let mut eval = crate::boot();
+        assert_eq!(
+            eval.eval_source("(= (some (fn [[a b]] (= a :y)) {:x [1 2]}) nil)")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        assert!(
+            eval.eval_source("(some (fn [[a b c]] (= a :x)) {:x [1]})")
+                .is_err()
+        );
+        assert!(
+            eval.eval_source("(some (fn [[a b c]] (= a 0)) '([0 1]))")
+                .is_err()
+        );
     }
 
     #[test]
