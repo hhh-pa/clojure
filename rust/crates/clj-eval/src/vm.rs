@@ -6108,10 +6108,8 @@ fn nq_step_conjs<'e>(
         conjs.push(want);
         sites.push(conj);
     }
-    let Ok(conj) = conjs.try_into() else {
-        unreachable!("three set conjs");
-    };
-    Some(conj)
+    // Three args push exactly three keys.
+    Some([conjs[0].clone(), conjs[1].clone(), conjs[2].clone()])
 }
 
 fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
@@ -20614,6 +20612,520 @@ mod tests {
         assert!(ran_after > ran_before, "nq shape never ran natively");
     }
 
+    /// The canonical n-queens guard over the three sets.
+    const NQ_GUARD_277: &str =
+        "(or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c)))";
+
+    /// The canonical n-queens self-call.
+    fn nq_rec_277(name: &str) -> String {
+        format!("({name} n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c)))")
+    }
+
+    /// The canonical n-queens step over a guard and an else branch.
+    fn nq_step_277(test: &str, els: &str) -> String {
+        format!("(mapcat (fn [c] (if {test} [] {els})) (range n))")
+    }
+
+    /// A backtracker skeleton (the `r == n` call runs the base, so
+    /// near-miss steps decline statically and answer `[[7]]`).
+    fn nq_defn_277(name: &str, base: &str, step: &str) -> String {
+        format!("(defn {name} [n r cur c1 c2 c3] (if (= r n) {base} {step}))")
+    }
+
+    #[test]
+    fn nq_backtrack_step_declines_277() {
+        // Near-miss heads and step skeletons decline statically.
+        let mut eval = crate::boot();
+        let step = nq_step_277(NQ_GUARD_277, &nq_rec_277("qstep"));
+        let defn = |name: &str, step: &str| nq_defn_277(name, "[cur]", step);
+        for (defn_src, call) in [
+            // Head: a local test, a non-`=` test, a wrong pair.
+            (
+                "(defn qh1 [a b c d e f] (if a b c))".to_string(),
+                "(= (qh1 1 2 3 4 5 6) 2)".to_string(),
+            ),
+            (
+                "(defn qh2 [a b c d e f] (if (odd? a) b c))".to_string(),
+                "(= (qh2 1 2 3 4 5 6) 2)".to_string(),
+            ),
+            (
+                "(defn qh3 [a b c d e f] (if (= a c) b d))".to_string(),
+                "(= (qh3 1 2 3 4 5 6) 4)".to_string(),
+            ),
+            // A base reading past `cur`.
+            (
+                nq_defn_277("qb1", "[n]", &nq_step_277(NQ_GUARD_277, &nq_rec_277("qb1"))),
+                "(= (qb1 0 0 [7] #{} #{} #{}) [0])".to_string(),
+            ),
+            // Step heads: calls, ranges, and fns.
+            (
+                defn("qs1", "(map (fn [c] (if (contains? c1 c) [] c)) (range n))"),
+                "(= (qs1 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs2", "(mapcat (fn [c] c))"),
+                "(= (qs2 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs3", "(mapcat (fn [c] c) [1 2])"),
+                "(= (qs3 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs4", "(mapcat (fn [c] c) (take n [1]))"),
+                "(= (qs4 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs5", "(mapcat (fn [c] c) (range 0 n))"),
+                "(= (qs5 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs6", "(mapcat (fn [c] c) (range r))"),
+                "(= (qs6 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs7", "(mapcat map (range n))"),
+                "(= (qs7 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs8", "(mapcat (fn ([c] c) ([c d] c)) (range n))"),
+                "(= (qs8 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs9", "(mapcat (fn [c & r] c) (range n))"),
+                "(= (qs9 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs10", "(mapcat (fn [[a b]] a) (range n))"),
+                "(= (qs10 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs11", "(mapcat (fn [c] 1 2) (range n))"),
+                "(= (qs11 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs12", "(mapcat (fn [c] (do 1 2)) (range n))"),
+                "(= (qs12 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs15", "(mapcat (fn [c] (do c)) (range n))"),
+                "(= (qs15 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            // A non-`if` body, and no prune branch.
+            (
+                defn("qs13", "(mapcat (fn [c] c) (range n))"),
+                "(= (qs13 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                nq_defn_277(
+                    "qs14",
+                    "[cur]",
+                    &format!(
+                        "(mapcat (fn [c] (if {g} 42 {r})) (range n))",
+                        g = NQ_GUARD_277,
+                        r = nq_rec_277("qs14"),
+                    ),
+                ),
+                "(= (qs14 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            // The canonical step declines nowhere (sanity: it fuses
+            // and counts).
+            (
+                nq_defn_277("qstep", "[cur]", &step),
+                "(= (count (qstep 4 0 [] #{} #{} #{})) 2)".to_string(),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call}"
+            );
+        }
+    }
+
+    #[test]
+    fn nq_guards_recur_conjs_decline_277() {
+        // Near-miss guards, self-calls, and set conjs decline.
+        let mut eval = crate::boot();
+        let defn =
+            |name: &str, test: &str, els: &str| nq_defn_277(name, "[cur]", &nq_step_277(test, els));
+        let call = |name: &str| format!("(= ({name} 0 0 [7] #{{}} #{{}} #{{}}) [[7]])");
+        // A self-call skeleton with substitution points.
+        let rec = |name: &str, an: &str, ar: &str, acur: &str, a3: &str, a4: &str, a5: &str| {
+            format!("({name} {an} {ar} {acur} {a3} {a4} {a5})")
+        };
+        let canon = |name: &str| {
+            rec(
+                name,
+                "n",
+                "(inc r)",
+                "(conj cur c)",
+                "(conj c1 c)",
+                "(conj c2 (+ r c))",
+                "(conj c3 (- r c))",
+            )
+        };
+        for (defn_src, call_src) in [
+            // Guards: a local test, a non-`contains?` test, bad args,
+            // a non-set coll.
+            (defn("qg1", "c", &canon("qg1")), call("qg1")),
+            (defn("qg2", "(odd? c)", &canon("qg2")), call("qg2")),
+            (defn("qg3", "(contains? c1)", &canon("qg3")), call("qg3")),
+            (defn("qg4", "(contains? cur c)", &canon("qg4")), call("qg4")),
+            // Self-calls: shapes, heads, arities, and args.
+            (defn("qr1", NQ_GUARD_277, "(inc c)"), call("qr1")),
+            (defn("qr2", NQ_GUARD_277, "((fn [x] x) 1)"), call("qr2")),
+            (
+                defn(
+                    "qr3",
+                    NQ_GUARD_277,
+                    "(qr3 n (inc r) (conj cur c) (conj c1 c) (conj c2 c))",
+                ),
+                call("qr3"),
+            ),
+            (
+                defn(
+                    "qr4",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr4",
+                        "0",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr4"),
+            ),
+            (
+                defn(
+                    "qr5",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr5",
+                        "r",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr5"),
+            ),
+            (
+                defn(
+                    "qr6",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr6",
+                        "n",
+                        "r",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr6"),
+            ),
+            (
+                defn(
+                    "qr7",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr7",
+                        "n",
+                        "(dec r)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr7"),
+            ),
+            (
+                defn(
+                    "qr8",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr8",
+                        "n",
+                        "(inc)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr8"),
+            ),
+            (
+                defn(
+                    "qr9",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr9",
+                        "n",
+                        "(inc c)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr9"),
+            ),
+            (
+                defn(
+                    "qr10",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr10",
+                        "n",
+                        "(inc r)",
+                        "cur",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr10"),
+            ),
+            (
+                defn(
+                    "qr11",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr11",
+                        "n",
+                        "(inc r)",
+                        "(disj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr11"),
+            ),
+            (
+                defn(
+                    "qr12",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr12",
+                        "n",
+                        "(inc r)",
+                        "(conj cur)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr12"),
+            ),
+            (
+                defn(
+                    "qr13",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr13",
+                        "n",
+                        "(inc r)",
+                        "(conj c1 c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr13"),
+            ),
+            (
+                defn(
+                    "qr14",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr14",
+                        "n",
+                        "(inc r)",
+                        "(conj cur r)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr14"),
+            ),
+            // Set conjs: shapes, sets, and unguarded keys.
+            (
+                defn(
+                    "qc1",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc1",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "c1",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc1"),
+            ),
+            (
+                defn(
+                    "qc2",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc2",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(disj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc2"),
+            ),
+            (
+                defn(
+                    "qc3",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc3",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc3"),
+            ),
+            (
+                defn(
+                    "qc4",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc4",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c2 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc4"),
+            ),
+            (
+                defn(
+                    "qc5",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc5",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1 (+ c 100))",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc5"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn nq_base_forms_walk_277() {
+        // Exotic bases walk every compound form (the `r == n` call
+        // runs the base and pins its value).
+        let mut eval = crate::boot();
+        let step = |name: &str| nq_step_277(NQ_GUARD_277, &nq_rec_277(name));
+        for (defn_src, call) in [
+            (
+                nq_defn_277("qbif", "(if n [cur] [])", &step("qbif")),
+                "(= (qbif 0 0 [7] #{} #{} #{}) [[7]])",
+            ),
+            (
+                nq_defn_277("qbdo", "(do [cur])", &step("qbdo")),
+                "(= (qbdo 0 0 [7] #{} #{} #{}) [[7]])",
+            ),
+            (
+                nq_defn_277("qbset", "#{cur}", &step("qbset")),
+                "(= (qbset 0 0 [7] #{} #{} #{}) #{[7]})",
+            ),
+            (
+                nq_defn_277("qbmap", "{cur 1}", &step("qbmap")),
+                "(= (qbmap 0 0 [7] #{} #{} #{}) {[7] 1})",
+            ),
+            (
+                nq_defn_277("qblit", "[cur 42]", &step("qblit")),
+                "(= (qblit 0 0 [7] #{} #{} #{}) [[7] 42])",
+            ),
+            (
+                nq_defn_277("qbinv", "((fn [x] x) cur)", &step("qbinv")),
+                "(= (qbinv 0 0 [7] #{} #{} #{}) [7])",
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(call).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call}"
+            );
+        }
+        // A throwing base walks the `throw` form, then throws.
+        eval.eval_source(&nq_defn_277("qbth", "(throw (quot 1 0))", &step("qbth")))
+            .unwrap();
+        assert!(eval.eval_source("(qbth 0 0 [7] #{} #{} #{})").is_err());
+    }
+
+    #[test]
+    fn nq_exec_regs_decline_277() {
+        // A fused search with hostile registers runs ordinary (a
+        // non-int `n` throws from `(range n)`; the rest still
+        // answer seqs).
+        let mut eval = crate::boot();
+        let pre = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(&nq_defn_277(
+            "qregs",
+            "[cur]",
+            &nq_step_277(NQ_GUARD_277, &nq_rec_277("qregs")),
+        ))
+        .unwrap();
+        let post = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(post > pre, "the regs shape never fused");
+        assert!(eval.eval_source("(qregs \"x\" 0 [] #{} #{} #{})").is_err());
+        for src in [
+            "(seq? (qregs 4 \"r\" [] #{} #{} #{}))",
+            "(seq? (qregs 4 0 '(0) #{} #{} #{}))",
+            "(seq? (qregs 4 0 [] [] #{} #{}))",
+            "(seq? (qregs 4 0 [] #{} [] #{}))",
+            "(seq? (qregs 4 0 [] #{} #{} []))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
     #[test]
     fn nq_counts_cover_the_window() {
         // In-window keys count (both halves of the `[-32, 64)`
@@ -20638,6 +21150,7 @@ mod tests {
                 cur: 2,
             }),
         };
+        assert!(format!("{search:?}").starts_with("QueenGen"));
         for v in [-32, -1, 0, 31, 32, 63] {
             super::queen_insert(&mut search, 1, v);
             assert!(super::queen_present(&search, 1, v));
