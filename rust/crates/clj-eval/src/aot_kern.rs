@@ -47,10 +47,10 @@ use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
     KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames,
-    TsDrain, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, memo_rec_match,
-    memo_store, nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape, pt_build,
-    pt_build_shape, pt_triangle_shape, redgw_exec, redgw_static_match, table_probe_exact,
-    table_probe_scan, ts_build_run, ts_build_shape, ts_drain, ts_shape,
+    TsDrain, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, mat_row_native,
+    mat_row_shape, memo_rec_match, memo_store, nq_backtrack_shape, nq_start, probe_table_shape,
+    pt_bisect_shape, pt_build, pt_build_shape, pt_triangle_shape, redgw_exec, redgw_static_match,
+    table_probe_exact, table_probe_scan, ts_build_run, ts_build_shape, ts_drain, ts_shape,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -70,6 +70,7 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-bfs", native_bfs),
     ("__k-ts", native_ts),
     ("__k-tsb", native_tsb),
+    ("__k-mrow", native_mrow),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -328,7 +329,13 @@ fn walk_scoped(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usize) -> 
     };
     match e {
         Expr::Def { init: Some(x), .. } | Expr::Throw(x) => walk_scoped(x, vis, f),
-        Expr::Do(xs) | Expr::VecLit(xs, _) | Expr::SetLit(xs, _) => all(xs, f),
+        Expr::Do(xs) | Expr::VecLit(xs, _) | Expr::SetLit(xs, _) | Expr::Recur(xs) => all(xs, f),
+        Expr::MapLit(pairs, _) => {
+            for (k, v) in pairs {
+                walk_scoped(k, vis, f);
+                walk_scoped(v, vis, f);
+            }
+        }
         Expr::If { test, then, els } => {
             walk_scoped(test, vis, f);
             walk_scoped(then, vis, f);
@@ -1328,7 +1335,9 @@ fn loop_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     let Expr::Loop { bindings, body } = e else {
         return None;
     };
-    bfs_rewrite(eval, e, bindings, body, vis).or_else(|| ts_rewrite(eval, e, bindings, body, vis))
+    bfs_rewrite(eval, e, bindings, body, vis)
+        .or_else(|| ts_rewrite(eval, e, bindings, body, vis))
+        .or_else(|| mrow_rewrite(eval, e, bindings, body, vis))
 }
 
 /// A two-binding loop's ordinary road as a callback: `(fn* [a b]
@@ -1494,6 +1503,148 @@ fn native_tsb(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> 
     }
     ev.call(callback, &[toks.clone(), pos.clone()])
         .map_err(crate::ns::signal_to_native)
+}
+
+/// Whether `e` reads only locals below `vis` (hoistable to a
+/// loop's entry).
+fn reads_below(e: &Expr, vis: usize) -> bool {
+    let ok = !matches!(e, Expr::Local(i) if *i >= vis);
+    let mut all = ok;
+    for_each_child(e, &mut |c| all &= reads_below(c, vis));
+    all
+}
+
+/// A matrix-row op as an int code (`+ - * /` = 0..3) and back.
+fn mat_op_code(op: crate::vm_ops::MatOp) -> i64 {
+    use crate::vm_ops::MatOp;
+    match op {
+        MatOp::Add => 0,
+        MatOp::Sub => 1,
+        MatOp::Mul => 2,
+        MatOp::Div => 3,
+    }
+}
+
+fn mat_op_of(v: &Value) -> Option<crate::vm_ops::MatOp> {
+    use crate::vm_ops::MatOp;
+    Some(match v {
+        Value::Int(0) => MatOp::Add,
+        Value::Int(1) => MatOp::Sub,
+        Value::Int(2) => MatOp::Mul,
+        Value::Int(3) => MatOp::Div,
+        _ => return None,
+    })
+}
+
+/// `(__k-mrow J0 SEED M I K F R1 R2 OPS CALLBACK)` for a matrix-row
+/// loop (see `vm::mat_row_shape`): `OPS` is `[op op2 a-first
+/// f-first r1-self r2-self]` (a self row reads the seed, its
+/// operand passes `nil`); the hoisted operands must read only
+/// locals bound before the loop.
+fn mrow_rewrite(
+    eval: &mut Evaluator,
+    e: &Expr,
+    bindings: &[(Pattern, Expr)],
+    body: &[Expr],
+    vis: usize,
+) -> Option<Expr> {
+    let shape = mat_row_shape(bindings, body, vis)?;
+    let r = vis + 1;
+    let self_row = |x: &Expr| matches!(x, Expr::Local(i) if *i == r);
+    let (r1_self, r2_self) = (self_row(shape.r1), self_row(shape.r2));
+    let mut hoisted = vec![shape.m, shape.i, shape.k, shape.f];
+    hoisted.extend(
+        [
+            (!r1_self).then_some(shape.r1),
+            (!r2_self).then_some(shape.r2),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    if !hoisted.iter().all(|x| reads_below(x, vis)) {
+        return None;
+    }
+    let ops = Value::Vector(Vector::from_vec(vec![
+        Value::Int(mat_op_code(shape.op)),
+        Value::Int(mat_op_code(shape.op2)),
+        Value::Bool(shape.a_first),
+        Value::Bool(shape.f_first),
+        Value::Bool(r1_self),
+        Value::Bool(r2_self),
+    ]));
+    let row = |x: &Expr, own: bool| {
+        if own {
+            Expr::Literal(Value::Nil)
+        } else {
+            x.clone()
+        }
+    };
+    let parts = [
+        ("j0", shape.j_init.clone()),
+        ("seed", shape.seed.clone()),
+        ("m", shape.m.clone()),
+        ("i", shape.i.clone()),
+        ("k", shape.k.clone()),
+        ("f", shape.f.clone()),
+        ("r1", row(shape.r1, r1_self)),
+        ("r2", row(shape.r2, r2_self)),
+        ("ops", Expr::Literal(ops)),
+    ];
+    let callback = loop_callback(eval, e, vis)?;
+    let template = analyze(
+        eval,
+        "(fn* [] (clojure.core/__k-mrow :j0 :seed :m :i :k :f :r1 :r2 :ops :cb))",
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| {
+        if k == "cb" {
+            return Some(callback.clone());
+        }
+        parts.iter().find(|(n, _)| *n == k).map(|(_, x)| x.clone())
+    });
+    Some(out)
+}
+
+/// `(__k-mrow j0 seed m i k f r1 r2 ops callback)`: the native row
+/// recompute (`vm::mat_row_native`), else the ordinary loop seeded
+/// with `(j0, seed)`.
+fn native_mrow(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [j0, seed, m, i, k, fv, r1, r2, Value::Vector(ops), callback] = args else {
+        return Err(NativeError::arity("clojure.core/__k-mrow", args.len()));
+    };
+    let ops: Vec<Value> = ops.iter().collect();
+    let [
+        op,
+        op2,
+        Value::Bool(a_first),
+        Value::Bool(f_first),
+        Value::Bool(r1_self),
+        Value::Bool(r2_self),
+    ] = ops.as_slice()
+    else {
+        return Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-mrow: malformed ops".into(),
+        ));
+    };
+    let (Some(op), Some(op2)) = (mat_op_of(op), mat_op_of(op2)) else {
+        return Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-mrow: malformed ops".into(),
+        ));
+    };
+    let vals = [j0, seed, m, i, k, fv].map(Value::clone);
+    let r1 = (!r1_self).then_some(r1);
+    let r2 = (!r2_self).then_some(r2);
+    match mat_row_native(vals, r1, r2, (op, op2, *a_first, *f_first)) {
+        Ok(v) => Ok(v),
+        Err((j0, seed)) => ev
+            .call(callback, &[j0, seed])
+            .map_err(crate::ns::signal_to_native),
+    }
 }
 
 #[cfg(test)]
@@ -2202,7 +2353,7 @@ mod tests {
         let mut eval = boot();
         let mut e = analyze(
             &mut eval,
-            "(fn* [a b] (let [d :x [e f] :y] (loop [g :z] (do [(throw :t)] (try (if :u (:v #{:w}) :q) (finally :r)) (def wz :s)))))",
+            "(fn* [a b] (let [d :x [e f] :y] (loop [g :z] (do [(throw :t)] (try (if :u (:v #{:w}) :q) (finally :r)) (def wz :s) {:m :n} (recur :o)))))",
         )
         .expect("analyzed");
         let mut seen = Vec::new();
@@ -2213,7 +2364,7 @@ mod tests {
             false
         });
         seen.sort();
-        let want = ["q", "r", "s", "t", "u", "v", "w"].map(|k| format!("{k}"));
+        let want = ["m", "n", "o", "q", "r", "s", "t", "u", "v", "w"].map(|k| format!("{k}"));
         assert!(seen.iter().any(|s| s.starts_with('x')), "{seen:?}");
         for k in want {
             assert!(seen.iter().any(|s| s.starts_with(&k)), "{k} {seen:?}");
@@ -2313,5 +2464,55 @@ mod tests {
         }
         assert!(crate::vm::TSBUILD_RAN.load(Ordering::Relaxed) > before);
         assert!(eval.eval_source("(clojure.core/__k-tsb 1)").is_err());
+    }
+
+    #[test]
+    fn mrow_rewrite_keeps_the_ordinary_answers() {
+        let mut fired = 0;
+        for src in [
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 42.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] b1 [[10.0 20.0] [30.0 40.0]] b2 [[1.0 1.0] [1.0 1.0]] i 0 k 1 f 2.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth b1 i) j) (* (nth (nth b2 k) j) f))))))) [[12.0 22.0] [3.0 4.0]])",
+            "(= (let [a [[1 2] [3 4]] i 0 k 1 f 10] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31 42] [3 4]])",
+            "(= (let [a [[31.0 42.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (- (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 2.0] [3.0 4.0]])",
+            "(= (let [a [[11.0 21.0] [3.0 4.0]] i 0 k 1 f 4.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (/ (nth (nth r k) j) f))))))) [[11.75 22.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 12.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (/ f (nth (nth r k) j)))))))) [[5.0 5.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (- (nth (nth r k) j) f))))))) [[-6.0 -4.0] [3.0 4.0]])",
+            "(= (loop [[x] [0] r [[1.0]]] (if (>= x 1) r (recur [(inc x)] r))) [[1.0]])",
+            "(= (let [k 0 a [[1.0 2.0] [3.0 4.0]]] (loop [j k r a] (if (>= j 2) r (recur (inc j) (assoc-in r [0 j] 9.0))))) [[9.0 9.0] [3.0 4.0]])",
+            "(= (let [k 5 a [[1.0]]] (loop [j 0 r a] (if (>= k 2) r (recur (inc j) r)))) [[1.0]])",
+            "(= (let [a [[1.0]]] (loop [j 0 r a] (if (>= j 2) j (recur (inc j) r)))) 2)",
+            "(= (let [a [[1.0]]] (loop [j 0 r a] (if (>= j 2) r r))) [[1.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r k) j) (* (nth (nth r k) j) f))))))) [[33.0 44.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) k) (* (nth (nth r k) j) f))))))) [[32.0 42.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [j j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 2.0] [3.0 42.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) j))))))) [[1.0 6.0] [3.0 4.0]])",
+            "(= (let [a [[1.0]] q [[2.0]]] (loop [j 0 r a] (if (>= j 1) r (recur (inc j) (assoc-in q [0 j] 9.0))))) [[9.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i] (+ j 100.0)))))) [101.0 [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i k] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 71.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] 5.0))))) [[5.0 5.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j))))))) [[1.0 2.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) 5)))))) [[6.0 7.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r i) j)))))))) [[2.0 4.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) (+ f 1)))))))) [[34.0 46.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (rem (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 2.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [j j] (+ (nth (nth r j) j) (* (nth (nth r k) j) f))))))) [[31.0 2.0] [3.0 44.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] j (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 42.0] [3.0 4.0]])",
+        ] {
+            let (mut eval, sites) = rewritten_eval(&format!("(def mrow-out {src})"));
+            fired += usize::from(sites.contains(&"__k-mrow".to_owned()));
+            assert_eq!(src_str(&mut eval, "mrow-out"), "true", "{src}");
+        }
+        assert!(fired > 0);
+        // An operand reading the loop's own counter stays ordinary.
+        let own = "(let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) (double j))))))))";
+        assert!(!rewritten_eval(own).1.contains(&"__k-mrow".to_owned()));
+        let mut eval = boot();
+        for bad in [
+            "(clojure.core/__k-mrow 1)",
+            "(clojure.core/__k-mrow 0 [] 1 0 0 1.0 nil nil [0 0 true true] identity)",
+            "(clojure.core/__k-mrow 0 [] 1 0 0 1.0 nil nil [9 0 true true true true] identity)",
+        ] {
+            assert!(eval.eval_source(bad).is_err(), "{bad}");
+        }
     }
 }

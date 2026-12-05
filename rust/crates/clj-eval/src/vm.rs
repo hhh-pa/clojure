@@ -15464,19 +15464,19 @@ fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()>
 }
 
 /// A matrix-row loop's matched parts (see `try_matrix_row`).
-struct MatRow<'e> {
-    j_init: &'e Expr,
-    seed: &'e Expr,
-    m: &'e Expr,
-    i: &'e Expr,
-    k: &'e Expr,
-    f: &'e Expr,
-    r1: &'e Expr,
-    r2: &'e Expr,
-    op: crate::vm_ops::MatOp,
-    op2: crate::vm_ops::MatOp,
-    a_first: bool,
-    f_first: bool,
+pub(crate) struct MatRow<'e> {
+    pub(crate) j_init: &'e Expr,
+    pub(crate) seed: &'e Expr,
+    pub(crate) m: &'e Expr,
+    pub(crate) i: &'e Expr,
+    pub(crate) k: &'e Expr,
+    pub(crate) f: &'e Expr,
+    pub(crate) r1: &'e Expr,
+    pub(crate) r2: &'e Expr,
+    pub(crate) op: crate::vm_ops::MatOp,
+    pub(crate) op2: crate::vm_ops::MatOp,
+    pub(crate) a_first: bool,
+    pub(crate) f_first: bool,
     sites: Vec<Arc<DirectCall>>,
 }
 
@@ -15567,14 +15567,27 @@ fn mat_row_run(
     fallback: &LoopCode,
 ) -> Result<Value, Signal> {
     let (j0, seed, m, i, k, fv, r1v, r2v) = mat_row_eval(ops, ev, f)?;
-    let (j0, seed, m, row_i, row_k, factor) = match mat_row_unpack(j0, seed, m, i, k, fv) {
-        Ok(t) => t,
-        Err((j0, seed)) => return run_loop_seeded2(ev, f, fallback, j0, seed),
-    };
+    let flags = (op, op2, a_first, f_first);
+    match mat_row_native([j0, seed, m, i, k, fv], r1v.as_ref(), r2v.as_ref(), flags) {
+        Ok(v) => Ok(v),
+        Err((j0, seed)) => run_loop_seeded2(ev, f, fallback, j0, seed),
+    }
+}
+
+/// One matrix-row recompute over evaluated `[j0 seed m i k f]`
+/// (see [`mat_row_run`]): the new matrix, or the `(j0, seed)` to
+/// seed the ordinary loop with.
+pub(crate) fn mat_row_native(
+    [j0, seed, m, i, k, fv]: [Value; 6],
+    r1: Option<&Value>,
+    r2: Option<&Value>,
+    (op, op2, a_first, f_first): (crate::vm_ops::MatOp, crate::vm_ops::MatOp, bool, bool),
+) -> Result<Value, (Value, Value)> {
+    let (j0, seed, m, row_i, row_k, factor) = mat_row_unpack(j0, seed, m, i, k, fv)?;
     let inp = crate::vm_ops::MatRowIn {
         seed: &seed,
-        r1: r1v.as_ref(),
-        r2: r2v.as_ref(),
+        r1,
+        r2,
         m,
         j0,
         row_i,
@@ -15585,10 +15598,8 @@ fn mat_row_run(
         a_first,
         f_first,
     };
-    match crate::vm_ops::matrix_row_update(&inp) {
-        Some(v) => Ok(v),
-        None => run_loop_seeded2(ev, f, fallback, Value::Int(j0), seed),
-    }
+    let out = crate::vm_ops::matrix_row_update(&inp);
+    out.ok_or((Value::Int(j0), seed))
 }
 
 /// A `(nth (nth r x) y)`: the matrix, the row, the column, and the
@@ -15790,7 +15801,7 @@ fn mat_row_assoc<'e>(
 
 /// A matrix-row loop (see `try_matrix_row`), with the counter at
 /// lexical index `j`.
-fn mat_row_shape<'e>(
+pub(crate) fn mat_row_shape<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
     j: usize,
