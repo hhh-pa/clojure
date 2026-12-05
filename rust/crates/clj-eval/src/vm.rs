@@ -7770,6 +7770,9 @@ struct RedParams {
     cap: i64,
     scale: i64,
     m: i64,
+    /// The program's LCG step `(+ (* lcg_mul rng) lcg_add)`.
+    lcg_mul: i64,
+    lcg_add: i64,
 }
 
 /// The five fields `red-advance`/`red-arrive` thread through `st`.
@@ -7790,7 +7793,7 @@ enum RedWalk {
         acc: Value,
         st: Map,
         st_meta: Option<Map>,
-        params: RedParams,
+        params: Box<RedParams>,
         state: RedState,
         o_base: Vec<Value>,
         o_meta: Option<Map>,
@@ -7933,10 +7936,11 @@ fn red_arrive_rng(
     pdr: i64,
     a: i64,
 ) -> Result<bool, NativeError> {
-    let g = 1103515245i64
+    let g = p
+        .lcg_mul
         .checked_mul(s.rng)
         .ok_or_else(red_over)?
-        .checked_add(12345)
+        .checked_add(p.lcg_add)
         .ok_or_else(red_over)?;
     if p.m == 0 {
         return Err(red_divz());
@@ -7967,7 +7971,13 @@ struct RedInit {
     o_meta: Option<Map>,
 }
 
-fn redgw_init(acc: &Value, keys: &[Value], scale: i64, m: i64) -> Option<RedInit> {
+fn redgw_init(
+    acc: &Value,
+    keys: &[Value],
+    scale: i64,
+    m: i64,
+    (lcg_mul, lcg_add): (i64, i64),
+) -> Option<RedInit> {
     let Value::Vector(acc_v) = acc else {
         return None;
     };
@@ -8004,6 +8014,8 @@ fn redgw_init(acc: &Value, keys: &[Value], scale: i64, m: i64) -> Option<RedInit
             cap,
             scale,
             m,
+            lcg_mul,
+            lcg_add,
         },
         state: RedState {
             q,
@@ -8066,13 +8078,9 @@ fn redgw_step_vals(
 /// a closure driver over a non-eduction walks natively with
 /// integer scales; anything else runs the ordinary reduce over
 /// the evaluated values.
-#[allow(clippy::too_many_arguments)]
 fn redgw_run(
     ev: &mut Evaluator,
     span: clj_reader::Span,
-    keys: &[Value],
-    drop_s: &Value,
-    enq_s: &Value,
     match_: RedMatch,
     fv: Value,
     acc: Value,
@@ -8096,13 +8104,15 @@ fn redgw_run(
     let Value::Int(m) = ev.deref_var_cached(match_.m.id, &match_.m.sym) else {
         return ordinary(ev, fv, acc, coll);
     };
-    let Some(init) = redgw_init(&acc, keys, scale, m) else {
+    let names = &match_.names;
+    let Some(init) = redgw_init(&acc, &names.keys, scale, m, names.lcg) else {
         return ordinary(ev, fv, acc, coll);
     };
     #[cfg(test)]
     REDGW_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ev.with_native_span(span, |ev| {
-        redgw_walk(ev, &fv, acc, coll, init, keys, drop_s, enq_s).map_err(|e| ev.throw(e))
+        let lines = (&names.drop_s, &names.enq_s);
+        redgw_walk(ev, &fv, acc, coll, init, &names.keys, lines).map_err(|e| ev.throw(e))
     })
 }
 
@@ -8111,7 +8121,6 @@ fn redgw_run(
 /// anything-else materializes the accumulator and steps the
 /// driver ordinarily over the rest — each item forces exactly
 /// once, in order, like the source walk.
-#[allow(clippy::too_many_arguments)]
 fn redgw_walk(
     ev: &mut Evaluator,
     f: &Value,
@@ -8119,8 +8128,7 @@ fn redgw_walk(
     coll: Value,
     init: RedInit,
     keys: &[Value],
-    drop_s: &Value,
-    enq_s: &Value,
+    (drop_s, enq_s): (&Value, &Value),
 ) -> Result<Value, NativeError> {
     use crate::seqs::{Walk, walk_seq};
     let prepared = Prepared::of(f, 2);
@@ -8128,7 +8136,7 @@ fn redgw_walk(
         acc,
         st: init.st,
         st_meta: init.st_meta,
-        params: init.params,
+        params: Box::new(init.params),
         state: init.state,
         o_base: init.o_base,
         o_meta: init.o_meta,
@@ -8239,7 +8247,7 @@ fn ts_vec3(v: i64, l: Value, r: Value) -> Value {
 /// unparsable token, past the depth cap) runs the ordinary body
 /// over the same args — the scan is pure, so the abort answers
 /// exactly like the source call, errors included.
-fn ts_build_run(toks: &Vector, mut idx: usize) -> Option<Value> {
+fn ts_build_run(toks: &Vector, mut idx: usize, null_tok: &str) -> Option<Value> {
     let mut stack: Vec<(i64, Option<Value>)> = Vec::new();
     let mut node: Option<Value> = None;
     loop {
@@ -8265,7 +8273,7 @@ fn ts_build_run(toks: &Vector, mut idx: usize) -> Option<Value> {
         let Value::Str(s) = &tok else {
             return None;
         };
-        if s.as_ref() == "#" {
+        if s.as_ref() == null_tok {
             node = Some(Value::Nil);
         } else {
             let v = crate::core::parse_long_str(s)?;
@@ -10831,6 +10839,7 @@ impl Compiler {
         let sites = shape_sites(&shape.sites);
         let self_var = shape.self_var;
         let static_var = shape.static_var;
+        let null_tok = shape.null_tok;
         let source = Arc::clone(source);
         let body = Arc::new(body);
         #[cfg(test)]
@@ -10866,7 +10875,7 @@ impl Compiler {
             };
             #[cfg(test)]
             TSBUILD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match ts_build_run(toks, idx) {
+            match ts_build_run(toks, idx, &null_tok) {
                 Some(v) => Ok(v),
                 None => ordinary(ev, f),
             }
@@ -12864,14 +12873,6 @@ impl Compiler {
         self.reset(mark);
         let advance_var = shape.advance_var;
         let arrive_var = shape.arrive_var;
-        let keys: Vec<Value> = [
-            "wqn", "wqd", "mn", "mx", "pn", "pd", "cap", "q", "avg", "count", "rng", "now",
-        ]
-        .iter()
-        .map(|n| Value::Keyword(clj_value::Keyword::new(None, n)))
-        .collect();
-        let drop_s = Value::Str("DROP".into());
-        let enq_s = Value::Str("ENQUEUE".into());
         #[cfg(test)]
         REDGW_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(Box::new(move |ev, f| {
@@ -12887,7 +12888,7 @@ impl Compiler {
             let fv = f_op.eval(ev, f)?;
             let acc = acc_op.eval(ev, f)?;
             let coll = coll_op.eval(ev, f)?;
-            redgw_run(ev, span, &keys, &drop_s, &enq_s, match_, fv, acc, coll)
+            redgw_run(ev, span, match_, fv, acc, coll)
         }))
     }
 
@@ -15904,33 +15905,109 @@ struct RedGw {
     conj: Arc<DirectCall>,
 }
 
+/// The RED fields by role, as indices into the program's own
+/// keywords (the arrive destructure's order, then the clock).
+const RK_WQN: usize = 0;
+const RK_WQD: usize = 1;
+const RK_Q: usize = 7;
+const RK_AVG: usize = 8;
+const RK_COUNT: usize = 9;
+const RK_RNG: usize = 10;
+const RK_NOW: usize = 11;
+/// The two verdict lines by role.
+const RL_DROP: usize = 0;
+const RL_ENQ: usize = 1;
+
+/// A RED match in progress: the bypassed core sites plus what the
+/// program names for itself — its field keywords, verdict lines
+/// and LCG literals. Each binds at first sight; every later use
+/// must repeat it (a different keyword where the source reuses a
+/// field is a different program and declines).
+#[derive(Default)]
+struct RedCx {
+    sites: Vec<Arc<DirectCall>>,
+    keys: [Option<Value>; 12],
+    lines: [Option<Value>; 2],
+    lcg: Option<(i64, i64)>,
+}
+
+impl RedCx {
+    /// A keyword literal naming field `key`.
+    fn key(&mut self, e: &Expr, key: usize) -> Option<()> {
+        let Expr::Literal(v @ Value::Keyword(_)) = e else {
+            return None;
+        };
+        self.bind_key(v, key)
+    }
+
+    /// Bind field `key` to keyword `v`, or check it repeats.
+    fn bind_key(&mut self, v: &Value, key: usize) -> Option<()> {
+        Self::bind(&mut self.keys[key], v)
+    }
+
+    /// A string literal naming verdict line `line`.
+    fn line(&mut self, e: &Expr, line: usize) -> Option<()> {
+        let Expr::Literal(v @ Value::Str(_)) = e else {
+            return None;
+        };
+        Self::bind(&mut self.lines[line], v)
+    }
+
+    fn bind(slot: &mut Option<Value>, v: &Value) -> Option<()> {
+        match slot {
+            Some(seen) => (*seen == *v).then_some(()),
+            None => {
+                *slot = Some(v.clone());
+                Some(())
+            }
+        }
+    }
+
+    /// Everything the program named, or `None` unless every field
+    /// keyword is distinct (the native state keeps one slot per
+    /// field, so two roles sharing a key would alias in the source
+    /// but not natively).
+    fn captured(&self) -> Option<RedNames> {
+        let keys: Vec<Value> = self.keys.iter().cloned().collect::<Option<_>>()?;
+        for (i, k) in keys.iter().enumerate() {
+            if keys[..i].contains(k) {
+                return None;
+            }
+        }
+        let [Some(drop_s), Some(enq_s)] = &self.lines else {
+            return None;
+        };
+        Some(RedNames {
+            keys,
+            drop_s: drop_s.clone(),
+            enq_s: enq_s.clone(),
+            lcg: self.lcg?,
+        })
+    }
+}
+
+/// What a matched RED program names for itself (see [`RedCx`]).
+struct RedNames {
+    /// The twelve field keywords, in role order.
+    keys: Vec<Value>,
+    /// The drop and enqueue verdict lines.
+    drop_s: Value,
+    enq_s: Value,
+    /// The LCG step's multiplier and increment.
+    lcg: (i64, i64),
+}
+
 /// A `DirectNative` core call's args (its site pushed): `None`
 /// unless the head still names core `name` at `argc`.
-fn red_dn<'e>(
-    e: &'e Expr,
-    name: &str,
-    argc: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<&'e [Expr]> {
+fn red_dn<'e>(e: &'e Expr, name: &str, argc: usize, cx: &mut RedCx) -> Option<&'e [Expr]> {
     let c = core_call(e, name, argc)?;
-    sites.push(site_of(c));
+    cx.sites.push(site_of(c));
     Some(&c.args)
 }
 
 /// A local pinned to its slot, keyword, int, or string literal.
 fn red_loc(e: &Expr, want: usize) -> Option<()> {
     if fill_local(e)? == want {
-        Some(())
-    } else {
-        None
-    }
-}
-
-fn red_kw(e: &Expr, want: &str) -> Option<()> {
-    let Expr::Literal(Value::Keyword(k)) = e else {
-        return None;
-    };
-    if k.namespace().is_none() && k.name() == want {
         Some(())
     } else {
         None
@@ -15945,40 +16022,31 @@ fn red_int(e: &Expr, want: i64) -> Option<()> {
     }
 }
 
-fn red_str(e: &Expr, want: &str) -> Option<()> {
-    if matches!(e, Expr::Literal(Value::Str(s)) if s.as_ref() == want) {
-        Some(())
-    } else {
-        None
-    }
-}
-
-/// `(:name slot)`: a literal-keyword invoke of one local.
-fn red_kw_call(e: &Expr, want: &str, slot: usize) -> Option<()> {
+/// `(:key slot)`: a literal-keyword invoke of one local (the
+/// keyword is the program's own field `key`, see [`RedCx::key`]).
+fn red_kw_call(e: &Expr, key: usize, slot: usize, cx: &mut RedCx) -> Option<()> {
     let Expr::Invoke { head, args, .. } = e else {
         return None;
     };
     let [arg] = args.as_slice() else {
         return None;
     };
-    red_kw(head, want)?;
+    cx.key(head, key)?;
     red_loc(arg, slot)
 }
 
-/// A strict `:keys` destructure: exactly `names` in order, no
-/// defaults or extras, the whole map bound (`:as`).
-fn redgw_keys(mp: &crate::expr::MapPattern, names: &[&str]) -> Option<()> {
+/// A strict `:keys` destructure: exactly the fields `keys` in
+/// order, no defaults or extras, the whole map bound (`:as`).
+fn redgw_keys(mp: &crate::expr::MapPattern, keys: &[usize], cx: &mut RedCx) -> Option<()> {
     redgw_keys_plain(mp)?;
-    if mp.keys.len() != names.len() {
+    if mp.keys.len() != keys.len() {
         return None;
     }
-    for (kb, want) in mp.keys.iter().zip(names.iter()) {
-        let Value::Keyword(k) = &kb.key else {
-            return None;
-        };
-        if kb.required || k.namespace().is_some() || k.name() != *want {
+    for (kb, &key) in mp.keys.iter().zip(keys.iter()) {
+        if kb.required || !matches!(kb.key, Value::Keyword(_)) {
             return None;
         }
+        cx.bind_key(&kb.key, key)?;
     }
     Some(())
 }
@@ -16107,10 +16175,10 @@ fn redgw_driver_ret(ret: &Expr, st: usize) -> Option<Arc<DirectCall>> {
 /// (:now st)] (if (> now t) (assoc st :q q :avg avg :now now)
 /// (if (pos? q) (recur (dec q) avg (inc now)) (recur q (quot (*
 /// avg (- wqd wqn)) wqd) (inc now)))))`.
-fn redgw_advance_shape(arity: &Arity, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let ife = redgw_advance_head(arity)?;
-    let tick = redgw_advance_exit(ife, sites)?;
-    redgw_advance_tick(tick, sites)
+fn redgw_advance_shape(arity: &Arity, cx: &mut RedCx) -> Option<()> {
+    let ife = redgw_advance_head(arity, cx)?;
+    let tick = redgw_advance_exit(ife, cx)?;
+    redgw_advance_tick(tick, cx)
 }
 
 /// Three plain-symbol loop bindings.
@@ -16125,7 +16193,7 @@ fn redgw_sym3(pq: &Pattern, pa: &Pattern, pn: &Pattern) -> Option<()> {
 }
 
 /// The advance params plus the tick-loop bindings.
-fn redgw_advance_head(arity: &Arity) -> Option<&Expr> {
+fn redgw_advance_head<'e>(arity: &'e Arity, cx: &mut RedCx) -> Option<&'e Expr> {
     if arity.rest.is_some() {
         return None;
     }
@@ -16138,7 +16206,7 @@ fn redgw_advance_head(arity: &Arity) -> Option<&Expr> {
     if !matches!(t_pat, Pattern::Symbol(_)) {
         return None;
     }
-    redgw_keys(mp, &["wqn", "wqd"])?;
+    redgw_keys(mp, &[RK_WQN, RK_WQD], cx)?;
     let [loope] = arity.body.as_slice() else {
         return None;
     };
@@ -16149,9 +16217,9 @@ fn redgw_advance_head(arity: &Arity) -> Option<&Expr> {
         return None;
     };
     redgw_sym3(pq, pa, pn)?;
-    red_kw_call(iq, "q", 2)?;
-    red_kw_call(ia, "avg", 2)?;
-    red_kw_call(ine, "now", 2)?;
+    red_kw_call(iq, RK_Q, 2, cx)?;
+    red_kw_call(ia, RK_AVG, 2, cx)?;
+    red_kw_call(ine, RK_NOW, 2, cx)?;
     let [ife] = &body[..] else {
         return None;
     };
@@ -16159,18 +16227,18 @@ fn redgw_advance_head(arity: &Arity) -> Option<&Expr> {
 }
 
 /// The advance exit: `(> now t)` plus the state `assoc`.
-fn redgw_advance_exit<'e>(ife: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+fn redgw_advance_exit<'e>(ife: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = ife else {
         return None;
     };
-    redgw_advance_gt(test, sites)?;
-    redgw_advance_assoc(then, sites)?;
+    redgw_advance_gt(test, cx)?;
+    redgw_advance_assoc(then, cx)?;
     Some(els)
 }
 
 /// The `(> now t)` exit test.
-fn redgw_advance_gt(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let gt = red_dn(test, ">", 2, sites)?;
+fn redgw_advance_gt(test: &Expr, cx: &mut RedCx) -> Option<()> {
+    let gt = red_dn(test, ">", 2, cx)?;
     let [now_e, t_e] = gt else {
         return None;
     };
@@ -16180,34 +16248,34 @@ fn redgw_advance_gt(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()>
 }
 
 /// The exit `(assoc st :q q :avg avg :now now)`.
-fn redgw_advance_assoc(then: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let assoc = red_dn(then, "assoc", 7, sites)?;
+fn redgw_advance_assoc(then: &Expr, cx: &mut RedCx) -> Option<()> {
+    let assoc = red_dn(then, "assoc", 7, cx)?;
     let [st_e, qk, q_e, avgk, avg_e, nowk, now_e] = assoc else {
         return None;
     };
     red_loc(st_e, 2)?;
-    red_kw(qk, "q")?;
+    cx.key(qk, RK_Q)?;
     red_loc(q_e, 4)?;
-    red_kw(avgk, "avg")?;
+    cx.key(avgk, RK_AVG)?;
     red_loc(avg_e, 5)?;
-    red_kw(nowk, "now")?;
+    cx.key(nowk, RK_NOW)?;
     red_loc(now_e, 6)?;
     Some(())
 }
 
 /// The advance tick: the `(pos? q)` split plus both `recur`s.
-fn redgw_advance_tick(tick: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn redgw_advance_tick(tick: &Expr, cx: &mut RedCx) -> Option<()> {
     let Expr::If { test, then, els } = tick else {
         return None;
     };
-    redgw_advance_pos(test, sites)?;
+    redgw_advance_pos(test, cx)?;
     let Expr::Recur(r1) = then.as_ref() else {
         return None;
     };
     let [dec_e, avg_e, inc_e] = r1.as_slice() else {
         return None;
     };
-    redgw_advance_dec(dec_e, avg_e, inc_e, sites)?;
+    redgw_advance_dec(dec_e, avg_e, inc_e, cx)?;
     let Expr::Recur(r2) = els.as_ref() else {
         return None;
     };
@@ -16215,13 +16283,13 @@ fn redgw_advance_tick(tick: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<(
         return None;
     };
     red_loc(q_e, 4)?;
-    redgw_advance_quot(quot_e, sites)?;
-    redgw_advance_inc(inc_e, sites)
+    redgw_advance_quot(quot_e, cx)?;
+    redgw_advance_inc(inc_e, cx)
 }
 
 /// The `(pos? q)` serving test.
-fn redgw_advance_pos(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let pos = red_dn(test, "pos?", 1, sites)?;
+fn redgw_advance_pos(test: &Expr, cx: &mut RedCx) -> Option<()> {
+    let pos = red_dn(test, "pos?", 1, cx)?;
     let [q_e] = pos else {
         return None;
     };
@@ -16230,40 +16298,35 @@ fn redgw_advance_pos(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()
 }
 
 /// The decay `(quot (* avg (- wqd wqn)) wqd)`.
-fn redgw_advance_quot(quot_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let quot = red_dn(quot_e, "quot", 2, sites)?;
+fn redgw_advance_quot(quot_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let quot = red_dn(quot_e, "quot", 2, cx)?;
     let [mul_e, wqd_e] = quot else {
         return None;
     };
-    let mul = red_dn(mul_e, "*", 2, sites)?;
+    let mul = red_dn(mul_e, "*", 2, cx)?;
     let [avg_e, sub_e] = mul else {
         return None;
     };
     red_loc(avg_e, 5)?;
-    redgw_advance_sub(sub_e, sites)?;
+    redgw_advance_sub(sub_e, cx)?;
     red_loc(wqd_e, 1)?;
     Some(())
 }
 
 /// The serving tick's `(recur (dec q) avg (inc now))`.
-fn redgw_advance_dec(
-    dec_e: &Expr,
-    avg_e: &Expr,
-    inc_e: &Expr,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<()> {
-    let dec = red_dn(dec_e, "dec", 1, sites)?;
+fn redgw_advance_dec(dec_e: &Expr, avg_e: &Expr, inc_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let dec = red_dn(dec_e, "dec", 1, cx)?;
     let [q_e] = dec else {
         return None;
     };
     red_loc(q_e, 4)?;
     red_loc(avg_e, 5)?;
-    redgw_advance_inc(inc_e, sites)
+    redgw_advance_inc(inc_e, cx)
 }
 
 /// The shared `(- wqd wqn)` decay factor.
-fn redgw_advance_sub(sub_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let sub = red_dn(sub_e, "-", 2, sites)?;
+fn redgw_advance_sub(sub_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let sub = red_dn(sub_e, "-", 2, cx)?;
     let [wqd_e, wqn_e] = sub else {
         return None;
     };
@@ -16273,8 +16336,8 @@ fn redgw_advance_sub(sub_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<(
 }
 
 /// The shared `(inc now)` clock step.
-fn redgw_advance_inc(inc_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let inc = red_dn(inc_e, "inc", 1, sites)?;
+fn redgw_advance_inc(inc_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let inc = red_dn(inc_e, "inc", 1, cx)?;
     let [now_e] = inc else {
         return None;
     };
@@ -16293,35 +16356,30 @@ enum RedVal {
 
 /// An arrive `[(assoc st ...) line]` return: the assoc's pairs
 /// after the state local (its site pushed), then the line string.
-fn redgw_ret(
-    e: &Expr,
-    pairs: &[(&str, RedVal)],
-    line: &str,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<()> {
+fn redgw_ret(e: &Expr, pairs: &[(usize, RedVal)], line: usize, cx: &mut RedCx) -> Option<()> {
     let Expr::VecLit(pair, None) = e else {
         return None;
     };
     let [assoc_e, line_e] = pair.as_slice() else {
         return None;
     };
-    red_str(line_e, line)?;
-    let assoc = red_dn(assoc_e, "assoc", 1 + pairs.len() * 2, sites)?;
+    cx.line(line_e, line)?;
+    let assoc = red_dn(assoc_e, "assoc", 1 + pairs.len() * 2, cx)?;
     red_loc(&assoc[0], 11)?;
-    for (chunk, (want_kw, want)) in assoc[1..].chunks_exact(2).zip(pairs.iter()) {
-        red_kw(&chunk[0], want_kw)?;
+    for (chunk, (key, want)) in assoc[1..].chunks_exact(2).zip(pairs.iter()) {
+        cx.key(&chunk[0], *key)?;
         match (want, &chunk[1]) {
             (RedVal::Loc(slot), v) => red_loc(v, *slot)?,
             (RedVal::Int(n), v) => red_int(v, *n)?,
-            (RedVal::IncQ, v) => redgw_incq(v, sites)?,
+            (RedVal::IncQ, v) => redgw_incq(v, cx)?,
         }
     }
     Some(())
 }
 
 /// The queue `(inc q)` assoc value.
-fn redgw_incq(v: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let inc = red_dn(v, "inc", 1, sites)?;
+fn redgw_incq(v: &Expr, cx: &mut RedCx) -> Option<()> {
+    let inc = red_dn(v, "inc", 1, cx)?;
     let [q_e] = inc else {
         return None;
     };
@@ -16333,25 +16391,22 @@ fn redgw_incq(v: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
 /// guards, and the `:else` count/rng lets (the two scale globals
 /// thread through by identity; `q`/`avg`/`count`/`rng` rebind in
 /// order at slots 12-16).
-fn redgw_arrive_shape(arity: &Arity, sites: &mut Vec<Arc<DirectCall>>) -> Option<(Var, Var)> {
-    let (scale_var, if1) = redgw_arrive_avg(arity, sites)?;
+fn redgw_arrive_shape(arity: &Arity, cx: &mut RedCx) -> Option<(Var, Var)> {
+    let (scale_var, if1) = redgw_arrive_avg(arity, cx)?;
     let scale_id = scale_var.id;
-    let els = redgw_arrive_cap(if1, sites)?;
-    let els = redgw_arrive_mn(els, scale_id, sites)?;
-    let els = redgw_arrive_mx(els, scale_id, sites)?;
-    let if5 = redgw_arrive_car(els, scale_id, sites)?;
-    let rnglet = redgw_arrive_cpa(if5, sites)?;
-    let (mod_var, if6) = redgw_arrive_rng(rnglet, sites)?;
-    redgw_arrive_draw(if6, mod_var.id, sites)?;
+    let els = redgw_arrive_cap(if1, cx)?;
+    let els = redgw_arrive_mn(els, scale_id, cx)?;
+    let els = redgw_arrive_mx(els, scale_id, cx)?;
+    let if5 = redgw_arrive_car(els, scale_id, cx)?;
+    let rnglet = redgw_arrive_cpa(if5, cx)?;
+    let (mod_var, if6) = redgw_arrive_rng(rnglet, cx)?;
+    redgw_arrive_draw(if6, mod_var.id, cx)?;
     Some((scale_var, mod_var))
 }
 
 /// The arrive params plus the averaged-`avg` let (slots: the
 /// eleven keys at 0-10, `st` at 11, the lets below).
-fn redgw_arrive_avg<'e>(
-    arity: &'e Arity,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<(Var, &'e Expr)> {
+fn redgw_arrive_avg<'e>(arity: &'e Arity, cx: &mut RedCx) -> Option<(Var, &'e Expr)> {
     if arity.rest.is_some() {
         return None;
     }
@@ -16361,12 +16416,7 @@ fn redgw_arrive_avg<'e>(
     let Pattern::Map(mp) = map_pat else {
         return None;
     };
-    redgw_keys(
-        mp,
-        &[
-            "wqn", "wqd", "mn", "mx", "pn", "pd", "cap", "q", "avg", "count", "rng",
-        ],
-    )?;
+    redgw_keys(mp, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], cx)?;
     let [lete] = arity.body.as_slice() else {
         return None;
     };
@@ -16379,7 +16429,7 @@ fn redgw_arrive_avg<'e>(
     if !matches!(avg_pat, Pattern::Symbol(_)) {
         return None;
     }
-    let scale_var = redgw_arrive_avg_init(avg_init, sites)?;
+    let scale_var = redgw_arrive_avg_init(avg_init, cx)?;
     let [if1] = body.as_slice() else {
         return None;
     };
@@ -16388,29 +16438,29 @@ fn redgw_arrive_avg<'e>(
 
 /// The averaged `avg`: `(quot (+ (* avg (- wqd wqn)) (* wqn q
 /// SCALE)) wqd)` (binds the scale global).
-fn redgw_arrive_avg_init(avg_init: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
-    let quot = red_dn(avg_init, "quot", 2, sites)?;
+fn redgw_arrive_avg_init(avg_init: &Expr, cx: &mut RedCx) -> Option<Var> {
+    let quot = red_dn(avg_init, "quot", 2, cx)?;
     let [add_e, wqd_e] = quot else {
         return None;
     };
-    let add = red_dn(add_e, "+", 2, sites)?;
+    let add = red_dn(add_e, "+", 2, cx)?;
     let [mul_e, wqs_e] = add else {
         return None;
     };
-    redgw_arrive_decayed(mul_e, sites)?;
-    let scale_var = redgw_arrive_queued(wqs_e, sites)?;
+    redgw_arrive_decayed(mul_e, cx)?;
+    let scale_var = redgw_arrive_queued(wqs_e, cx)?;
     red_loc(wqd_e, 1)?;
     Some(scale_var)
 }
 
 /// The decayed `(* avg (- wqd wqn))` half.
-fn redgw_arrive_decayed(mul_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let mul = red_dn(mul_e, "*", 2, sites)?;
+fn redgw_arrive_decayed(mul_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let mul = red_dn(mul_e, "*", 2, cx)?;
     let [avg_e, sub_e] = mul else {
         return None;
     };
     red_loc(avg_e, 8)?;
-    let sub = red_dn(sub_e, "-", 2, sites)?;
+    let sub = red_dn(sub_e, "-", 2, cx)?;
     let [wqd_e, wqn_e] = sub else {
         return None;
     };
@@ -16420,8 +16470,8 @@ fn redgw_arrive_decayed(mul_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Optio
 }
 
 /// The queued `(* wqn q SCALE)` half (binds the scale global).
-fn redgw_arrive_queued(wqs_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
-    let wqs = red_dn(wqs_e, "*", 3, sites)?;
+fn redgw_arrive_queued(wqs_e: &Expr, cx: &mut RedCx) -> Option<Var> {
+    let wqs = red_dn(wqs_e, "*", 3, cx)?;
     let [wqn_e, q_e, scale_e] = wqs else {
         return None;
     };
@@ -16434,11 +16484,11 @@ fn redgw_arrive_queued(wqs_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option
 }
 
 /// The `(= q cap)` guard plus its DROP return.
-fn redgw_arrive_cap<'e>(ife: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+fn redgw_arrive_cap<'e>(ife: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = ife else {
         return None;
     };
-    let eq = red_dn(test, "=", 2, sites)?;
+    let eq = red_dn(test, "=", 2, cx)?;
     let [q_e, cap_e] = eq else {
         return None;
     };
@@ -16446,28 +16496,24 @@ fn redgw_arrive_cap<'e>(ife: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Opti
     red_loc(cap_e, 6)?;
     redgw_ret(
         then,
-        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
-        "DROP",
-        sites,
+        &[(RK_AVG, RedVal::Loc(12)), (RK_COUNT, RedVal::Int(0))],
+        RL_DROP,
+        cx,
     )?;
     Some(els)
 }
 
 /// The `(< avg (* mn SCALE))` guard plus its ENQUEUE return.
-fn redgw_arrive_mn<'e>(
-    els: &'e Expr,
-    scale_id: u64,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<&'e Expr> {
+fn redgw_arrive_mn<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = els else {
         return None;
     };
-    let lt = red_dn(test, "<", 2, sites)?;
+    let lt = red_dn(test, "<", 2, cx)?;
     let [avg_e, mns_e] = lt else {
         return None;
     };
     red_loc(avg_e, 12)?;
-    let mns = red_dn(mns_e, "*", 2, sites)?;
+    let mns = red_dn(mns_e, "*", 2, cx)?;
     let [mn_e, s_e] = mns else {
         return None;
     };
@@ -16476,31 +16522,27 @@ fn redgw_arrive_mn<'e>(
     redgw_ret(
         then,
         &[
-            ("avg", RedVal::Loc(12)),
-            ("q", RedVal::IncQ),
-            ("count", RedVal::Int(0)),
+            (RK_AVG, RedVal::Loc(12)),
+            (RK_Q, RedVal::IncQ),
+            (RK_COUNT, RedVal::Int(0)),
         ],
-        "ENQUEUE",
-        sites,
+        RL_ENQ,
+        cx,
     )?;
     Some(els)
 }
 
 /// The `(>= avg (* mx SCALE))` guard plus its DROP return.
-fn redgw_arrive_mx<'e>(
-    els: &'e Expr,
-    scale_id: u64,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<&'e Expr> {
+fn redgw_arrive_mx<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = els else {
         return None;
     };
-    let ge = red_dn(test, ">=", 2, sites)?;
+    let ge = red_dn(test, ">=", 2, cx)?;
     let [avg_e, mxs_e] = ge else {
         return None;
     };
     red_loc(avg_e, 12)?;
-    let mxs = red_dn(mxs_e, "*", 2, sites)?;
+    let mxs = red_dn(mxs_e, "*", 2, cx)?;
     let [mx_e, s_e] = mxs else {
         return None;
     };
@@ -16508,23 +16550,22 @@ fn redgw_arrive_mx<'e>(
     redgw_global(s_e, scale_id)?;
     redgw_ret(
         then,
-        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
-        "DROP",
-        sites,
+        &[(RK_AVG, RedVal::Loc(12)), (RK_COUNT, RedVal::Int(0))],
+        RL_DROP,
+        cx,
     )?;
     Some(els)
 }
 
 /// The `:else` count/a/r let.
-fn redgw_arrive_car<'e>(
-    els: &'e Expr,
-    scale_id: u64,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<&'e Expr> {
+fn redgw_arrive_car<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = els else {
         return None;
     };
-    red_kw(test, "else")?;
+    // A cond's `:else`: any keyword literal (always truthy).
+    if !matches!(test.as_ref(), Expr::Literal(Value::Keyword(_))) {
+        return None;
+    }
     if !matches!(els.as_ref(), Expr::Literal(Value::Nil)) {
         return None;
     }
@@ -16540,9 +16581,9 @@ fn redgw_arrive_car<'e>(
     {
         return None;
     }
-    redgw_arrive_count(ci, sites)?;
-    redgw_arrive_a(ai, scale_id, sites)?;
-    redgw_arrive_r(ri, scale_id, sites)?;
+    redgw_arrive_count(ci, cx)?;
+    redgw_arrive_a(ai, scale_id, cx)?;
+    redgw_arrive_r(ri, scale_id, cx)?;
     let [if5] = body.as_slice() else {
         return None;
     };
@@ -16550,8 +16591,8 @@ fn redgw_arrive_car<'e>(
 }
 
 /// The `:else` `(inc count)` and `(- avg (* mn SCALE))` lets.
-fn redgw_arrive_count(ci: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let inc = red_dn(ci, "inc", 1, sites)?;
+fn redgw_arrive_count(ci: &Expr, cx: &mut RedCx) -> Option<()> {
+    let inc = red_dn(ci, "inc", 1, cx)?;
     let [count_e] = inc else {
         return None;
     };
@@ -16559,13 +16600,13 @@ fn redgw_arrive_count(ci: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()>
     Some(())
 }
 
-fn redgw_arrive_a(ai: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let sub = red_dn(ai, "-", 2, sites)?;
+fn redgw_arrive_a(ai: &Expr, scale_id: u64, cx: &mut RedCx) -> Option<()> {
+    let sub = red_dn(ai, "-", 2, cx)?;
     let [avg_e, mns_e] = sub else {
         return None;
     };
     red_loc(avg_e, 12)?;
-    let mns = red_dn(mns_e, "*", 2, sites)?;
+    let mns = red_dn(mns_e, "*", 2, cx)?;
     let [mn_e, s_e] = mns else {
         return None;
     };
@@ -16575,12 +16616,12 @@ fn redgw_arrive_a(ai: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) ->
 }
 
 /// The `:else` `(* (- mx mn) SCALE)` let.
-fn redgw_arrive_r(ri: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let rstar = red_dn(ri, "*", 2, sites)?;
+fn redgw_arrive_r(ri: &Expr, scale_id: u64, cx: &mut RedCx) -> Option<()> {
+    let rstar = red_dn(ri, "*", 2, cx)?;
     let [mm_e, s_e] = rstar else {
         return None;
     };
-    let mm = red_dn(mm_e, "-", 2, sites)?;
+    let mm = red_dn(mm_e, "-", 2, cx)?;
     let [mx_e, mn_e] = mm else {
         return None;
     };
@@ -16591,28 +16632,28 @@ fn redgw_arrive_r(ri: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) ->
 }
 
 /// The `(>= (* count pn a) (* pd r))` guard plus its DROP return.
-fn redgw_arrive_cpa<'e>(if5: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+fn redgw_arrive_cpa<'e>(if5: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = if5 else {
         return None;
     };
-    let ge = red_dn(test, ">=", 2, sites)?;
+    let ge = red_dn(test, ">=", 2, cx)?;
     let [cpa_e, pdr_e] = ge else {
         return None;
     };
-    redgw_cpa(cpa_e, sites)?;
-    redgw_pdr(pdr_e, sites)?;
+    redgw_cpa(cpa_e, cx)?;
+    redgw_pdr(pdr_e, cx)?;
     redgw_ret(
         then,
-        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
-        "DROP",
-        sites,
+        &[(RK_AVG, RedVal::Loc(12)), (RK_COUNT, RedVal::Int(0))],
+        RL_DROP,
+        cx,
     )?;
     Some(els)
 }
 
 /// The shared `(* count pn a)` and `(* pd r)` products.
-fn redgw_cpa(cpa_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let cpa = red_dn(cpa_e, "*", 3, sites)?;
+fn redgw_cpa(cpa_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let cpa = red_dn(cpa_e, "*", 3, cx)?;
     let [count_e, pn_e, a_e] = cpa else {
         return None;
     };
@@ -16622,8 +16663,8 @@ fn redgw_cpa(cpa_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
     Some(())
 }
 
-fn redgw_pdr(pdr_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let pdr = red_dn(pdr_e, "*", 2, sites)?;
+fn redgw_pdr(pdr_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let pdr = red_dn(pdr_e, "*", 2, cx)?;
     let [pd_e, r_e] = pdr else {
         return None;
     };
@@ -16632,12 +16673,9 @@ fn redgw_pdr(pdr_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
     Some(())
 }
 
-/// The rng let: `(mod (+ (* 1103515245 rng) 12345) MOD)` (binds
-/// the mod global).
-fn redgw_arrive_rng<'e>(
-    rnglet: &'e Expr,
-    sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<(Var, &'e Expr)> {
+/// The rng let: `(mod (+ (* A rng) C) MOD)`, A and C the
+/// program's own LCG literals (binds the mod global).
+fn redgw_arrive_rng<'e>(rnglet: &'e Expr, cx: &mut RedCx) -> Option<(Var, &'e Expr)> {
     let Expr::Let { bindings, body } = rnglet else {
         return None;
     };
@@ -16647,11 +16685,11 @@ fn redgw_arrive_rng<'e>(
     if !matches!(rp, Pattern::Symbol(_)) {
         return None;
     }
-    let modu = red_dn(ri, "mod", 2, sites)?;
+    let modu = red_dn(ri, "mod", 2, cx)?;
     let [add_e, mod_e] = modu else {
         return None;
     };
-    redgw_arrive_lcg(add_e, sites)?;
+    redgw_arrive_lcg(add_e, cx)?;
     let Expr::Global(mod_var) = mod_e else {
         return None;
     };
@@ -16661,76 +16699,78 @@ fn redgw_arrive_rng<'e>(
     Some((mod_var.clone(), if6))
 }
 
-/// The LCG `(+ (* 1103515245 rng) 12345)` step.
-fn redgw_arrive_lcg(add_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let add = red_dn(add_e, "+", 2, sites)?;
+/// The LCG `(+ (* A rng) C)` step (A and C captured).
+fn redgw_arrive_lcg(add_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let add = red_dn(add_e, "+", 2, cx)?;
     let [g_e, c_e] = add else {
         return None;
     };
-    let gstar = red_dn(g_e, "*", 2, sites)?;
+    let gstar = red_dn(g_e, "*", 2, cx)?;
     let [lcg_e, rng_e] = gstar else {
         return None;
     };
-    red_int(lcg_e, 1103515245)?;
+    let (Expr::Literal(Value::Int(mul)), Expr::Literal(Value::Int(add))) = (lcg_e, c_e) else {
+        return None;
+    };
     red_loc(rng_e, 10)?;
-    red_int(c_e, 12345)?;
+    cx.lcg = Some((*mul, *add));
     Some(())
 }
 
 /// The final draw: `(< (* rng (- (* pd r) (* count pn a)))
 /// (* MOD pn a))` plus the DROP/ENQUEUE returns.
-fn redgw_arrive_draw(if6: &Expr, mod_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn redgw_arrive_draw(if6: &Expr, mod_id: u64, cx: &mut RedCx) -> Option<()> {
     let Expr::If { test, then, els } = if6 else {
         return None;
     };
-    let lt = red_dn(test, "<", 2, sites)?;
+    let lt = red_dn(test, "<", 2, cx)?;
     let [l_e, r_e] = lt else {
         return None;
     };
-    redgw_draw_left(l_e, sites)?;
-    redgw_draw_right(r_e, mod_id, sites)?;
+    redgw_draw_left(l_e, cx)?;
+    redgw_draw_right(r_e, mod_id, cx)?;
     redgw_ret(
         then,
         &[
-            ("avg", RedVal::Loc(12)),
-            ("count", RedVal::Int(0)),
-            ("rng", RedVal::Loc(16)),
+            (RK_AVG, RedVal::Loc(12)),
+            (RK_COUNT, RedVal::Int(0)),
+            (RK_RNG, RedVal::Loc(16)),
         ],
-        "DROP",
-        sites,
+        RL_DROP,
+        cx,
     )?;
     redgw_ret(
         els,
         &[
-            ("avg", RedVal::Loc(12)),
-            ("q", RedVal::IncQ),
-            ("count", RedVal::Loc(13)),
-            ("rng", RedVal::Loc(16)),
+            (RK_AVG, RedVal::Loc(12)),
+            (RK_Q, RedVal::IncQ),
+            (RK_COUNT, RedVal::Loc(13)),
+            (RK_RNG, RedVal::Loc(16)),
         ],
-        "ENQUEUE",
-        sites,
+        RL_ENQ,
+        cx,
     )
 }
 
 /// The draw's `(* rng (- (* pd r) (* count pn a)))` half.
-fn redgw_draw_left(l_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let lstar = red_dn(l_e, "*", 2, sites)?;
+fn redgw_draw_left(l_e: &Expr, cx: &mut RedCx) -> Option<()> {
+    let lstar = red_dn(l_e, "*", 2, cx)?;
     let [rng_e, diff_e] = lstar else {
         return None;
     };
     red_loc(rng_e, 16)?;
-    let diff = red_dn(diff_e, "-", 2, sites)?;
+    let diff = red_dn(diff_e, "-", 2, cx)?;
     let [pdr_e, cpa_e] = diff else {
         return None;
     };
-    redgw_pdr(pdr_e, sites)?;
-    redgw_cpa(cpa_e, sites)?;
+    redgw_pdr(pdr_e, cx)?;
+    redgw_cpa(cpa_e, cx)?;
     Some(())
 }
 
 /// The draw's `(* MOD pn a)` half.
-fn redgw_draw_right(r_e: &Expr, mod_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
-    let mpa = red_dn(r_e, "*", 3, sites)?;
+fn redgw_draw_right(r_e: &Expr, mod_id: u64, cx: &mut RedCx) -> Option<()> {
+    let mpa = red_dn(r_e, "*", 3, cx)?;
     let [m_e, pn_e, a_e] = mpa else {
         return None;
     };
@@ -16754,6 +16794,7 @@ struct RedMatch {
     sites: Vec<crate::vm_ops::Site>,
     scale: Var,
     m: Var,
+    names: RedNames,
 }
 
 /// Resolve the driver's callee globals against the current roots
@@ -16765,18 +16806,20 @@ fn redgw_match_callees(ev: &mut Evaluator, advance: &Var, arrive: &Var) -> Optio
     if adv_c.conveyed.is_some() || adv_c.arities.len() != 1 {
         return None;
     }
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
-    redgw_advance_shape(&adv_c.arities[0], &mut sites)?;
+    let mut cx = RedCx::default();
+    redgw_advance_shape(&adv_c.arities[0], &mut cx)?;
     let arr_root = ev.deref_var_cached(arrive.id, &arrive.sym);
     let arr_c = crate::ext::as_closure(&arr_root)?;
     if arr_c.conveyed.is_some() || arr_c.arities.len() != 1 {
         return None;
     }
-    let (scale, m) = redgw_arrive_shape(&arr_c.arities[0], &mut sites)?;
+    let (scale, m) = redgw_arrive_shape(&arr_c.arities[0], &mut cx)?;
+    let names = cx.captured()?;
     Some(RedMatch {
-        sites: sites.into_iter().map(crate::vm_ops::Site::new).collect(),
+        sites: cx.sites.into_iter().map(crate::vm_ops::Site::new).collect(),
         scale,
         m,
+        names,
     })
 }
 
@@ -18031,9 +18074,11 @@ struct TsBuild {
     sites: Vec<Arc<DirectCall>>,
     self_var: Var,
     static_var: Var,
+    /// The null token the source compares each token against.
+    null_tok: Arc<str>,
 }
 
-/// Match `(fn [toks pos] (if (= (nth toks pos) "#") [nil (inc
+/// Match `(fn [toks pos] (if (= (nth toks pos) NULL) [nil (inc
 /// pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (SELF
 /// toks (inc pos)) [r p2] (SELF toks p1)] [[v l r] p2])))` with
 /// the params at `base` (every direct call joins `sites`, so a
@@ -18052,30 +18097,32 @@ fn ts_build_shape(arity: &Arity, base: usize) -> Option<TsBuild> {
         return None;
     };
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
-    ts_build_null(test, then, base, &mut sites)?;
+    let null_tok = ts_build_null(test, then, base, &mut sites)?;
     let (self_var, static_var) = ts_build_node(els, base, &mut sites)?;
     Some(TsBuild {
         sites,
         self_var,
         static_var,
+        null_tok,
     })
 }
 
-/// The null arm: `(= (nth toks pos) "#")` plus `[nil (inc pos)]`.
+/// The null arm: `(= (nth toks pos) NULL)`, NULL any string
+/// literal (the answered token), plus `[nil (inc pos)]`.
 fn ts_build_null(
     test: &Expr,
     then: &Expr,
     base: usize,
     sites: &mut Vec<Arc<DirectCall>>,
-) -> Option<()> {
+) -> Option<Arc<str>> {
     let eq = core_call(test, "=", 2)?;
     sites.push(site_of(eq));
     // `core_call` pinned two args.
     let (nth_e, hash_e) = (&eq.args[0], &eq.args[1]);
     ts_build_nth(nth_e, base, sites)?;
-    if !matches!(hash_e, Expr::Literal(Value::Str(s)) if s.as_ref() == "#") {
+    let Expr::Literal(Value::Str(null_tok)) = hash_e else {
         return None;
-    }
+    };
     let Expr::VecLit(pair, None) = then else {
         return None;
     };
@@ -18092,7 +18139,7 @@ fn ts_build_null(
     if fill_local(pos_e)? != base + 1 {
         return None;
     }
-    Some(())
+    Some(Arc::clone(null_tok))
 }
 
 /// An `(nth toks pos)` token read.
@@ -21838,6 +21885,72 @@ mod tests {
         assert!(ran_after > ran_before, "recipe shape never ran natively");
     }
 
+    /// A RED program under the program's own names (`clock` reads
+    /// and writes the clock field, `q_put` writes the queue on exit,
+    /// `shed3` is the third guard's verdict line).
+    fn red_named_277(clock: &str, q_put: &str, shed3: &str) -> String {
+        format!(
+            "(do (def SC2 100) (def M2 (bit-shift-left 1 24)) (def redop2 +) \
+               (defn adv2 [{{:keys [num den] :as s}} t] \
+                 (loop [q (:queue s) avg (:mean s) now ({clock} s)] \
+                   (if (> now t) \
+                     (assoc s {q_put} q :mean avg {clock} now) \
+                     (if (pos? q) \
+                       (recur (dec q) avg (inc now)) \
+                       (recur q (quot (* avg (- den num)) den) (inc now)))))) \
+               (defn arr2 [{{:keys [num den lo hi pnum pden limit queue mean hits seed] :as s}}] \
+                 (let [mean (quot (+ (* mean (- den num)) (* num queue SC2)) den)] \
+                   (cond (= queue limit) [(assoc s :mean mean :hits 0) \"shed\"] \
+                         (< mean (* lo SC2)) [(assoc s :mean mean :queue (inc queue) :hits 0) \"keep\"] \
+                         (>= mean (* hi SC2)) [(assoc s :mean mean :hits 0) {shed3}] \
+                         :otherwise (let [hits (inc hits) a (- mean (* lo SC2)) r (* (- hi lo) SC2)] \
+                           (if (>= (* hits pnum a) (* pden r)) \
+                             [(assoc s :mean mean :hits 0) \"shed\"] \
+                             (let [seed (mod (+ (* 69069 seed) 1) M2)] \
+                               (if (< (* seed (- (* pden r) (* hits pnum a))) (* M2 pnum a)) \
+                                 [(assoc s :mean mean :hits 0 :seed seed) \"shed\"] \
+                                 [(assoc s :mean mean :queue (inc queue) :hits hits :seed seed) \"keep\"]))))))) \
+               (defn run2 [st xs] (reduce (fn [[st o] t] (let [[st2 line] (arr2 (adv2 st t))] [st2 (conj o line)])) [st []] xs)))"
+        )
+    }
+
+    #[test]
+    fn redgw_takes_names_from_the_program() {
+        // Any field keywords, verdict lines, LCG literals and `cond`
+        // default fuse (captured from the source, then reused); a
+        // field two roles share, or a role spelled two ways, is a
+        // different program and stays ordinary. Every variant agrees
+        // with forced ordinary (a rebound `+` breaks a bypassed site).
+        let mut eval = crate::boot();
+        let st = "{:num 2 :den 16 :lo 5 :hi 50 :pnum 3 :pden 7 :limit 4 :queue 1 :mean 100 :hits 0 :seed 7 :clock 0}";
+        let check = format!(
+            "(= (run2 {st} (range 0 60 3)) (with-redefs [+ (fn [a b] (redop2 a b))] (run2 {st} (range 0 60 3))))"
+        );
+        for (clock, q_put, shed3, native) in [
+            (":clock", ":queue", "\"shed\"", true),
+            (":hits", ":queue", "\"shed\"", false),
+            (":clock", ":q", "\"shed\"", false),
+            (":clock", ":queue", "\"Shed\"", false),
+        ] {
+            eval.eval_source(&red_named_277(clock, q_put, shed3))
+                .unwrap();
+            let ran_before = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                eval.eval_source(&check).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{clock} {q_put} {shed3}"
+            );
+            let ran_after = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(ran_after > ran_before, native, "{clock} {q_put} {shed3}");
+        }
+        // The lines are the program's own strings.
+        let lines = format!("(every? #{{\"shed\" \"keep\"}} (second (run2 {st} (range 0 60 3))))");
+        assert_eq!(
+            eval.eval_source(&lines).unwrap().last(),
+            Some(&Value::Bool(true))
+        );
+    }
+
     #[test]
     fn bfs_loop_fuses_distances_277() {
         // The adjacency-BFS fuses and answers distances.
@@ -22512,6 +22625,7 @@ mod tests {
         // Near-miss builders decline every matcher arm.
         eval.eval_source(
             "(do (defn tsb-at [toks pos] (if (= (nth toks pos) \"@\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-at toks (inc pos)) [r p2] (tsb-at toks p1)] [[v l r] p2]))) \
+             (defn tsb-num [toks pos] (if (= (nth toks pos) 0) [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-num toks (inc pos)) [r p2] (tsb-num toks p1)] [[v l r] p2]))) \
              (defn tsb-nil [toks pos] (if (= (nth toks pos) \"#\") nil (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-nil toks (inc pos)) [r p2] (tsb-nil toks p1)] [[v l r] p2]))) \
              (defn tsb-3 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos) 0] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-3 toks (inc pos)) [r p2] (tsb-3 toks p1)] [[v l r] p2]))) \
              (defn tsb-0 [toks pos] (if (= (nth toks pos) \"#\") [0 (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-0 toks (inc pos)) [r p2] (tsb-0 toks p1)] [[v l r] p2]))) \
@@ -22546,8 +22660,21 @@ mod tests {
             )",
         )
         .unwrap();
+        // Any string null token fuses (the source's own literal).
+        let at_before = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            eval.eval_source("(tsb-at [\"1\" \"@\" \"@\"] 0)")
+                .unwrap()
+                .last(),
+            eval.eval_source("[[1 nil nil] 3]").unwrap().last(),
+        );
+        let at_after = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            at_after > at_before,
+            "a non-# null token never ran natively"
+        );
         for src in [
-            "(= (tsb-at [\"1\" \"@\" \"@\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-num [0] 0) [nil 1])",
             "(= (tsb-nil [\"#\"] 0) nil)",
             "(= (tsb-3 [\"#\"] 0) [nil 1 0])",
             "(= (tsb-0 [\"#\"] 0) [0 1])",
