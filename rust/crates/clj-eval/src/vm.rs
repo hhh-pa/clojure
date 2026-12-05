@@ -8333,7 +8333,9 @@ fn ts_vec3(v: i64, l: Value, r: Value) -> Value {
 /// unparsable token, past the depth cap) runs the ordinary body
 /// over the same args — the scan is pure, so the abort answers
 /// exactly like the source call, errors included.
-fn ts_build_run(toks: &Vector, mut idx: usize, null_tok: &str) -> Option<Value> {
+pub(crate) fn ts_build_run(toks: &Vector, mut idx: usize, null_tok: &str) -> Option<Value> {
+    #[cfg(test)]
+    TSBUILD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut stack: Vec<(i64, Option<Value>)> = Vec::new();
     let mut node: Option<Value> = None;
     loop {
@@ -8385,18 +8387,41 @@ fn ts_walk(
     fallback: &LoopCode,
     tomb: &Value,
 ) -> Result<Value, Signal> {
+    match ts_drain(q0, acc0, tomb) {
+        TsDrain::Done(v) => Ok(v),
+        TsDrain::Seed(q, acc) => run_loop_seeded2(ev, f, fallback, q, acc),
+    }
+}
+
+/// A level-order drain's outcome (see [`ts_drain`]): the loop's
+/// answer, or the state to seed the ordinary loop with.
+pub(crate) enum TsDrain {
+    Done(Value),
+    Seed(Value, Value),
+}
+
+/// Drain a level-order queue natively (see [`ts_walk`]): nils
+/// append `tomb`, `[v l r]` int nodes their printed value and
+/// queue their kids; a non-queue/non-vector start or an exotic
+/// node hands back the state reached so far.
+pub(crate) fn ts_drain(q0: Value, acc0: Value, tomb: &Value) -> TsDrain {
     use crate::coll::as_queue;
-    let (Some(q), Value::Vector(acc_v)) = (as_queue(&q0), &acc0) else {
-        return run_loop_seeded2(ev, f, fallback, q0, acc0);
+    let start = match (as_queue(&q0), &acc0) {
+        (Some(q), Value::Vector(acc_v)) => Some((q.clone(), acc_v.clone())),
+        _ => None,
+    };
+    let Some((mut queue, mut acc)) = start else {
+        return TsDrain::Seed(q0, acc0);
     };
     #[cfg(test)]
     TSLEVEL_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut queue = q.clone();
     // The accumulator grows through the owned `push_back` (never a
     // side buffer plus `from_vec`, whose transient doubles a long
     // level order): the same peak the `conj` chain holds.
-    let mut acc = acc_v.clone();
     let mut touched = false;
+    let seed = |queue: clj_value::QueueValue, acc: clj_value::Vector| {
+        TsDrain::Seed(Value::Extension(Arc::new(queue)), Value::Vector(acc))
+    };
     while !queue.is_empty() {
         let u = queue.peek();
         if matches!(u, Value::Nil) {
@@ -8404,17 +8429,17 @@ fn ts_walk(
             acc = acc.push_back(tomb.clone());
         } else {
             let Value::Vector(uv) = &u else {
-                return ts_seed(ev, f, fallback, queue, acc);
+                return seed(queue, acc);
             };
             if uv.len() != 3 {
-                return ts_seed(ev, f, fallback, queue, acc);
+                return seed(queue, acc);
             }
             // `len` is 3: every `get` lands.
             let v = uv.get(0).expect("len checked");
             let l = uv.get(1).expect("len checked");
             let r = uv.get(2).expect("len checked");
             let Value::Int(n) = v else {
-                return ts_seed(ev, f, fallback, queue, acc);
+                return seed(queue, acc);
             };
             queue.pop_mut();
             queue.push_mut(l);
@@ -8424,28 +8449,10 @@ fn ts_walk(
         touched = true;
     }
     if touched {
-        Ok(Value::Vector(acc))
+        TsDrain::Done(Value::Vector(acc))
     } else {
-        Ok(acc0)
+        TsDrain::Done(acc0)
     }
-}
-
-/// Seed the ordinary loop with a half-drained queue plus the
-/// accumulator so far (see [`ts_walk`]).
-fn ts_seed(
-    ev: &mut Evaluator,
-    f: &mut Frame<'_>,
-    fallback: &LoopCode,
-    queue: clj_value::QueueValue,
-    acc: clj_value::Vector,
-) -> Result<Value, Signal> {
-    run_loop_seeded2(
-        ev,
-        f,
-        fallback,
-        Value::Extension(Arc::new(queue)),
-        Value::Vector(acc),
-    )
 }
 
 /// The arity a call with `argc` args runs (an exact fixed arity
@@ -10976,8 +10983,6 @@ impl Compiler {
             let Ok(idx) = usize::try_from(*pos) else {
                 return ordinary(ev, f);
             };
-            #[cfg(test)]
-            TSBUILD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match ts_build_run(toks, idx, &null_tok) {
                 Some(v) => Ok(v),
                 None => ordinary(ev, f),
@@ -17079,7 +17084,7 @@ static TSLEVEL_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Native level-order drains executed (test-only runtime witness).
 #[cfg(test)]
-static TSLEVEL_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TSLEVEL_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Fused preorder tree builds compiled (test-only witness).
 #[cfg(test)]
@@ -17087,7 +17092,7 @@ static TSBUILD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Native preorder builds executed (test-only runtime witness).
 #[cfg(test)]
-static TSBUILD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TSBUILD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fused xis compiled (test-only witness).
 #[cfg(test)]
@@ -17964,10 +17969,10 @@ fn cmp_parts(
 /// index `q`. Every direct call in the shape joins `sites`, so a
 /// rebound core op falls back.
 /// A level-order queue loop's matched parts (see [`try_ts_level`]).
-struct TsLevel<'e> {
-    q_init: &'e Expr,
-    acc_init: &'e Expr,
-    tomb: Value,
+pub(crate) struct TsLevel<'e> {
+    pub(crate) q_init: &'e Expr,
+    pub(crate) acc_init: &'e Expr,
+    pub(crate) tomb: Value,
     sites: Vec<Arc<DirectCall>>,
 }
 
@@ -17976,7 +17981,7 @@ struct TsLevel<'e> {
 /// (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))`
 /// with `q`/`acc`/`u` consecutive at `base` (every direct call
 /// joins `sites`, so a rebound core op falls back).
-fn ts_shape<'e>(
+pub(crate) fn ts_shape<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
     base: usize,
@@ -18165,12 +18170,12 @@ fn ts_nth(nth_e: &Expr, base: usize, idx: i64, sites: &mut Vec<Arc<DirectCall>>)
 }
 
 /// A preorder tree build's matched parts (see [`ts_build_shape`]).
-struct TsBuild {
+pub(crate) struct TsBuild {
     sites: Vec<Arc<DirectCall>>,
-    self_var: Var,
+    pub(crate) self_var: Var,
     static_var: Var,
     /// The null token the source compares each token against.
-    null_tok: Arc<str>,
+    pub(crate) null_tok: Arc<str>,
 }
 
 /// Match `(fn [toks pos] (if (= (nth toks pos) NULL) [nil (inc
@@ -18178,7 +18183,7 @@ struct TsBuild {
 /// toks (inc pos)) [r p2] (SELF toks p1)] [[v l r] p2])))` with
 /// the params at `base` (every direct call joins `sites`, so a
 /// rebound core op falls back; the two self-calls name one var).
-fn ts_build_shape(arity: &Arity, base: usize) -> Option<TsBuild> {
+pub(crate) fn ts_build_shape(arity: &Arity, base: usize) -> Option<TsBuild> {
     if arity.rest.is_some() {
         return None;
     }

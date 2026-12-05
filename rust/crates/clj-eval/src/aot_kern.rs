@@ -47,9 +47,10 @@ use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
     KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames,
-    bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, memo_rec_match, memo_store,
-    nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape,
-    pt_triangle_shape, redgw_exec, redgw_static_match, table_probe_exact, table_probe_scan,
+    TsDrain, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, memo_rec_match,
+    memo_store, nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape, pt_build,
+    pt_build_shape, pt_triangle_shape, redgw_exec, redgw_static_match, table_probe_exact,
+    table_probe_scan, ts_build_run, ts_build_shape, ts_drain, ts_shape,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -67,6 +68,8 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-kd?", native_kd_ok),
     ("__k-kd", native_kd),
     ("__k-bfs", native_bfs),
+    ("__k-ts", native_ts),
+    ("__k-tsb", native_tsb),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -460,6 +463,7 @@ fn rewrite_fn(
     let body = nq_rewrite(eval, arity, self_id)
         .or_else(|| pt_rewrite(eval, arity, self_id, fns))
         .or_else(|| kd_rewrite(eval, arity, self_id, fns))
+        .or_else(|| tsb_rewrite(eval, arity, self_id))
         .or_else(|| memo_rewrite(eval, arity, self_id))?;
     Some(FunExpr {
         display: fun.display.clone(),
@@ -1324,7 +1328,7 @@ fn loop_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     let Expr::Loop { bindings, body } = e else {
         return None;
     };
-    bfs_rewrite(eval, e, bindings, body, vis)
+    bfs_rewrite(eval, e, bindings, body, vis).or_else(|| ts_rewrite(eval, e, bindings, body, vis))
 }
 
 /// A two-binding loop's ordinary road as a callback: `(fn* [a b]
@@ -1401,6 +1405,95 @@ fn native_bfs(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> 
             .call(callback, &[q0.clone(), d0.clone()])
             .map_err(crate::ns::signal_to_native),
     }
+}
+
+/// `(__k-ts Q0 ACC0 TOMB CALLBACK)` for a level-order queue loop
+/// (see `vm::ts_shape`).
+fn ts_rewrite(
+    eval: &mut Evaluator,
+    e: &Expr,
+    bindings: &[(Pattern, Expr)],
+    body: &[Expr],
+    vis: usize,
+) -> Option<Expr> {
+    let shape = ts_shape(bindings, body, vis)?;
+    let (q0, acc0, tomb) = (
+        shape.q_init.clone(),
+        shape.acc_init.clone(),
+        shape.tomb.clone(),
+    );
+    let callback = loop_callback(eval, e, vis)?;
+    let template = analyze(eval, "(fn* [] (clojure.core/__k-ts :q0 :acc0 :tomb :cb))")?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "q0" => Some(q0.clone()),
+        "acc0" => Some(acc0.clone()),
+        "tomb" => Some(Expr::Literal(tomb.clone())),
+        "cb" => Some(callback.clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-ts q0 acc0 tomb callback)`: the native drain
+/// (`vm::ts_drain`), else the ordinary loop seeded with the state
+/// it reached.
+fn native_ts(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [q0, acc0, tomb, callback] = args else {
+        return Err(NativeError::arity("clojure.core/__k-ts", args.len()));
+    };
+    match ts_drain(q0.clone(), acc0.clone(), tomb) {
+        TsDrain::Done(v) => Ok(v),
+        TsDrain::Seed(q, acc) => ev
+            .call(callback, &[q, acc])
+            .map_err(crate::ns::signal_to_native),
+    }
+}
+
+// ---- preorder tree build --------------------------------------------
+
+/// `(__k-tsb toks pos NULL (fn* [toks pos] BODY))` for a preorder
+/// token tree build (see `vm::ts_build_shape`).
+fn tsb_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr> {
+    let shape = ts_build_shape(arity, 0)?;
+    if shape.self_var.id != self_id {
+        return None;
+    }
+    let null = Value::Str(shape.null_tok.to_string().into());
+    let body = shifted(&arity.body[0], 2)?;
+    let template = analyze(
+        eval,
+        "(fn* [a0 a1] (clojure.core/__k-tsb a0 a1 :null (fn* [b0 b1] :body)))",
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "null" => Some(Expr::Literal(null.clone())),
+        "body" => Some(body.clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-tsb toks pos null callback)`: the native build
+/// (`vm::ts_build_run`) over a token vector from a non-negative
+/// int position, else the ordinary body.
+fn native_tsb(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [toks, pos, null, callback] = args else {
+        return Err(NativeError::arity("clojure.core/__k-tsb", args.len()));
+    };
+    if let (Value::Vector(t), Value::Int(p), Value::Str(n)) = (toks, pos, null) {
+        if let Some(v) = usize::try_from(*p).ok().and_then(|i| ts_build_run(t, i, n)) {
+            return Ok(v);
+        }
+    }
+    ev.call(callback, &[toks.clone(), pos.clone()])
+        .map_err(crate::ns::signal_to_native)
 }
 
 #[cfg(test)]
@@ -2150,5 +2243,75 @@ mod tests {
         }
         locals(&out, &mut reads);
         assert_eq!(reads, [0, 6, 0, 7]);
+    }
+
+    const TS: &str = "(defn tsbfs [root]
+       (loop [q (conj clojure.lang.PersistentQueue/EMPTY root) acc []]
+         (if (empty? q) acc
+           (let [u (peek q)]
+             (if (nil? u)
+               (recur (pop q) (conj acc \"#\"))
+               (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0)))))))))";
+
+    #[test]
+    fn ts_rewrite_drains_with_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(TS);
+        assert_eq!(sites, ["__k-ts"]);
+        let mut plain = boot();
+        plain.eval_source(TS).expect("plain");
+        let before = crate::vm::TSLEVEL_RAN.load(Ordering::Relaxed);
+        for call in [
+            "(tsbfs [1 [2 nil nil] [3 nil nil]])",
+            "(tsbfs nil)",
+            "(tsbfs [\"s\" nil nil])",
+            "(try (tsbfs [1 2]) (catch Exception e (ex-message e)))",
+        ] {
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, call),
+                "{call}"
+            );
+        }
+        assert!(crate::vm::TSLEVEL_RAN.load(Ordering::Relaxed) > before);
+        assert_eq!(
+            src_str(
+                &mut eval,
+                "(clojure.core/__k-ts [] [] \"#\" (fn [q a] :seeded))"
+            ),
+            ":seeded"
+        );
+        assert!(eval.eval_source("(clojure.core/__k-ts 1)").is_err());
+    }
+
+    const TSB: &str = "(defn ts-build [toks pos]
+       (if (= (nth toks pos) \"#\")
+         [nil (inc pos)]
+         (let [v (Long/parseLong (nth toks pos))
+               [l p1] (ts-build toks (inc pos))
+               [r p2] (ts-build toks p1)]
+           [[v l r] p2])))";
+
+    #[test]
+    fn tsb_rewrite_builds_with_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(TSB);
+        assert_eq!(sites, ["__k-tsb"]);
+        let mut plain = boot();
+        plain.eval_source(TSB).expect("plain");
+        let before = crate::vm::TSBUILD_RAN.load(Ordering::Relaxed);
+        for call in [
+            "(ts-build [\"1\" \"2\" \"#\" \"#\" \"3\" \"#\" \"#\"] 0)",
+            "(ts-build [\"#\"] 0)",
+            "(try (ts-build [\"x\" \"#\" \"#\"] 0) (catch Exception e (ex-message e)))",
+            "(try (ts-build [\"1\" \"#\"] -1) (catch Exception e (ex-message e)))",
+            "(try (ts-build (list \"1\" \"#\" \"#\") 0) (catch Exception e (ex-message e)))",
+        ] {
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, call),
+                "{call}"
+            );
+        }
+        assert!(crate::vm::TSBUILD_RAN.load(Ordering::Relaxed) > before);
+        assert!(eval.eval_source("(clojure.core/__k-tsb 1)").is_err());
     }
 }
