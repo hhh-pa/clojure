@@ -46,9 +46,10 @@ use crate::eval::Evaluator;
 use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
-    MemoRecTable, NqBase, QueenKey, QueenOp, RedNames, memo_rec_match, memo_store,
-    nq_backtrack_shape, nq_start, probe_table_shape, redgw_exec, redgw_static_match,
-    table_probe_exact, table_probe_scan,
+    KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames, kd_find_arity,
+    memo_rec_match, memo_store, nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape,
+    pt_build, pt_build_shape, pt_triangle_shape, redgw_exec, redgw_static_match, table_probe_exact,
+    table_probe_scan,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -62,6 +63,7 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-redgw", native_redgw),
     ("__k-probe-ok?", native_probe_ok),
     ("__k-probe-get", native_probe_get),
+    ("__k-pt", native_pt),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -79,7 +81,7 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
     }
     // The program's own single-arity fns by var id, as written
     // (call-site kernels match their callees' bodies).
-    let mut fns: HashMap<u64, Arity> = HashMap::new();
+    let mut fns: HashMap<u64, Arc<[Arity]>> = HashMap::new();
     for u in &front.units[front.lib_units..] {
         if let Expr::Def {
             sym,
@@ -89,9 +91,7 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
         {
             let id = eval.registry.intern(sym);
             if let (Expr::Fn(fun), Some(1)) = (init.as_ref(), defs.get(&id)) {
-                if let [arity] = &fun.arities[..] {
-                    fns.insert(id, arity.clone());
-                }
+                fns.insert(id, Arc::clone(&fun.arities));
             }
         }
     }
@@ -112,7 +112,7 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
         let Expr::Fn(fun) = init.as_ref() else {
             continue;
         };
-        if let Some(new) = rewrite_fn(eval, fun, id) {
+        if let Some(new) = rewrite_fn(eval, fun, id, &fns) {
             let Expr::Def {
                 init: Some(init), ..
             } = &mut front.units[i].expr
@@ -123,7 +123,10 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
             n += 1;
         }
     }
-    let arity_of = |id: u64| fns.get(&id).cloned();
+    let arity_of = |id: u64| match fns.get(&id).map(|a| &a[..]) {
+        Some([one]) => Some(one.clone()),
+        _ => None,
+    };
     for u in &mut front.units[front.lib_units..] {
         walk_mut(&mut u.expr, &mut |e| match e {
             Expr::DirectNative(call) => {
@@ -144,57 +147,144 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
     n
 }
 
-/// Visit `e` and its sub-expressions in the forms a kernel site
-/// sits under (`def`, `do`, `if`, `let`, `loop`, `fn`, calls,
-/// vector literals, `try`), outermost first; `f` returning `true` stops
-/// the descent below that node (it was replaced).
+/// Visit `e` and every sub-expression (the forms
+/// `aot_front::for_each_child` visits), outermost first; `f`
+/// returning `true` stops the descent below that node (it was
+/// replaced, or is a leaf it handled).
 fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
     if f(e) {
         return;
     }
+    let all = |xs: &mut [Expr], f: &mut dyn FnMut(&mut Expr) -> bool| {
+        xs.iter_mut().for_each(|x| walk_mut(x, f));
+    };
     match e {
-        Expr::Def { init: Some(x), .. } => walk_mut(x, f),
-        Expr::Do(items) | Expr::VecLit(items, _) => items.iter_mut().for_each(|x| walk_mut(x, f)),
+        Expr::Def { init, meta, .. } => {
+            if let Some(x) = init {
+                walk_mut(x, f);
+            }
+            if let Some(pairs) = meta.as_deref_mut() {
+                walk_pairs(pairs, f);
+            }
+        }
+        Expr::Do(xs)
+        | Expr::VecLit(xs, _)
+        | Expr::SetLit(xs, _)
+        | Expr::Recur(xs)
+        | Expr::WithOutStr { body: xs, .. }
+        | Expr::DelayStar { body: xs, .. }
+        | Expr::Sync { body: xs }
+        | Expr::Io { body: xs } => all(xs, f),
+        Expr::LazySeqStar { body } => all(Arc::make_mut(body).as_mut_slice(), f),
+        Expr::Throw(x) | Expr::Time { expr: x } | Expr::Set { val: x, .. } => walk_mut(x, f),
         Expr::If { test, then, els } => {
             walk_mut(test, f);
             walk_mut(then, f);
             walk_mut(els, f);
         }
+        Expr::Invoke { head, args, .. } => {
+            walk_mut(head, f);
+            all(args, f);
+        }
+        Expr::DirectNative(call) => all(&mut call.args, f),
+        Expr::MapLit(pairs, _) => walk_pairs(pairs, f),
         Expr::Let { bindings, body } => {
             bindings.iter_mut().for_each(|(_, x)| walk_mut(x, f));
-            body.iter_mut().for_each(|x| walk_mut(x, f));
+            all(body, f);
         }
         Expr::Loop { bindings, body } => {
             bindings.iter_mut().for_each(|(_, x)| walk_mut(x, f));
             let mut b = body.to_vec();
-            b.iter_mut().for_each(|x| walk_mut(x, f));
+            all(&mut b, f);
             *body = b.into();
         }
-        Expr::Fn(fun) => {
-            let mut arities = fun.arities.to_vec();
-            for a in &mut arities {
-                a.body.iter_mut().for_each(|x| walk_mut(x, f));
-            }
-            fun.arities = arities.into();
+        Expr::LetFn { fns, body } => {
+            fns.iter_mut().for_each(|(_, fun)| walk_fun(fun, f));
+            all(body, f);
         }
-        Expr::Invoke { head, args, .. } => {
-            walk_mut(head, f);
-            args.iter_mut().for_each(|x| walk_mut(x, f));
-        }
-        Expr::DirectNative(call) => call.args.iter_mut().for_each(|x| walk_mut(x, f)),
+        Expr::Fn(fun) | Expr::BoundFn { fun, .. } | Expr::DefMacro { fun, .. } => walk_fun(fun, f),
         Expr::Try {
             body,
             catches,
             finally_body,
         } => {
-            body.iter_mut().for_each(|x| walk_mut(x, f));
+            all(body, f);
             for c in catches {
-                c.body.iter_mut().for_each(|x| walk_mut(x, f));
+                all(&mut c.body, f);
             }
-            finally_body.iter_mut().for_each(|x| walk_mut(x, f));
+            all(finally_body, f);
+        }
+        Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => {
+            pairs.iter_mut().for_each(|(_, x)| walk_mut(x, f));
+            all(body, f);
+        }
+        Expr::WithBindings { map: x, body }
+        | Expr::WithInStr { s: x, body, .. }
+        | Expr::Locking { lockee: x, body } => {
+            walk_mut(x, f);
+            all(body, f);
+        }
+        Expr::Assert { test, message, .. } => {
+            walk_mut(test, f);
+            if let Some(m) = message {
+                walk_mut(m, f);
+            }
+        }
+        Expr::CaseStar {
+            expr,
+            default,
+            cases,
+            ..
+        } => {
+            walk_mut(expr, f);
+            walk_mut(default, f);
+            for (_, test, then) in cases {
+                walk_mut(test, f);
+                walk_mut(then, f);
+            }
         }
         _ => {}
     }
+}
+
+fn walk_pairs(pairs: &mut [(Expr, Expr)], f: &mut dyn FnMut(&mut Expr) -> bool) {
+    for (k, v) in pairs {
+        walk_mut(k, f);
+        walk_mut(v, f);
+    }
+}
+
+fn walk_fun(fun: &mut FunExpr, f: &mut dyn FnMut(&mut Expr) -> bool) {
+    let mut arities = fun.arities.to_vec();
+    for a in &mut arities {
+        a.body.iter_mut().for_each(|x| walk_mut(x, f));
+    }
+    fun.arities = arities.into();
+}
+
+/// `body` with every local slot moved up `by` (a callback fn's
+/// params sit past the enclosing arity's), checked against the
+/// complete read-only walk (`None` if any local stayed put).
+fn shifted(body: &Expr, by: usize) -> Option<Expr> {
+    fn locals(e: &Expr, out: &mut Vec<usize>) {
+        if let Expr::Local(i) = e {
+            out.push(*i);
+        }
+        for_each_child(e, &mut |c| locals(c, out));
+    }
+    let mut out = body.clone();
+    walk_mut(&mut out, &mut |x| {
+        let Expr::Local(i) = x else {
+            return false;
+        };
+        *i += by;
+        true
+    });
+    let (mut before, mut after) = (Vec::new(), Vec::new());
+    locals(body, &mut before);
+    locals(&out, &mut after);
+    let moved = before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| a + by == *b);
+    moved.then_some(out)
 }
 
 /// Whether any unit can rebind a var at run time (the rewrites bake
@@ -259,11 +349,18 @@ const REBINDERS: [&str; 9] = [
 
 /// One fn's rewrite: its single top-level arity (`base` 0) when a
 /// kernel shape matches over the fn's own var `self_id`.
-fn rewrite_fn(eval: &mut Evaluator, fun: &FunExpr, self_id: u64) -> Option<FunExpr> {
+fn rewrite_fn(
+    eval: &mut Evaluator,
+    fun: &FunExpr,
+    self_id: u64,
+    fns: &HashMap<u64, Arc<[Arity]>>,
+) -> Option<FunExpr> {
     let [arity] = &fun.arities[..] else {
         return None;
     };
-    let body = nq_rewrite(eval, arity, self_id).or_else(|| memo_rewrite(eval, arity, self_id))?;
+    let body = nq_rewrite(eval, arity, self_id)
+        .or_else(|| pt_rewrite(eval, arity, self_id, fns))
+        .or_else(|| memo_rewrite(eval, arity, self_id))?;
     Some(FunExpr {
         display: fun.display.clone(),
         arities: Arc::from(vec![Arity {
@@ -877,6 +974,99 @@ fn native_probe_get(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
     }
 }
 
+// ---- partition tree ------------------------------------------------
+
+/// `(__k-pt pts idx SHAPE (fn* [pts idx] BODY))` for a partition
+/// build arity (see `vm::pt_build_shape`) whose bisect and
+/// triangle helpers are the program's own defns of the matched
+/// shapes over core `min`/`max`; `SHAPE` holds the map keys and
+/// flags, the callback runs the ordinary body for exotic nodes.
+fn pt_rewrite(
+    eval: &mut Evaluator,
+    arity: &Arity,
+    self_id: u64,
+    fns: &HashMap<u64, Arc<[Arity]>>,
+) -> Option<Expr> {
+    let shape = pt_build_shape(arity, 0)?;
+    if shape.self_var.id != self_id {
+        return None;
+    }
+    let code = |v: &clj_value::Var| fns.get(&v.id).cloned();
+    pt_bisect_shape(kd_find_arity(&code(&shape.bisect_var), 3)?)?;
+    let tri_code = code(&shape.tri_var);
+    let tri = pt_triangle_shape(kd_find_arity(&tri_code, 2)?)?;
+    let roles = ["min", "max", "min", "max"];
+    if !tri
+        .minmax
+        .iter()
+        .zip(roles)
+        .all(|(v, r)| is_core(v) && v.sym.name() == r)
+    {
+        return None;
+    }
+    let mut items: Vec<Value> = shape.leaf_keys.to_vec();
+    items.extend([shape.leaf_flag.clone(), shape.leaf_count.clone()]);
+    items.extend(shape.node_keys.iter().cloned());
+    items.extend([shape.node_flag.clone(), shape.wleaf_kw.clone()]);
+    let lit = Value::Vector(Vector::from_vec(items));
+    let body = shifted(&arity.body[0], 2)?;
+    let template = analyze(
+        eval,
+        "(fn* [a0 a1] (clojure.core/__k-pt a0 a1 :shape (fn* [b0 b1] :body)))",
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "shape" => Some(Expr::Literal(lit.clone())),
+        "body" => Some(body.clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-pt pts idx shape body-fn)`: the native partition build
+/// (`vm::pt_build`), the callback for exotic nodes.
+fn native_pt(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [pts, idx, Value::Vector(shape), body] = args else {
+        return Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-pt: declined args".into(),
+        ));
+    };
+    let v: Vec<Value> = shape.iter().collect();
+    let [
+        l0,
+        l1,
+        l2,
+        leaf_flag,
+        leaf_count,
+        n0,
+        n1,
+        n2,
+        node_flag,
+        wleaf,
+    ] = v.as_slice()
+    else {
+        return Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-pt: malformed shape".into(),
+        ));
+    };
+    let ctx = PtCtx {
+        pts: pts.clone(),
+        leaf_keys: [l0.clone(), l1.clone(), l2.clone()],
+        leaf_flag: leaf_flag.clone(),
+        leaf_count: leaf_count.clone(),
+        node_keys: [n0.clone(), n1.clone(), n2.clone()],
+        node_flag: node_flag.clone(),
+        wleaf: wleaf.clone(),
+        body: KernBody::Fn(body.clone()),
+    };
+    pt_build(ev, &ctx, idx).map_err(crate::ns::signal_to_native)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1381,5 +1571,83 @@ mod tests {
             eval.eval_source("(clojure.core/__k-probe-get nil 0)")
                 .is_err()
         );
+    }
+
+    const PT: &str = "(defn pt-b [pts idx ax]
+       (if (<= (count idx) 1) [idx]
+         (let [srt (vec (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i) (- 1 ax)) i]) idx))
+               mid (quot (+ (count srt) 1) 2)]
+           [(subvec srt 0 mid) (subvec srt mid)])))
+     (defn pt-t [pts idx]
+       (let [xs (map (fn [%] (nth (nth pts %) 0)) idx)
+             ys (map (fn [%] (nth (nth pts %) 1)) idx)
+             xmin (apply min xs) xmax (apply max xs)
+             ymin (apply min ys) ymax (apply max ys)
+             w (- xmax xmin) h (- ymax ymin)]
+         [xmin ymin (+ xmax h 1) ymin xmin (+ ymax w 1)]))
+     (defn pt-u [pts idx]
+       (if (= (count idx) 1)
+         {:leaf true :pt (nth pts (first idx)) :count 1}
+         (let [classes (vec (mapcat (fn [c] (pt-b pts c 1)) (pt-b pts idx 0)))
+               kids (mapv (fn [c] (let [u (pt-u pts c)] [(when-not (:leaf u) (pt-t pts c)) u])) classes)]
+           {:leaf false :kids kids :count (count idx)})))
+     (def pt-pts [[0 0] [10 0] [0 10] [10 10] [5 5] [3 7]])
+     (def pt-sb sort-by)";
+
+    #[test]
+    fn pt_rewrite_builds_with_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(PT);
+        assert_eq!(sites, ["__k-pt"]);
+        let mut plain = boot();
+        plain.eval_source(PT).expect("plain");
+        let before = crate::vm::PT_RAN.load(Ordering::Relaxed);
+        for call in [
+            "(pt-u pt-pts [0 1 2 3])",
+            "(pt-u pt-pts [0 1 2 3 4 5])",
+            "(pt-u pt-pts [2])",
+            "(pt-u pt-pts (quote (0 1)))",
+            "(try (pt-u [[0 0] [\"a\" 1]] [0 1]) (catch Exception e (ex-message e)))",
+        ] {
+            let ordinary = format!("(with-redefs [sort-by (fn [f c] (pt-sb f c))] {call})");
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, &ordinary),
+                "{call}"
+            );
+        }
+        assert!(crate::vm::PT_RAN.load(Ordering::Relaxed) > before);
+        // Other helpers (a non-bisect, a non-core extremum, a
+        // helper defined twice) keep the ordinary build.
+        for other in [
+            PT.replace("[(subvec srt 0 mid) (subvec srt mid)]", "[srt]"),
+            PT.replace("(apply min xs)", "(apply max xs)"),
+            format!("{PT} (defn pt-t [pts idx] [])"),
+        ] {
+            assert!(rewritten_eval(&other).1.is_empty(), "{other}");
+        }
+    }
+
+    #[test]
+    fn pt_entry_point_checks_its_shape() {
+        let (mut eval, _) = rewritten_eval(PT);
+        for bad in [
+            "(clojure.core/__k-pt pt-pts [0 1] :shape identity)",
+            "(clojure.core/__k-pt pt-pts [0 1] [:leaf] identity)",
+        ] {
+            assert!(eval.eval_source(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shifted_moves_every_local_or_declines() {
+        let mut eval = boot();
+        let e = analyze(
+            &mut eval,
+            "(fn* [a b] (let [c {a b}] (case a 1 #{c} (loop [d c] (recur (lazy-seq [d]))))))",
+        )
+        .expect("analyzed");
+        let Expr::Fn(fun) = e else { panic!("fn") };
+        let body = &fun.arities[0].body[0];
+        assert!(shifted(body, 3).is_some());
     }
 }

@@ -3054,7 +3054,7 @@ fn kd_self_var<'e>(els: &'e Expr) -> Option<KdElseParts<'e>> {
 }
 
 /// The serving arity of a helper's code (fixed symbols, no rest).
-fn kd_find_arity(code: &Option<Arc<[Arity]>>, n: usize) -> Option<&Arity> {
+pub(crate) fn kd_find_arity(code: &Option<Arc<[Arity]>>, n: usize) -> Option<&Arity> {
     code.as_ref()?.iter().find(|a| {
         a.rest.is_none()
             && a.fixed.len() == n
@@ -3195,7 +3195,7 @@ enum PtKey {
 
 /// A matched bisect helper (see `pt_bisect_shape`): top-level
 /// `[pts idx ax]`, tuple sort plus subvec split.
-struct PtBisect<'e> {
+pub(crate) struct PtBisect<'e> {
     sites: Vec<&'e DirectCall>,
 }
 
@@ -3344,7 +3344,7 @@ fn pt_bisect_splits<'e>(b: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<
     Some(())
 }
 
-fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
+pub(crate) fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
     let body = kd_helper_body(arity)?;
     let Expr::If { test, then, els } = body else {
         return None;
@@ -3372,9 +3372,9 @@ fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
 
 /// A matched triangle helper (see `pt_triangle_shape`):
 /// top-level `[pts idx]`, min/max over projected coordinates.
-struct PtTriangle<'e> {
+pub(crate) struct PtTriangle<'e> {
     /// The four extremum vars in xmin/xmax/ymin/ymax order.
-    minmax: [Var; 4],
+    pub(crate) minmax: [Var; 4],
     sites: Vec<&'e DirectCall>,
 }
 
@@ -3511,7 +3511,7 @@ fn pt_tri_items<'e>(body: &'e [Expr], sites: &mut Vec<&'e DirectCall>) -> Option
     pt_tri_plus(v5, 7, 8, sites)
 }
 
-fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
+pub(crate) fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
     let body = kd_helper_body(arity)?;
     let Expr::Let { bindings, body } = body else {
         return None;
@@ -3527,16 +3527,16 @@ fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
 /// A matched partition build (see `pt_build_shape`):
 /// params `[pts idx]`, a point leaf, bisect classes, built kids,
 /// and a count node.
-struct PtBuild<'e> {
-    self_var: Var,
-    bisect_var: Var,
-    tri_var: Var,
-    leaf_keys: [Value; 3],
-    leaf_flag: Value,
-    leaf_count: Value,
-    node_keys: [Value; 3],
-    node_flag: Value,
-    wleaf_kw: Value,
+pub(crate) struct PtBuild<'e> {
+    pub(crate) self_var: Var,
+    pub(crate) bisect_var: Var,
+    pub(crate) tri_var: Var,
+    pub(crate) leaf_keys: [Value; 3],
+    pub(crate) leaf_flag: Value,
+    pub(crate) leaf_count: Value,
+    pub(crate) node_keys: [Value; 3],
+    pub(crate) node_flag: Value,
+    pub(crate) wleaf_kw: Value,
     sites: Vec<&'e DirectCall>,
 }
 
@@ -3821,7 +3821,7 @@ fn pt_node_map<'e>(
 
 /// Match `(if (= (count idx) 1) leaf (let [classes ... kids
 /// ...] node))` over two symbol params (else declines).
-fn pt_build_shape(arity: &Arity, base: usize) -> Option<PtBuild<'_>> {
+pub(crate) fn pt_build_shape(arity: &Arity, base: usize) -> Option<PtBuild<'_>> {
     if arity.rest.is_some() {
         return None;
     }
@@ -3876,18 +3876,45 @@ fn pt_build_shape(arity: &Arity, base: usize) -> Option<PtBuild<'_>> {
     })
 }
 
+/// A fn-level kernel's ordinary road for one node: the compiled
+/// body in a params-only frame (like the top call), or an AOT
+/// rewrite's callback fn over the same params (see `aot_kern`).
+#[derive(Clone)]
+pub(crate) enum KernBody {
+    Exec { body: Arc<Exec>, nregs: usize },
+    Fn(Value),
+}
+
+impl KernBody {
+    /// Run the ordinary body over `params`.
+    pub(crate) fn run(&self, ev: &mut Evaluator, params: &[Value]) -> Result<Value, Signal> {
+        match self {
+            KernBody::Fn(f) => ev.call(f, params),
+            KernBody::Exec { body, nregs } => {
+                let mut regs = vec![Value::Nil; *nregs];
+                regs[..params.len()].clone_from_slice(params);
+                let mut frame = Frame {
+                    regs: &mut regs,
+                    up: &[],
+                    rec: &[],
+                };
+                ev.guarded_call(|ev| body(ev, &mut frame))
+            }
+        }
+    }
+}
+
 /// A native partition run: the points, map shapes, the
 /// triangle fn vars, and the ordinary body for exotic nodes.
-struct PtCtx {
-    pts: Value,
-    leaf_keys: [Value; 3],
-    leaf_flag: Value,
-    leaf_count: Value,
-    node_keys: [Value; 3],
-    node_flag: Value,
-    wleaf: Value,
-    body: Arc<Exec>,
-    nregs: usize,
+pub(crate) struct PtCtx {
+    pub(crate) pts: Value,
+    pub(crate) leaf_keys: [Value; 3],
+    pub(crate) leaf_flag: Value,
+    pub(crate) leaf_count: Value,
+    pub(crate) node_keys: [Value; 3],
+    pub(crate) node_flag: Value,
+    pub(crate) wleaf: Value,
+    pub(crate) body: KernBody,
 }
 
 /// Runtime-matched helper state: identity baselines, the
@@ -3984,15 +4011,7 @@ fn pt_map3(ev: &mut Evaluator, keys: &[Value; 3], vals: [&Value; 3]) -> Result<V
 /// Run the ordinary body over one exotic node in a synthesized
 /// frame (params only, like the top call).
 fn pt_body_fallback(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
-    let mut regs = vec![Value::Nil; ctx.nregs];
-    regs[0] = ctx.pts.clone();
-    regs[1] = idx.clone();
-    let mut frame = Frame {
-        regs: &mut regs,
-        up: &[],
-        rec: &[],
-    };
-    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+    ctx.body.run(ev, &[ctx.pts.clone(), idx.clone()])
 }
 
 /// One native bisect over materialized index items: int
@@ -4109,7 +4128,9 @@ fn pt_triangle_native(pts: &Vector, items: &[Value]) -> Option<Value> {
 
 /// One native build level (guarded, like an ordinary call):
 /// leaf, classes, kids, node — falling back per exotic node.
-fn pt_build(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+pub(crate) fn pt_build(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+    #[cfg(test)]
+    PT_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ev.guarded_call(|ev| pt_build_inner(ev, ctx, idx))
 }
 
@@ -4638,8 +4659,7 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
 /// ordinary body for exotic inputs.
 struct BwAccCtx {
     keys: [Value; 5],
-    body: Arc<Exec>,
-    nregs: usize,
+    body: KernBody,
 }
 
 /// Read a double-or-int value as f64 (ratios and big numbers
@@ -4671,18 +4691,10 @@ fn bw_body_fallback(
     gam: &Value,
     xi: &Value,
 ) -> Result<Value, Signal> {
-    let mut regs = vec![Value::Nil; ctx.nregs];
-    regs[0] = ac.clone();
-    regs[1] = s.clone();
-    regs[2] = obs.clone();
-    regs[3] = gam.clone();
-    regs[4] = xi.clone();
-    let mut frame = Frame {
-        regs: &mut regs,
-        up: &[],
-        rec: &[],
-    };
-    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+    ctx.body.run(
+        ev,
+        &[ac.clone(), s.clone(), obs.clone(), gam.clone(), xi.clone()],
+    )
 }
 
 /// Read a matrix (vector of double rows) into nested buffers.
@@ -5297,8 +5309,7 @@ fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
 
 /// A native xis run: the ordinary body for exotic inputs.
 struct BwXisCtx {
-    body: Arc<Exec>,
-    nregs: usize,
+    body: KernBody,
 }
 
 /// Runtime-matched xi-prod state: identity baseline plus the
@@ -5474,18 +5485,10 @@ fn bw_xis_fallback(
     b: &Value,
     obs: &Value,
 ) -> Result<Value, Signal> {
-    let mut regs = vec![Value::Nil; ctx.nregs];
-    regs[0] = al.clone();
-    regs[1] = be.clone();
-    regs[2] = a.clone();
-    regs[3] = b.clone();
-    regs[4] = obs.clone();
-    let mut frame = Frame {
-        regs: &mut regs,
-        up: &[],
-        rec: &[],
-    };
-    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+    ctx.body.run(
+        ev,
+        &[al.clone(), be.clone(), a.clone(), b.clone(), obs.clone()],
+    )
 }
 
 /// A matched report helper's field keywords.
@@ -5645,8 +5648,7 @@ struct KdCtx {
     axis: Value,
     arms: [[KdArmRt; 2]; 2],
     rep: KdRepRt,
-    body: Arc<Exec>,
-    nregs: usize,
+    body: KernBody,
 }
 
 /// `(or (and (some? hi) (< hi rl)) (and (some? lo) (> lo
@@ -5671,20 +5673,11 @@ fn kd_body_fallback(
     b: [Option<i64>; 4],
     out: &mut Vec<Value>,
 ) -> Result<(), Signal> {
-    let mut regs = vec![Value::Nil; ctx.nregs];
-    regs[0] = node.clone();
-    for (i, q) in ctx.q.iter().enumerate() {
-        regs[1 + i] = Value::Int(*q);
-    }
-    for (i, bound) in b.iter().enumerate() {
-        regs[5 + i] = bound.map_or(Value::Nil, Value::Int);
-    }
-    let mut frame = Frame {
-        regs: &mut regs,
-        up: &[],
-        rec: &[],
-    };
-    let result = ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))?;
+    let mut params: SmallVec<[Value; 9]> = SmallVec::new();
+    params.push(node.clone());
+    params.extend(ctx.q.iter().map(|q| Value::Int(*q)));
+    params.extend(b.iter().map(|bound| bound.map_or(Value::Nil, Value::Int)));
+    let result = ctx.body.run(ev, &params)?;
     let Value::Vector(v) = result else {
         unreachable!("kd body vector");
     };
@@ -11155,8 +11148,10 @@ impl Compiler {
                     right: Value::Keyword(rep_kws.right),
                     root: rep_root,
                 },
-                body: Arc::clone(&body),
-                nregs,
+                body: KernBody::Exec {
+                    body: Arc::clone(&body),
+                    nregs,
+                },
             };
             let mut out: Vec<Value> = Vec::new();
             #[cfg(test)]
@@ -11231,12 +11226,12 @@ impl Compiler {
                 node_keys: node_keys.clone(),
                 node_flag: node_flag.clone(),
                 wleaf: wleaf.clone(),
-                body: Arc::clone(&body),
-                nregs,
+                body: KernBody::Exec {
+                    body: Arc::clone(&body),
+                    nregs,
+                },
             };
             let idx = f.regs[1].clone();
-            #[cfg(test)]
-            PT_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             pt_build(ev, &ctx, &idx)
         })
     }
@@ -11275,8 +11270,10 @@ impl Compiler {
             }
             let ctx = BwAccCtx {
                 keys: keys.clone(),
-                body: Arc::clone(&body),
-                nregs,
+                body: KernBody::Exec {
+                    body: Arc::clone(&body),
+                    nregs,
+                },
             };
             let ac = f.regs[0].clone();
             let s = f.regs[1].clone();
@@ -11327,8 +11324,10 @@ impl Compiler {
                 return ordinary(ev, f);
             }
             let ctx = BwXisCtx {
-                body: Arc::clone(&body),
-                nregs,
+                body: KernBody::Exec {
+                    body: Arc::clone(&body),
+                    nregs,
+                },
             };
             let al = f.regs[0].clone();
             let be = f.regs[1].clone();
@@ -17035,7 +17034,7 @@ static PT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Native partition runs executed (test-only runtime witness:
 /// firing compiles the hook, running proves the driver).
 #[cfg(test)]
-static PT_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PT_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fused accumulates compiled (test-only witness).
 #[cfg(test)]
@@ -24263,8 +24262,10 @@ mod tests {
                 right: kw("right"),
                 root,
             },
-            body: std::sync::Arc::new(body),
-            nregs: 9,
+            body: super::KernBody::Exec {
+                body: std::sync::Arc::new(body),
+                nregs: 9,
+            },
         }
     }
 
