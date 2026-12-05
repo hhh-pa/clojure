@@ -528,11 +528,49 @@ fn nary<T: Out>(c: Site, ops: Vec<Operand>, step: fn(&[&Value]) -> Option<T::T>)
 }
 
 fn fold_n<O: Op2, T: Out>(c: Site, ops: Vec<Operand>) -> Code<T::T> {
-    nary::<T>(c, ops, |args| fold::<O>(args).map(T::of))
+    match <[Operand; 3]>::try_from(ops) {
+        Ok(ops) => three::<T>(c, ops, |a, b, x| {
+            O::apply(a, b).and_then(|ab| O::apply(&ab, x)).map(T::of)
+        }),
+        Err(ops) => nary::<T>(c, ops, |args| fold::<O>(args).map(T::of)),
+    }
 }
 
 fn chain_n<O: Op2, T: Out>(c: Site, ops: Vec<Operand>) -> Code<T::T> {
-    nary::<T>(c, ops, |args| chain::<O>(args).map(T::of_bool))
+    match <[Operand; 3]>::try_from(ops) {
+        Ok(ops) => three::<T>(c, ops, |a, b, x| match O::test(a, b)? {
+            true => O::test(b, x).map(T::of_bool),
+            false => Some(T::of_bool(false)),
+        }),
+        Err(ops) => nary::<T>(c, ops, |args| chain::<O>(args).map(T::of_bool)),
+    }
+}
+
+/// [`nary`] over exactly three operands (`(+ a b c)`, `(< lo x hi)`):
+/// the computed ones evaluate in order, then all three read in place,
+/// without the n-ary buffers; a miss calls the native on all three.
+fn three<T: Out>(
+    c: Site,
+    [a, b, x]: [Operand; 3],
+    step: fn(&Value, &Value, &Value) -> Option<T::T>,
+) -> Code<T::T> {
+    Box::new(move |ev, f| {
+        let valid = ev.site_direct_valid(c.sid, &c.call);
+        let ca = a.computed(ev, f)?;
+        let cb = b.computed(ev, f)?;
+        let cx = x.computed(ev, f)?;
+        let (ra, rb, rx) = (
+            a.read(f, ca.as_ref()),
+            b.read(f, cb.as_ref()),
+            x.read(f, cx.as_ref()),
+        );
+        if valid {
+            if let Some(v) = step(ra, rb, rx) {
+                return Ok(v);
+            }
+        }
+        native3(ev, &c, ra, rb, rx).map(T::of)
+    })
 }
 
 type CtorN<T> = fn(Site, Vec<Operand>) -> Code<T>;
@@ -3252,6 +3290,41 @@ mod tests {
             "(Double/isInfinite (d2 1.0 0))",
             "(= (try (d2 1 0) (catch ArithmeticException _ :err)) :err)",
             "(= (with-redefs [/ (fn [& _] :div)] (d2 1.0 2)) :div)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn three_operand_folds_and_chains_answer_like_the_native() {
+        // Three operands read in place; a miss anywhere (overflow, a
+        // non-number, a ratio) calls the native on all three, and a
+        // chain stops at its first false pair like the native.
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn a3 [a b c] (+ a b c)) (defn m3 [a b c] (* a b c)) \
+             (defn d3 [a b c] (/ a b c)) (defn lt3 [a b c] (< a b c)) \
+             (defn in3 [a b c] (if (<= a b c) :in :out)) (defn a4 [a b c d] (+ a b c d))",
+        )
+        .unwrap();
+        for src in [
+            "(= (a3 1 2 3) 6)",
+            "(= (a3 1.5 2 (inc 0.5)) 5.0)",
+            "(= (m3 2 3 4) 24)",
+            "(= (d3 12 3 2) 2)",
+            "(= (d3 1 3 2) 1/6)",
+            "(= (a4 1 2 3 4) 10)",
+            "(= (try (a3 9223372036854775807 1 0) (catch ArithmeticException _ :err)) :err)",
+            "(= (try (a3 1 2 \"x\") (catch ClassCastException _ :err)) :err)",
+            "(= [(lt3 1 2 3) (lt3 1 3 2) (lt3 3 1 2)] [true false false])",
+            "(= (lt3 2 1 \"x\") false)",
+            "(= (try (lt3 1 2 \"x\") (catch ClassCastException _ :err)) :err)",
+            "(= [(in3 0 5 9) (in3 0 10 9)] [:in :out])",
+            "(= (with-redefs [+ (fn [& xs] (count xs))] (a3 1 2 3)) 3)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
