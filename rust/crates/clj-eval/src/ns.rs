@@ -3077,6 +3077,7 @@ fn boot_install_natives(eval: &mut Evaluator) {
         .chain(crate::printsys::PRINTSYS_NATIVES.iter())
         .chain(crate::scalars::SCALAR_NATIVES.iter())
         .chain(crate::arrays::ARRAY_NATIVES.iter())
+        .chain(crate::aot_kern::KERN_NATIVES.iter())
         .chain(crate::classemu::CLASS_EMU_NATIVES.iter())
         .chain(crate::classemu::CLASS_EMU_HIDDEN.iter())
         .chain(crate::reflect::REFLECT_HIDDEN.iter())

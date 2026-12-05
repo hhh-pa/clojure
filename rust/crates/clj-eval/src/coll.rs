@@ -1530,7 +1530,7 @@ pub(crate) fn native_dissoc_owned(
     Ok(Value::Map(out))
 }
 
-fn native_get(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+pub(crate) fn native_get(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/get", args, &[2, 3])?;
     let found = lookup_present(eval, &args[0], &args[1])?;
     match found {

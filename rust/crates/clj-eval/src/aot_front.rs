@@ -161,6 +161,7 @@ fn front_end_inner(eval: &mut Evaluator, text: &str) -> Result<FrontEnd, SourceE
     let mut front = read_units(eval, text)?;
     splice_libs(eval, &mut front)?;
     eta_templates(eval, &mut front);
+    crate::aot_kern::rewrite(eval, &mut front);
     Ok(front)
 }
 

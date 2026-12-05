@@ -89,6 +89,7 @@ pub const LITE_CAP_CORE: &[LiteNativeSlice] = &[
     crate::rng::RNG_NATIVES,
     crate::scalars::SCALAR_NATIVES,
     crate::arrays::ARRAY_NATIVES,
+    crate::aot_kern::KERN_NATIVES,
 ];
 
 /// `BootMode::Lite` lazy-seq, transducer, collection-misc, and JDK-IO natives.

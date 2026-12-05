@@ -1,0 +1,1385 @@
+// Copyright (c) Hao Hu. All rights reserved.
+// The use and distribution terms for this software are covered by the
+// Eclipse Public License 1.0 (http://opensource.org/licenses/eclipse-1.0.php)
+// which can be found in the file epl-v10.html at the root of this distribution.
+// By using this software in any fashion, you are agreeing to be bound by
+// the terms of this license.
+
+//! Build-time kernel rewrites for natively compiled programs (#277).
+//!
+//! The interpreter recognizes a few algorithm shapes structurally
+//! while compiling a fn (`vm.rs`: the n-queens backtracker, …) and
+//! runs them through native kernels. A natively compiled program has
+//! no interpreter compiler at run time, so the AOT front end applies
+//! the same structural matchers once, at build time, and rewrites a
+//! matching arity into a guarded call of the kernel's entry point:
+//!
+//! ```text
+//! (if (__k-X? args…) (__k-X args… SHAPE callbacks…) ORIGINAL-BODY)
+//! ```
+//!
+//! `SHAPE` is the matcher's result as a literal (the program's own
+//! keys and constants), the callbacks are `fn`s over the matched
+//! sub-expressions, and the original body stays as the fallback for
+//! arguments the kernel declines. The entry points share the
+//! interpreter kernels' code, so both paths compute the same values.
+//!
+//! A rewrite needs the program not to rebind the vars the shape
+//! bypasses (the core fns it inlines and the fn's own var): the
+//! interpreter checks that at run time; here a program that rebinds
+//! any var (`with-redefs`, `binding`, `set!`, `alter-var-root`,
+//! a second `def` of the fn) keeps its ordinary code.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use clj_value::{Value, Vector};
+use smallvec::SmallVec;
+
+use crate::aot_front::{FrontEnd, for_each_child};
+use clj_value::ThrowClass;
+
+use crate::error::NativeError;
+use crate::eval::Evaluator;
+use crate::expr::Pattern;
+use crate::expr::{Arity, Expr, FunExpr};
+use crate::vm::{
+    MemoRecTable, NqBase, QueenKey, QueenOp, RedNames, memo_rec_match, memo_store,
+    nq_backtrack_shape, nq_start, probe_table_shape, redgw_exec, redgw_static_match,
+    table_probe_exact, table_probe_scan,
+};
+
+/// The kernel entry points, installed in `clojure.core` (full and
+/// Lite boots alike).
+pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
+    ("__k-nq?", native_nq_ok),
+    ("__k-nq", native_nq),
+    ("__k-memo-has?", native_memo_has),
+    ("__k-memo-hit", native_memo_hit),
+    ("__k-memo-put", native_memo_put),
+    ("__k-redgw", native_redgw),
+    ("__k-probe-ok?", native_probe_ok),
+    ("__k-probe-get", native_probe_get),
+];
+
+/// Rewrite every matching arity of the program's own `defn`s (see
+/// the module docs); returns how many arities now call a kernel.
+pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
+    if rebinds_vars(&front.units[front.lib_units..]) {
+        return 0;
+    }
+    let mut defs: HashMap<u64, usize> = HashMap::new();
+    for u in &front.units {
+        if let Expr::Def { sym, .. } = &u.expr {
+            let id = eval.registry.intern(sym);
+            *defs.entry(id).or_default() += 1;
+        }
+    }
+    // The program's own single-arity fns by var id, as written
+    // (call-site kernels match their callees' bodies).
+    let mut fns: HashMap<u64, Arity> = HashMap::new();
+    for u in &front.units[front.lib_units..] {
+        if let Expr::Def {
+            sym,
+            init: Some(init),
+            ..
+        } = &u.expr
+        {
+            let id = eval.registry.intern(sym);
+            if let (Expr::Fn(fun), Some(1)) = (init.as_ref(), defs.get(&id)) {
+                if let [arity] = &fun.arities[..] {
+                    fns.insert(id, arity.clone());
+                }
+            }
+        }
+    }
+    let mut n = 0;
+    for i in front.lib_units..front.units.len() {
+        let Expr::Def {
+            sym,
+            init: Some(init),
+            ..
+        } = &front.units[i].expr
+        else {
+            continue;
+        };
+        let id = eval.registry.intern(sym);
+        if defs.get(&id) != Some(&1) {
+            continue;
+        }
+        let Expr::Fn(fun) = init.as_ref() else {
+            continue;
+        };
+        if let Some(new) = rewrite_fn(eval, fun, id) {
+            let Expr::Def {
+                init: Some(init), ..
+            } = &mut front.units[i].expr
+            else {
+                unreachable!("matched above");
+            };
+            **init = Expr::Fn(new);
+            n += 1;
+        }
+    }
+    let arity_of = |id: u64| fns.get(&id).cloned();
+    for u in &mut front.units[front.lib_units..] {
+        walk_mut(&mut u.expr, &mut |e| match e {
+            Expr::DirectNative(call) => {
+                let Some(new) = redgw_rewrite(eval, call, &arity_of) else {
+                    return false;
+                };
+                *e = new;
+                n += 1;
+                true
+            }
+            Expr::Let { bindings, body } => {
+                n += usize::from(probe_rewrite(eval, bindings, body).is_some());
+                false
+            }
+            _ => false,
+        });
+    }
+    n
+}
+
+/// Visit `e` and its sub-expressions in the forms a kernel site
+/// sits under (`def`, `do`, `if`, `let`, `loop`, `fn`, calls,
+/// vector literals, `try`), outermost first; `f` returning `true` stops
+/// the descent below that node (it was replaced).
+fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
+    if f(e) {
+        return;
+    }
+    match e {
+        Expr::Def { init: Some(x), .. } => walk_mut(x, f),
+        Expr::Do(items) | Expr::VecLit(items, _) => items.iter_mut().for_each(|x| walk_mut(x, f)),
+        Expr::If { test, then, els } => {
+            walk_mut(test, f);
+            walk_mut(then, f);
+            walk_mut(els, f);
+        }
+        Expr::Let { bindings, body } => {
+            bindings.iter_mut().for_each(|(_, x)| walk_mut(x, f));
+            body.iter_mut().for_each(|x| walk_mut(x, f));
+        }
+        Expr::Loop { bindings, body } => {
+            bindings.iter_mut().for_each(|(_, x)| walk_mut(x, f));
+            let mut b = body.to_vec();
+            b.iter_mut().for_each(|x| walk_mut(x, f));
+            *body = b.into();
+        }
+        Expr::Fn(fun) => {
+            let mut arities = fun.arities.to_vec();
+            for a in &mut arities {
+                a.body.iter_mut().for_each(|x| walk_mut(x, f));
+            }
+            fun.arities = arities.into();
+        }
+        Expr::Invoke { head, args, .. } => {
+            walk_mut(head, f);
+            args.iter_mut().for_each(|x| walk_mut(x, f));
+        }
+        Expr::DirectNative(call) => call.args.iter_mut().for_each(|x| walk_mut(x, f)),
+        Expr::Try {
+            body,
+            catches,
+            finally_body,
+        } => {
+            body.iter_mut().for_each(|x| walk_mut(x, f));
+            for c in catches {
+                c.body.iter_mut().for_each(|x| walk_mut(x, f));
+            }
+            finally_body.iter_mut().for_each(|x| walk_mut(x, f));
+        }
+        _ => {}
+    }
+}
+
+/// Whether any unit can rebind a var at run time (the rewrites bake
+/// in the vars they bypass).
+fn rebinds_vars(units: &[crate::aot_front::TopUnit]) -> bool {
+    fn walk(e: &Expr) -> bool {
+        let hit = match e {
+            Expr::WithRedefs { .. } => true,
+            // Only dynamic vars bind; a core one (`*out*`) is never
+            // a fn a kernel bypasses.
+            Expr::Binding { pairs, .. } => pairs.iter().any(|(v, _)| !is_core(v)),
+            Expr::Set { var, .. } => !is_core(var),
+            Expr::Invoke { head, .. } => matches!(head.as_ref(), Expr::Global(v) if is_rebinder(v)),
+            Expr::DirectNative(call) => is_rebinder(&call.var) && !binds_core_only(call),
+            Expr::Global(v) | Expr::VarRef(v) => is_rebinder(v),
+            _ => false,
+        };
+        let mut any = hit;
+        for_each_child(e, &mut |c| any = any || walk(c));
+        any
+    }
+    units.iter().any(|u| walk(&u.expr))
+}
+
+fn is_rebinder(v: &clj_value::Var) -> bool {
+    is_core(v) && REBINDERS.contains(&v.sym.name())
+}
+
+/// A `binding` form's `(push-thread-bindings (hash-map (var v) x …))`
+/// over core dynamic vars only (`*out*`): never a fn a kernel
+/// bypasses.
+fn binds_core_only(call: &crate::expr::DirectCall) -> bool {
+    let [Expr::DirectNative(map)] = call.args.as_slice() else {
+        return false;
+    };
+    call.var.sym.name() == "push-thread-bindings"
+        && is_core(&map.var)
+        && map.var.sym.name() == "hash-map"
+        && map
+            .args
+            .iter()
+            .step_by(2)
+            .all(|k| matches!(k, Expr::VarRef(v) if is_core(v)))
+}
+
+fn is_core(v: &clj_value::Var) -> bool {
+    v.sym.namespace() == Some("clojure.core")
+}
+
+/// Core fns that rebind or reach vars by name at run time.
+const REBINDERS: [&str; 9] = [
+    "alter-var-root",
+    "with-redefs-fn",
+    "intern",
+    "eval",
+    "load-string",
+    "load-file",
+    "resolve",
+    "ns-resolve",
+    "push-thread-bindings",
+];
+
+/// One fn's rewrite: its single top-level arity (`base` 0) when a
+/// kernel shape matches over the fn's own var `self_id`.
+fn rewrite_fn(eval: &mut Evaluator, fun: &FunExpr, self_id: u64) -> Option<FunExpr> {
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    let body = nq_rewrite(eval, arity, self_id).or_else(|| memo_rewrite(eval, arity, self_id))?;
+    Some(FunExpr {
+        display: fun.display.clone(),
+        arities: Arc::from(vec![Arity {
+            fixed: arity.fixed.clone(),
+            rest: None,
+            body: vec![body],
+        }]),
+    })
+}
+
+/// Analyze `text` (one form) on the build evaluator, inlining off
+/// (the kernel call must stay a call).
+fn analyze(eval: &mut Evaluator, text: &str) -> Option<Expr> {
+    let mut forms = eval.live_forms(text);
+    let form = eval.next_live_form(&mut forms).ok().flatten()?;
+    eval.analyze_no_inline(&form).ok()
+}
+
+// ---- n-queens --------------------------------------------------------
+
+/// `(if (__k-nq? n r cur s1 s2 s3) (__k-nq n r cur s1 s2 s3 SHAPE
+/// (fn [board] BASE)) ORIGINAL)` for a backtracker arity (see
+/// `vm::nq_backtrack_shape`).
+fn nq_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr> {
+    let shape = nq_backtrack_shape(arity, 0)?;
+    if shape.self_var.id != self_id || shape.guards.len() > 4 {
+        return None;
+    }
+    let mut guards = Vec::new();
+    for (set, key) in &shape.guards {
+        guards.push(Value::Int(*set as i64));
+        guards.push(queen_key_value(key));
+    }
+    let shape_v = Value::Vector(Vector::from_vec(vec![
+        Value::Bool(shape.hit_prunes),
+        Value::Vector(Vector::from_vec(
+            shape.conj.iter().map(queen_key_value).collect(),
+        )),
+        Value::Vector(Vector::from_vec(guards)),
+    ]));
+    let template = analyze(
+        eval,
+        "(fn* [a0 a1 a2 a3 a4 a5]
+           (if (clojure.core/__k-nq? a0 a1 a2 a3 a4 a5)
+             (clojure.core/__k-nq a0 a1 a2 a3 a4 a5 :shape (fn* [board] :base))
+             :body))",
+    )?;
+    let mut base = shape.base.clone();
+    nq_base_relocal(&mut base);
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "shape" => Some(Expr::Literal(shape_v.clone())),
+        "base" => Some(base.clone()),
+        "body" => Some(match arity.body.as_slice() {
+            [one] => one.clone(),
+            many => Expr::Do(many.to_vec()),
+        }),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// Move a clean base's `cur` reads (param 2) to the callback's
+/// `board` (slot 6, past the six params); a clean base binds
+/// nothing, so no other local moves.
+fn nq_base_relocal(e: &mut Expr) {
+    match e {
+        Expr::Local(i) => {
+            debug_assert_eq!(*i, 2, "a clean base reads cur alone");
+            *i = 6;
+        }
+        Expr::If { test, then, els } => {
+            nq_base_relocal(test);
+            nq_base_relocal(then);
+            nq_base_relocal(els);
+        }
+        Expr::Do(items) | Expr::VecLit(items, _) | Expr::SetLit(items, _) => {
+            items.iter_mut().for_each(nq_base_relocal);
+        }
+        Expr::MapLit(pairs, _) => pairs.iter_mut().for_each(|(k, v)| {
+            nq_base_relocal(k);
+            nq_base_relocal(v);
+        }),
+        Expr::DirectNative(call) => {
+            let mut c = (**call).clone();
+            c.args.iter_mut().for_each(nq_base_relocal);
+            *call = Box::new(c);
+        }
+        Expr::Invoke { head, args, .. } => {
+            nq_base_relocal(head);
+            args.iter_mut().for_each(nq_base_relocal);
+        }
+        Expr::Throw(inner) => nq_base_relocal(inner),
+        _ => {}
+    }
+}
+
+/// Replace each `:name` keyword literal of a template's `if`/call
+/// skeleton with `fill(name)` (fn bodies included).
+fn splice(e: &mut Expr, fill: &mut dyn FnMut(&str) -> Option<Expr>) {
+    walk_mut(e, &mut |x| {
+        let Expr::Literal(Value::Keyword(k)) = x else {
+            return false;
+        };
+        if k.namespace().is_none() {
+            if let Some(new) = fill(k.name()) {
+                *x = new;
+            }
+        }
+        true
+    });
+}
+
+/// A [`QueenKey`] as a literal: `0` column, `1` row, `[2 n]` an int,
+/// `[3 op a b]` int arithmetic (`op` 0..5: `+ - * quot rem`).
+fn queen_key_value(k: &QueenKey) -> Value {
+    match k {
+        QueenKey::Col => Value::Int(0),
+        QueenKey::Row => Value::Int(1),
+        QueenKey::Lit(n) => Value::Vector(Vector::from_vec(vec![Value::Int(2), Value::Int(*n)])),
+        QueenKey::Arith(op, a, b) => Value::Vector(Vector::from_vec(vec![
+            Value::Int(3),
+            Value::Int(match op {
+                QueenOp::Add => 0,
+                QueenOp::Sub => 1,
+                QueenOp::Mul => 2,
+                QueenOp::Quot => 3,
+                QueenOp::Rem => 4,
+            }),
+            queen_key_value(a),
+            queen_key_value(b),
+        ])),
+    }
+}
+
+/// Decode [`queen_key_value`].
+fn queen_key_of(v: &Value) -> Option<QueenKey> {
+    match v {
+        Value::Int(0) => Some(QueenKey::Col),
+        Value::Int(1) => Some(QueenKey::Row),
+        Value::Vector(items) => match (items.get(0)?, items.len()) {
+            (Value::Int(2), 2) => match items.get(1)? {
+                Value::Int(n) => Some(QueenKey::Lit(n)),
+                _ => None,
+            },
+            (Value::Int(3), 4) => {
+                let op = match items.get(1)? {
+                    Value::Int(0) => QueenOp::Add,
+                    Value::Int(1) => QueenOp::Sub,
+                    Value::Int(2) => QueenOp::Mul,
+                    Value::Int(3) => QueenOp::Quot,
+                    Value::Int(4) => QueenOp::Rem,
+                    _ => return None,
+                };
+                Some(QueenKey::Arith(
+                    op,
+                    Box::new(queen_key_of(&items.get(2)?)?),
+                    Box::new(queen_key_of(&items.get(3)?)?),
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A decoded n-queens shape literal: guards, the placed keys, and
+/// the prune sense.
+type NqLit = (SmallVec<[(usize, QueenKey); 4]>, [QueenKey; 3], bool);
+
+fn nq_shape_of(v: &Value) -> Option<NqLit> {
+    let Value::Vector(parts) = v else {
+        return None;
+    };
+    let (Some(Value::Bool(hit)), Some(Value::Vector(conj)), Some(Value::Vector(gs))) =
+        (parts.get(0), parts.get(1), parts.get(2))
+    else {
+        return None;
+    };
+    let conj: Vec<QueenKey> = conj
+        .iter()
+        .map(|k| queen_key_of(&k))
+        .collect::<Option<_>>()?;
+    let conj: [QueenKey; 3] = conj.try_into().ok()?;
+    let gs: Vec<Value> = gs.iter().collect();
+    let mut guards = SmallVec::new();
+    for pair in gs.chunks(2) {
+        let [Value::Int(set @ 0..=2), key] = pair else {
+            return None;
+        };
+        guards.push((*set as usize, queen_key_of(key)?));
+    }
+    Some((guards, conj, hit))
+}
+
+/// `(__k-nq? n r cur s1 s2 s3)`: whether the kernel takes these
+/// args (ints, a vector path, three sets, a row within `n`).
+fn native_nq_ok(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    Ok(Value::Bool(match args {
+        [
+            Value::Int(n),
+            Value::Int(r),
+            Value::Vector(_),
+            Value::Set(_),
+            Value::Set(_),
+            Value::Set(_),
+        ] => r <= n,
+        _ => false,
+    }))
+}
+
+/// `(__k-nq n r cur s1 s2 s3 shape base-fn)`: the fused search
+/// (`vm::nq_start`) with `base-fn` producing each solution's items.
+fn native_nq(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [a @ .., shape, base] = args else {
+        return Err(NativeError::arity("clojure.core/__k-nq", args.len()));
+    };
+    let (guards, conj, hit) = nq_shape_of(shape).filter(|_| a.len() == 6).ok_or_else(|| {
+        NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-nq: malformed shape".into(),
+        )
+    })?;
+    let base = Arc::new(NqBase::Fn(base.clone()));
+    match nq_start(eval, a, &guards, &conj, hit, &base) {
+        Some(out) => out.map_err(crate::ns::signal_to_native),
+        None => Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-nq: declined args".into(),
+        )),
+    }
+}
+
+// ---- memoized recursion --------------------------------------------
+
+/// `(if (__k-memo-has? ID a…) (__k-memo-hit ID) (__k-memo-put ID a…
+/// ORIGINAL))` for a pure self-recursive arity over symbol params
+/// (see `vm::memo_rec_match`); `ID` names the program site's table.
+fn memo_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr> {
+    let shape = memo_rec_match(arity, 0)?;
+    if shape.self_var.id != self_id
+        || arity.rest.is_some()
+        || arity.fixed.is_empty()
+        || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)))
+    {
+        return None;
+    }
+    let id = NEXT_MEMO_SITE.fetch_add(1, Ordering::Relaxed);
+    let ps: Vec<String> = (0..arity.fixed.len()).map(|i| format!("a{i}")).collect();
+    let ps = ps.join(" ");
+    let template = analyze(
+        eval,
+        &format!(
+            "(fn* [{ps}]
+               (if (clojure.core/__k-memo-has? {id} {ps})
+                 (clojure.core/__k-memo-hit {id})
+                 (clojure.core/__k-memo-put {id} {ps} :body)))"
+        ),
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| {
+        (k == "body").then(|| match arity.body.as_slice() {
+            [one] => one.clone(),
+            many => Expr::Do(many.to_vec()),
+        })
+    });
+    Some(out)
+}
+
+/// Memo site ids handed out by [`memo_rewrite`] (one table each).
+static NEXT_MEMO_SITE: AtomicI64 = AtomicI64::new(0);
+
+/// One memoized site's state (as `vm::try_memo_rec` keeps per
+/// compiled fn): the table, the miss depth, the capacity switch.
+struct MemoSite {
+    table: Mutex<MemoRecTable>,
+    depth: AtomicU64,
+    disabled: AtomicBool,
+}
+
+static MEMO_SITES: Mutex<Option<HashMap<i64, Arc<MemoSite>>>> = Mutex::new(None);
+
+fn memo_site(id: i64) -> Arc<MemoSite> {
+    let mut sites = MEMO_SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let site = sites
+        .get_or_insert_with(HashMap::new)
+        .entry(id)
+        .or_insert_with(|| {
+            Arc::new(MemoSite {
+                table: Mutex::new(MemoRecTable::new()),
+                depth: AtomicU64::new(0),
+                disabled: AtomicBool::new(false),
+            })
+        });
+    Arc::clone(site)
+}
+
+thread_local! {
+    /// The answer the last `__k-memo-has?` hit found, for the
+    /// `__k-memo-hit` its `if` evaluates next.
+    static LAST_HIT: RefCell<Option<Value>> = const { RefCell::new(None) };
+}
+
+/// A memo call's site id and key (`None`: a transient arg, which
+/// never memoizes, like the interpreter's probe).
+fn memo_key(args: &[Value]) -> Result<(i64, Option<SmallVec<[Value; 8]>>), NativeError> {
+    let [Value::Int(id), key @ ..] = args else {
+        return Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-memo: no site id".into(),
+        ));
+    };
+    if key.iter().any(|v| matches!(v, Value::Transient(_))) {
+        return Ok((*id, None));
+    }
+    Ok((*id, Some(key.iter().cloned().collect())))
+}
+
+/// `(__k-memo-has? id a…)`: a hit stashes its answer for
+/// `__k-memo-hit`; a miss enters the site (its `put` leaves).
+fn native_memo_has(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let (id, Some(key)) = memo_key(args)? else {
+        return Ok(Value::Bool(false));
+    };
+    let site = memo_site(id);
+    if !site.disabled.load(Ordering::Relaxed) {
+        let hit = site
+            .table
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .get(key.as_slice())
+            .cloned();
+        if let Some(v) = hit {
+            LAST_HIT.with(|h| *h.borrow_mut() = Some(v));
+            return Ok(Value::Bool(true));
+        }
+    }
+    site.depth.fetch_add(1, Ordering::Relaxed);
+    Ok(Value::Bool(false))
+}
+
+/// `(__k-memo-hit id)`: the answer the preceding `has?` found.
+fn native_memo_hit(_: &mut Evaluator, _: &[Value]) -> Result<Value, NativeError> {
+    LAST_HIT.with(|h| h.borrow_mut().take()).ok_or_else(|| {
+        NativeError::new(
+            ThrowClass::IllegalStateException,
+            "__k-memo-hit: no hit".into(),
+        )
+    })
+}
+
+/// `(__k-memo-put id a… v)`: leave the site, recording `v` (see
+/// `vm::memo_store`); returns `v`.
+fn native_memo_put(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [args @ .., out] = args else {
+        return Err(NativeError::arity("clojure.core/__k-memo-put", 0));
+    };
+    let (id, Some(key)) = memo_key(args)? else {
+        return Ok(out.clone());
+    };
+    let site = memo_site(id);
+    let outermost = site.depth.fetch_sub(1, Ordering::Relaxed) == 1;
+    if site.disabled.load(Ordering::Relaxed) {
+        return Ok(out.clone());
+    }
+    memo_store(&site.table, outermost, &site.disabled, key, Ok(out.clone()))
+        .map_err(crate::ns::signal_to_native)
+}
+
+// ---- RED gateway ---------------------------------------------------
+
+/// `(__k-redgw DRIVER INIT COLL SCALE M NAMES)` for a RED-gateway
+/// reduce whose callees are the program's own advance/arrive defns
+/// (see `vm::redgw_static_match`); `NAMES` is the program's keys,
+/// verdict lines and LCG constants as a literal.
+fn redgw_rewrite(
+    eval: &mut Evaluator,
+    call: &crate::expr::DirectCall,
+    arity_of: &dyn Fn(u64) -> Option<Arity>,
+) -> Option<Expr> {
+    let (scale, m, names) = redgw_static_match(call, arity_of)?;
+    let template = analyze(
+        eval,
+        "(fn* [] (clojure.core/__k-redgw :f :init :coll :scale :m :names))",
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    let mut items: Vec<Value> = names.keys.clone();
+    items.extend([
+        names.drop_s.clone(),
+        names.enq_s.clone(),
+        Value::Int(names.lcg.0),
+        Value::Int(names.lcg.1),
+    ]);
+    let names = Value::Vector(Vector::from_vec(items));
+    splice(&mut out, &mut |k| match k {
+        "f" => Some(call.args[0].clone()),
+        "init" => Some(call.args[1].clone()),
+        "coll" => Some(call.args[2].clone()),
+        "scale" => Some(Expr::Global(scale.clone())),
+        "m" => Some(Expr::Global(m.clone())),
+        "names" => Some(Expr::Literal(names.clone())),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// The [`RedNames`] a `__k-redgw` literal encodes (12 keys, the two
+/// lines, the LCG pair).
+fn red_names_of(v: &Value) -> Option<RedNames> {
+    let Value::Vector(items) = v else {
+        return None;
+    };
+    let items: Vec<Value> = items.iter().collect();
+    let [keys @ .., drop_s, enq_s, Value::Int(a), Value::Int(c)] = items.as_slice() else {
+        return None;
+    };
+    (keys.len() == 12).then(|| RedNames {
+        keys: keys.to_vec(),
+        drop_s: drop_s.clone(),
+        enq_s: enq_s.clone(),
+        lcg: (*a, *c),
+    })
+}
+
+/// `(__k-redgw driver init coll scale m names)`: the kernel walk
+/// (see `vm::redgw_exec`).
+fn native_redgw(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [fv, acc, coll, scale, m, names] = args else {
+        return Err(NativeError::arity("clojure.core/__k-redgw", args.len()));
+    };
+    let names = red_names_of(names).ok_or_else(|| {
+        NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-redgw: malformed names".into(),
+        )
+    })?;
+    redgw_exec(
+        ev,
+        fv.clone(),
+        acc.clone(),
+        coll.clone(),
+        (scale, m),
+        &names,
+    )
+}
+
+// ---- probe table ---------------------------------------------------
+
+/// A probe-table let (see `vm::probe_table_shape`): the table
+/// binding becomes `(if (__k-probe-ok? E Q G P C0 J0 K0) nil INIT)`
+/// and its one probe `(get t KEY)` becomes `(__k-probe-get t J0 Q C0
+/// G P KEY)`, which scans the progression while the table is
+/// unbuilt. The operands must be ints or locals bound before the
+/// table (the interpreter reads them after every binding; here
+/// the choice happens at the table's own binding).
+fn probe_rewrite(
+    eval: &mut Evaluator,
+    bindings: &mut [(Pattern, Expr)],
+    body: &mut [Expr],
+) -> Option<()> {
+    let base = probe_base(bindings, body)?;
+    let shape = probe_table_shape(bindings, body, base)?;
+    let tpos = shape.table_pos;
+    let tslot = base + tpos;
+    let ops = [
+        shape.e, shape.q, shape.g, shape.p, shape.c0, shape.j0, shape.k0,
+    ];
+    let early = |e: &Expr| match e {
+        Expr::Literal(Value::Int(_)) => true,
+        Expr::Local(i) => *i < tslot,
+        _ => false,
+    };
+    if !ops.iter().all(|e| early(e)) {
+        return None;
+    }
+    let [e, q, g, p, c0, j0, k0] = ops.map(Expr::clone);
+    let guard = analyze(
+        eval,
+        "(fn* [] (if (clojure.core/__k-probe-ok? :e :q :g :p :c0 :j0 :k0) nil :init))",
+    )?;
+    let probe = analyze(
+        eval,
+        "(fn* [] (clojure.core/__k-probe-get :t :j0 :q :c0 :g :p :key))",
+    )?;
+    let (Expr::Fn(guard), Expr::Fn(probe)) = (guard, probe) else {
+        return None;
+    };
+    let fill = |k: &str| -> Option<Expr> {
+        Some(match k {
+            "e" => e.clone(),
+            "q" => q.clone(),
+            "g" => g.clone(),
+            "p" => p.clone(),
+            "c0" => c0.clone(),
+            "j0" => j0.clone(),
+            "k0" => k0.clone(),
+            "t" => Expr::Local(tslot),
+            _ => return None,
+        })
+    };
+    let mut guard = guard.arities[0].body[0].clone();
+    let init = bindings[tpos].1.clone();
+    splice(&mut guard, &mut |k| {
+        if k == "init" {
+            return Some(init.clone());
+        }
+        fill(k)
+    });
+    bindings[tpos].1 = guard;
+    let probe = probe.arities[0].body[0].clone();
+    for x in body.iter_mut() {
+        walk_mut(x, &mut |x| {
+            let Expr::DirectNative(get) = x else {
+                return false;
+            };
+            let [Expr::Local(t), key] = get.args.as_slice() else {
+                return false;
+            };
+            if *t != tslot || crate::vm_ops::core_name(get) != Some("get") {
+                return false;
+            }
+            let key = key.clone();
+            let mut new = probe.clone();
+            splice(&mut new, &mut |k| {
+                if k == "key" {
+                    Some(key.clone())
+                } else {
+                    fill(k)
+                }
+            });
+            *x = new;
+            true
+        });
+    }
+    Some(())
+}
+
+/// A probe-table let's `base` slot, from its digit loop's test
+/// `(>= dk e)` (`dk` is the first slot past the let's bindings;
+/// the shape match checks every other index against it).
+fn probe_base(bindings: &[(Pattern, Expr)], body: &[Expr]) -> Option<usize> {
+    let [Expr::Loop { body: d_body, .. }] = body else {
+        return None;
+    };
+    let [Expr::If { test, .. }] = &d_body[..] else {
+        return None;
+    };
+    let Expr::DirectNative(ge) = test.as_ref() else {
+        return None;
+    };
+    let Some(Expr::Local(dk)) = ge.args.first() else {
+        return None;
+    };
+    dk.checked_sub(bindings.len())
+}
+
+/// `(__k-probe-ok? e q g p c0 j0 k0)`: whether the scan replaces
+/// the table (`vm::table_probe_exact`, at most eight probes).
+fn native_probe_ok(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let ok = match args {
+        [
+            Value::Int(e),
+            Value::Int(_q),
+            Value::Int(g),
+            Value::Int(p),
+            Value::Int(c0),
+            Value::Int(_j0),
+            Value::Int(k0),
+        ] => *e <= 8 && table_probe_exact(*g, *p, *c0, *k0),
+        _ => false,
+    };
+    Ok(Value::Bool(ok))
+}
+
+/// `(__k-probe-get t j0 q c0 g p key)`: an unbuilt (`nil`) table
+/// scans the progression (`vm::table_probe_scan`); a built one is
+/// `(get t key)`.
+fn native_probe_get(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    match args {
+        [
+            Value::Nil,
+            Value::Int(j0),
+            Value::Int(q),
+            Value::Int(c0),
+            Value::Int(g),
+            Value::Int(p),
+            key,
+        ] => Ok(match key {
+            Value::Int(t) => {
+                table_probe_scan(*j0, *q, *c0, *g, *p, *t).map_or(Value::Nil, Value::Int)
+            }
+            _ => Value::Nil,
+        }),
+        [t, _, _, _, _, _, key] if !matches!(t, Value::Nil) => {
+            crate::coll::native_get(ev, &[t.clone(), key.clone()])
+        }
+        _ => Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-probe-get: declined args".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aot_front::front_end;
+    use crate::env::Env;
+    use crate::ns::boot;
+
+    const PLACE: &str = "(defn place [n r path cols up down]
+      (if (= r n)
+        [(apply str (interpose \",\" path))]
+        (mapcat (fn [c]
+                  (if (or (contains? cols c) (contains? up (+ r c)) (contains? down (- r c)))
+                    []
+                    (place n (inc r) (conj path c) (conj cols c) (conj up (+ r c)) (conj down (- r c)))))
+                (range n))))";
+
+    fn kernel_test(fun: &FunExpr) -> Option<String> {
+        let [arity] = &fun.arities[..] else {
+            return None;
+        };
+        let [Expr::If { test, .. }] = arity.body.as_slice() else {
+            return None;
+        };
+        match test.as_ref() {
+            Expr::DirectNative(call) => crate::vm_ops::core_name(call)
+                .filter(|n| n.starts_with("__k-"))
+                .map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// The rewritten `defn`'s kernel test name, if any unit has one.
+    fn rewritten(src: &str) -> Vec<String> {
+        let mut eval = boot();
+        let front = front_end(&mut eval, src, "t.clj").expect("front");
+        front
+            .units
+            .iter()
+            .filter_map(|u| match &u.expr {
+                Expr::Def {
+                    init: Some(init), ..
+                } => match init.as_ref() {
+                    Expr::Fn(f) => kernel_test(f),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn src_str(eval: &mut Evaluator, src: &str) -> String {
+        let out = eval.eval_source(&format!("(pr-str {src})")).expect("eval");
+        match out.last() {
+            Some(Value::Str(s)) => s.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn nq_rewrite_runs_the_kernel_with_the_ordinary_answers() {
+        let mut eval = boot();
+        let front = front_end(&mut eval, PLACE, "t.clj").expect("front");
+        let unit = front
+            .units
+            .iter()
+            .find(|u| matches!(&u.expr, Expr::Def { .. }))
+            .expect("defn");
+        let calls = "[(count (place 6 0 [] #{} #{} #{})) (vec (take 3 (place 8 0 [] #{} #{} #{})))
+                      (place 0 0 [] #{} #{} #{}) (vec (place 4 2 [1 3] #{1 3} #{1 4} #{-1 -2}))
+                      (vec (place 3 0 [] #{} #{} #{}))]";
+        let mut plain = boot();
+        plain.eval_source(PLACE).expect("defn");
+        let want = src_str(&mut plain, calls);
+        eval.eval(&unit.expr, &Env::new()).expect("rewritten defn");
+        let before = crate::vm::NQ_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(src_str(&mut eval, calls), want);
+        assert!(crate::vm::NQ_RAN.load(std::sync::atomic::Ordering::Relaxed) > before);
+        // Declined args (a non-set seed, a row past `n`) run the
+        // ordinary body.
+        let odd = "[(vec (place 4 0 [] [] #{} #{})) (vec (place 2 3 [] #{} #{} #{}))]";
+        let want = src_str(&mut plain, odd);
+        assert_eq!(src_str(&mut eval, odd), want);
+    }
+
+    #[test]
+    fn nq_rewrite_declines_rebinding_and_other_shapes() {
+        assert_eq!(rewritten(PLACE), ["__k-nq?"]);
+        // Any var rebinding in the program keeps every fn ordinary.
+        for extra in [
+            "(with-redefs [inc dec] 1)",
+            "(alter-var-root #'place identity)",
+            "(def f alter-var-root)",
+            "(def ^:dynamic *d* 1) (binding [*d* 2] 1)",
+            "(def ^:dynamic *d* 1) (set! *d* 2)",
+        ] {
+            assert!(rewritten(&format!("{PLACE} {extra}")).is_empty(), "{extra}");
+        }
+        // A second `def` of the fn, more than four guards, another
+        // var's recursion, two arities, a non-fn def: ordinary.
+        assert!(rewritten(&format!("{PLACE} (def place 1)")).is_empty());
+        let five = PLACE.replace(
+            "(or (contains? cols c)",
+            "(or (contains? cols c) (contains? cols c) (contains? cols c)",
+        );
+        assert!(rewritten(&five).is_empty());
+        let other = format!(
+            "(declare other) {}",
+            PLACE.replace("(place n (inc r)", "(other n (inc r)")
+        );
+        assert!(rewritten(&other).is_empty());
+        assert!(rewritten("(defn g ([] 1) ([x] x)) (def h 2) (defn k [x] x)").is_empty());
+        // Spliced library units are not the program's own.
+        let with_lib = format!("(ns t (:require [clojure.set :as s])) {PLACE}");
+        assert_eq!(rewritten(&with_lib), ["__k-nq?"]);
+    }
+
+    #[test]
+    fn nq_entry_points_check_their_args() {
+        let mut eval = boot();
+        let t = |eval: &mut Evaluator, src: &str| src_str(eval, src);
+        assert_eq!(
+            t(
+                &mut eval,
+                "[(clojure.core/__k-nq? 1 0 [] #{} #{} #{})
+                           (clojure.core/__k-nq? 1 2 [] #{} #{} #{})
+                           (clojure.core/__k-nq? nil)]"
+            ),
+            "[true false false]"
+        );
+        assert_eq!(
+            t(
+                &mut eval,
+                "(clojure.core/__k-nq 2 2 [0 1] #{} #{} #{} [true [0 0 0] []] (fn [b] [b]))"
+            ),
+            "[[0 1]]"
+        );
+        assert_eq!(
+            t(
+                &mut eval,
+                "(vec (clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 1 [3 0 0 1]] [0 0]] (fn [b] [b])))"
+            ),
+            "[[0]]"
+        );
+        for bad in [
+            "(clojure.core/__k-nq 1)",
+            "(clojure.core/__k-nq 1 0 [] #{} #{} #{} :x identity)",
+            "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0] []] identity)",
+            "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0 9] []] identity)",
+            "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0 0] [5 0]] identity)",
+            "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0 0] [0]] identity)",
+            "(clojure.core/__k-nq 1 0 [] #{} #{} [true [0 0 0] []] identity)",
+            "(clojure.core/__k-nq 1 2 [] #{} #{} #{} [true [0 0 0] []] identity)",
+            "(clojure.core/__k-nq 2 2 [] #{} #{} #{} [true [0 0 0] []] (fn [b] (throw (ex-info \"b\" {}))))",
+        ] {
+            assert!(eval.eval_source(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn queen_keys_round_trip() {
+        let col = || Box::new(QueenKey::Col);
+        for key in [
+            QueenKey::Col,
+            QueenKey::Row,
+            QueenKey::Lit(-7),
+            QueenKey::Arith(QueenOp::Add, col(), Box::new(QueenKey::Row)),
+            QueenKey::Arith(QueenOp::Sub, col(), col()),
+            QueenKey::Arith(QueenOp::Mul, col(), col()),
+            QueenKey::Arith(QueenOp::Quot, col(), Box::new(QueenKey::Lit(2))),
+            QueenKey::Arith(QueenOp::Rem, col(), col()),
+        ] {
+            assert_eq!(queen_key_of(&queen_key_value(&key)), Some(key));
+        }
+        let v = |items: Vec<Value>| Value::Vector(Vector::from_vec(items));
+        let kw = Value::Keyword(clj_value::Keyword::new(None, "x"));
+        for bad in [
+            Value::Int(5),
+            Value::Nil,
+            v(vec![]),
+            v(vec![Value::Int(2), kw.clone()]),
+            v(vec![
+                Value::Int(3),
+                Value::Int(9),
+                Value::Int(0),
+                Value::Int(0),
+            ]),
+            v(vec![
+                Value::Int(3),
+                Value::Int(0),
+                kw.clone(),
+                Value::Int(0),
+            ]),
+            v(vec![Value::Int(3), Value::Int(0), Value::Int(0), kw]),
+            v(vec![Value::Int(7)]),
+        ] {
+            assert_eq!(queen_key_of(&bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn nq_base_relocal_and_splice_walk_every_form() {
+        let mut eval = boot();
+        let e = analyze(
+            &mut eval,
+            "(fn* [a b c] (if c (do [c #{c} {c c}] (throw c)) (str c (c 1))))",
+        )
+        .expect("analyzed");
+        let Expr::Fn(fun) = e else { panic!("fn") };
+        let mut body = fun.arities[0].body[0].clone();
+        nq_base_relocal(&mut body);
+        let mut reads = Vec::new();
+        fn locals(e: &Expr, out: &mut Vec<usize>) {
+            if let Expr::Local(i) = e {
+                out.push(*i);
+            }
+            for_each_child(e, &mut |c| locals(c, out));
+        }
+        locals(&body, &mut reads);
+        assert!(
+            !reads.is_empty() && reads.iter().all(|&i| i == 6),
+            "{reads:?}"
+        );
+        let mut t = analyze(&mut eval, "(fn* [f] (if :a (f :a :t/a) ((fn* [] :b)) ))").expect("t");
+        let mut seen = Vec::new();
+        splice(&mut t, &mut |k| {
+            seen.push(k.to_owned());
+            (k == "a").then(|| Expr::Literal(Value::Int(1)))
+        });
+        seen.sort();
+        assert_eq!(seen, ["a", "a", "b"]);
+    }
+
+    const MOVES: &str = "(defn moves [k a b c]
+      (if (zero? k) [] (concat (moves (dec k) a c b) [(str a b)] (moves (dec k) c b a))))";
+
+    #[test]
+    fn memo_rewrite_keeps_the_ordinary_answers() {
+        assert_eq!(rewritten(MOVES), ["__k-memo-has?"]);
+        let mut eval = boot();
+        let front = front_end(&mut eval, MOVES, "t.clj").expect("front");
+        let unit = front
+            .units
+            .iter()
+            .find(|u| matches!(&u.expr, Expr::Def { .. }))
+            .expect("defn");
+        let calls = "[(count (moves 12 :a :c :b)) (vec (moves 3 1 2 3)) (vec (moves 3 1 2 3))
+                      (count (moves 2 (transient []) 1 2))]";
+        let mut plain = boot();
+        plain.eval_source(MOVES).expect("defn");
+        let want = src_str(&mut plain, calls);
+        eval.eval(&unit.expr, &Env::new()).expect("rewritten defn");
+        assert_eq!(src_str(&mut eval, calls), want);
+        // Not memoizable: another var's recursion, a destructured or
+        // variadic param.
+        let other = "(declare m2) (defn m1 [k] (if (zero? k) 0 (+ (m2 (dec k)) (m2 (dec k)))))";
+        assert!(rewritten(other).is_empty());
+        let destr = "(defn m3 [[k]] (if (zero? k) 0 (+ (m3 [(dec k)]) (m3 [(dec k)]))))";
+        assert!(rewritten(destr).is_empty());
+        let var = "(defn m4 [k & r] (if (zero? k) 0 (+ (m4 (dec k)) (m4 (dec k)))))";
+        assert!(rewritten(var).is_empty());
+    }
+
+    #[test]
+    fn memo_entry_points_track_depth_and_capacity() {
+        let mut eval = boot();
+        let t = |eval: &mut Evaluator, src: &str| src_str(eval, src);
+        let id = NEXT_MEMO_SITE.fetch_add(2, Ordering::Relaxed);
+        // Nested misses: the inner answer stays, the outermost
+        // exit evicts lazy answers (strict ones stay).
+        let nested = format!(
+            "[(clojure.core/__k-memo-has? {id} 1) (clojure.core/__k-memo-has? {id} 2)
+              (clojure.core/__k-memo-has? {id} 3)
+              (vec (clojure.core/__k-memo-put {id} 3 (map inc [1])))
+              (clojure.core/__k-memo-put {id} 2 :two) (clojure.core/__k-memo-put {id} 1 :one)
+              (clojure.core/__k-memo-has? {id} 2) (clojure.core/__k-memo-hit {id})
+              (clojure.core/__k-memo-has? {id} 3) (clojure.core/__k-memo-put {id} 3 :x)]"
+        );
+        assert_eq!(
+            t(&mut eval, &nested),
+            "[false false false [2] :two :one true :two false :x]"
+        );
+        // A transient key never memoizes.
+        assert_eq!(
+            t(
+                &mut eval,
+                &format!(
+                    "(let [x (transient [])] [(clojure.core/__k-memo-has? {id} x)
+                                    (clojure.core/__k-memo-put {id} x 5)])"
+                )
+            ),
+            "[false 5]"
+        );
+        // Past capacity the site turns off.
+        let full = id + 1;
+        let fill = format!(
+            "(do (clojure.core/__k-memo-has? {full} -1)
+                 (dotimes [i 4100] (clojure.core/__k-memo-has? {full} i) (clojure.core/__k-memo-put {full} i i))
+                 (clojure.core/__k-memo-put {full} -1 0)
+                 [(clojure.core/__k-memo-has? {full} 3) (clojure.core/__k-memo-put {full} 3 7)])"
+        );
+        assert_eq!(t(&mut eval, &fill), "[false 7]");
+        for bad in [
+            "(clojure.core/__k-memo-has? :x)",
+            "(clojure.core/__k-memo-put)",
+            "(clojure.core/__k-memo-hit 0)",
+        ] {
+            assert!(eval.eval_source(bad).is_err(), "{bad}");
+        }
+    }
+
+    const RED: &str = "(def SCALE 1000) (def MOD 2147483648) (defn red-advance [{:keys [wqn wqd] :as st} t] (loop [q (:q st) avg (:avg st) now (:now st)] (if (> now t) (assoc st :q q :avg avg :now now) (if (pos? q) (recur (dec q) avg (inc now)) (recur q (quot (* avg (- wqd wqn)) wqd) (inc now)))))) (defn red-arrive [{:keys [wqn wqd mn mx pn pd cap q avg count rng] :as st}] (let [avg (quot (+ (* avg (- wqd wqn)) (* wqn q SCALE)) wqd)] (cond (= q cap) [(assoc st :avg avg :count 0) \"DROP\"] (< avg (* mn SCALE)) [(assoc st :avg avg :q (inc q) :count 0) \"ENQUEUE\"] (>= avg (* mx SCALE)) [(assoc st :avg avg :count 0) \"DROP\"] :else (let [count (inc count) a (- avg (* mn SCALE)) r (* (- mx mn) SCALE)] (if (>= (* count pn a) (* pd r)) [(assoc st :avg avg :count 0) \"DROP\"] (let [rng (mod (+ (* 1103515245 rng) 12345) MOD)] (if (< (* rng (- (* pd r) (* count pn a))) (* MOD pn a)) [(assoc st :avg avg :count 0 :rng rng) \"DROP\"] [(assoc st :avg avg :q (inc q) :count count :rng rng) \"ENQUEUE\"]))))))) (def redst {:wqn 1 :wqd 64 :mn 10 :mx 40 :pn 1 :pd 20 :cap 100 :q 0 :avg 0 :count 0 :rng 4242 :now 0}) (defn redrun [st arrivals] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] arrivals))";
+
+    /// Evaluate every front-end unit of `src` (rewrites applied) on
+    /// a fresh evaluator.
+    fn rewritten_eval(src: &str) -> (Evaluator, Vec<String>) {
+        let mut eval = boot();
+        let front = front_end(&mut eval, src, "t.clj").expect("front");
+        let mut sites = Vec::new();
+        fn kernels(e: &Expr, out: &mut Vec<String>) {
+            if let Expr::DirectNative(c) = e {
+                if let Some(n) = crate::vm_ops::core_name(c).filter(|n| n.starts_with("__k-")) {
+                    out.push(n.to_owned());
+                }
+            }
+            for_each_child(e, &mut |c| kernels(c, out));
+        }
+        for u in &front.units {
+            kernels(&u.expr, &mut sites);
+            eval.eval(&u.expr, &Env::new()).expect("unit");
+        }
+        (eval, sites)
+    }
+
+    #[test]
+    fn redgw_rewrite_folds_with_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(RED);
+        assert_eq!(sites, ["__k-redgw"]);
+        let mut plain = boot();
+        plain.eval_source(RED).expect("plain");
+        let before = crate::vm::REDGW_RAN.load(Ordering::Relaxed);
+        for call in [
+            "(redrun redst [0 1 1 1 2 5 8])",
+            "(redrun (assoc redst :cap 0) [0 0 0])",
+            "(try (redrun redst [0 \"x\" 1]) (catch Exception e :thrown))",
+            "(redrun redst (eduction (map inc) [0 1 2]))",
+        ] {
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, call),
+                "{call}"
+            );
+        }
+        assert!(crate::vm::REDGW_RAN.load(Ordering::Relaxed) > before);
+        // A callee defined twice, or not a fn, keeps the reduce.
+        let twice = format!("{RED} (defn red-advance [st t] st)");
+        assert!(rewritten_eval(&twice).1.is_empty());
+        let other = RED.replace(
+            "(defn red-arrive [",
+            "(def red-arrive 1) (defn red-arrive2 [",
+        );
+        assert!(rewritten_eval(&other).1.is_empty());
+        // `binding` of a core dynamic var keeps the rewrites; of the
+        // program's own var, it does not.
+        let core_bind = format!("{RED} (binding [*out* *out*] 1)");
+        assert_eq!(rewritten_eval(&core_bind).1, ["__k-redgw"]);
+        // Other `push-thread-bindings` shapes count as rebinding.
+        for odd in [
+            "(push-thread-bindings {}) (pop-thread-bindings)",
+            "(push-thread-bindings (array-map #'*out* *out*)) (pop-thread-bindings)",
+            "(def ^:dynamic *e* 1) (push-thread-bindings (hash-map (var *out*) *out* (var *e*) 2)) (pop-thread-bindings)",
+            "(alter-var-root (var *out*) identity)",
+        ] {
+            assert!(
+                rewritten_eval(&format!("{RED} {odd}")).1.is_empty(),
+                "{odd}"
+            );
+        }
+        let own_bind = format!("(def ^:dynamic *d* 1) {RED} (binding [*d* 2] 1)");
+        assert!(rewritten_eval(&own_bind).1.is_empty());
+    }
+
+    #[test]
+    fn redgw_entry_point_checks_its_names() {
+        let (mut eval, _) = rewritten_eval(RED);
+        let names = "[:wqn :wqd :mn :mx :pn :pd :cap :q :avg :count :rng :now \"DROP\" \"ENQUEUE\" 1103515245 12345]";
+        let drv = "(fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)]))";
+        let want = src_str(&mut eval, "(redrun redst [0 1 2])");
+        let call = |scale: &str, names: &str| {
+            format!("(clojure.core/__k-redgw {drv} [redst []] [0 1 2] {scale} MOD {names})")
+        };
+        assert_eq!(src_str(&mut eval, &call("SCALE", names)), want);
+        // A non-int scale runs the ordinary reduce.
+        assert_eq!(
+            src_str(&mut eval, &call("SCALE", names)),
+            src_str(&mut eval, &call("1000", names))
+        );
+        assert_eq!(src_str(&mut eval, &call(":x", names)), want);
+        for bad in [
+            "(clojure.core/__k-redgw 1)".to_owned(),
+            call("SCALE", "nil"),
+            call("SCALE", "[:a \"DROP\" \"ENQUEUE\" 1 2]"),
+            call("SCALE", &names.replace("12345]", ":c]")),
+        ] {
+            assert!(eval.eval_source(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn walk_mut_reaches_every_site_form() {
+        let mut eval = boot();
+        let mut e = analyze(
+            &mut eval,
+            "(fn* [x] (do (def wq :a) (let [y :b] (loop [z :c] (if :d [:e] ((fn* [] :f) (str :g))))) (try :h (catch Exception e :i) (finally :j))))",
+        )
+        .expect("analyzed");
+        let mut seen = Vec::new();
+        walk_mut(&mut e, &mut |x| {
+            if let Expr::Literal(Value::Keyword(k)) = x {
+                seen.push(k.name().to_owned());
+            }
+            false
+        });
+        seen.sort();
+        assert_eq!(seen, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+    }
+
+    #[test]
+    fn probe_rewrite_scans_with_the_ordinary_answers() {
+        for (src, fires) in [
+            (
+                "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) sub 0] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+                true,
+            ),
+            (
+                "(= (let [q 5 gamma 4 p 11 hi 9 e 2 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (if (= k 0) 9 4))] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 8)",
+                true,
+            ),
+            (
+                "(= (let [q 5 gamma 4 p 11 hi 9 e 0 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 7 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi dk) hcur qk))))) 7)",
+                true,
+            ),
+            (
+                "(= (let [q 3 gamma 2 p 7 hi 2 e 9 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi dk) hcur qk))))) 9)",
+                true,
+            ),
+            (
+                "(= (let [q 2 gamma 2 p 100 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table 99)] (recur (inc k) (+ xi 100) hcur qk))))) 100)",
+                true,
+            ),
+            (
+                "(= (let [q 3 gamma 1 p 100 hi 1 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) dk hcur qk))))) 2)",
+                true,
+            ),
+            (
+                "(= (let [q 0 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 42) hcur qk))))) 42)",
+                true,
+            ),
+            (
+                "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j)))) zzz (count table)] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk) zzz) hcur qk))))) 8)",
+                false,
+            ),
+            (
+                "(= (let [table (loop [j 0 cur 1 t {}] (if (>= j 5) t (recur (inc j) (rem (* cur 4) 11) (assoc t cur j)))) z 5] (loop [k 0 xi 0 hcur 9 qk 1] (if (>= k 1) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk) z) hcur qk))))) 8)",
+                true,
+            ),
+            (
+                "(= (let [log (atom [])] [(let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (do (swap! log conj k) hcur))] (recur (inc k) dk hcur qk))))) @log]) [3 [0]])",
+                true,
+            ),
+            // The digit count bound after the table: ordinary.
+            (
+                "(= (let [q 5 gamma 4 p 11 hi 9 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j)))) e 1] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+                false,
+            ),
+            // A zero modulus declines the scan and throws as built.
+            (
+                "(= (try (let [q 5 gamma 4 p 0 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) (catch ArithmeticException e :div0)) :div0)",
+                true,
+            ),
+        ] {
+            let (mut eval, sites) = rewritten_eval(&format!("(def probe-out {src})"));
+            assert_eq!(sites.contains(&"__k-probe-get".to_owned()), fires, "{src}");
+            assert_eq!(src_str(&mut eval, "probe-out"), "true", "{src}");
+        }
+    }
+
+    #[test]
+    fn probe_entry_points_check_their_args() {
+        let mut eval = boot();
+        let t = |eval: &mut Evaluator, src: &str| src_str(eval, src);
+        assert_eq!(
+            t(&mut eval, "[(clojure.core/__k-probe-ok? 1 5 4 11 1 0 0) (clojure.core/__k-probe-ok? 9 5 4 11 1 0 0)
+                           (clojure.core/__k-probe-ok? 1 5 4 0 1 0 0) (clojure.core/__k-probe-ok? :e 5 4 11 1 0 0)]"),
+            "[true false false false]"
+        );
+        assert_eq!(
+            t(&mut eval, "[(clojure.core/__k-probe-get nil 0 5 1 4 11 9) (clojure.core/__k-probe-get nil 0 5 1 4 11 2)
+                           (clojure.core/__k-probe-get nil 0 5 1 4 11 :k) (clojure.core/__k-probe-get {9 3} 0 5 1 4 11 9)]"),
+            "[3 nil nil 3]"
+        );
+        assert!(
+            eval.eval_source("(clojure.core/__k-probe-get nil 0)")
+                .is_err()
+        );
+    }
+}

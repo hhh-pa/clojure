@@ -1595,17 +1595,17 @@ fn map_kv_plain_eq(a: &Value, b: &Value) -> Option<bool> {
 /// A matched probe-table let (see `probe_table_shape`): one
 /// binding builds a geometric-progression table the body loop
 /// probes a bounded number of times.
-struct ProbeTable<'e> {
-    table_pos: usize,
-    j0: &'e Expr,
-    c0: &'e Expr,
-    q: &'e Expr,
-    g: &'e Expr,
-    p: &'e Expr,
+pub(crate) struct ProbeTable<'e> {
+    pub(crate) table_pos: usize,
+    pub(crate) j0: &'e Expr,
+    pub(crate) c0: &'e Expr,
+    pub(crate) q: &'e Expr,
+    pub(crate) g: &'e Expr,
+    pub(crate) p: &'e Expr,
     digit: &'e Expr,
-    k0: &'e Expr,
+    pub(crate) k0: &'e Expr,
     dxinits: [&'e Expr; 3],
-    e: &'e Expr,
+    pub(crate) e: &'e Expr,
     digit_test: &'e Expr,
     digit_twt: bool,
     key: &'e Expr,
@@ -1735,13 +1735,14 @@ fn table_probe_ints(
         return None;
     };
     let (q, g, p, c0, j0, k0) = (*q, *g, *p, *c0, *j0, *k0);
-    if p == 0 || p == -1 || k0 < 0 {
-        return None;
-    }
-    if !table_probe_fits(c0, g) || !table_probe_fits(p, g) {
-        return None;
-    }
-    Some((*e, q, g, p, c0, j0, k0))
+    table_probe_exact(g, p, c0, k0).then_some((*e, q, g, p, c0, j0, k0))
+}
+
+/// Whether a probe-table scan steps exactly (see
+/// [`table_probe_scan`]): `p` neither `0` nor `-1`, a non-negative
+/// digit start, and products that fit.
+pub(crate) fn table_probe_exact(g: i64, p: i64, c0: i64, k0: i64) -> bool {
+    p != 0 && p != -1 && k0 >= 0 && table_probe_fits(c0, g) && table_probe_fits(p, g)
 }
 
 /// Run one table-probe loop (see `try_table_probes`): seed the
@@ -2104,7 +2105,7 @@ fn probe_no_table(
     Some(())
 }
 
-fn probe_table_shape<'e>(
+pub(crate) fn probe_table_shape<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
     base: usize,
@@ -2177,7 +2178,14 @@ fn table_probe_fits(a: i64, b: i64) -> bool {
 /// `rem`-stepped value equals `target` (`None` for a miss, like
 /// `get`). The products fit by [`table_probe_fits`], and `p` is
 /// neither `0` nor `-1`, so every step is exact.
-fn table_probe_scan(j0: i64, q: i64, c0: i64, g: i64, p: i64, target: i64) -> Option<i64> {
+pub(crate) fn table_probe_scan(
+    j0: i64,
+    q: i64,
+    c0: i64,
+    g: i64,
+    p: i64,
+    target: i64,
+) -> Option<i64> {
     let mut hit = None;
     let mut j = j0;
     let mut cur = c0;
@@ -2193,8 +2201,8 @@ fn table_probe_scan(j0: i64, q: i64, c0: i64, g: i64, p: i64, target: i64) -> Op
 
 /// A matched memoizable recursion (see `memo_rec_shape`): a pure
 /// body over params that re-enters through one var.
-struct MemoRec<'e> {
-    self_var: clj_value::Var,
+pub(crate) struct MemoRec<'e> {
+    pub(crate) self_var: clj_value::Var,
     sites: Vec<&'e DirectCall>,
 }
 
@@ -2411,7 +2419,7 @@ fn memo_rec_shape<'e>(body: &'e [Expr]) -> Option<MemoRec<'e>> {
 /// Match a memoizable arity: a pure branching body with no
 /// enclosing reads and no `:or` defaults (whose effects would
 /// skip on hits).
-fn memo_rec_match(arity: &Arity, base: usize) -> Option<MemoRec<'_>> {
+pub(crate) fn memo_rec_match(arity: &Arity, base: usize) -> Option<MemoRec<'_>> {
     let shape = memo_rec_shape(&arity.body)?;
     let pats: Vec<&Pattern> = arity.fixed.iter().chain(arity.rest.iter()).collect();
     let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
@@ -2427,13 +2435,13 @@ fn memo_rec_match(arity: &Arity, base: usize) -> Option<MemoRec<'_>> {
 /// A memoized recursion's table: results by params under the
 /// recorded code, disabled past capacity (bounded waste for
 /// recomputation-free shapes).
-struct MemoRecTable {
-    map: std::collections::HashMap<Vec<Value>, Value, clj_value::FxBuildHasher>,
+pub(crate) struct MemoRecTable {
+    pub(crate) map: std::collections::HashMap<Vec<Value>, Value, clj_value::FxBuildHasher>,
     code: Option<Arc<[Arity]>>,
 }
 
 impl MemoRecTable {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         MemoRecTable {
             map: std::collections::HashMap::with_hasher(clj_value::FxBuildHasher::default()),
             code: None,
@@ -2444,7 +2452,7 @@ impl MemoRecTable {
 /// A backtracker guard key: the column, the row, an int, or int
 /// arithmetic over them (`inc`/`dec` normalize to `+`/`-` one).
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum QueenKey {
+pub(crate) enum QueenKey {
     Col,
     Row,
     Lit(i64),
@@ -2453,7 +2461,7 @@ enum QueenKey {
 
 /// A guard key's integer op.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum QueenOp {
+pub(crate) enum QueenOp {
     Add,
     Sub,
     Mul,
@@ -5859,19 +5867,19 @@ fn kd_report_inner(
 /// A matched backtracking search (see `nq_backtrack_shape`):
 /// params `[n r cur s1 s2 s3]`, a base over `cur` alone, and an
 /// `or` of membership guards feeding same-shaped conjuncts.
-struct NqShape<'e> {
-    self_var: Var,
-    base: &'e Expr,
-    guards: Vec<(usize, QueenKey)>,
-    conj: [QueenKey; 3],
-    hit_prunes: bool,
-    sites: Vec<&'e DirectCall>,
+pub(crate) struct NqShape<'e> {
+    pub(crate) self_var: Var,
+    pub(crate) base: &'e Expr,
+    pub(crate) guards: Vec<(usize, QueenKey)>,
+    pub(crate) conj: [QueenKey; 3],
+    pub(crate) hit_prunes: bool,
+    pub(crate) sites: Vec<&'e DirectCall>,
 }
 
 /// Match `(if (= r n) base (mapcat (fn [c] (if (or (contains?
 /// s k) ...) [] (self n (inc r) (conj cur c) ...))) (range n)))`
 /// over six symbol params (anything else declines).
-fn nq_backtrack_shape(arity: &Arity, base: usize) -> Option<NqShape<'_>> {
+pub(crate) fn nq_backtrack_shape(arity: &Arity, base: usize) -> Option<NqShape<'_>> {
     if arity.rest.is_some() {
         return None;
     }
@@ -6196,13 +6204,17 @@ struct QueenFrame {
     placed: Option<[i64; 3]>,
 }
 
-/// A search base compiled under the fn's own scope: the `Exec`
-/// plus its frame size and the `cur` register. Solutions run it
-/// in a synthesized frame (one guarded level, like ordinary).
-pub(crate) struct NqBase {
-    exec: Exec,
-    nregs: usize,
-    cur: usize,
+/// A search base: compiled under the fn's own scope (the `Exec`
+/// plus its frame size and the `cur` register; solutions run it in
+/// a synthesized frame, one guarded level like ordinary), or a
+/// one-arg fn of the board (the AOT kernel, [`crate::aot_kern`]).
+pub(crate) enum NqBase {
+    Exec {
+        exec: Exec,
+        nregs: usize,
+        cur: usize,
+    },
+    Fn(Value),
 }
 
 /// The fused n-queens generator: membership counts plus a
@@ -6309,14 +6321,59 @@ fn queen_unplace(g: &mut QueenGen, keys: &[i64; 3]) {
 /// Run a search base over one board: a `Nil`-filled frame with
 /// the board at `cur`, one guarded level like an ordinary call.
 fn nq_run_base(ev: &mut Evaluator, base: &NqBase, board: Value) -> Result<Value, Signal> {
-    let mut regs = vec![Value::Nil; base.nregs];
-    regs[base.cur] = board;
+    let (exec, nregs, cur) = match base {
+        NqBase::Exec { exec, nregs, cur } => (exec, *nregs, *cur),
+        NqBase::Fn(f) => return ev.call(f, &[board]),
+    };
+    let mut regs = vec![Value::Nil; nregs];
+    regs[cur] = board;
     let mut frame = Frame {
         regs: &mut regs,
         up: &[],
         rec: &[],
     };
-    ev.guarded_call(|ev| (base.exec)(ev, &mut frame))
+    ev.guarded_call(|ev| exec(ev, &mut frame))
+}
+
+/// The fused search over one call's args: `n`, the start row,
+/// the path, and the three seed sets (`None` when an arg is not
+/// an int/vector/set, or the row is past `n`: ordinary runs). A
+/// row of `n` is the base value, eagerly; past `n` the ordinary
+/// search never meets its test, so it stays.
+pub(crate) fn nq_start(
+    ev: &mut Evaluator,
+    args: &[Value],
+    guards: &SmallVec<[(usize, QueenKey); 4]>,
+    conj: &[QueenKey; 3],
+    hit_prunes: bool,
+    base: &Arc<NqBase>,
+) -> Option<Result<Value, Signal>> {
+    let (n, r0, cur0, s1, s2, s3) = nq_exec_regs(args)?;
+    if r0 == n {
+        return Some(nq_run_base(ev, base, Value::Vector(cur0)));
+    }
+    if r0 > n {
+        return None;
+    }
+    #[cfg(test)]
+    NQ_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut search = QueenGen {
+        n,
+        guards: guards.clone(),
+        conj: conj.clone(),
+        hit_prunes,
+        stack: vec![QueenFrame {
+            row: r0,
+            next_col: 0,
+            placed: None,
+        }],
+        counts: [[0u32; 96]; 3],
+        overflow: Vec::new(),
+        path: cur0.iter().collect(),
+        base: Arc::clone(base),
+    };
+    nq_seed_counts(&mut search, [&s1, &s2, &s3]);
+    Some(Ok(crate::lazy::generate_thunk(search)))
 }
 
 /// One forced step of the fused n-queens search: advance the DFS
@@ -8095,25 +8152,42 @@ fn redgw_run(
     if crate::ext::as_closure(&fv).is_none() {
         return ordinary(ev, fv, acc, coll);
     }
+    let scale = ev.deref_var_cached(match_.scale.id, &match_.scale.sym);
+    let m = ev.deref_var_cached(match_.m.id, &match_.m.sym);
+    ev.with_native_span(span, |ev| {
+        redgw_exec(ev, fv, acc, coll, (&scale, &m), &match_.names).map_err(|e| ev.throw(e))
+    })
+}
+
+/// Run a RED-gateway reduce over its driver `fv` (see
+/// [`redgw_run`]; the AOT entry point's shared tail): integer
+/// scales over a non-eduction walk natively, anything else runs
+/// the ordinary reduce.
+pub(crate) fn redgw_exec(
+    ev: &mut Evaluator,
+    fv: Value,
+    acc: Value,
+    coll: Value,
+    (scale, m): (&Value, &Value),
+    names: &RedNames,
+) -> Result<Value, NativeError> {
+    let ordinary = |ev: &mut Evaluator, fv: Value, acc: Value, coll: Value| {
+        let args: SmallVec<[Value; 4]> = [fv, acc, coll].into_iter().collect();
+        crate::seqs::native_reduce_owned(ev, args)
+    };
     if crate::xform::Eduction::parts(&coll).is_some() {
         return ordinary(ev, fv, acc, coll);
     }
-    let Value::Int(scale) = ev.deref_var_cached(match_.scale.id, &match_.scale.sym) else {
+    let (Value::Int(scale), Value::Int(m)) = (scale, m) else {
         return ordinary(ev, fv, acc, coll);
     };
-    let Value::Int(m) = ev.deref_var_cached(match_.m.id, &match_.m.sym) else {
-        return ordinary(ev, fv, acc, coll);
-    };
-    let names = &match_.names;
-    let Some(init) = redgw_init(&acc, &names.keys, scale, m, names.lcg) else {
+    let Some(init) = redgw_init(&acc, &names.keys, *scale, *m, names.lcg) else {
         return ordinary(ev, fv, acc, coll);
     };
     #[cfg(test)]
     REDGW_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    ev.with_native_span(span, |ev| {
-        let lines = (&names.drop_s, &names.enq_s);
-        redgw_walk(ev, &fv, acc, coll, init, &names.keys, lines).map_err(|e| ev.throw(e))
-    })
+    let lines = (&names.drop_s, &names.enq_s);
+    redgw_walk(ev, &fv, acc, coll, init, &names.keys, lines)
 }
 
 /// Fold a RED-gateway reduce (see [`try_redgw_reduce`]): integer
@@ -9375,7 +9449,24 @@ fn memo_rec_miss(
 ) -> Result<Value, Signal> {
     depth.fetch_add(1, Ordering::Relaxed);
     let out = memo_ordinary(ev, f, bind, body);
-    if depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+    let outermost = depth.fetch_sub(1, Ordering::Relaxed) == 1;
+    memo_store(memo, outermost, disabled, key, out)
+}
+
+/// Record a memoized miss's answer (see [`memo_rec_miss`]): the
+/// outermost miss exit evicts memoized lazy seqs instead (their
+/// forced chunks would otherwise pin a second copy of every
+/// realized item past the caller's streaming walk, which frees as
+/// it advances only when it solely owns the head) while strict
+/// values stay cached across calls; a full table disables the memo.
+pub(crate) fn memo_store(
+    memo: &Mutex<MemoRecTable>,
+    outermost: bool,
+    disabled: &AtomicBool,
+    key: SmallVec<[Value; 8]>,
+    out: Result<Value, Signal>,
+) -> Result<Value, Signal> {
+    if outermost {
         // Evicting is always sound (later calls just miss and
         // recompute), including under concurrent interleavings.
         memo.lock()
@@ -10930,7 +11021,7 @@ impl Compiler {
         let Loc::Reg(cur) = self.resolve(base + 2) else {
             unreachable!("nq cur param");
         };
-        Arc::new(NqBase {
+        Arc::new(NqBase::Exec {
             exec: base_exec,
             nregs: self.scope().nregs,
             cur,
@@ -10975,36 +11066,10 @@ impl Compiler {
             if !same {
                 return ordinary(ev, f);
             }
-            let Some((n, r0, cur0, s1, s2, s3)) = nq_exec_regs(f.regs) else {
-                return ordinary(ev, f);
-            };
-            // A row of `n` is the base value, eagerly; past `n` the
-            // ordinary search never meets its test, so it stays.
-            if r0 == n {
-                return nq_run_base(ev, &nq_base, Value::Vector(cur0));
+            match nq_start(ev, f.regs, &guards, &conj, hit_prunes, &nq_base) {
+                Some(out) => out,
+                None => ordinary(ev, f),
             }
-            if r0 > n {
-                return ordinary(ev, f);
-            }
-            #[cfg(test)]
-            NQ_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut search = QueenGen {
-                n,
-                guards: guards.clone(),
-                conj: conj.clone(),
-                hit_prunes,
-                stack: vec![QueenFrame {
-                    row: r0,
-                    next_col: 0,
-                    placed: None,
-                }],
-                counts: [[0u32; 96]; 3],
-                overflow: Vec::new(),
-                path: cur0.iter().collect(),
-                base: Arc::clone(&nq_base),
-            };
-            nq_seed_counts(&mut search, [&s1, &s2, &s3]);
-            Ok(crate::lazy::generate_thunk(search))
         })
     }
 
@@ -15987,14 +16052,14 @@ impl RedCx {
 }
 
 /// What a matched RED program names for itself (see [`RedCx`]).
-struct RedNames {
+pub(crate) struct RedNames {
     /// The twelve field keywords, in role order.
-    keys: Vec<Value>,
+    pub(crate) keys: Vec<Value>,
     /// The drop and enqueue verdict lines.
-    drop_s: Value,
-    enq_s: Value,
+    pub(crate) drop_s: Value,
+    pub(crate) enq_s: Value,
     /// The LCG step's multiplier and increment.
-    lcg: (i64, i64),
+    pub(crate) lcg: (i64, i64),
 }
 
 /// A `DirectNative` core call's args (its site pushed): `None`
@@ -16823,6 +16888,20 @@ fn redgw_match_callees(ev: &mut Evaluator, advance: &Var, arrive: &Var) -> Optio
     })
 }
 
+/// A build-time RED-gateway match (see `aot_kern`): the reduce's
+/// callee arities come from the program's own single-arity defns
+/// (`arity_of` by var id), already known not to be rebound.
+pub(crate) fn redgw_static_match(
+    call: &DirectCall,
+    arity_of: &dyn Fn(u64) -> Option<Arity>,
+) -> Option<(Var, Var, RedNames)> {
+    let shape = redgw_shape(call)?;
+    let mut cx = RedCx::default();
+    redgw_advance_shape(&arity_of(shape.advance_var.id)?, &mut cx)?;
+    let (scale, m) = redgw_arrive_shape(&arity_of(shape.arrive_var.id)?, &mut cx)?;
+    Some((scale, m, cx.captured()?))
+}
+
 /// Match `(reduce DRIVER INIT COLL)` over the RED driver (see
 /// [`redgw_driver_shape`]).
 fn redgw_shape(call: &DirectCall) -> Option<RedGw> {
@@ -16939,7 +17018,7 @@ static NQ_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Native backtracking runs executed (test-only runtime witness).
 #[cfg(test)]
-static NQ_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static NQ_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fused kd-visit range searches compiled (test-only witness).
 #[cfg(test)]
@@ -16972,7 +17051,7 @@ static REDGW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Native RED-gateway walks executed (test-only runtime witness).
 #[cfg(test)]
-static REDGW_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REDGW_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Fused BFS loops compiled (test-only witness).
 #[cfg(test)]
@@ -21521,7 +21600,7 @@ mod tests {
             counts: [[0u32; 96]; 3],
             overflow: Vec::new(),
             path: Vec::new(),
-            base: std::sync::Arc::new(super::NqBase {
+            base: std::sync::Arc::new(super::NqBase::Exec {
                 exec: Box::new(|_, _| Ok(Value::Nil)),
                 nregs: 8,
                 cur: 2,
