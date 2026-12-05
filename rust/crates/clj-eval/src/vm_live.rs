@@ -98,6 +98,16 @@ impl Live {
 /// The last uses in a body whose locals start at lexical index
 /// `base`, with `visible` locals in scope at its start.
 pub(crate) fn last_uses(body: &[Expr], base: usize, visible: usize) -> LastUses {
+    last_uses_and_reads(body, base, visible).0
+}
+
+/// [`last_uses`] plus which of the locals `base..visible` the body
+/// may read (conservative, like [`may_read`]), from the same walk.
+pub(crate) fn last_uses_and_reads(
+    body: &[Expr],
+    base: usize,
+    visible: usize,
+) -> (LastUses, Vec<bool>) {
     let mut w = Walk {
         base,
         visible,
@@ -109,7 +119,8 @@ pub(crate) fn last_uses(body: &[Expr], base: usize, visible: usize) -> LastUses 
     };
     let mut live = Live::default();
     w.seq(body, &mut live);
-    w.last
+    let reads = (0..visible - base).map(|i| live.contains(i)).collect();
+    (w.last, reads)
 }
 
 /// The enclosing locals (indexes below `base`) an inlined fn body

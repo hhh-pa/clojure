@@ -555,6 +555,68 @@ fn inlined_sibling_sites_keep_disjoint_frames() {
 }
 
 #[test]
+fn inlined_params_share_or_skip_caller_locals() {
+    let mut eval = boot();
+    run_last(
+        &mut eval,
+        "(defn g2 [x i] (nth x i)) (defn tk [v x] (conj v x)) (defn h2 [a b] (into a b)) \
+         (defn kk [a b] a) (defn n1 [a] (count a)) (defn n2 [a b] (+ (n1 a) b)) \
+         (defn f3 [a b c] (+ b c)) (def hits (atom 0))",
+    );
+    // A local the caller keeps is read in place, even where the
+    // body's own last use would move a bound param out.
+    assert_eq!(
+        run_last(&mut eval, "(let [v [1 2 3]] [(g2 v 0) v])"),
+        "[1 [1 2 3]]"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(let [u [1]] [(tk u 2) u])"),
+        "[[1 2] [1]]"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(let [v [1 2]] [(n2 v 1) v])"),
+        "[3 [1 2]]"
+    );
+    // Binds: the arg's last use, a later arg reading the same local,
+    // and a captured local.
+    assert_eq!(run_last(&mut eval, "(let [w [1 2]] (tk w 3))"), "[1 2 3]");
+    assert_eq!(
+        run_last(&mut eval, "(let [v [1]] [(h2 v (conj v 2)) v])"),
+        "[[1 1 2] [1]]"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(let [v [1]] [(h2 v v) v])"),
+        "[[1 1] [1]]"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(let [v [4 5]] ((fn [] [(g2 v 1) v])))"),
+        "[5 [4 5]]"
+    );
+    // Unread params: a local or a constant is not evaluated, an
+    // effect still runs.
+    assert_eq!(run_last(&mut eval, "(let [v [1]] [(kk 7 v) v])"), "[7 [1]]");
+    assert_eq!(run_last(&mut eval, "(kk 7 8)"), "7");
+    assert_eq!(
+        run_last(&mut eval, "[(kk 7 (swap! hits inc)) @hits]"),
+        "[7 1]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [v [1 2 3]] (loop [i 0 acc 0] (if (< i 100) (recur (inc i) (bit-and (f3 v i acc) 1023)) acc)))",
+        ),
+        "854"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(loop [i 0 acc []] (if (< i 3) (recur (inc i) (tk acc i)) acc))"
+        ),
+        "[0 1 2]"
+    );
+}
+
+#[test]
 fn inlined_calls_observe_redefinition() {
     let mut eval = boot();
     run_last(

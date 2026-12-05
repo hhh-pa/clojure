@@ -2798,6 +2798,9 @@ struct Scope {
     /// The body's last-use reads (see `vm_live`): those move their
     /// register's value out instead of cloning it.
     last: crate::vm_live::LastUses,
+    /// Registers an inlined body shares with its caller's locals
+    /// (see [`Compiler::compile_inline`]): never moved out.
+    shared: Vec<usize>,
 }
 
 impl Scope {
@@ -2811,8 +2814,19 @@ impl Scope {
             rec,
             recur: Arc::from([]),
             last: crate::vm_live::LastUses::default(),
+            shared: Vec::new(),
         }
     }
+}
+
+/// How an inlined call passes one arg (see [`Compiler::compile_inline`]).
+enum Param {
+    /// The body reads the caller's register in place.
+    Share(usize),
+    /// Evaluated into the param's own register.
+    Bind,
+    /// Unread by the body, and free of effects: not evaluated.
+    Skip,
 }
 
 /// A scope position to restore after a binding form.
@@ -3224,6 +3238,14 @@ impl Compiler {
         s.last.contains(expr)
     }
 
+    /// Whether a read of `loc` at `expr` moves the value out: a last
+    /// use of a register the scope owns (not one an inlined body
+    /// shares with its caller).
+    fn moves(&self, expr: &Expr, loc: Loc) -> bool {
+        let s = self.scopes.last().expect("a scope is always open");
+        matches!(loc, Loc::Reg(r) if !s.shared.contains(&r)) && s.last.contains(expr)
+    }
+
     fn resolve(&mut self, old: usize) -> Loc {
         self.resolve_at(self.scopes.len() - 1, old)
     }
@@ -3251,9 +3273,9 @@ impl Compiler {
         match expr {
             Expr::Literal(v) | Expr::Quote(v) => konst(v.clone()),
             Expr::VarRef(var) => konst(Value::Var(var.clone())),
-            Expr::Local(idx) => match (self.resolve(*idx), self.is_last(expr)) {
-                (Loc::Reg(r), true) => take_local(r),
-                (loc, _) => local(loc),
+            Expr::Local(idx) => match self.resolve(*idx) {
+                Loc::Reg(r) if self.moves(expr, Loc::Reg(r)) => take_local(r),
+                loc => local(loc),
             },
             Expr::Global(var) => global(var.clone()),
             Expr::If { test, then, els } => self.compile_if(test, then, els),
@@ -3572,30 +3594,52 @@ impl Compiler {
     /// while the var still holds the analyzed closure, else the
     /// ordinary `Invoke` road.
     fn compile_inline(&mut self, inlined: &InlineCall) -> Exec {
-        // Arg regs are reserved up front, below everything the args
+        // A param shares the caller's register when its arg is a
+        // local the caller keeps (no copy in or drop out; the body
+        // never moves it, see `moves`), and binds nothing when the
+        // body never reads it and its arg has no effects. The rest
+        // get registers reserved up front, below everything the args
         // compile: later args (loops resetting freed registers)
         // allocate strictly above, so binding each arg right after
         // evaluating it can never clobber an earlier one.
         let mark = self.mark();
-        let regs: Vec<usize> = (0..inlined.args.len()).map(|_| self.alloc()).collect();
-        let inits: Vec<Exec> = inlined.args.iter().map(|a| self.compile(a)).collect();
+        let n = inlined.args.len();
+        let (last, read) =
+            crate::vm_live::last_uses_and_reads(&inlined.body, inlined.base, inlined.base + n);
+        let ways: Vec<Param> = (0..n)
+            .map(|i| self.inline_param(&inlined.args, i, read[i]))
+            .collect();
+        let regs: Vec<usize> = (ways.iter())
+            .map(|w| match w {
+                Param::Share(r) => *r,
+                Param::Bind | Param::Skip => self.alloc(),
+            })
+            .collect();
+        let mut binds: Vec<(usize, Exec)> = Vec::new();
+        for ((w, a), r) in ways.iter().zip(&inlined.args).zip(&regs) {
+            if let Param::Bind = w {
+                binds.push((*r, self.compile(a)));
+            }
+        }
         let (next, nregs) = {
             let s = self.scope();
             (s.next, s.nregs)
         };
+        let mut shared = self.scope().shared.clone();
+        shared.extend(ways.iter().filter_map(|w| match w {
+            Param::Share(r) => Some(*r),
+            _ => None,
+        }));
         self.scopes.push(Scope {
             base: inlined.base,
-            locals: regs.clone(),
+            locals: regs,
             next,
             nregs,
             captures: Vec::new(),
             rec: Vec::new(),
             recur: Arc::from([]),
-            last: crate::vm_live::last_uses(
-                &inlined.body,
-                inlined.base,
-                inlined.base + inlined.args.len(),
-            ),
+            last,
+            shared,
         });
         let body = self.compile_body(&inlined.body);
         let site_scope = self.scopes.pop().expect("site scope");
@@ -3611,12 +3655,41 @@ impl Compiler {
             if !ev.site_root_valid(site, &var, &expect) {
                 return fallback(ev, f);
             }
-            for (r, init) in regs.iter().zip(&inits) {
+            for (r, init) in &binds {
                 let v = init(ev, f)?;
                 set_reg(&mut f.regs[*r], v);
             }
             body(ev, f)
         })
+    }
+
+    /// How [`Self::compile_inline`] passes arg `i`, which the body
+    /// reads when `read` (see there).
+    fn inline_param(&mut self, args: &[Expr], i: usize, read: bool) -> Param {
+        let arg = &args[i];
+        let Expr::Local(j) = arg else {
+            let pure = matches!(arg, Expr::Literal(_) | Expr::Quote(_));
+            return if read || !pure {
+                Param::Bind
+            } else {
+                Param::Skip
+            };
+        };
+        if !read {
+            return Param::Skip;
+        }
+        // A later arg's read may move the local out (its last use)
+        // before the body runs.
+        let visible = self.visible();
+        let later = args[i + 1..].iter().any(|a| match a {
+            Expr::Local(k) => k == j,
+            Expr::Literal(_) | Expr::Quote(_) | Expr::Global(_) | Expr::VarRef(_) => false,
+            other => crate::vm_live::may_read(other, 0, visible, *j),
+        });
+        match self.resolve(*j) {
+            Loc::Reg(r) if !later && !self.is_last(arg) => Param::Share(r),
+            _ => Param::Bind,
+        }
     }
 
     fn compile_let(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Exec {
@@ -4147,7 +4220,7 @@ impl Compiler {
         let captures: Vec<_> = captures
             .into_iter()
             .map(|(lexical, loc)| {
-                let moved = matches!(loc, Loc::Reg(_))
+                let moved = matches!(loc, Loc::Reg(r) if !scope.shared.contains(&r))
                     && !inline_body
                     && scope.last.can_move_capture(expr, lexical - scope.base);
                 (loc, moved)
@@ -4427,10 +4500,10 @@ impl Compiler {
             Expr::SetLit(elems, meta) if elems.is_empty() => {
                 Operand::Const(Value::Set(clj_value::new_set().with_meta(meta.clone())))
             }
-            Expr::Local(idx) => match (self.resolve(*idx), may_move && self.is_last(expr)) {
-                (loc @ Loc::Reg(_), true) => Operand::Loc(loc, true),
-                (loc, _) => Operand::Loc(loc, false),
-            },
+            Expr::Local(idx) => {
+                let loc = self.resolve(*idx);
+                Operand::Loc(loc, may_move && self.moves(expr, loc))
+            }
             other => Operand::Exec(self.compile(other)),
         }
     }

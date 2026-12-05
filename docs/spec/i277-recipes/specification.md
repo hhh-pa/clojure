@@ -152,3 +152,13 @@ Any thread may free any block; the block joins the freeing thread's list. After 
 The allocator's fast paths stay out of line. Inlined into every allocation site they added 1.1 MB of text, and resident text counts in peak RSS.
 
 The allocator adds `unsafe` code (raw block links and the `GlobalAlloc` impl), so the geiger baseline rises by its count. On the workstation proxy of the `recipes` losers, it cut retired instructions by 1% to 26% (most allocation-heavy: `pohlig_hellman` 26%, `n_queens` 15%). Peak RSS stayed within a few hundred KB of glibc's.
+
+### Inlined calls pass caller locals in place
+
+The analyzer inlines a call to a small single-arity fn (`InlineCall`). The VM used to bind every parameter to a register of its own: it evaluated each argument, cloned it there, and dropped it when the register was next written. That is a reference-count increment and decrement per vector or map argument, even for a parameter the body never reads. Each parameter now takes one of three ways:
+
+- **Share.** The argument is a local in a register that the caller still reads afterwards (not its last use), and no later argument reads it. The body then reads the caller's register directly. That register is in the scope's `shared` list, so no read in the body moves its value out, even at the body's own last use; the next caller read still sees it. A nested inlined body inherits the list, and a nested fn starts with an empty one, because it has a frame of its own.
+- **Skip.** The body never reads the parameter, and its argument is a local or a constant. The argument is not evaluated. An argument with possible effects is still evaluated, in order.
+- **Bind.** Everything else, as before. A last-use local still moves into its own register, so a body that updates it can still do so in place.
+
+Which parameters the body reads comes from the same liveness walk that finds its last uses, so the check adds no extra pass. On the workstation, a loop that calls an 8-parameter helper with six vector arguments dropped from 511M to 222M instructions. `double_hashing`'s largest case dropped 6.8%, and the `math/optimization` programs 1% to 3%. No `recipes` loser moved, and compile time rose up to 0.4% on programs with many inline sites.
