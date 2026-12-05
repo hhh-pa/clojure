@@ -229,6 +229,28 @@ fn native2(ev: &mut Evaluator, c: &Site, a: &Value, b: &Value) -> Result<Value, 
     native(ev, c, smallvec![a.clone(), b.clone()])
 }
 
+/// [`native3`] over owned args: a computed temporary moves in rather
+/// than being cloned (see [`native1_owned`]).
+#[cold]
+#[inline(never)]
+fn native3_owned(
+    ev: &mut Evaluator,
+    c: &Site,
+    a: Value,
+    b: Value,
+    d: Value,
+) -> Result<Value, Signal> {
+    native(ev, c, smallvec![a, b, d])
+}
+
+/// [`native2`] over owned args: a computed temporary moves in rather
+/// than being cloned (see [`native1_owned`]).
+#[cold]
+#[inline(never)]
+fn native2_owned(ev: &mut Evaluator, c: &Site, a: Value, b: Value) -> Result<Value, Signal> {
+    native(ev, c, smallvec![a, b])
+}
+
 #[cold]
 #[inline(never)]
 fn native1(ev: &mut Evaluator, c: &Site, a: &Value) -> Result<Value, Signal> {
@@ -264,7 +286,7 @@ fn xs<B: Src, O: Op2, T: Out>(c: Site, a: Exec, b: B) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native2(ev, &c, &va, b.read(f)).map(T::of)
+        native2_owned(ev, &c, va, b.read(f).clone()).map(T::of)
     })
 }
 
@@ -278,7 +300,7 @@ fn sx<A: Src, O: Op2, T: Out>(c: Site, a: A, b: Exec) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native2(ev, &c, a.read(f), &vb).map(T::of)
+        native2_owned(ev, &c, a.read(f).clone(), vb).map(T::of)
     })
 }
 
@@ -293,7 +315,7 @@ fn xx<O: Op2, T: Out>(c: Site, a: Exec, b: Exec) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native2(ev, &c, &va, &vb).map(T::of)
+        native2_owned(ev, &c, va, vb).map(T::of)
     })
 }
 
@@ -388,7 +410,7 @@ fn sxs<A: Src, C: Src, O: Op3>(c: Site, a: A, b: Exec, d: C) -> Exec {
                 return Ok(v);
             }
         }
-        native3(ev, &c, a.read(f), &vb, d.read(f))
+        native3_owned(ev, &c, a.read(f).clone(), vb, d.read(f).clone())
     })
 }
 
@@ -401,7 +423,7 @@ fn ssx<A: Src, B: Src, O: Op3>(c: Site, a: A, b: B, d: Exec) -> Exec {
                 return Ok(v);
             }
         }
-        native3(ev, &c, a.read(f), b.read(f), &vd)
+        native3_owned(ev, &c, a.read(f).clone(), b.read(f).clone(), vd)
     })
 }
 
@@ -672,6 +694,7 @@ pub(crate) const APPLY1: &[(&str, Apply1)] = &[
     ("deref", <DerefCell as Op1>::apply),
     ("char", <CharOf as Op1>::apply),
     ("second", <Second as Op1>::apply),
+    ("range", <Range1 as Op1>::apply),
 ];
 
 pub(crate) const APPLY2: &[(&str, Apply2)] = &[
@@ -710,6 +733,8 @@ pub(crate) const APPLY2: &[(&str, Apply2)] = &[
     ("unchecked-subtract", <UncheckedSub as Op2>::apply),
     ("unchecked-multiply", <UncheckedMul as Op2>::apply),
     ("compare", <CompareNum as Op2>::apply),
+    ("subvec", <Subvec2 as Op2>::apply),
+    ("range", <Range2 as Op2>::apply),
 ];
 
 /// Specialized regex matcher kept outside [`APPLY2`] so non-regex AOT binaries
@@ -721,6 +746,7 @@ pub(crate) const APPLY3: &[(&str, Apply3)] = &[
     ("nth", <Nth3 as Op3>::apply),
     ("get", <Get3 as Op3>::apply),
     ("aset", <Aset as Op3>::apply),
+    ("subvec", <Subvec3 as Op3>::apply),
 ];
 
 /// The 3+-argument forms over borrowed args for native code (#259):
@@ -753,10 +779,11 @@ const TERNARY: &[Row3] = &[
     ("nth", shape3::<Nth3>),
     ("get", shape3::<Get3>),
     ("aset", shape3::<Aset>),
+    ("subvec", shape3::<Subvec3>),
 ];
 
 /// The [`TERNARY`] names alone (see [`NARY_NAMES`]).
-const TERNARY_NAMES: &[&str] = &["assoc!", "nth", "get", "aset"];
+const TERNARY_NAMES: &[&str] = &["assoc!", "nth", "get", "aset", "subvec"];
 
 /// The two-argument ops by core name: the value code, and the
 /// test code for the predicates.
@@ -811,6 +838,8 @@ const BINARY: &[Row2] = &[
     ("unchecked-subtract", shape2::<UncheckedSub, AsValue>, None),
     ("unchecked-multiply", shape2::<UncheckedMul, AsValue>, None),
     ("compare", shape2::<CompareNum, AsValue>, None),
+    ("subvec", shape2::<Subvec2, AsValue>, None),
+    ("range", shape2::<Range2, AsValue>, None),
     (
         "re-matches",
         shape2::<ReMatches, AsValue>,
@@ -855,6 +884,8 @@ const BINARY_NAMES: &[&str] = &[
     "unchecked-subtract",
     "unchecked-multiply",
     "compare",
+    "subvec",
+    "range",
     "re-matches",
 ];
 
@@ -924,6 +955,7 @@ const UNARY: &[Row1] = &[
     ("deref", shape1::<DerefCell, AsValue>, None),
     ("char", shape1::<CharOf, AsValue>, None),
     ("second", shape1::<Second, AsValue>, None),
+    ("range", shape1::<Range1, AsValue>, None),
 ];
 
 /// The [`UNARY`] names alone (see [`NARY_NAMES`]).
@@ -960,6 +992,7 @@ const UNARY_NAMES: &[&str] = &[
     "deref",
     "char",
     "second",
+    "range",
 ];
 
 /// The analyzed native's `clojure.core` name (its display).
@@ -2837,7 +2870,8 @@ impl Op1 for Peek {
             } else {
                 x.get(x.len() - 1).unwrap_or(Value::Nil)
             }),
-            _ => None,
+            // A queue's front item (#277).
+            _ => crate::coll::as_queue(a).map(clj_value::QueueValue::peek),
         }
     }
 }
@@ -3151,6 +3185,62 @@ impl Op3 for Aset {
     }
 }
 
+/// `subvec` over two indices (#277): the native's own
+/// [`crate::coll::subvec3`] answered inline, without the general call's
+/// argument buffer; anything it rejects runs the native for its error.
+pub(crate) struct Subvec3;
+
+impl Op3 for Subvec3 {
+    #[inline(always)]
+    fn apply(a: &Value, b: &Value, c: &Value) -> Option<Value> {
+        crate::coll::subvec3(a, b, c).ok()
+    }
+}
+
+/// `(subvec v start)` over a vector or subvector: [`Subvec3`] to its
+/// count (anything else counts through the native).
+pub(crate) struct Subvec2;
+
+impl Op2 for Subvec2 {
+    #[inline(always)]
+    fn apply(a: &Value, b: &Value) -> Option<Value> {
+        let n = match a {
+            Value::Vector(v) => v.len(),
+            Value::Extension(e) => e
+                .as_any()
+                .downcast_ref::<clj_value::SubVectorValue>()?
+                .len(),
+            _ => return None,
+        };
+        crate::coll::subvec3(a, b, &Value::Int(i64::try_from(n).ok()?)).ok()
+    }
+}
+
+/// `(range end)` over a long: the native's own `LongRange` (#277),
+/// without the general call; anything else runs the native.
+pub(crate) struct Range1;
+
+impl Op1 for Range1 {
+    #[inline(always)]
+    fn apply(a: &Value) -> Option<Value> {
+        let Value::Int(end) = a else { return None };
+        Some(crate::lazy::long_range(0, *end, 1))
+    }
+}
+
+/// `(range start end)` over longs, like [`Range1`].
+pub(crate) struct Range2;
+
+impl Op2 for Range2 {
+    #[inline(always)]
+    fn apply(a: &Value, b: &Value) -> Option<Value> {
+        let (Value::Int(start), Value::Int(end)) = (a, b) else {
+            return None;
+        };
+        Some(crate::lazy::long_range(*start, *end, 1))
+    }
+}
+
 pub(crate) struct Nth3;
 
 impl Op3 for Nth3 {
@@ -3327,6 +3417,88 @@ mod tests {
             "(= (try (lt3 1 2 \"x\") (catch ClassCastException _ :err)) :err)",
             "(= [(in3 0 5 9) (in3 0 10 9)] [:in :out])",
             "(= (with-redefs [+ (fn [& xs] (count xs))] (a3 1 2 3)) 3)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_ops_answer_like_the_native() {
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn r1 [n] (range n)) (defn r2 [a b] (range a b)) \
+             (defn rs [n] (reduce + (map inc (range n))))",
+        )
+        .unwrap();
+        for src in [
+            "(= [(r1 3) (r1 0) (r1 -2)] [[0 1 2] [] []])",
+            "(= (r1 2.5) [0 1 2])",
+            "(= (try (r1 :x) (catch ClassCastException _ :cce)) :cce)",
+            "(= [(r2 2 5) (r2 5 2) (r2 1.5 3)] [[2 3 4] [] [1.5 2.5]])",
+            "(= (rs 4) 10)",
+            "(= (with-redefs [range (fn [& xs] (count xs))] [(r1 3) (r2 1 2)]) [1 2])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_peek_and_empty_answer_inline() {
+        let q = |xs: &[i64]| {
+            let mut q = clj_value::QueueValue::empty();
+            for x in xs {
+                q = q.conj(Value::Int(*x));
+            }
+            Value::Extension(Arc::new(q))
+        };
+        assert_eq!(<Peek as Op1>::apply(&q(&[3, 4])), Some(Value::Int(3)));
+        assert_eq!(<Peek as Op1>::apply(&q(&[])), Some(Value::Nil));
+        assert_eq!(<EmptyP as Op1>::test(&q(&[])), Some(true));
+        assert_eq!(<EmptyP as Op1>::test(&q(&[1])), Some(false));
+        assert_eq!(
+            <Peek as Op1>::apply(&Value::Map(clj_value::new_map())),
+            None
+        );
+    }
+
+    #[test]
+    fn subvec_ops_answer_like_the_native() {
+        // Vectors and subvectors window inline; a bad index or a
+        // non-vector runs the native for its error, and the two-arg form
+        // ends at the count. Computed operands move into the native on a
+        // miss (`=` of two subvecs compares through it).
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn s3 [v a b] (subvec v a b)) (defn s2 [v a] (subvec v a)) \
+             (defn sx [v a] (subvec v (inc a) 3)) (defn sxx [v a] (subvec v 0 (inc a))) \
+             (defn pre [x y n] (= (subvec x 0 n) (subvec y 0 n)))",
+        )
+        .unwrap();
+        for src in [
+            "(= (s3 [1 2 3 4] 1 3) [2 3])",
+            "(= (s3 (s3 [1 2 3 4 5] 1 5) 1 3) [3 4])",
+            "(= (s3 [:a :b] 1 1) [])",
+            "(= (try (s3 [1 2] 1 3) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= (try (s3 '(1 2) 0 1) (catch ClassCastException _ :cce)) :cce)",
+            "(= (s3 (first {:a 1}) 0 1) [:a])",
+            "(= (s2 [1 2 3] 1) [2 3])",
+            "(= (s2 (s2 [1 2 3 4] 1) 2) [4])",
+            "(= (s2 (first {:a 1}) 1) [1])",
+            "(= (try (s2 [1 2] 3) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= (try (s2 #{1} 0) (catch ClassCastException _ :cce)) :cce)",
+            "(= [(sx [1 2 3 4] 0) (sxx [1 2 3] 1)] [[2 3] [1 2]])",
+            "(= (try (sx [1 2] 5) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= (try (sxx [1 2] 5) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= [(pre [1 2 3] [1 2 4] 2) (pre [1 2 3] [1 5 3] 2)] [true false])",
+            "(= (with-redefs [subvec (fn [& xs] (count xs))] [(s3 [1] 0 1) (s2 [1] 0)]) [3 2])",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),

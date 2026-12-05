@@ -4821,7 +4821,10 @@ pub(crate) fn empty_fast(v: &Value) -> Option<bool> {
         Value::Map(m) => Some(m.is_empty()),
         Value::Set(s) => Some(s.is_empty()),
         Value::Str(s) => Some(s.is_empty()),
-        _ => as_realized(v).map(|r| r.seq().is_empty()),
+        _ => match crate::coll::as_queue(v) {
+            Some(q) => Some(q.is_empty()),
+            None => as_realized(v).map(|r| r.seq().is_empty()),
+        },
     }
 }
 

@@ -255,10 +255,24 @@ pub(crate) fn scalar_eq(a: &Value, b: &Value) -> Option<bool> {
         (Value::Nil, Value::Nil) => true,
         (Value::Keyword(x), Value::Keyword(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => x == y,
-        // Two flat long vectors compare their longs (#271 Slice 6m).
-        (Value::Vector(x), Value::Vector(y)) => x.as_flat_ints()? == y.as_flat_ints()?,
+        // Two flat long vectors compare their longs (#271 Slice 6m), as
+        // do subvector windows over them (#277).
+        (Value::Vector(_) | Value::Extension(_), Value::Vector(_) | Value::Extension(_)) => {
+            flat_ints(a)? == flat_ints(b)?
+        }
         _ => return None,
     })
+}
+
+/// The longs of a flat long vector, or of a subvector's window over one.
+fn flat_ints(v: &Value) -> Option<&[i64]> {
+    if let Value::Vector(x) = v {
+        return x.as_flat_ints();
+    }
+    let sv = crate::lazy::as_subvector(v)?;
+    sv.vec()
+        .as_flat_ints()?
+        .get(sv.start()..sv.start() + sv.len())
 }
 
 #[cfg(test)]
@@ -276,6 +290,23 @@ mod tests {
         assert_eq!(scalar_eq(&v(&[0, 0]), &v(&[0, 1])), Some(false));
         let items = Value::Vector(Vector::from_vec(vec![Value::Nil]));
         assert_eq!(scalar_eq(&v(&[0]), &items), None);
+        // Subvector windows over flat longs compare by their window.
+        let sub = |xs: &[i64], a, b| {
+            Value::Extension(std::sync::Arc::new(clj_value::SubVectorValue::new(
+                Vector::from_ints(xs.to_vec()),
+                a,
+                b,
+            )))
+        };
+        assert_eq!(scalar_eq(&sub(&[5, 1, 2], 1, 3), &v(&[1, 2])), Some(true));
+        assert_eq!(scalar_eq(&v(&[1, 2]), &sub(&[1, 3, 9], 0, 2)), Some(false));
+        let boxed = Value::Extension(std::sync::Arc::new(clj_value::SubVectorValue::new(
+            Vector::from_vec(vec![Value::Nil, Value::Nil]),
+            0,
+            1,
+        )));
+        assert_eq!(scalar_eq(&boxed, &sub(&[1], 0, 1)), None);
+        assert_eq!(scalar_eq(&v(&[1]), &Value::Int(1)), None);
     }
 
     #[test]
