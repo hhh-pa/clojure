@@ -2193,30 +2193,55 @@ fn key_extremum(
 ) -> Result<Value, NativeError> {
     check_min_arity(name, args, 2)?;
     let key = &args[0];
+    let cmp = deref_core(eval, compare);
+    let keys = KeyWalk::new(key, &cmp);
     let first = &args[1];
-    let mut best = (
-        first.clone(),
-        call_checked(eval, key, std::slice::from_ref(first))?,
-    );
+    let mut best = (first.clone(), keys.key(eval, first)?);
     for cand in &args[2..] {
-        consider_key(eval, key, cand, compare, &mut best)?;
+        keys.consider(eval, cand, &mut best)?;
     }
     Ok(best.0)
 }
 
-fn consider_key(
-    eval: &mut Evaluator,
-    key: &Value,
-    candidate: &Value,
-    compare: &'static str,
-    best: &mut (Value, Value),
-) -> Result<(), NativeError> {
-    let k = call_checked(eval, key, std::slice::from_ref(candidate))?;
-    let cmp = deref_core(eval, compare);
-    if call_checked(eval, &cmp, &[k.clone(), best.1.clone()])?.is_truthy() {
-        *best = (candidate.clone(), k);
+/// A `max-key`/`min-key` walk's key fn and comparator, each resolved
+/// once and called through its prepared entry when it has one (see
+/// [`sort_key`]). The comparator is the core `>=`/`<=` read at entry:
+/// the JVM's direct-linked core does not see a later redefinition
+/// either.
+struct KeyWalk<'a> {
+    key: &'a Value,
+    key_p: Option<crate::vm::Prepared<'a>>,
+    cmp: &'a Value,
+    cmp_p: Option<crate::vm::Prepared<'a>>,
+}
+
+impl<'a> KeyWalk<'a> {
+    fn new(key: &'a Value, cmp: &'a Value) -> Self {
+        Self {
+            key,
+            key_p: crate::vm::Prepared::of(key, 1),
+            cmp,
+            cmp_p: crate::vm::Prepared::of(cmp, 2),
+        }
     }
-    Ok(())
+
+    fn key(&self, eval: &mut Evaluator, x: &Value) -> Result<Value, NativeError> {
+        sort_key(eval, self.key_p.as_ref(), self.key, x)
+    }
+
+    /// Take `candidate` when its key compares true against the best's.
+    fn consider(
+        &self,
+        eval: &mut Evaluator,
+        candidate: &Value,
+        best: &mut (Value, Value),
+    ) -> Result<(), NativeError> {
+        let k = self.key(eval, candidate)?;
+        if sort_cmp(eval, self.cmp_p.as_ref(), self.cmp, &k, &best.1)?.is_truthy() {
+            *best = (candidate.clone(), k);
+        }
+        Ok(())
+    }
 }
 
 /// Apply a key extremum to a counted range without materializing the
@@ -2251,12 +2276,14 @@ fn key_extremum_range(
     step: i64,
     count: usize,
 ) -> Result<Value, NativeError> {
+    let cmp = deref_core(eval, compare);
+    let keys = KeyWalk::new(key, &cmp);
     let first = Value::Int(start);
-    let mut best = (first.clone(), call_checked(eval, key, &[first])?);
+    let mut best = (first.clone(), keys.key(eval, &first)?);
     let mut next = start;
     for _ in 1..count {
         next = next.wrapping_add(step);
-        consider_key(eval, key, &Value::Int(next), compare, &mut best)?;
+        keys.consider(eval, &Value::Int(next), &mut best)?;
     }
     Ok(best.0)
 }

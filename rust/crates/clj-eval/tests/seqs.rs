@@ -338,6 +338,29 @@ fn apply_extrema_stream_realized_numeric_inputs() {
 }
 
 #[test]
+fn key_extrema_call_prepared_keys_and_comparators() {
+    let mut eval = boot();
+    // Closure, keyword, map and native key fns; numeric keys of either
+    // kind; ties keep the later item; a non-numeric key still throws.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "[(max-key count [1] [1 2] [3 4] [5])
+              (min-key count [1 2] [1] [3] [5 6])
+              (apply max-key :a [{:a 1 :i 0} {:a 3 :i 1} {:a 3 :i 2} {:a 2 :i 3}])
+              (apply min-key {:x 2 :y 1 :z 1} [:x :y :z])
+              (apply max-key #(nth [5 9 9 1] %) (range 4))
+              (apply min-key #(nth [5 9 1 1] %) (range 4))
+              (apply max-key (fn [x] (if (even? x) 1.5 1)) (range 5))
+              (max-key identity 1 2.0 2)
+              (max-key - 3)
+              (try (max-key str 1 2) (catch ClassCastException _ :cce))]",
+        ),
+        "[[3 4] [3] {:a 3, :i 2} :z 2 3 4 2 3 :cce]",
+    );
+}
+
+#[test]
 fn two_key_assoc_preserves_persistent_rows() {
     let mut eval = boot();
     assert_eq!(
