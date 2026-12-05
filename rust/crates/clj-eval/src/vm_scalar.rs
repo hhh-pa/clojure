@@ -3941,13 +3941,13 @@ mod tests {
         (if (>= j (count (nth r i))) r
           (recur (inc j) (assoc-in r [i j] (- (nth (nth r i) j) (* 0.5 (nth (nth r 0) j)))))))))))
 (defn sr [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [0 j] 9)) r)))
-(defn at [m c] (loop [j 0 r (vec m)] (if (< j 1) (recur (inc j) (assoc-in r [0 c] 7)) r)))
+(defmacro at [m c] `(loop [j# 0 r# (into [] ~m)] (if (< j# 1) (recur (inc j#) (assoc-in r# [0 ~c] 7)) r#)))
 (defn one [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [j] [j])) r)))
 (defn three [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [0 0 j] j)) r)))
 (defn pth [m p] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r p j)) r)))
 (defn st [m] (loop [j 0 r (vec m)] (if (< j 2) (do (assoc-in r [0 0] 5) (recur (inc j) r)) r)))
-(defn rb [v] (loop [j 0 r (into [] [[0 0] [0 0]]) acc 0]
-  (if (< j (count v)) (recur (inc j) (assoc-in r [1 0] j) (+ acc (nth v j))) [r acc])))
+(defn rb [w] (loop [j 0 r (into [] [[0 0] [0 0]]) w w]
+  (if (< j 2) (recur (inc j) (assoc-in r [1 0] (inc j)) (conj w j)) [r w])))
 (defn s0 [m] (loop [i 0 acc 0] (if (< i (count m)) (recur (inc i) (+ acc (nth (nth m i) 0))) acc)))
 (defn c0 [m] (loop [i 0 acc 0] (if (< i (count m)) (recur (inc i) (+ acc (int (nth (nth m i) 0)))) acc)))
 (let [m [[1 2] [3 4]]]
@@ -3962,7 +3962,7 @@ mod tests {
    (three [[[0 0]]])
    (pth m [1 1])
    (st m)
-   (rb [1 2 1/2 4])
+   (let [w [9]] [(rb w) w])
    [(s0 [[1 2] [3 4]]) (s0 [[1.5] [2.5]]) (s0 [[1 :a] [2 :b]]) (c0 [[\a] [\b]])
     (try (s0 [(mapv str (range 300))]) (catch ClassCastException _ :str))]])"#;
         let values = ev.eval_source(src).expect("owned matrices");
@@ -3971,7 +3971,7 @@ mod tests {
             "[[[1.0 2.0 3.0] [0.0 4.0 4.5] [0.0 7.0 7.5]] \
              [[[9 9] [3 4]] [[1 2] [3 4]]] \
              [[1 2 7] [3 4]] :oob [{0 7}] :row :ints [[0] [1]] [[[0 1]]] [[1 2] [3 1]] [[1 2] [3 4]] \
-             [[[0 0] [3 0]] 15/2] [4 4.0 3 195 :str]]"
+             [[[[0 0] [2 0]] [9 0 1]] [9]] [4 4.0 3 195 :str]]"
         );
         let k = super::IExpr::Kst(Sv::int(0));
         assert!(Path::Flat(k.clone()).flat().is_some());
