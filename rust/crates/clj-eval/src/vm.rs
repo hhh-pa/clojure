@@ -4249,9 +4249,9 @@ fn pt_apply_of<'e>(e: &'e Expr, map_slot: usize, sites: &mut Vec<&'e DirectCall>
 
 /// A matched accumulate (see `bw_accumulate_shape`): five
 /// symbol params, pi/a/b writes with exact paths and sources.
-struct BwAccumulate<'e> {
+pub(crate) struct BwAccumulate<'e> {
     /// Acc keys in pi/a-den/a-num/b-den/b-num order.
-    keys: [Value; 5],
+    pub(crate) keys: [Value; 5],
     /// The `+` vars (verified core at entry).
     plus_vars: Vec<Var>,
     sites: Vec<&'e DirectCall>,
@@ -4651,7 +4651,7 @@ fn bw_acc_b_den<'e>(
     Some(k_bden)
 }
 
-fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
+pub(crate) fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
     let mut sites: Vec<&DirectCall> = Vec::new();
     let mut plus_vars: Vec<Var> = Vec::new();
     let (k_pi, ac2_init, lbody) = bw_acc_head(arity, base, &mut sites, &mut plus_vars)?;
@@ -4676,9 +4676,9 @@ fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
 
 /// A native accumulate run: acc keys, plus vars, and the
 /// ordinary body for exotic inputs.
-struct BwAccCtx {
-    keys: [Value; 5],
-    body: KernBody,
+pub(crate) struct BwAccCtx {
+    pub(crate) keys: [Value; 5],
+    pub(crate) body: KernBody,
 }
 
 /// Read a double-or-int value as f64 (ratios and big numbers
@@ -4872,7 +4872,7 @@ fn bw_acc_rebuild(
     Ok(out)
 }
 
-fn bw_accumulate_run(
+pub(crate) fn bw_accumulate_run(
     ev: &mut Evaluator,
     ctx: &BwAccCtx,
     ac: &Value,
@@ -4881,6 +4881,8 @@ fn bw_accumulate_run(
     gam: &Value,
     xi: &Value,
 ) -> Result<Value, Signal> {
+    #[cfg(test)]
+    BWACC_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     macro_rules! ordinary {
         () => {
             bw_body_fallback(ev, ctx, ac, s, obs, gam, xi)
@@ -4957,7 +4959,7 @@ fn bw_range<'e>(e: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<(usize, 
 
 /// A matched xi-prod helper (see `bw_xiprod_shape`):
 /// eight params, one nested product over matrix reads.
-struct BwXiProd<'e> {
+pub(crate) struct BwXiProd<'e> {
     sites: Vec<&'e DirectCall>,
 }
 
@@ -5071,7 +5073,7 @@ fn bw_xiprod_d<'e>(d: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     Some(())
 }
 
-fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
+pub(crate) fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
     let body = kd_helper_body(arity)?;
     let mut sites: Vec<&DirectCall> = Vec::new();
     let (a, b, c, d) = bw_xiprod_spine(body, &mut sites)?;
@@ -5086,8 +5088,8 @@ fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
 
 /// A matched xis (see `bw_xis_shape`): five params, per-row
 /// totals plus normalized matrices over xi-prod calls.
-struct BwXis<'e> {
-    xiprod_var: Var,
+pub(crate) struct BwXis<'e> {
+    pub(crate) xiprod_var: Var,
     plus_var: Var,
     sites: Vec<&'e DirectCall>,
 }
@@ -5262,7 +5264,7 @@ fn bw_count_slot<'e>(init: &'e Expr, slot: usize, sites: &mut Vec<&'e DirectCall
 }
 
 /// (let [tot TOTAL] MAT)) (range (dec t))))`.
-fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
+pub(crate) fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
     if arity.rest.is_some() {
         return None;
     }
@@ -5327,8 +5329,8 @@ fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
 }
 
 /// A native xis run: the ordinary body for exotic inputs.
-struct BwXisCtx {
-    body: KernBody,
+pub(crate) struct BwXisCtx {
+    pub(crate) body: KernBody,
 }
 
 /// Runtime-matched xi-prod state: identity baseline plus the
@@ -5413,7 +5415,7 @@ fn bw_xis_slice(
     Value::Vector(Vector::from_vec(mat))
 }
 
-fn bw_xis_run(
+pub(crate) fn bw_xis_run(
     ev: &mut Evaluator,
     ctx: &BwXisCtx,
     al: &Value,
@@ -5422,6 +5424,8 @@ fn bw_xis_run(
     b: &Value,
     obs: &Value,
 ) -> Result<Value, Signal> {
+    #[cfg(test)]
+    BWXIS_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     macro_rules! ordinary {
         () => {
             bw_xis_fallback(ev, ctx, al, be, a, b, obs)
@@ -11298,8 +11302,6 @@ impl Compiler {
             let obs = f.regs[2].clone();
             let gam = f.regs[3].clone();
             let xi = f.regs[4].clone();
-            #[cfg(test)]
-            BWACC_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             bw_accumulate_run(ev, &ctx, &ac, &s, &obs, &gam, &xi)
         })
     }
@@ -11352,8 +11354,6 @@ impl Compiler {
             let a = f.regs[2].clone();
             let b = f.regs[3].clone();
             let obs = f.regs[4].clone();
-            #[cfg(test)]
-            BWXIS_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             bw_xis_run(ev, &ctx, &al, &be, &a, &b, &obs)
         })
     }
@@ -17114,7 +17114,11 @@ static BWACC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Native accumulate runs executed (test-only runtime witness).
 #[cfg(test)]
-static BWACC_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static BWACC_RAN: ThreadCounter = ThreadCounter::new(&BWACC_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static BWACC_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Fused RED-gateway reduces compiled (test-only witness).
 #[cfg(test)]
@@ -17162,7 +17166,11 @@ static BWXIS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Native xis runs executed (test-only runtime witness).
 #[cfg(test)]
-static BWXIS_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static BWXIS_RAN: ThreadCounter = ThreadCounter::new(&BWXIS_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static BWXIS_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Fused doseq-print loops compiled (test-only firing witness).
 #[cfg(test)]

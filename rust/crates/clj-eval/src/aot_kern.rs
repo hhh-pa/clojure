@@ -46,12 +46,13 @@ use crate::eval::Evaluator;
 use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
-    KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames,
-    TsDrain, anon_vec_body, argmin_shape, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match,
-    kd_visit, mat_row_native, mat_row_shape, memo_rec_match, memo_store, nq_backtrack_shape,
-    nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape, pt_triangle_shape,
-    redgw_exec, redgw_static_match, some_prefix_eq, table_probe_exact, table_probe_scan,
-    ts_build_run, ts_build_shape, ts_drain, ts_shape,
+    BwAccCtx, BwXisCtx, KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey,
+    QueenOp, RedNames, TsDrain, anon_vec_body, argmin_shape, bfs_shape, bw_accumulate_run,
+    bw_accumulate_shape, bw_xiprod_shape, bw_xis_run, bw_xis_shape, kd_exec_regs, kd_find_arity,
+    kd_static_match, kd_visit, mat_row_native, mat_row_shape, memo_rec_match, memo_store,
+    nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape,
+    pt_triangle_shape, redgw_exec, redgw_static_match, some_prefix_eq, table_probe_exact,
+    table_probe_scan, ts_build_run, ts_build_shape, ts_drain, ts_shape,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -74,6 +75,8 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-mrow", native_mrow),
     ("__k-argmin?", native_argmin_ok),
     ("__k-prefix", native_prefix),
+    ("__k-bwacc", native_bwacc),
+    ("__k-bwxis", native_bwxis),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -474,6 +477,7 @@ fn rewrite_fn(
         .or_else(|| pt_rewrite(eval, arity, self_id, fns))
         .or_else(|| kd_rewrite(eval, arity, self_id, fns))
         .or_else(|| tsb_rewrite(eval, arity, self_id))
+        .or_else(|| bw_rewrite(eval, arity, fns))
         .or_else(|| memo_rewrite(eval, arity, self_id))?;
     Some(FunExpr {
         display: fun.display.clone(),
@@ -1865,6 +1869,79 @@ fn native_prefix(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErro
         .map_err(crate::ns::signal_to_native)
 }
 
+// ---- Baum-Welch accumulate / xis ------------------------------------
+
+/// `(__k-bwacc a… KEYS (fn* [b…] BODY))` for a Baum-Welch accumulate
+/// (see `vm::bw_accumulate_shape`), or `(__k-bwxis a… (fn* [b…]
+/// BODY))` for an xis loop (`vm::bw_xis_shape`) whose xi-prod helper
+/// is defined once with the helper shape.
+fn bw_rewrite(
+    eval: &mut Evaluator,
+    arity: &Arity,
+    fns: &HashMap<u64, Arc<[Arity]>>,
+) -> Option<Expr> {
+    let (name, keys) = if let Some(shape) = bw_accumulate_shape(arity, 0) {
+        let keys = Value::Vector(Vector::from_vec(shape.keys.to_vec()));
+        ("__k-bwacc", Some(keys))
+    } else {
+        let shape = bw_xis_shape(arity, 0)?;
+        let helper = Some(Arc::clone(fns.get(&shape.xiprod_var.id)?));
+        bw_xiprod_shape(kd_find_arity(&helper, 8)?)?;
+        ("__k-bwxis", None)
+    };
+    let body = shifted(&arity.body[0], 5)?;
+    let keys_arg = if keys.is_some() { " :keys" } else { "" };
+    let template = analyze(
+        eval,
+        &format!(
+            "(fn* [a0 a1 a2 a3 a4] (clojure.core/{name} a0 a1 a2 a3 a4{keys_arg} (fn* [b0 b1 b2 b3 b4] :body)))"
+        ),
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "keys" => keys.clone().map(Expr::Literal),
+        "body" => Some(body.clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-bwacc ac s obs gam xi keys callback)`: the native
+/// accumulate (`vm::bw_accumulate_run`), its ordinary body the
+/// callback.
+fn native_bwacc(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [ac, s, obs, gam, xi, Value::Vector(keys), callback] = args else {
+        return Err(NativeError::arity("clojure.core/__k-bwacc", args.len()));
+    };
+    let keys: Vec<Value> = keys.iter().collect();
+    let Ok(keys) = <[Value; 5]>::try_from(keys) else {
+        return Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-bwacc: malformed keys".into(),
+        ));
+    };
+    let ctx = BwAccCtx {
+        keys,
+        body: KernBody::Fn(callback.clone()),
+    };
+    bw_accumulate_run(ev, &ctx, ac, s, obs, gam, xi).map_err(crate::ns::signal_to_native)
+}
+
+/// `(__k-bwxis al be a b obs callback)`: the native xis
+/// (`vm::bw_xis_run`), its ordinary body the callback.
+fn native_bwxis(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [al, be, a, b, obs, callback] = args else {
+        return Err(NativeError::arity("clojure.core/__k-bwxis", args.len()));
+    };
+    let ctx = BwXisCtx {
+        body: KernBody::Fn(callback.clone()),
+    };
+    bw_xis_run(ev, &ctx, al, be, a, b, obs).map_err(crate::ns::signal_to_native)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2832,5 +2909,81 @@ mod tests {
             ),
             ":fell"
         );
+    }
+
+    const BWAC: &str = "(defn bwac [ac s obs gam xi]
+       (let [t (count obs)
+             ac (update ac :pi (fn [v] (mapv + v (nth gam 0))))
+             ac (reduce (fn [ac tt]
+                          (reduce (fn [ac2 i]
+                                    (let [m (update-in ac2 [:ad i] + (nth (nth gam tt) i))]
+                                      (reduce (fn [mm j]
+                                                (update-in mm [:an i j] + (nth (nth (nth xi tt) i) j)))
+                                              m (range s))))
+                                  ac (range s)))
+                        ac (range (dec t)))]
+         (reduce (fn [ac tt]
+                   (reduce (fn [ac2 j]
+                             (-> ac2
+                                 (update-in [:bd j] + (nth (nth gam tt) j))
+                                 (update-in [:bn j (nth obs tt)] + (nth (nth gam tt) j))))
+                           ac (range s)))
+                 ac (range t))))
+     (def bwac0 {:pi [0.0 0.0] :ad [0.0 0.0] :an [[0.0 0.0] [0.0 0.0]]
+                 :bd [0.0 0.0] :bn [[0.0 0.0 0.0] [0.0 0.0 0.0]]})";
+
+    const BWXS: &str = "(defn bwxp [al be a b obs tt i j]
+       (* (* (* (nth (nth al tt) i) (nth (nth a i) j))
+             (nth (nth b j) (nth obs (inc tt))))
+          (nth (nth be (inc tt)) j)))
+     (defn bwxs [al be a b obs]
+       (let [s (count a)
+             t (count obs)]
+         (mapv (fn [tt]
+                 (let [tot (reduce + (for [i (range s) j (range s)] (bwxp al be a b obs tt i j)))]
+                   (mapv (fn [i] (mapv (fn [j] (/ (bwxp al be a b obs tt i j) tot)) (range s)))
+                         (range s))))
+               (range (dec t)))))";
+
+    #[test]
+    fn bw_rewrites_keep_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(&format!("{BWAC} {BWXS}"));
+        assert_eq!(sites, ["__k-bwacc", "__k-bwxis"]);
+        let mut plain = boot();
+        plain.eval_source(&format!("{BWAC} {BWXS}")).expect("plain");
+        let (acc0, xis0) = (
+            crate::vm::BWACC_RAN.load(Ordering::Relaxed),
+            crate::vm::BWXIS_RAN.load(Ordering::Relaxed),
+        );
+        for call in [
+            "(bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])",
+            "(bwac {:pi [1.0] :ad [2.0] :an [[3.0]] :bd [4.0] :bn [[5.0 6.0]] :extra :kept} 1 [1 0] [[0.5] [1.5]] [[[2.5]]])",
+            "(try (bwac [1 2] 2 [0 1] [[0.5 0.5]] [[[0.1]]]) (catch Exception e (ex-message e)))",
+            "(try (bwac bwac0 2 [0 5] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) (catch Exception e (ex-message e)))",
+            "(try (bwac bwac0 2 [] [] []) (catch Exception e (ex-message e)))",
+            "(bwxs [[0.5 0.5] [0.5 0.5]] [[1.0 1.0] [1.0 1.0]] [[0.5 0.5] [0.5 0.5]] [[0.5 0.5] [0.5 0.5]] [0 1])",
+            "(bwxs [[0.5 0.25] [1.0 2.0]] [[1.0 1.5] [2.0 2.5]] [[0.5 1.5] [2.5 3.5]] [[1.5 2.5 3.5] [4.5 5.5 6.5]] [2 0])",
+            "(bwxs [] [] [] [] [])",
+            "(try (bwxs [[\"a\"]] [[1.0]] [[1.0]] [[1.0]] [0 1]) (catch Exception e (ex-message e)))",
+            "(try (bwxs [[0.5]] [[1.0]] [[0.5]] [[0.5]] [0 9]) (catch Exception e (ex-message e)))",
+        ] {
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, call),
+                "{call}"
+            );
+        }
+        assert!(crate::vm::BWACC_RAN.load(Ordering::Relaxed) > acc0);
+        assert!(crate::vm::BWXIS_RAN.load(Ordering::Relaxed) > xis0);
+        // An xis whose helper is not the xi-prod shape stays ordinary.
+        let other = BWXS.replace("(nth (nth be (inc tt)) j)))", "(nth (nth be tt) j)))");
+        assert!(rewritten_eval(&other).1.is_empty());
+        for bad in [
+            "(clojure.core/__k-bwacc 1)",
+            "(clojure.core/__k-bwacc 1 2 3 4 5 [:a] identity)",
+            "(clojure.core/__k-bwxis 1)",
+        ] {
+            assert!(eval.eval_source(bad).is_err(), "{bad}");
+        }
     }
 }
