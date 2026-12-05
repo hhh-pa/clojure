@@ -197,9 +197,9 @@ impl AstScan {
     fn scan_effect(&mut self, eff: &Effect) {
         self.has_effects = true;
         match eff {
-            Effect::Assoc(loc, k, v) => {
+            Effect::Assoc(loc, path, v) => {
                 self.record_coll(*loc, true, false);
-                self.scan_expr(k);
+                path.exprs().for_each(|k| self.scan_expr(k));
                 self.scan_expr(v);
             }
             Effect::Conj(loc, v) => {
@@ -1325,7 +1325,11 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         match eff {
             Effect::Conj(loc, val_e) => self.lower_sc_conj(f, s, *loc, val_e),
-            Effect::Assoc(loc, idx_e, val_e) => self.lower_sc_assoc(f, s, *loc, idx_e, val_e),
+            // A row path is the interpreter's owned `assoc-in` only.
+            Effect::Assoc(loc, path, val_e) => {
+                let idx_e = path.flat().ok_or(Unsupported(String::new()))?;
+                self.lower_sc_assoc(f, s, *loc, idx_e, val_e)
+            }
             Effect::Pop(loc) => self.lower_sc_pop(f, s, *loc),
         }
     }

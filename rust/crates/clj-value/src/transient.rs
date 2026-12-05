@@ -410,6 +410,24 @@ impl TransientVector {
 
     /// Whether the buffer is still packed (all-`Int`, all-`Double`, all-char, or all-`Str`).
     #[must_use]
+    /// `(assoc-in t [row col] v)` over a vector of vectors (#277, the
+    /// scalar loop tier's owned matrices): set item `col` of the vector
+    /// at `row`, copy-on-write (in place when nothing else holds the
+    /// row, else on a copy, so no other value sees the change). The
+    /// replaced item, or `None` (nothing changed) when the transient
+    /// is invalid, the item at `row` is not a vector or `col` is not
+    /// one of its indexes.
+    pub fn assoc_in_row(&mut self, row: usize, col: usize, v: Value) -> Option<Value> {
+        self.valid.then_some(())?;
+        let TransientItems::Generic(rows) = &mut self.items else {
+            return None;
+        };
+        let Some(Value::Vector(r)) = rows.get_mut(row) else {
+            return None;
+        };
+        r.replace_nth_mut(col, v)
+    }
+
     /// Read index `idx` (`None` past the end or when invalidated).
     #[inline(always)]
     pub fn nth_opt(&self, idx: usize) -> Option<Value> {

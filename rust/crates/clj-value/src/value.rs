@@ -1782,6 +1782,25 @@ impl Vector {
         }
     }
 
+    /// Replace the item at `index` copy-on-write, returning the old item
+    /// (`None` out of bounds: nothing changes). A uniquely held flat
+    /// vector swaps the slot in place, keeping its identity like
+    /// [`assoc_unique`](Self::assoc_unique) (no other handle can see the
+    /// old version); anything else takes [`set_nth_mut`](Self::set_nth_mut).
+    #[inline]
+    pub fn replace_nth_mut(&mut self, index: usize, v: Value) -> Option<Value> {
+        let v = match Arc::get_mut(&mut self.0) {
+            Some(data) => match swap_flat(&mut data.inner, index, v) {
+                Ok(old) => return Some(old),
+                Err(v) => v,
+            },
+            None => v,
+        };
+        let old = self.get(index)?;
+        self.set_nth_mut(index, v);
+        Some(old)
+    }
+
     /// Replace the item at `index` in place (`false` when out of bounds).
     #[inline]
     pub fn set_nth_mut(&mut self, index: usize, v: Value) -> bool {
@@ -2180,6 +2199,34 @@ fn push_inner(inner: &mut VectorInner, v: Value) -> Option<crate::trie::Packed<V
             Some(g)
         }
     }
+}
+
+/// [`Vector::replace_nth_mut`]'s in-place swap on flat storage of the
+/// item's own kind: the old item, or `v` back (nothing changed).
+#[inline(always)]
+fn swap_flat(inner: &mut VectorInner, index: usize, v: Value) -> Result<Value, Value> {
+    let slot = match (inner, &v) {
+        (VectorInner::Doubles(p), Value::Double(d)) => {
+            let d = *d;
+            p.unique_flat_mut()
+                .and_then(|xs| xs.get_mut(index))
+                .map(|x| Value::Double(std::mem::replace(x, d)))
+        }
+        (VectorInner::Ints(p), Value::Int(n)) => {
+            let n = *n;
+            p.unique_flat_mut()
+                .and_then(|xs| xs.get_mut(index))
+                .map(|x| Value::Int(std::mem::replace(x, n)))
+        }
+        (VectorInner::Generic(p), _) => {
+            return match p.unique_flat_mut().and_then(|xs| xs.get_mut(index)) {
+                Some(x) => Ok(std::mem::replace(x, v)),
+                None => Err(v),
+            };
+        }
+        _ => None,
+    };
+    slot.ok_or(v)
 }
 
 fn set_inner(
@@ -4925,6 +4972,44 @@ mod tests {
         new_map, new_set, plain_equals,
     };
     use crate::{HostDef, HostInst, HostKind, HostVal, Keyword, Symbol, Vector};
+
+    #[test]
+    fn replace_nth_mut_swaps_unique_flat_items() {
+        let mut d = super::Vector::from_doubles(vec![1.0, 2.0]);
+        let id = d.id();
+        assert_eq!(
+            d.replace_nth_mut(1, Value::Double(5.0)),
+            Some(Value::Double(2.0))
+        );
+        assert_eq!(d.id(), id, "an in-place swap keeps the identity");
+        assert_eq!(
+            d.replace_nth_mut(9, Value::Double(0.0)),
+            None,
+            "past the end"
+        );
+        // Another kind retypes the storage on the general path.
+        assert_eq!(
+            d.replace_nth_mut(0, Value::Int(3)),
+            Some(Value::Double(1.0))
+        );
+        assert_eq!(
+            (d.get(0), d.get(1)),
+            (Some(Value::Int(3)), Some(Value::Double(5.0)))
+        );
+        let mut i = super::Vector::from_ints(vec![1, 2]);
+        assert_eq!(i.replace_nth_mut(0, Value::Int(7)), Some(Value::Int(1)));
+        // A shared vector copies: the other handle keeps the old item.
+        let shared = i.clone();
+        assert_eq!(i.replace_nth_mut(1, Value::Int(9)), Some(Value::Int(2)));
+        assert_eq!(
+            (shared.get(1), i.get(1)),
+            (Some(Value::Int(2)), Some(Value::Int(9)))
+        );
+        let mut g = super::Vector::from_vec(vec![Value::Nil, Value::Int(1)]);
+        assert_eq!(g.replace_nth_mut(0, Value::Bool(true)), Some(Value::Nil));
+        assert_eq!(g.replace_nth_mut(2, Value::Nil), None, "past the end");
+        assert_eq!(g.get(0), Some(Value::Bool(true)));
+    }
 
     #[test]
     fn vector_get_int_reads_int_packs_only() {

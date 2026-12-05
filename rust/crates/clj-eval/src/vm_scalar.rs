@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use std::sync::Arc;
 
-use clj_value::{ExtensionValue, Transient, TransientKind, TransientVector, Value, Var};
+use clj_value::{ExtensionValue, Transient, TransientKind, TransientVector, Value, ValueRef, Var};
 use smallvec::SmallVec;
 
 use crate::eval::Evaluator;
@@ -84,6 +84,22 @@ impl Sv {
         Sv {
             k: K::Double,
             v: d.to_bits() as i64,
+        }
+    }
+
+    /// The scalar at a borrowed item (a packed one read without
+    /// building its `Value`).
+    #[inline(always)]
+    fn of_ref(r: ValueRef<'_>) -> Option<Self> {
+        match r {
+            ValueRef::Int(n) => Some(Sv::int(n)),
+            ValueRef::Double(d) => Some(Sv::double(d)),
+            ValueRef::Char(c) => Some(Sv {
+                k: K::Char,
+                v: i64::from(u32::from(c)),
+            }),
+            ValueRef::Ref(v) => Sv::of(v),
+            ValueRef::Str(_) => None,
         }
     }
 
@@ -269,12 +285,43 @@ pub enum Cmp {
 /// A transient vector mutation.
 #[derive(Clone)]
 pub enum Effect {
-    /// `(assoc! t k v)` (`k` at most the count, which appends).
-    Assoc(Loc, IExpr, IExpr),
+    /// `(assoc! t k v)` (`k` at most the count, which appends), or an
+    /// owned `(assoc-in t [i k] v)` on row `i` (see [`Path`]).
+    Assoc(Loc, Path, IExpr),
     /// `(conj! t v)`.
     Conj(Loc, IExpr),
     /// `(pop! t)`.
     Pop(Loc),
+}
+
+/// Where an [`Effect::Assoc`] stores: index `k` of the target, or
+/// index `k` of the vector at index `i` (an owned loop variable's
+/// `(assoc-in v [i k] x)`, see [`Host::owned_vectors`]; never built
+/// for AOT, which has no transient form of it).
+#[derive(Clone)]
+pub enum Path {
+    Flat(IExpr),
+    Row(IExpr, IExpr),
+}
+
+impl Path {
+    /// The one index of a flat path (`None` for a row's).
+    #[must_use]
+    pub fn flat(&self) -> Option<&IExpr> {
+        match self {
+            Path::Flat(k) => Some(k),
+            Path::Row(..) => None,
+        }
+    }
+
+    /// The path's index expressions, in source order.
+    pub fn exprs(&self) -> impl Iterator<Item = &IExpr> {
+        let (first, second) = match self {
+            Path::Flat(k) => (k, None),
+            Path::Row(i, k) => (i, Some(k)),
+        };
+        std::iter::once(first).chain(second)
+    }
 }
 
 /// A form run for its effect, in source order.
@@ -430,6 +477,8 @@ impl Ins {
 /// An effect over slots and a collection index.
 enum EffI {
     Assoc(u16, Sl, Sl),
+    /// [`Path::Row`]: row, index, value.
+    AssocIn(u16, Sl, Sl, Sl),
     Conj(u16, Sl),
     Pop(u16),
 }
@@ -442,6 +491,8 @@ enum UndoOp {
     Pops(usize),
     /// Put the replaced item back.
     Put(usize, Old),
+    /// Put the replaced item of a row back.
+    PutIn(usize, usize, Old),
     /// Append the popped item back.
     Push(Old),
 }
@@ -625,7 +676,7 @@ fn nth2(coll: &Coll<'_>, i: Sv, j: Sv) -> Option<Sv> {
     let idx = i32::try_from(i.int_of()?).and_then(usize::try_from).ok()?;
     let k = i32::try_from(j.int_of()?).and_then(usize::try_from).ok()?;
     let item = |v: &Value| match v {
-        Value::Vector(inner) => inner.read_at(k, Sv::of),
+        Value::Vector(inner) => inner.get_val_ref(k).and_then(Sv::of_ref),
         _ => None,
     };
     match coll {
@@ -706,7 +757,7 @@ fn index(i: i64) -> Option<usize> {
 /// change nothing when they fail. `false`: it cannot run.
 #[inline(always)]
 fn effect_bare(e: &EffI, s: &[Sv], colls: &[Coll<'_>]) -> bool {
-    let (EffI::Assoc(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
+    let (EffI::Assoc(c, ..) | EffI::AssocIn(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
     let Coll::Trans(t) = &colls[usize::from(*c)] else {
         return false;
     };
@@ -720,8 +771,16 @@ fn effect_bare(e: &EffI, s: &[Sv], colls: &[Coll<'_>]) -> bool {
             .int_of()
             .and_then(index)
             .is_some_and(|i| store(tv, i, s[usize::from(*v)])),
+        EffI::AssocIn(_, i, k, v) => cell(s, *i, *k)
+            .is_some_and(|(i, k)| tv.assoc_in_row(i, k, s[usize::from(*v)].value()).is_some()),
         EffI::Pop(_) => tv.pop().is_ok(),
     }
+}
+
+/// A row effect's two `int` indexes (see [`index`]).
+fn cell(s: &[Sv], i: Sl, k: Sl) -> Option<(usize, usize)> {
+    let at = |x: Sl| s[usize::from(x)].int_of().and_then(index);
+    Some((at(i)?, at(k)?))
 }
 
 /// Run one effect now and log its undo: `false` (nothing changed)
@@ -731,7 +790,7 @@ fn effect_bare(e: &EffI, s: &[Sv], colls: &[Coll<'_>]) -> bool {
 /// the effect runs).
 #[inline(never)]
 fn effect_logged<'v>(e: &EffI, s: &[Sv], colls: &[Coll<'v>], log: &mut Log<'v>) -> bool {
-    let (EffI::Assoc(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
+    let (EffI::Assoc(c, ..) | EffI::AssocIn(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
     let (Coll::Trans(t), true) = (&colls[usize::from(*c)], log.undos.len() < MAX_UNDO) else {
         return false;
     };
@@ -765,6 +824,11 @@ fn logged(tv: &mut TransientVector, e: &EffI, s: &[Sv], boxed: &mut Vec<Value>) 
             let old = tv.nth_opt(i);
             store(tv, i, v)
                 .then(|| old.map_or(UndoOp::Pops(1), |old| UndoOp::Put(i, Old::of(old, boxed))))
+        }
+        EffI::AssocIn(_, i, k, v) => {
+            let (i, k) = cell(s, *i, *k)?;
+            let old = tv.assoc_in_row(i, k, s[usize::from(*v)].value())?;
+            Some(UndoOp::PutIn(i, k, Old::of(old, boxed)))
         }
         EffI::Pop(_) => {
             let old = tv.nth_opt(tv.len().ok()?.checked_sub(1)?)?;
@@ -807,6 +871,7 @@ fn undo(t: &Transient, op: UndoOp, boxed: &mut [Value]) -> Option<()> {
     match op {
         UndoOp::Pops(k) => (0..k).try_for_each(|_| tv.pop()).ok(),
         UndoOp::Put(i, v) => tv.assoc(i, v.value(boxed)).ok(),
+        UndoOp::PutIn(i, k, v) => tv.assoc_in_row(i, k, v.value(boxed)).map(drop),
         UndoOp::Push(v) => tv.conj(v.value(boxed)).ok(),
     }
 }
@@ -1933,10 +1998,15 @@ impl<'a> Lower<'a> {
     /// An effect: its operands in order, then the effect itself.
     fn effect(&mut self, e: &Effect) {
         let eff = match e {
-            Effect::Assoc(t, k, v) => {
+            Effect::Assoc(t, Path::Flat(k), v) => {
                 let c = self.coll(*t);
                 let k = self.val(k);
                 EffI::Assoc(c, k, self.val(v))
+            }
+            Effect::Assoc(t, Path::Row(i, k), v) => {
+                let c = self.coll(*t);
+                let (i, k) = (self.val(i), self.val(k));
+                EffI::AssocIn(c, i, k, self.val(v))
             }
             Effect::Conj(t, v) => {
                 let c = self.coll(*t);
@@ -2114,11 +2184,12 @@ fn mark_unlogged(code: &mut [Ins]) -> bool {
 /// and whether it is the persistent form of one (allowed when
 /// `owned`, see [`Host::owned_vectors`]).
 fn self_effect_op(name: &str, owned: bool) -> Option<(&'static str, bool)> {
-    const OPS: [(&str, &str, bool); 6] = [
+    const OPS: [(&str, &str, bool); 7] = [
         ("assoc!", "assoc!", false),
         ("conj!", "conj!", false),
         ("pop!", "pop!", false),
         ("assoc", "assoc!", true),
+        ("assoc-in", "assoc-in", true),
         ("conj", "conj!", true),
         ("pop", "pop!", true),
     ];
@@ -2549,7 +2620,7 @@ fn productive(n: &Node) -> bool {
 /// Whether running a statement always misses.
 fn stmt_misses(s: &Stmt) -> bool {
     match s {
-        Stmt::Effect(Effect::Assoc(_, k, v)) => misses(k) || misses(v),
+        Stmt::Effect(Effect::Assoc(_, path, v)) => path.exprs().any(misses) || misses(v),
         Stmt::Effect(Effect::Conj(_, v)) | Stmt::Expr(v) => misses(v),
         Stmt::Effect(Effect::Pop(_)) | Stmt::Loop(_) => false,
         // Each branch runs only on its side of the test.
@@ -3341,7 +3412,15 @@ impl<'h> Builder<'h> {
         let (t, effect) = match (name, call.args.as_slice()) {
             ("assoc!", [t, k, v]) => {
                 let t = self.boxed_local(t)?;
-                (t, Effect::Assoc(t, self.expr(k), self.expr(v)))
+                (t, Effect::Assoc(t, Path::Flat(self.expr(k)), self.expr(v)))
+            }
+            ("assoc-in", [t, Expr::VecLit(path, None), v]) if owned => {
+                let [i, k] = path.as_slice() else {
+                    return None;
+                };
+                let t = self.boxed_local(t)?;
+                let path = Path::Row(self.expr(i), self.expr(k));
+                (t, Effect::Assoc(t, path, self.expr(v)))
             }
             ("conj!", [t, v]) => {
                 let t = self.boxed_local(t)?;
@@ -3626,8 +3705,8 @@ mod tests {
 
     use super::{
         Cast, Co, ExitVal, FpStep, Ins, IntOp1, IntOp2, IntTest1, IntTest2, Leaf, MathOp1, MathOp2,
-        Node, Step, Sv, compile_aot_loop, expr_str, math1_op, math1_sv, math2_op, op1_sv, op2_sv,
-        test1_sv, test2_sv,
+        Node, Path, Step, Sv, compile_aot_loop, expr_str, math1_op, math1_sv, math2_op, op1_sv,
+        op2_sv, test1_sv, test2_sv,
     };
     use crate::aot_front::front_end;
     use crate::expr::Expr;
@@ -3835,6 +3914,59 @@ mod tests {
              [[0 1 2] [0 1 2] [[0 0 2] 4] [[0 0 2] 4]] \
              [[[0 0 2] [0 0]] [[7 3] [7]] [[0 0 1 2] [0 0 1]] [[2] [0]] [[0 0 1 2] [0 0 -1 -2]]]]"
         );
+    }
+
+    #[test]
+    fn owned_matrix_rows_update_in_place() {
+        // `(assoc-in m [i k] x)` on an owned vector-of-vectors loop
+        // variable updates the row copy-on-write: a row another value
+        // holds never changes, and every miss answers like the boxed
+        // road.
+        let mut ev = boot();
+        ev.set_eager_tier(true);
+        let src = r#"
+(defn lu [m] (loop [i 1 a m]
+  (if (>= i (count a)) a
+    (recur (inc i)
+      (loop [j 0 r (assoc-in a [i 0] 0.5)]
+        (if (>= j (count (nth r i))) r
+          (recur (inc j) (assoc-in r [i j] (- (nth (nth r i) j) (* 0.5 (nth (nth r 0) j)))))))))))
+(defn sr [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [0 j] 9)) r)))
+(defn at [m c] (loop [j 0 r (vec m)] (if (< j 1) (recur (inc j) (assoc-in r [0 c] 7)) r)))
+(defn one [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [j] [j])) r)))
+(defn three [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [0 0 j] j)) r)))
+(defn pth [m p] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r p j)) r)))
+(defn st [m] (loop [j 0 r (vec m)] (if (< j 2) (do (assoc-in r [0 0] 5) (recur (inc j) r)) r)))
+(defn rb [v] (loop [j 0 r (into [] [[0 0] [0 0]]) acc 0]
+  (if (< j (count v)) (recur (inc j) (assoc-in r [1 0] j) (+ acc (nth v j))) [r acc])))
+(defn s0 [m] (loop [i 0 acc 0] (if (< i (count m)) (recur (inc i) (+ acc (nth (nth m i) 0))) acc)))
+(defn c0 [m] (loop [i 0 acc 0] (if (< i (count m)) (recur (inc i) (+ acc (int (nth (nth m i) 0)))) acc)))
+(let [m [[1 2] [3 4]]]
+  [(lu [[1.0 2.0 3.0] [4.0 5.0 6.0] [7.0 8.0 9.0]])
+   [(sr m) m]
+   (at m 2)
+   (try (at m 3) (catch IndexOutOfBoundsException _ :oob))
+   (at [{0 1}] 0)
+   (try (at [1 2] 0) (catch Exception _ :row))
+   (try (at (vec (range 2)) 0) (catch Exception _ :ints))
+   (one m)
+   (three [[[0 0]]])
+   (pth m [1 1])
+   (st m)
+   (rb [1 2 1/2 4])
+   [(s0 [[1 2] [3 4]]) (s0 [[1.5] [2.5]]) (s0 [[1 :a] [2 :b]]) (c0 [[\a] [\b]])
+    (try (s0 [(mapv str (range 300))]) (catch ClassCastException _ :str))]])"#;
+        let values = ev.eval_source(src).expect("owned matrices");
+        assert_eq!(
+            clj_value::pr_to_string(values.last().unwrap(), &clj_value::PrintOpts::pr()),
+            "[[[1.0 2.0 3.0] [0.0 4.0 4.5] [0.0 7.0 7.5]] \
+             [[[9 9] [3 4]] [[1 2] [3 4]]] \
+             [[1 2 7] [3 4]] :oob [{0 7}] :row :ints [[0] [1]] [[[0 1]]] [[1 2] [3 1]] [[1 2] [3 4]] \
+             [[[0 0] [3 0]] 15/2] [4 4.0 3 195 :str]]"
+        );
+        let k = super::IExpr::Kst(Sv::int(0));
+        assert!(Path::Flat(k.clone()).flat().is_some());
+        assert!(Path::Row(k.clone(), k).flat().is_none());
     }
 
     #[test]
