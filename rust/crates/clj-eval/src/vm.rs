@@ -641,7 +641,7 @@ fn anon_fn_arity(f: &Expr) -> Option<(&FunExpr, &Arity)> {
 
 /// A one-arg anonymous fn's vector element pattern: the fn body
 /// plus the fixed symbol count (`None` for any other shape).
-fn anon_vec_body(pred: &Expr) -> Option<(&[Expr], usize)> {
+pub(crate) fn anon_vec_body(pred: &Expr) -> Option<(&[Expr], usize)> {
     let arity = fn_arity_shape(pred)?;
     let [elem_pat] = arity.fixed.as_slice() else {
         return None;
@@ -1412,24 +1412,26 @@ fn mapv_map_str_parts(
 }
 
 /// One `try_mapv_map_str` walk: each entry's parts through the
-/// same `str` builder.
-#[allow(clippy::too_many_arguments)]
+/// same `str` builder. `None` (a keyword read over a value that
+/// is neither a map nor nil) declines before any part prints, so
+/// the ordinary call reruns nothing.
 fn mapv_map_str_walk(
     ev: &mut Evaluator,
-    f: &mut Frame<'_>,
     span: Span,
-    fallback: &Exec,
     m: &Map,
     parts: &[MapvStrPart],
     hoisted: &[Value],
     has_kw: bool,
-) -> Result<Value, Signal> {
+) -> Result<Option<Value>, Signal> {
+    if has_kw
+        && m.iter()
+            .any(|(_, v)| !matches!(v, Value::Map(_) | Value::Nil))
+    {
+        return Ok(None);
+    }
     ev.with_native_span(span, |ev| {
         let mut out = Vec::with_capacity(m.iter().size_hint().0);
         for (k, v) in m.iter() {
-            if has_kw && !matches!(v, Value::Map(_) | Value::Nil) {
-                return fallback(ev, f);
-            }
             let mut s = String::new();
             for p in parts {
                 let pv: &Value = match p {
@@ -1445,7 +1447,7 @@ fn mapv_map_str_walk(
             }
             out.push(Value::Str(s.into()));
         }
-        Ok(Value::Vector(Vector::from_vec(out)))
+        Ok(Some(Value::Vector(Vector::from_vec(out))))
     })
 }
 
@@ -7759,8 +7761,8 @@ fn updred_step_vals(
 fn update_reduce_walk(
     ev: &mut Evaluator,
     f: &mut Frame<'_>,
-    a0v: Value,
-    b0v: Value,
+    a0: &Vector,
+    b0: &Vector,
     idxs: Value,
     nt: Value,
     va: Value,
@@ -7770,12 +7772,8 @@ fn update_reduce_walk(
     r_raw: usize,
     body: &[Exec],
     swap: bool,
-) -> Result<Option<Value>, crate::error::NativeError> {
+) -> Result<Value, crate::error::NativeError> {
     use crate::seqs::{Walk, walk_seq};
-    // The shape pinned a two-expr seed; scalar rows decline.
-    let (Value::Vector(a0), Value::Vector(b0)) = (&a0v, &b0v) else {
-        return Ok(None);
-    };
     let (meta_a, meta_b) = (a0.meta().cloned(), b0.meta().cloned());
     let mut state = UpdRedState {
         bufs: Some((a0.iter().collect(), b0.iter().collect())),
@@ -7812,11 +7810,9 @@ fn update_reduce_walk(
         Some((a, b)) => {
             let avec = Value::Vector(clj_value::Vector::from_vec(a).with_meta(meta_a));
             let bvec = Value::Vector(clj_value::Vector::from_vec(b).with_meta(meta_b));
-            Ok(Some(Value::Vector(clj_value::Vector::from_vec(vec![
-                avec, bvec,
-            ]))))
+            Ok(Value::Vector(clj_value::Vector::from_vec(vec![avec, bvec])))
         }
-        None => Ok(Some(state.vals)),
+        None => Ok(state.vals),
     }
 }
 
@@ -12506,7 +12502,11 @@ impl Compiler {
         let sites = [call, eq_call, sub1, sub2].map(|call| crate::vm_ops::Site::new(site_of(call)));
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
+        let site = site_of(call);
         let mark = self.mark();
+        let om = self.mark();
+        let pred_op = self.operand(pred, false);
+        self.reset(om);
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
@@ -12526,16 +12526,23 @@ impl Compiler {
             }
             let cur = input.eval(ev, f)?;
             let v2 = v2_op.eval(ev, f)?;
-            let (Value::Int(n1), Value::Int(n2)) = (n1_op.eval(ev, f)?, n2_op.eval(ev, f)?) else {
-                return fallback(ev, f);
+            let n = match (n1_op.eval(ev, f)?, n2_op.eval(ev, f)?) {
+                (Value::Int(n1), Value::Int(n2)) if n1 == n2 => usize::try_from(n1).ok(),
+                _ => None,
             };
-            if n1 != n2 {
-                return Ok(Value::Nil);
+            let pre = std::slice::from_ref(&pred_op);
+            let Some(n) = n else {
+                return call_seeded(ev, f, &site, pre, [cur]);
+            };
+            let out = ev.with_native_span(span, |ev| {
+                crate::coll::some_prefix_search(ev, cur.clone(), parts, part, &v2, n)
+                    .map_err(|e| ev.throw(e))
+            })?;
+            match out {
+                crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
+                crate::coll::PrefixOut::Miss => Ok(Value::Nil),
+                crate::coll::PrefixOut::Decline => call_seeded(ev, f, &site, pre, [cur]),
             }
-            if n1 < 0 {
-                return fallback(ev, f);
-            }
-            some_prefix_run(ev, f, span, &fallback, cur, parts, part, &v2, n1)
         }))
     }
 
@@ -12550,6 +12557,7 @@ impl Compiler {
         let base = self.visible();
         let (coll, eq, kw, x_expr) = some_map_kv_shape(call, base)?;
         let x_ip = self.in_place(x_expr)?;
+        let site = site_of(call);
         let sites: Vec<crate::vm_ops::Site> = [call, eq]
             .map(|c| crate::vm_ops::Site::new(site_of(c)))
             .into_iter()
@@ -12557,6 +12565,9 @@ impl Compiler {
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
+        let om = self.mark();
+        let pred_op = self.operand(&call.args[0], false);
+        self.reset(om);
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
@@ -12569,15 +12580,16 @@ impl Compiler {
                 return fallback(ev, f);
             }
             let coll = input.eval(ev, f)?;
+            let pre = std::slice::from_ref(&pred_op);
             let Value::Map(m) = &coll else {
-                return fallback(ev, f);
+                return call_seeded(ev, f, &site, pre, [coll]);
             };
             let x = x_ip.get(f).clone();
-            ev.with_native_span(span, |ev| match some_map_kv_walk(m, &kw_val, &x) {
+            match ev.with_native_span(span, |_| some_map_kv_walk(m, &kw_val, &x)) {
                 KvOut::Hit(k) => Ok(k),
                 KvOut::Miss => Ok(Value::Nil),
-                KvOut::Decline => fallback(ev, f),
-            })
+                KvOut::Decline => call_seeded(ev, f, &site, pre, [coll]),
+            }
         }))
     }
 
@@ -12598,7 +12610,11 @@ impl Compiler {
             .collect();
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
+        let site = site_of(call);
         let mark = self.mark();
+        let om = self.mark();
+        let f_op = self.operand(&call.args[0], false);
+        self.reset(om);
         let om = self.mark();
         let input = self.operand(coll, true);
         self.reset(om);
@@ -12610,11 +12626,15 @@ impl Compiler {
                 return fallback(ev, f);
             }
             let coll = input.eval(ev, f)?;
+            let pre = std::slice::from_ref(&f_op);
             let Value::Map(m) = &coll else {
-                return fallback(ev, f);
+                return call_seeded(ev, f, &site, pre, [coll]);
             };
             let hoisted: Vec<Value> = hoists.iter().map(|ip| ip.get(f).clone()).collect();
-            mapv_map_str_walk(ev, f, span, &fallback, m, &parts, &hoisted, has_kw)
+            match mapv_map_str_walk(ev, span, m, &parts, &hoisted, has_kw)? {
+                Some(v) => Ok(v),
+                None => call_seeded(ev, f, &site, pre, [coll]),
+            }
         }))
     }
 
@@ -12877,7 +12897,11 @@ impl Compiler {
         let sites = shape_sites(&shape.sites);
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
+        let site = site_of(call);
         let mark = self.mark();
+        let om = self.mark();
+        let f_op = self.operand(&call.args[0], false);
+        self.reset(om);
         let om = self.mark();
         let a0_op = self.operand(shape.a0, true);
         self.reset(om);
@@ -12924,18 +12948,23 @@ impl Compiler {
             let a0v = a0_op.eval(ev, f)?;
             let b0v = b0_op.eval(ev, f)?;
             let idxs = idxs_op.eval(ev, f)?;
+            let (a0, b0) = match (a0v, b0v) {
+                (Value::Vector(a0), Value::Vector(b0)) => (a0, b0),
+                (a0v, b0v) => {
+                    // Scalar rows: the ordinary reduce over the
+                    // seed as evaluated.
+                    let seed = Value::Vector(Vector::from_vec(vec![a0v, b0v]));
+                    return call_seeded(ev, f, &site, std::slice::from_ref(&f_op), [seed, idxs]);
+                }
+            };
             let nt = nt_op.eval(ev, f)?;
             let va = va_op.eval(ev, f)?;
             let vb = vb_op.eval(ev, f)?;
             ev.with_native_span(span, |ev| {
-                match update_reduce_walk(
-                    ev, f, a0v, b0v, idxs, nt, va, vb, raw, &bind, r_raw, &body, swap,
+                update_reduce_walk(
+                    ev, f, &a0, &b0, idxs, nt, va, vb, raw, &bind, r_raw, &body, swap,
                 )
-                .map_err(|e| ev.throw(e))?
-                {
-                    Some(v) => Ok(v),
-                    None => fallback(ev, f),
-                }
+                .map_err(|e| ev.throw(e))
             })
         }))
     }
@@ -15032,31 +15061,6 @@ fn some_prefix_in_params(e: &Expr, base: usize, parts: usize) -> bool {
     matches!(e, Expr::Local(idx) if *idx >= base && *idx < base + parts)
 }
 
-/// Run one `try_some_prefix` search: a hit is `true`, a miss is
-/// `nil`, and a decline runs the ordinary call.
-#[allow(clippy::too_many_arguments)]
-fn some_prefix_run(
-    ev: &mut Evaluator,
-    f: &mut Frame<'_>,
-    span: Span,
-    fallback: &Exec,
-    cur: Value,
-    parts: usize,
-    part: usize,
-    v2: &Value,
-    n1: i64,
-) -> Result<Value, Signal> {
-    ev.with_native_span(span, |ev| {
-        match crate::coll::some_prefix_search(ev, cur, parts, part, v2, n1 as usize)
-            .map_err(|e| ev.throw(e))?
-        {
-            crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
-            crate::coll::PrefixOut::Miss => Ok(Value::Nil),
-            crate::coll::PrefixOut::Decline => fallback(ev, f),
-        }
-    })
-}
-
 /// A some-prefix part position: a param part local, else `None`.
 fn some_prefix_part(e: &Expr, base: usize, parts: usize) -> Option<usize> {
     match e {
@@ -15069,7 +15073,7 @@ fn some_prefix_part(e: &Expr, base: usize, parts: usize) -> Option<usize> {
 /// part and one over an outer local, with bounds outside the
 /// params. Returns the part position, the outer form, the bounds
 /// (compared side first), and the calls.
-fn some_prefix_eq(
+pub(crate) fn some_prefix_eq(
     eq: &Expr,
     base: usize,
     parts: usize,
@@ -17048,9 +17052,36 @@ static MEMO_REC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 #[cfg(test)]
 static NQ_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A test-only witness counter per test thread: the shared
+/// kernel cores count from the interpreter and the AOT entry
+/// points alike, and tests run in parallel, so a "did not run"
+/// check must not see another test's runs. Same `load` /
+/// `fetch_add` face as the atomic counters.
+#[cfg(test)]
+pub(crate) struct ThreadCounter(&'static std::thread::LocalKey<std::cell::Cell<u64>>);
+
+#[cfg(test)]
+impl ThreadCounter {
+    const fn new(key: &'static std::thread::LocalKey<std::cell::Cell<u64>>) -> Self {
+        ThreadCounter(key)
+    }
+
+    pub(crate) fn load(&self, _: std::sync::atomic::Ordering) -> u64 {
+        self.0.with(std::cell::Cell::get)
+    }
+
+    pub(crate) fn fetch_add(&self, n: u64, _: std::sync::atomic::Ordering) -> u64 {
+        self.0.with(|c| c.replace(c.get() + n))
+    }
+}
+
 /// Native backtracking runs executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static NQ_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static NQ_RAN: ThreadCounter = ThreadCounter::new(&NQ_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static NQ_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Fused kd-visit range searches compiled (test-only witness).
 #[cfg(test)]
@@ -17058,7 +17089,11 @@ static KD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Native kd-visit runs executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static KD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static KD_RAN: ThreadCounter = ThreadCounter::new(&KD_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static KD_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Fused partition builds compiled (test-only witness).
 #[cfg(test)]
@@ -17067,7 +17102,11 @@ static PT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Native partition runs executed (test-only runtime witness:
 /// firing compiles the hook, running proves the driver).
 #[cfg(test)]
-pub(crate) static PT_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static PT_RAN: ThreadCounter = ThreadCounter::new(&PT_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static PT_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Fused accumulates compiled (test-only witness).
 #[cfg(test)]
@@ -17083,7 +17122,11 @@ static REDGW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Native RED-gateway walks executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static REDGW_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static REDGW_RAN: ThreadCounter = ThreadCounter::new(&REDGW_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static REDGW_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 // Fused BFS loops compiled (test-only witness).
 #[cfg(test)]
@@ -17095,7 +17138,11 @@ static TSLEVEL_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Native level-order drains executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static TSLEVEL_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TSLEVEL_RAN: ThreadCounter = ThreadCounter::new(&TSLEVEL_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static TSLEVEL_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 // Fused preorder tree builds compiled (test-only witness).
 #[cfg(test)]
@@ -17103,7 +17150,11 @@ static TSBUILD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Native preorder builds executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static TSBUILD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static TSBUILD_RAN: ThreadCounter = ThreadCounter::new(&TSBUILD_RAN_TL);
+#[cfg(test)]
+thread_local! {
+    static TSBUILD_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Fused xis compiled (test-only witness).
 #[cfg(test)]
@@ -18849,6 +18900,25 @@ fn direct_slow(
     let callee = ev.deref_var_cached(site.var.id, &site.var.sym);
     let mut values: SmallVec<[Value; 4]> = SmallVec::new();
     eval_operands(ev, f, ops, &mut values)?;
+    call_value(ev, &callee, &mut values, site.span)
+}
+
+/// Finish a declined fused call over inputs it already evaluated:
+/// the leading `pre` args (fn literals the kernel never needed)
+/// evaluate now, then the call's var runs over them plus `rest`.
+/// Re-running the plain call instead would evaluate the inputs
+/// twice — or read a moved last-use local as nil.
+fn call_seeded(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    site: &DirectCall,
+    pre: &[Operand],
+    rest: impl IntoIterator<Item = Value>,
+) -> Result<Value, Signal> {
+    let mut values: SmallVec<[Value; 4]> = SmallVec::new();
+    eval_operands(ev, f, pre, &mut values)?;
+    values.extend(rest);
+    let callee = ev.deref_var_cached(site.var.id, &site.var.sym);
     call_value(ev, &callee, &mut values, site.span)
 }
 
@@ -20628,6 +20698,63 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn fused_call_declines_reuse_their_evaluated_inputs_277() {
+        // A fused call that declines after evaluating its inputs
+        // runs the ordinary call over those values: a last-use
+        // local it moved out stays the value (never nil), and a
+        // computed input evaluates once.
+        let mut eval = crate::boot();
+        eval.eval_source(
+            r#"(do
+                 (defn pfx [tlb idx lv] (some (fn [[vpns _]] (= (subvec vpns 0 lv) (subvec idx 0 lv))) tlb))
+                 (defn pfx2 [tlb idx a b] (some (fn [[vpns _]] (= (subvec vpns 0 a) (subvec idx 0 b))) tlb))
+                 (defn kv [coll x] (some (fn [[k v]] (when (= (:id v) x) k)) coll))
+                 (defn mstr [coll] (mapv (fn [[k v]] (str k " " (:s v))) coll))
+                 (defn ur [a0 b0 idxs nt va vb]
+                   (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r va) (assoc b r vb)] [a b]))
+                           [a0 b0] idxs))
+                 (def evals (atom 0))
+                 (defn counted [x] (swap! evals inc) x)
+                 (defn pfxc [tlb idx lv] (some (fn [[vpns _]] (= (subvec vpns 0 lv) (subvec idx 0 lv))) (counted tlb)))
+                 (defn kvc [coll x] (some (fn [[k v]] (when (= (:id v) x) k)) (counted coll))))"#,
+        )
+        .unwrap();
+        for (src, want) in [
+            (
+                "(try (pfx [[[1 2] 0]] (list 1 2) 1) (catch Exception e (str (type e))))",
+                "\"class java.lang.ClassCastException\"",
+            ),
+            ("(pfx [[[1 2] 0]] [1 9] 1)", "true"),
+            (
+                "(try (pfx2 [[[1 2] 0]] [1] 1 2) (catch Exception e (str (type e))))",
+                "\"class java.lang.IndexOutOfBoundsException\"",
+            ),
+            ("(pfx2 [[[1 2] 0]] [1 2] 1 2)", "nil"),
+            ("(pfx2 [] [1] 1 2)", "nil"),
+            ("(kv [[:a {:id 1}] [:b {:id 2}]] 2)", ":b"),
+            ("(kv {:a 5 :b {:id 2}} 2)", ":b"),
+            ("(mstr [[1 {:s \"a\"}]])", "[\"1 a\"]"),
+            ("(mstr {1 5 2 {:s \"b\"}})", "[\"1 \" \"2 b\"]"),
+            ("(ur {} [0 0] [1] 5 :x 9)", "[{1 :x} [0 9]]"),
+            (
+                "(do (reset! evals 0) [(pfxc [] \"ab\" 1) @evals])",
+                "[nil 1]",
+            ),
+            (
+                "(do (reset! evals 0) [(kvc {:a 5 :b {:id 2}} 2) @evals])",
+                "[:b 1]",
+            ),
+        ] {
+            let out = eval.eval_source(&format!("(pr-str {src})"));
+            let got = match out.as_deref() {
+                Ok([.., Value::Str(s)]) => s.to_string(),
+                other => panic!("{src}: {other:?}"),
+            };
+            assert_eq!(got, want, "{src}");
+        }
     }
 
     #[test]
