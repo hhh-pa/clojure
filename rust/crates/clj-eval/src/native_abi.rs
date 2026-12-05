@@ -30,6 +30,17 @@ use crate::error::{NativeError, Signal};
 use crate::eval::Evaluator;
 use crate::expr::{CaseTest, NsClause};
 
+/// Operation number for a deque member of this name and arity.
+pub fn deque_member_id(name: &str, argc: usize) -> Option<u8> {
+    crate::emucoll::DequeMember::from_name(name, argc).map(|member| member as u8)
+}
+
+/// Try a recognized deque member. A missing target or an invalid
+/// element leaves the caller to ordinary method dispatch.
+pub fn try_deque_member(id: u8, target: &Value, arg: &Value) -> Option<Value> {
+    crate::emucoll::DequeMember::from_id(id)?.try_call(target, arg)
+}
+
 /// The result of every step: a value or a pending throw.
 pub type Step = Result<Value, Signal>;
 
@@ -1482,30 +1493,39 @@ pub fn repack_own_args(id: u32, args: &mut smallvec::SmallVec<[Value; 4]>) {
 }
 
 /// A compiled loop's direct iteration plan (#271 Slice 4c/5k): `(1, count,
-/// 0, 0)` for a persistent vector, subvector, or split vector (items by
-/// index, [`vec_item`]), `(2, count, start, step)` for a long range (items
-/// `start`, `start + step`, …). `None`: the loop takes the general call,
+/// 0, 0)` for a persistent vector, subvector, or split vector, a shaped or
+/// sorted map (#277: entries in seq order), or an ASCII string (#277: one
+/// char per byte) — items by index, [`vec_item`]; `(2, count, start, step)`
+/// for a long range (items `start`, `start + step`, …). `None`: the loop takes the general call,
 /// which walks the seq exactly as `run` does (lazy forcing order included).
 #[must_use]
 pub fn iter_plan(coll: &Value) -> Option<(u8, i64, i64, i64)> {
     match coll {
-        Value::Vector(v) => Some((1, i64::try_from(v.len()).ok()?, 0, 0)),
-        Value::Extension(e) => {
-            let any = e.as_any();
-            if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
-                return Some((1, i64::try_from(sv.len()).ok()?, 0, 0));
-            }
-            if let Some(sp) = any.downcast_ref::<clj_value::SplitVecValue>() {
-                return Some((1, i64::try_from(sp.len()).ok()?, 0, 0));
-            }
-            let r = any.downcast_ref::<clj_value::RangeValue>()?;
-            match (r.is_long(), r.count(), r.cur(), r.step()) {
-                (true, Some(n), RangeNum::Int(start), RangeNum::Int(step)) => {
-                    Some((2, n, start, step))
-                }
-                _ => None,
-            }
-        }
+        Value::Vector(v) => indexed_plan(v.len()),
+        Value::Map(m) if m.indexed() => indexed_plan(m.size()),
+        Value::Str(s) if s.is_ascii() => indexed_plan(s.len()),
+        Value::Extension(e) => extension_plan(e.as_any()),
+        _ => None,
+    }
+}
+
+/// [`iter_plan`]'s by-index plan over `n` items.
+fn indexed_plan(n: usize) -> Option<(u8, i64, i64, i64)> {
+    Some((1, i64::try_from(n).ok()?, 0, 0))
+}
+
+/// [`iter_plan`] over an extension: windows by index, a counted long
+/// range by arithmetic.
+fn extension_plan(any: &dyn std::any::Any) -> Option<(u8, i64, i64, i64)> {
+    if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
+        return indexed_plan(sv.len());
+    }
+    if let Some(sp) = any.downcast_ref::<clj_value::SplitVecValue>() {
+        return indexed_plan(sp.len());
+    }
+    let r = any.downcast_ref::<clj_value::RangeValue>()?;
+    match (r.is_long(), r.count(), r.cur(), r.step()) {
+        (true, Some(n), RangeNum::Int(start), RangeNum::Int(step)) => Some((2, n, start, step)),
         _ => None,
     }
 }
@@ -1562,12 +1582,30 @@ pub fn range_plan(argc: usize, a: [i64; 3]) -> Option<(u8, i64, i64, i64)> {
     Some((2, count, s, st))
 }
 
+/// [`vec_item`] of an indexed map unpacked as `[k v]`: entry `i`'s key
+/// and value, without building the entry (`None` for any other
+/// collection, whose item takes the general unpack).
+pub fn map_item_kv(coll: &Value, i: usize) -> Option<(Value, Value)> {
+    let Value::Map(m) = coll else {
+        return None;
+    };
+    m.entry_at(i).map(|(k, v)| (k.clone(), v.clone()))
+}
+
 /// Item `i` of an indexed vector/subvector/split-vector (an index below
 /// [`iter_plan`]'s count; anything else is nil).
 #[must_use]
 pub fn vec_item(v: &Value, i: usize) -> Value {
     match v {
         Value::Vector(v) => v.get(i).unwrap_or(Value::Nil),
+        Value::Map(m) => m.entry_at(i).map_or(Value::Nil, |(k, v)| {
+            clj_value::map_entry(k.clone(), v.clone())
+        }),
+        // Planned only when ASCII, so byte `i` is char `i`.
+        Value::Str(s) => s
+            .as_bytes()
+            .get(i)
+            .map_or(Value::Nil, |b| Value::Char(char::from(*b))),
         Value::Extension(e) => {
             let any = e.as_any();
             if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
@@ -1925,12 +1963,15 @@ fn num_val_as_i64(vr: clj_value::ValueRef<'_>) -> Option<i64> {
     }
 }
 
+pub(crate) fn checked_long_dot(acc: i64, xs: &[i64], ys: &[i64]) -> Option<i64> {
+    xs.iter()
+        .zip(ys)
+        .try_fold(acc, |sum, (&x, &y)| sum.checked_add(x.checked_mul(y)?))
+}
+
 fn dot_ints(mut acc: i64, v1: &Vector, v2: &Vector) -> Option<Value> {
     if let (Some(s1), Some(s2)) = (v1.as_flat_ints(), v2.as_flat_ints()) {
-        for (&x, &y) in s1.iter().zip(s2.iter()) {
-            acc = acc.checked_add(x.checked_mul(y)?)?;
-        }
-        return Some(Value::Int(acc));
+        return checked_long_dot(acc, s1, s2).map(Value::Int);
     }
     let n = v1.len().min(v2.len());
     for i in 0..n {
@@ -2002,6 +2043,22 @@ pub fn try_dot_product(init: &Value, c1: &Value, c2: &Value) -> Option<Value> {
         Value::Double(acc) => dot_doubles(*acc, v1, v2),
         _ => None,
     }
+}
+
+/// Fold a packed double vector in reverse order with one numeric scale.
+pub fn try_reverse_scale_add(initial: f64, factor: &Value, coll: &Value) -> Option<Value> {
+    let factor = match factor {
+        Value::Int(n) => *n as f64,
+        Value::Double(n) => *n,
+        _ => return None,
+    };
+    let Value::Vector(vector) = coll else {
+        return None;
+    };
+    let items = vector.as_flat_doubles()?;
+    Some(Value::Double(crate::vm_scalar::reverse_scale_add(
+        initial, factor, items,
+    )))
 }
 
 /// Streaming fast path for `(println|print (clojure.string/join sep coll))`.
@@ -2172,6 +2229,44 @@ mod tests {
             assert_eq!(owned_meta.meta(), Some(&meta));
             assert_eq!(cloned_meta.meta(), Some(&meta));
         }
+    }
+
+    #[test]
+    fn loop_plans_index_shaped_and_sorted_maps() {
+        // Shaped and sorted maps loop by entry index in seq order; a
+        // plain hash trie has no index and keeps the general walk.
+        let mut eval = crate::boot();
+        let mut read = |src: &str| eval.eval_source(src).unwrap().pop().unwrap();
+        let entry = |m: &Value, i: usize| match vec_item(m, i) {
+            Value::MapEntry { key, val, .. } => Some((*key, *val)),
+            _ => None,
+        };
+        let small = read("{:a 1 :b 2}");
+        let sorted = read("(into (sorted-map) (map vector (range 40 0 -1) (range 40)))");
+        let trie = read("(zipmap (range 40) (range 40))");
+        assert_eq!(iter_plan(&small), Some((1, 2, 0, 0)));
+        assert_eq!(entry(&small, 1), Some((read(":b"), Value::Int(2))));
+        assert_eq!(entry(&small, 2), None);
+        assert_eq!(iter_plan(&sorted), Some((1, 40, 0, 0)));
+        assert_eq!(entry(&sorted, 0), Some((Value::Int(1), Value::Int(39))));
+        assert_eq!(entry(&sorted, 40), None);
+        assert_eq!(iter_plan(&trie), None);
+        assert_eq!(entry(&trie, 0), None);
+        // ASCII strings loop by byte; any other string walks its seq.
+        let ascii = Value::Str(Arc::from("ab"));
+        assert_eq!(iter_plan(&ascii), Some((1, 2, 0, 0)));
+        assert_eq!(vec_item(&ascii, 1), Value::Char('b'));
+        assert_eq!(vec_item(&ascii, 2), Value::Nil);
+        assert_eq!(iter_plan(&Value::Str(Arc::from("é"))), None);
+        // `[k v]` items of an indexed map read without an entry.
+        assert_eq!(
+            map_item_kv(&sorted, 3),
+            Some((Value::Int(4), Value::Int(36)))
+        );
+        assert_eq!(
+            map_item_kv(&Value::Vector(Vector::from_vec(vec![])), 0),
+            None
+        );
     }
 
     #[test]

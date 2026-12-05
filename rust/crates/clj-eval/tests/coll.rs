@@ -1584,6 +1584,19 @@ fn corpus_in_gaps() {
     );
     // :updatein-vec
     assert_eq!(run_last(&mut eval, "(update-in [1 2] [1] inc)"), "[1 3]");
+    // Paths past four keys and calls with more than one extra arg run
+    // the ordinary call (the literal-path fusion covers the short forms).
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(update-in {:a {:b {:c {:d {:e 1}}}}} [:a :b :c :d :e] inc)"
+        ),
+        "{:a {:b {:c {:d {:e 2}}}}}"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(update-in {:a 1} [:a] + 1 2)"),
+        "{:a 4}"
+    );
     // :update-in-empty
     assert_eq!(
         uncaught(&mut eval, "(update-in {:a 1} [] inc)"),
@@ -2522,6 +2535,173 @@ fn sorted_sticky_rows() {
     );
 }
 
+/// #277 fused `(conj (disj h k) v)` over sorted sets: one
+/// removal plus one insertion, with sequential semantics (order,
+/// identity, comparator errors, fallbacks) pinned row by row.
+#[test]
+fn conj_disj_fusion_rows() {
+    let mut eval = boot();
+    // Removal positions: min (equality precheck hit), middle, max.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2 3)] (conj (disj h 1) 4))"
+        ),
+        "#{2 3 4}"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2 3)] (conj (disj h 2) 4))"
+        ),
+        "#{1 3 4}"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2 3)] (conj (disj h 3) 0))"
+        ),
+        "#{0 1 2}"
+    );
+    // Insert positions relative to the removal: before, at, after.
+    assert_eq!(
+        run_last(&mut eval, "(let [h (sorted-set 1 3)] (conj (disj h 3) 2))"),
+        "#{1 2}"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2 3)] (conj (disj h 2) 2))"
+        ),
+        "#{1 2 3}"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2 3)] (conj (disj h 1) 9))"
+        ),
+        "#{2 3 9}"
+    );
+    // A missing `k` inserts `v`; a present `v` removes `k` only.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2 3)] (conj (disj h 9) 0))"
+        ),
+        "#{0 1 2 3}"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2 3)] (conj (disj h 1) 2))"
+        ),
+        "#{2 3}"
+    );
+    // Int-vector keys (the makespan heap shape) and the empty set.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set [0 0] [0 1] [1 0])] (conj (disj h [0 0]) [2 0]))"
+        ),
+        "#{[0 1] [1 0] [2 0]}"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(let [h (sorted-set)] (conj (disj h 1) 2))"),
+        "#{2}"
+    );
+    // Custom comparators compare like the sequential road.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set-by > 3 1 2)] (conj (disj h 3) 0))"
+        ),
+        "#{2 1 0}"
+    );
+    // Large sets (past small storage) fuse through remove+insert.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (into (sorted-set) (range 600))] (let [r (conj (disj h 0) 1000)] [(count r) (contains? r 1000) (contains? r 0)]))"
+        ),
+        "[600 true false]"
+    );
+    // Results stay sorted with fresh identity; no-op replacements
+    // keep the set itself.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2)] [(sorted? (conj (disj h 1) 3)) (identical? h (conj (disj h 1) 3))])"
+        ),
+        "[true false]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2)] (identical? h (conj (disj h 9) 1)))"
+        ),
+        "true"
+    );
+    // Non-sets, unsorted sets, and computed operands take the
+    // generic road (a moved `h` is restored first).
+    assert_eq!(run_last(&mut eval, "(conj (disj nil 1) 2)"), "(2)");
+    assert_eq!(
+        run_last(&mut eval, "(let [h #{1 2}] (conj (disj h 1) 3))"),
+        "#{2 3}"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(let [h #{1 2}] [(conj (disj h 1) 3) h])"),
+        "[#{2 3} #{1 2}]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(conj (disj (if true (sorted-set 1) (sorted-set 2)) 1) 3)"
+        ),
+        "#{3}"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [h (sorted-set 1 2)] (conj (disj h (first [1])) 3))"
+        ),
+        "#{2 3}"
+    );
+    // A rebound `conj` or `disj` takes the slow road with identical
+    // results; errors match the sequential road exactly.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(with-redefs [conj (fn [& _] :evil)] (let [h (sorted-set 1 2)] (conj (disj h 1) 3)))"
+        ),
+        ":evil"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(with-redefs [disj (fn [& _] (sorted-set 9))] (let [h (sorted-set 1 2)] (conj (disj h 1) 3)))"
+        ),
+        "#{3 9}"
+    );
+    assert_eq!(
+        uncaught(&mut eval, "(let [h [1 2]] (conj (disj h 1) 3))"),
+        "java.lang.ClassCastException | class clojure.lang.PersistentVector cannot be cast to class clojure.lang.IPersistentSet (clojure.lang.PersistentVector and clojure.lang.IPersistentSet are in unnamed module of loader 'app')"
+    );
+    assert_eq!(
+        uncaught(
+            &mut eval,
+            "(let [h (sorted-set 1 2)] (conj (disj h \"a\") 3))"
+        ),
+        "java.lang.ClassCastException | class java.lang.String cannot be cast to class java.lang.Number (java.lang.String and java.lang.Number are in module java.base of loader 'bootstrap')"
+    );
+    assert_eq!(
+        uncaught(
+            &mut eval,
+            "(let [h (sorted-set 1 2)] (conj (disj h 2) \"a\"))"
+        ),
+        "java.lang.ClassCastException | class java.lang.String cannot be cast to class java.lang.Number (java.lang.String and java.lang.Number are in module java.base of loader 'bootstrap')"
+    );
+}
+
 /// Issue #31 (F-sorted, red first): `subseq`/`rsubseq` bound
 /// walks. Oracle `docs/spec/i31-sorted/probes/sorted.out`.
 #[test]
@@ -2917,5 +3097,30 @@ fn fast_str_char_at_memo_and_index() {
     assert_eq!(
         uncaught(&mut eval, "(nth \"abc\" 10)"),
         "java.lang.StringIndexOutOfBoundsException | Index 10 out of bounds for length 3"
+    );
+}
+
+#[test]
+fn sorted_int_vector_keys_match_vector_order_277() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [s (apply sorted-set [[3 1] [1 2] [1 2 3] [2] [1 0]])
+                     m (apply sorted-map (mapcat identity [[[3 1] :a] [[1 2] :b]]))
+                     g (apply sorted-set [[1 "a"] [0 "z"] [1 "b"]])
+                     h (apply sorted-set [[2 "a"] [1 0]])
+                     t (conj (sorted-set 2) 1)]
+                 [(seq s)
+                  (seq (disj s [1 2]))
+                  (seq (conj s [-1 9]))
+                  (seq m)
+                  (get m [3 1])
+                  (seq g)
+                  (seq h)
+                  (seq t)
+                  (last (seq (conj s [9 "z"])))])"#,
+        ),
+        "[([2] [1 0] [1 2] [3 1] [1 2 3]) ([2] [1 0] [3 1] [1 2 3]) ([2] [-1 9] [1 0] [1 2] [3 1] [1 2 3]) ([[1 2] :b] [[3 1] :a]) :a ([0 \"z\"] [1 \"a\"] [1 \"b\"]) ([1 0] [2 \"a\"]) (1 2) [1 2 3]]",
     );
 }

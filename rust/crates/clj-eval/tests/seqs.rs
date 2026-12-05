@@ -85,6 +85,389 @@ fn vec_concat_preserves_order_and_mixed_numeric_types() {
         ),
         ("(vec (concat [1 2] [3.0] [4]))", "[1 2 3.0 4]"),
         ("(vec (concat [1] (repeat 1 :x)))", "[1 :x]"),
+        ("(vec (concat [1 2] [3] [4]))", "[1 2 3 4]"),
+        ("(vec (concat [1.0 2.0] [3.0]))", "[1.0 2.0 3.0]"),
+        ("(vec (concat [\\a \\b] [\\c]))", "[\\a \\b \\c]"),
+        ("(vec (concat [\\a] [\\b]))", "[\\a \\b]"),
+        // The same shapes through a local (no vec-concat fusion),
+        // exercising the lazy concat collector's packed paths.
+        (
+            "(let [c (concat [] [1.0 2.0] [3.0])] (vec c))",
+            "[1.0 2.0 3.0]",
+        ),
+        ("(let [c (concat (repeat 2 5) [6])] (vec c))", "[5 5 6]"),
+        ("(let [c (concat (repeat 2 :a) [1])] (vec c))", "[:a :a 1]"),
+        ("(let [c (concat [\\a \\b] nil [])] (vec c))", "[\\a \\b]"),
+        ("(let [c (concat [\\a] [\\b])] (vec c))", "[\\a \\b]"),
+        (
+            "(let [x (concat [1 2] [3] [nil] [4 5])]
+               [(first x) (vec (rest (rest x))) (vec x)])",
+            "[1 [3 nil 4 5] [1 2 3 nil 4 5]]",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run_last(&mut eval, source), expected, "{source}");
+    }
+}
+
+#[test]
+fn vec_sort_by_sorts_straight_into_vectors() {
+    let mut eval = boot();
+    let cases = [
+        ("(vec (sort-by (fn [x] x) [3 1 2]))", "[1 2 3]"),
+        ("(vec (sort-by first [[2 :a] [1 :b]]))", "[[1 :b] [2 :a]]"),
+        (
+            "(vec (sort-by (fn [x] (rem x 3)) (range 10 0 -1)))",
+            "[9 6 3 10 7 4 1 8 5 2]",
+        ),
+        ("(vec (sort-by str [\"b\" \"a\"]))", "[\"a\" \"b\"]"),
+        ("(vec (sort-by (fn [x] x) []))", "[]"),
+        ("(vec (sort-by (fn [x] x) [1]))", "[1]"),
+        (
+            "(vec (sort-by (fn [x] x) (fn [a b] (compare b a)) [1 2 3]))",
+            "[3 2 1]",
+        ),
+        (
+            "(with-redefs [sort-by (fn [f c] (map identity c))] (vec (sort-by (fn [x] x) [2 1])))",
+            "[2 1]",
+        ),
+        (
+            "(with-redefs [vec (fn [c] :vec)] (vec (sort-by (fn [x] x) [2 1])))",
+            ":vec",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(run_last(&mut eval, source), expected, "{source}");
+    }
+}
+
+#[test]
+fn sort_by_caches_integer_keys_read_from_vectors() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [rows (mapv (fn [i] [(- (rem i 5)) i]) (range 96))
+                     project (fn [row] (nth row 0))
+                     ordered (sort-by project rows)]
+                 [(= ordered (sort-by project (fn [a b] (compare a b)) rows))
+                  (mapv second (take 4 ordered))
+                  (with-redefs [nth (fn [row _] (second row))]
+                    (= (sort-by project rows) rows))])"#
+        ),
+        "[true [4 9 14 19] true]"
+    );
+}
+
+#[test]
+fn sort_by_can_cache_pure_integer_vector_keys() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [xs (vec (range 100 0 -1))
+                   values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101)))
+                   keyfn (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1)])
+                   calls (atom 0)
+                   effectful (fn [i] [(do (swap! calls inc) (rem i 7)) (quot i 11)])
+                   indirect (fn [i] (swap! calls inc) (keyfn i))
+                   fast (vec (sort-by keyfn xs))
+                   boxed (vec (sort-by effectful xs))
+                   doubles (vec (sort-by (fn [i] [(double (rem i 7)) (quot i 11)]) xs))
+                   mixed (assoc xs 40 60.0)
+                   desc (fn [a b] (compare b a))
+                   redefined (with-redefs [nth (fn [_ _] 0)] (vec (sort-by keyfn xs)))]
+               [(= fast boxed) (> @calls 100)
+                (= fast (vec (sort-by indirect xs)))
+                (= redefined xs) (not= fast redefined)
+                (= fast doubles)
+                (= (mapv long (sort-by (fn [i] [(rem i 7) (quot i 11)]) mixed)) boxed)
+                (= (vec (sort-by (fn [i] [i]) xs)) (vec (range 1 101)))
+                (= (vec (sort-by keyfn desc xs))
+                   (vec (sort-by effectful desc xs)))])",
+        ),
+        "[true true true true true true true true true]",
+    );
+}
+
+#[test]
+fn sort_by_caches_small_pure_keyfns_277() {
+    // Small sorts take the cached path for pure keyfns (one
+    // call per item); effectful keyfns stay per-comparison, and
+    // subvector inputs bulk-collect.
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [xs (vec (range 32 0 -1))
+                   keyfn (fn [i] [(rem i 7) (quot i 11)])
+                   calls (atom 0)
+                   effectful (fn [i] (do (swap! calls inc) [(rem i 7) (quot i 11)]))
+                   fast (vec (sort-by keyfn xs))
+                   boxed (vec (sort-by effectful xs))
+                   tiny (vec (sort-by keyfn [3 1 2]))
+                   pair (vec (sort-by keyfn [2 1]))
+                   one (vec (sort-by keyfn [1]))
+                   sub (vec (sort-by keyfn (subvec (vec (range 32 0 -1)) 4 28)))]
+               [(= fast boxed) (> @calls 32)
+                (= tiny [1 2 3]) (= pair [1 2]) (= one [1])
+                (= sub (vec (sort-by keyfn (vec (range 28 4 -1)))))])",
+        ),
+        "[true true true true true true]",
+    );
+}
+
+#[test]
+fn sort_by_caches_pure_keys_without_scalar_shape_277() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [xs (vec (range 100 0 -1))
+                   values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101)))
+                   labels (vec (map (fn [i] (str "k" (rem i 7))) (range 101)))
+                   keyfn (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1) i i i])
+                   slow (fn [f c] (sort-by f (fn [a b] (compare a b)) c))
+                   fast (vec (sort-by keyfn xs))
+                   calls (atom 0)
+                   effectful (fn [i] [(do (swap! calls inc) (rem i 7)) (quot i 11) i i i])
+                   boxed (vec (sort-by effectful xs))
+                   strs (vec (sort-by (fn [i] [(nth labels i) i]) xs))
+                   redefd (with-redefs [compare (fn [a b] 0)] (vec (sort-by keyfn xs)))
+                   redefnth (with-redefs [nth (fn [_ _] 0)] (vec (sort-by keyfn xs)))
+                   boom (fn [i] [(nth (nth values i) (quot 1 0)) i])
+                   err_cached (try (sort-by boom xs) (catch ArithmeticException _ :div0))
+                   err_slow (try (slow boom xs) (catch ArithmeticException _ :div0))
+                   maps (vec (map (fn [i] {:i i}) (range 100 0 -1)))
+                   calls2 (atom 0)
+                   destr (fn [{x :x :or {x (do (swap! calls2 inc) -1)}}] [x])
+                   dboxed (vec (sort-by destr maps))
+                   calls3 (atom 0)
+                   multi (fn [i] (swap! calls3 inc) [i])
+                   mboxed (vec (sort-by multi xs))
+                   km (vec (map (fn [i] {:k (rem i 7) :i i}) (range 100 0 -1)))
+                   ksorted (vec (sort-by :k km))
+                   kslow (vec (slow :k km))
+                   lazyboom (map (fn [i] (if (= i 50) (/ 1 0) i)) (range 100))
+                   err_lazy (try (sort-by keyfn lazyboom) (catch ArithmeticException _ :div0))
+                   err_lazy_slow (try (slow keyfn lazyboom) (catch ArithmeticException _ :div0))
+                   mixed (vec (mapcat (fn [i] [i (str "k" i)]) (range 50)))
+                   err_mixed (try (sort-by (fn [x] x) mixed) (catch ClassCastException _ :cce))
+                   err_mixed_slow (try (slow (fn [x] x) mixed) (catch ClassCastException _ :cce))
+                   mm {:base 3}
+                   mega (fn [i] [(+ (* (quot i 3) (rem i 5)) (mod i 7) (- 0 i))
+                                 (min (max (inc i) (dec 100)) 1000)
+                                 (long (int (double i)))
+                                 (/ (+ i 2) 2)
+                                 (nth values (rem i 100))
+                                 (get mm :base)])
+                   mega_sorted (vec (sort-by mega xs))
+                   mega_slow (vec (slow mega xs))]
+               [(= fast (vec (slow keyfn xs)))
+                (= strs (vec (slow (fn [i] [(nth labels i) i]) xs)))
+                (> @calls 100)
+                (= fast boxed)
+                (= (vec (sort-by keyfn (take 10 xs))) (vec (slow keyfn (take 10 xs))))
+                (= redefd xs)
+                (= redefnth (vec (range 1 101)))
+                (= err_cached err_slow :div0)
+                (> @calls2 100)
+                (= dboxed maps)
+                (> @calls3 100)
+                (= mboxed (vec (slow multi xs)))
+                (= ksorted kslow)
+                (= err_lazy err_lazy_slow :div0)
+                (= err_mixed err_mixed_slow :cce)
+                (= mega_sorted mega_slow)])"#,
+        ),
+        "[true true true true true true true true true true true true true true true true]"
+    );
+}
+
+#[test]
+fn cached_sort_by_skips_short_runs_277() {
+    let mut eval = boot();
+    let keyfn = eval.eval_source("(fn [i] [i])").unwrap().pop().unwrap();
+    let coll = eval
+        .eval_source("(vec (range 3 0 -1))")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let skipped = clj_eval::seqs::cached_sort_by_owned(&mut eval, keyfn, coll);
+    assert!(skipped.is_none());
+}
+
+#[test]
+fn cached_sort_by_refuses_a_rebound_compare_277() {
+    let mut eval = boot();
+    eval.eval_source("(alter-var-root #'clojure.core/compare (fn [_] (fn [a b] 0)))")
+        .unwrap();
+    let keyfn = eval.eval_source("(fn [i] [i])").unwrap().pop().unwrap();
+    let coll = eval
+        .eval_source("(vec (range 100 0 -1))")
+        .unwrap()
+        .pop()
+        .unwrap();
+    let refused = clj_eval::seqs::cached_sort_by_owned(&mut eval, keyfn, coll);
+    assert!(refused.is_none());
+}
+
+#[test]
+fn apply_extrema_stream_realized_numeric_inputs() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [seen (atom [])
+                   keyfn (fn [x] (swap! seen conj x) (rem x 2))]
+               [(apply max [2 5 -4])
+                (apply min [2 5 -4])
+                (apply max-key keyfn (range 5 0 -1))
+                @seen
+                (apply min-key identity (range 5 0 -1))
+                (with-redefs [>= (constantly false)] (apply max-key identity (range 4)))
+                (with-redefs [max vector] (apply max [1 2]))
+                (apply max [1 2.0])
+                (apply max-key identity '(2 4 1))
+                (apply min-key identity 9 (range 1 3))
+                (apply (constantly :vector) [1 2])
+                (apply (constantly :range) identity (range 2))])",
+        ),
+        "[5 -4 1 [5 4 3 2 1] 1 0 [1 2] 2.0 4 1 :vector :range]",
+    );
+}
+
+#[test]
+fn two_key_assoc_preserves_persistent_rows() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [m [[1.0 2.0] [3.0 4.0]]
+                   change (fn [x] (assoc-in x [0 1] (inc (get-in x [0 1]))))]
+               [(change [[1.0 2.0]]) (change m) m
+                (assoc-in [[1]] [0 1] 2)
+                (assoc-in [[1 2]] [0 4294967297] 3)
+                (with-redefs [assoc-in (fn [x _ _] x)] (change m))])",
+        ),
+        "[[[1.0 3.0]] [[1.0 3.0] [3.0 4.0]] [[1.0 2.0] [3.0 4.0]] [[1 2]] [[1 3]] [[1.0 2.0] [3.0 4.0]]]",
+    );
+}
+
+#[test]
+fn suffix_trim_keeps_reverse_predicate_order_and_native_fallbacks() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(defn trim-tail [pred xs] (vec (reverse (drop-while pred (reverse xs)))))
+             (let [seen (atom []) xs (with-meta [1 2 0 0] {:source true})
+                   pred (fn [item] (swap! seen conj item) (zero? item))
+                   trimmed (trim-tail pred xs)]
+               [trimmed @seen (meta trimmed)
+                (trim-tail zero? '(1 2 0))
+                (trim-tail 0 [])
+                (with-redefs [drop-while (fn [_ xs] xs)] (trim-tail zero? xs))])",
+        ),
+        "[[1 2] [0 0 2] nil [1 2] [] [1 2 0 0]]",
+    );
+    assert!(uncaught(&mut eval, "(trim-tail 0 [1])").starts_with("java.lang.ClassCastException"));
+}
+
+#[test]
+fn reversed_vector_fold_keeps_order_and_guarded_fallbacks() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(defn poly [xs factor init]
+               (reduce (fn [s c] (+ (* s factor) c)) init (reverse xs)))
+             (let [xs [2.0 3.0 4.0] seen (atom [])
+                   mark (fn [s c] (swap! seen conj c) (if (= c 3.0) (reduced s) (+ s c)))]
+               (dotimes [_ 100] (poly xs 2.0 0.0))
+               [(poly xs 2.0 0.0) (poly xs 2 0.0) (poly xs 2 0)
+                (poly '() 2.0 0.0) (poly '(2.0 3.0 4.0) 2.0 0.0)
+                (poly [] 2.0 1.0) (poly [2 3 4] 2.0 0.0)
+                (reduce + 0.0 (reverse xs))
+                (reduce mark 0.0 (reverse xs)) @seen
+                (with-redefs [reverse identity] (poly xs 2.0 0.0))
+                (with-redefs [* (fn [s _] s)] (poly xs 2.0 0.0))])",
+        ),
+        "[24.0 24.0 24.0 0.0 24.0 1.0 24.0 9.0 4.0 [4.0 3.0] 18.0 9.0]",
+    );
+}
+
+#[test]
+fn scalar_range_reduction_preserves_order_and_fallbacks() {
+    let mut eval = boot();
+    let cases = [
+        (
+            "(let [m (vec (repeat 12 [1.5 2.0]))
+                    f (fn [s i] (+ s (* (get-in m [i 0]) (get-in m [i 1]))))]
+                [(reduce f 0.0 (range 12))
+                 (reduce f 2.0 (range 11 0 -1))
+                 (with-redefs [get-in (constantly 0.5)] (reduce f 0.0 (range 12)))])",
+            "[36.0 35.0 3.0]",
+        ),
+        (
+            "(let [m (vec (repeat 10 [1 2]))
+                    f (fn [s i] (+ s (* (get-in m [i 0]) (get-in m [i 1]))))]
+                (reduce f 0.0 (range 10)))",
+            "20.0",
+        ),
+        (
+            "(let [xs (vec (repeat 12 2.0))
+                    ys (vec (repeat 12 3.0))
+                    ks (vec (repeat 12 1))]
+                [(reduce (fn [s i] (+ s (* (nth xs i) (nth ys i))))
+                         0.0 (range 12))
+                 (reduce (fn [s i] (let [k (nth ks i)] (+ s (* k (nth xs k)))))
+                         0.0 (range 12))])",
+            "[72.0 24.0]",
+        ),
+        (
+            "(let [a (double-array [2.0 3.0])
+                    f (fn [s i] (+ s (aget a (bit-and i 1))))]
+                (reduce f 0.0 (range 10)))",
+            "25.0",
+        ),
+        (
+            "(let [xs (vec (repeat 12 0.5))]
+                [(reduce (fn [s i] (+ s (* i 0.25))) 0.0 (range 3))
+                 (reduce (fn [s i] (+ s (* i 0.25))) 0.0 (range 12))
+                 (reduce (fn [s i] (+ s (* (count xs) (nth xs i))))
+                         0.0 (range 12))])",
+            "[0.75 16.5 72.0]",
+        ),
+        (
+            "(letfn [(helper [] :present)
+                     (fold [s i] (if helper (+ s i) s))]
+                (reduce fold 0 (range 12)))",
+            "66",
+        ),
+        (
+            "(let [s \"abcdefghijkl\"
+                    m (vec (repeat 12 \"a\"))
+                    xs (vec (repeat 12 1.0))]
+                [(try (reduce (fn [s0 i] (+ s0 (* (nth s i) (nth xs i))))
+                              0.0 (range 12)) (catch ClassCastException _ :char))
+                 (try (reduce (fn [s0 i] (+ s0 (* (get-in m [i 0]) (nth xs i))))
+                              0.0 (range 12)) (catch ClassCastException _ :char))])",
+            "[:char :char]",
+        ),
+        (
+            "(try (reduce (fn [a i] (+ a i)) Long/MAX_VALUE (range 12))
+                  (catch ArithmeticException _ :overflow))",
+            ":overflow",
+        ),
+        (
+            "(let [seen (atom [])]
+                (reduce (fn [a i] (swap! seen conj i)
+                          (if (= i 3) (reduced a) (+ a i)))
+                        0 (range 12))
+                @seen)",
+            "[0 1 2 3]",
+        ),
     ];
     for (source, expected) in cases {
         assert_eq!(run_last(&mut eval, source), expected, "{source}");
@@ -231,6 +614,99 @@ fn keep_rows() {
     assert_eq!(
         run_last(&mut eval, "(map-indexed vector [10 20])"),
         "([0 10] [1 20])"
+    );
+}
+
+#[test]
+fn keep_walk_streams_without_cells_277() {
+    let mut eval = boot();
+    // Vector, range, and lazy inputs, counted and realized.
+    assert_eq!(
+        run_last(&mut eval, "(count (keep #(when (odd? %) %) (range 100)))"),
+        "50"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(vec (keep #(when (odd? %) %) [1 2 3 4]))"),
+        "[1 3]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(count (keep #(when (odd? %) %) (map inc (range 100))))"
+        ),
+        "50"
+    );
+    // `for` keeps nil bodies (the skip sentinel is pointer identity).
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(vec (for [x [1 2 3] :when true] (when (odd? x) x)))"
+        ),
+        "[1 nil 3]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(count (mapcat (fn [i] (keep #(when (odd? %) %) (range i))) (range 10)))"
+        ),
+        "20"
+    );
+    // Early stop and empty inputs.
+    assert_eq!(
+        run_last(&mut eval, "(take 2 (keep #(when (odd? %) %) (range 100)))"),
+        "(1 3)"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(first (keep #(when (odd? %) %) (range 100)))"),
+        "1"
+    );
+    assert_eq!(run_last(&mut eval, "(count (keep odd? []))"), "0");
+    // Early stops inside a walking consumer (`reduced`), over each
+    // input kind.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(reduce (fn [a x] (if (> x 2) (reduced a) (conj a x))) [] (keep #(when (odd? %) %) [1 2 3 4 5]))"
+        ),
+        "[1]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(reduce (fn [a x] (if (> x 2) (reduced a) (conj a x))) [] (keep #(when (odd? %) %) (range 100)))"
+        ),
+        "[1]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(reduce (fn [a x] (if (> x 2) (reduced a) (conj a x))) [] (keep #(when (odd? %) %) (map inc (range 100))))"
+        ),
+        "[1]"
+    );
+    // An empty range, a list input (one-unit steps), and a keyword
+    // fn (a general call, not a prepared one).
+    assert_eq!(run_last(&mut eval, "(count (keep odd? (range 0)))"), "0");
+    assert_eq!(
+        run_last(&mut eval, "(count (keep #(when (odd? %) %) '(1 2 3 4)))"),
+        "2"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(vec (keep :a [{:a 1} {:b 2} {:a 3}]))"),
+        "[1 3]"
+    );
+    // A non-function fails when forced, like the stepping path.
+    assert_eq!(
+        uncaught(&mut eval, "(count (keep nil [1]))"),
+        "java.lang.NullPointerException | Cannot invoke nil as a function"
+    );
+    // Calls and visits interleave chunk by chunk, as when forced.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [log (atom [])] (reduce (fn [a x] (swap! log conj [:v x]) (conj a x)) [] (keep (fn [x] (swap! log conj [:c x]) (when (odd? x) x)) (range 6))) @log)"
+        ),
+        "[[:c 0] [:c 1] [:c 2] [:c 3] [:c 4] [:c 5] [:v 1] [:v 3] [:v 5]]"
     );
 }
 
@@ -655,6 +1131,49 @@ fn some_rows() {
     assert_eq!(
         run_last(&mut eval, "(some :a [{:a false} #{:b} #{:a}])"),
         ":a"
+    );
+}
+
+#[test]
+fn indexed_peek_uses_live_roots_and_preserves_errors() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [v [10 20 30] f (fn [s] (nth v (peek s)))]
+                 [(f [0 1]) (f '(2 0))
+                  (with-redefs [peek (fn [_] 0)] (f [1]))
+                  (with-redefs [nth (fn [_ i] i)] (f [1]))
+                  (f [2]) (try (f [10]) (catch IndexOutOfBoundsException _ :miss))])"#
+        ),
+        "[20 30 10 1 30 :miss]"
+    );
+}
+
+#[test]
+fn map_walk_keeps_entry_types_and_seq_order() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [calls (atom [])
+                     m (sorted-map 3 :c 1 false 2 :b)
+                     hit (some (fn [[k v :as e]] (swap! calls conj k) (when v e)) m)]
+                 [@calls (map-entry? hit) (key hit) (val hit)
+                  (identical? hit (find m 2)) (some identity {})])"#
+        ),
+        "[[1 2] true 2 :b false nil]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(every? (fn [m] (let [keys (atom [])]
+                                (some (fn [e] (swap! keys conj (key e)) nil) m)
+                                (= @keys (mapv key (seq m)))))
+                       [{:c 1 :a 2 :b 3} (zipmap (range 20) (range 20))
+                        (sorted-map-by > 1 :a 2 :b)])"#
+        ),
+        "true"
     );
 }
 
@@ -1522,5 +2041,65 @@ fn mapv_filterv_packed_streaming_227() {
             "(reduce (fn [a x] (throw (ex-info \"bap\" {}))) 0 [1 2])"
         ),
         "clojure.lang.ExceptionInfo | bap"
+    );
+}
+
+#[test]
+fn reduce_long_products_uses_vector_windows_and_preserves_fallbacks() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"[(reduce + (map * (subvec [90 2 3 80] 1 3) [5 7 11]))
+                (reduce + 4 (map * [2 3] (subvec [0 5] 1)))
+                (reduce + (map * [] [3]))
+                (reduce + 0.5 (map * [2] [3]))
+                (reduce +' (map *' [9223372036854775807] [2]))
+                (let [xs (map * [2] [3])] [(reduce + xs) (realized? xs) (first xs)])
+                (reduce + (map (fn [a b] (+ a b)) [2] [3]))
+                (reduce + (map - [2] [3]))]"#,
+        ),
+        "[31 14 0 6.5 18446744073709551614N [6 true 6] 5 -1]"
+    );
+    assert!(
+        uncaught(&mut eval, "(reduce + (map * [9223372036854775807] [2]))")
+            .starts_with("java.lang.ArithmeticException")
+    );
+    assert!(
+        uncaught(&mut eval, "(reduce + 1 (map * [9223372036854775807] [1]))")
+            .starts_with("java.lang.ArithmeticException")
+    );
+}
+
+#[test]
+fn mapv_static_parsers_keep_errors_and_redefinitions() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"[(mapv #(Long/parseLong %) ["+1" "-2" "٣"])
+                (mapv #(Integer/parseInt %) (subvec ["ignore" "3" "4"] 1))
+                (mapv #(Double/parseDouble %) ["1.25" "2e1"])
+                (mapv #(Long/parseLong %) [])
+                (mapv #(Long/parseLong %) '("1" "2"))
+                (mapv #(Long/parseLong % 16) ["a"])]"#,
+        ),
+        "[[1 -2 3] [3 4] [1.25 20.0] [] [1 2] [10]]"
+    );
+    for src in [
+        r#"(mapv #(Long/parseLong %) ["1" "bad"])"#,
+        r#"(mapv #(Integer/parseInt %) ["2147483648"])"#,
+        r#"(mapv #(Double/parseDouble %) ["bad"])"#,
+    ] {
+        assert!(uncaught(&mut eval, src).starts_with("java.lang.NumberFormatException"));
+    }
+    assert_eq!(
+        run_last(
+            &mut eval,
+            r#"(let [parse #(Long/parseLong %)]
+                (with-redefs [clojure.core/__static* (fn [c m x] x)]
+                  (mapv parse ["1" "2"])))"#,
+        ),
+        "[\"1\" \"2\"]"
     );
 }

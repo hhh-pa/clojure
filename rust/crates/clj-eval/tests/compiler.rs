@@ -1682,3 +1682,42 @@ fn driver_registry_install_read_race() {
         assert_eq!(current(&reg), Some(2));
     });
 }
+
+#[test]
+fn closures_capture_enclosing_locals_277() {
+    let mut eval = boot();
+    // Inner closures capture enclosing params (free-var liveness).
+    eval.eval_source("(defn cap-add [x] (map #(+ x %) [1 2 3]))")
+        .unwrap();
+    assert_eq!(run_last(&mut eval, "(cap-add 10)"), "(11 12 13)");
+    // A use before creation plus a capture: the early use must not
+    // move (the closure would capture nil).
+    eval.eval_source("(defn cap-before [x] (let [y (+ x 1) f #(+ x %)] [(f 1) y]))")
+        .unwrap();
+    assert_eq!(run_last(&mut eval, "(cap-before 10)"), "[11 11]");
+    // A use after creation still reads intact.
+    eval.eval_source("(defn cap-after [x] (let [f #(+ x %)] [(f 1) x]))")
+        .unwrap();
+    assert_eq!(run_last(&mut eval, "(cap-after 10)"), "[11 10]");
+    // Nested closures capture through multiple levels.
+    eval.eval_source("(defn cap-nest [x] (map (fn [y] (map #(+ x y %) [1])) [10]))")
+        .unwrap();
+    assert_eq!(run_last(&mut eval, "(cap-nest 100)"), "((111))");
+    // Multi-arity and rest args.
+    eval.eval_source("(defn cap-multi ([x] (map #(+ x %) [1])) ([x y] (map #(+ x y %) [1])))")
+        .unwrap();
+    assert_eq!(
+        run_last(&mut eval, "[(cap-multi 10) (cap-multi 10 100)]"),
+        "[(11) (111)]"
+    );
+    eval.eval_source("(defn cap-rest [x & ys] (map #(+ x %) ys))")
+        .unwrap();
+    assert_eq!(run_last(&mut eval, "(cap-rest 10 1 2)"), "(11 12)");
+    // A loop inside the closure: loop-carried and captured values
+    // both behave.
+    eval.eval_source(
+        "(defn cap-loop [x] (map (fn [y] (loop [i 0 a x] (if (>= i y) a (recur (inc i) (+ a i))))) [1 2]))",
+    )
+    .unwrap();
+    assert_eq!(run_last(&mut eval, "(cap-loop 100)"), "(100 101)");
+}

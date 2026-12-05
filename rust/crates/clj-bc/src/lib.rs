@@ -318,6 +318,20 @@ pub extern "C" fn rt_bc_nth_flat(out: &mut MaybeUninit<Value>, coll: &Value, idx
     i8::from(ops::nth_flat(out, coll, idx))
 }
 
+/// `(get-in m [i j])` over two flat vector levels ([`ops::get_in2_flat`]),
+/// the front compiled code calls before the general read (`1` = written,
+/// `0` = take the general read, #277).
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_bc_get_in2_flat(
+    out: &mut MaybeUninit<Value>,
+    m: &Value,
+    k1: &Value,
+    k2: &Value,
+) -> i8 {
+    i8::from(ops::get_in2_flat(out, m, k1, k2))
+}
+
 #[cfg(not(test))]
 bc_ops3! {
     rt_bc_3_assoc_bang => BcOp3::AssocBang,
@@ -661,6 +675,48 @@ mod tests {
         assert_eq!(read(&str_val("ab"), Value::Int(0)), None);
         let chars = Value::Vector(Vector::from_chars(vec!['a']));
         assert_eq!(read(&chars, Value::Int(0)), None);
+    }
+
+    #[test]
+    fn get_in2_flat_reads_flat_matrices_only_277() {
+        let read = |m: &Value, k1: Value, k2: Value| {
+            let mut out = None;
+            crate::ops::get_in2_flat(&mut out, m, &k1, &k2).then(|| out.unwrap())
+        };
+        let ints = Value::Vector(Vector::from_ints(vec![4, 5]));
+        let doubles = Value::Vector(Vector::from_doubles(vec![1.5]));
+        let items = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_ints(
+            vec![1],
+        ))]));
+        let grid = Value::Vector(Vector::from_vec(vec![ints.clone(), doubles.clone()]));
+        assert_eq!(
+            read(&grid, Value::Int(0), Value::Int(1)),
+            Some(Value::Int(5))
+        );
+        assert_eq!(
+            read(&grid, Value::Int(1), Value::Int(0)),
+            Some(Value::Double(1.5))
+        );
+        assert_eq!(
+            read(&items, Value::Int(0), Value::Int(0)),
+            Some(Value::Int(1))
+        );
+        let nested = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+            vec![Value::Str("a".into())],
+        ))]));
+        assert_eq!(
+            read(&nested, Value::Int(0), Value::Int(0)),
+            Some(Value::Str("a".into()))
+        );
+        // Misses leave the read to the general path.
+        assert_eq!(read(&grid, Value::Int(2), Value::Int(0)), None);
+        assert_eq!(read(&grid, Value::Int(0), Value::Int(2)), None);
+        assert_eq!(read(&grid, Value::Int(-1), Value::Int(0)), None);
+        assert_eq!(read(&grid, Value::Int(0), Value::Int(-1)), None);
+        assert_eq!(read(&grid, Value::Nil, Value::Int(0)), None);
+        assert_eq!(read(&grid, Value::Int(0), Value::Nil), None);
+        assert_eq!(read(&Value::Nil, Value::Int(0), Value::Int(0)), None);
+        assert_eq!(read(&ints, Value::Int(0), Value::Int(0)), None);
     }
 
     #[test]
@@ -1070,6 +1126,22 @@ mod tests {
         let str_long_utf8 = str_val(&"é".repeat(100));
         assert_eq!(run2(BcOp2::Nth, &v, &Value::Int(0)), Some(Value::Int(10)));
         assert_eq!(run2(BcOp2::Nth, &v, &Value::Int(9)), None);
+        // A map entry reads as its key and value (`[k v]` destructuring);
+        // past the pair the default answers, or the general read throws.
+        let entry = clj_value::map_entry(Value::Int(3), str_ok.clone());
+        assert_eq!(
+            run2(BcOp2::Nth, &entry, &Value::Int(0)),
+            Some(Value::Int(3))
+        );
+        assert_eq!(
+            run2(BcOp2::Nth, &entry, &Value::Int(1)),
+            Some(str_ok.clone())
+        );
+        assert_eq!(
+            run3(BcOp3::Nth3, &entry, &Value::Int(2), &Value::Nil),
+            Some(Value::Nil)
+        );
+        assert_eq!(run2(BcOp2::Nth, &entry, &Value::Int(2)), None);
         assert_eq!(
             run3(BcOp3::Nth3, &v, &Value::Int(9), &Value::Int(99)),
             Some(Value::Int(99))
@@ -1388,6 +1460,14 @@ mod tests {
         assert!(!ops::scalar_nth2(&nested, 2, 0, &mut k, &mut v, false));
         assert!(!ops::scalar_nth2(&nested, -1, 0, &mut k, &mut v, false));
         assert!(!ops::scalar_nth2(&nested, 0, -1, &mut k, &mut v, false));
+        assert!(!ops::scalar_nth2(
+            &nested,
+            0,
+            1 << 32,
+            &mut k,
+            &mut v,
+            false
+        ));
         assert!(!ops::scalar_nth2(&Value::Nil, 0, 0, &mut k, &mut v, false));
 
         let mut iptr = std::ptr::null();

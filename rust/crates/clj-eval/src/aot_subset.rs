@@ -749,7 +749,7 @@ impl Planner {
         };
         for part in parts {
             eval.registry.bump_eval_seq();
-            if let Err(e) = eval.analyze(part) {
+            if let Err(e) = eval.analyze_no_inline(part) {
                 // Budget breach: expansion outgrew the limit mid-
                 // analyze — the Depth diagnostic, not a compile
                 // error (first crossing trips at limit + 1).

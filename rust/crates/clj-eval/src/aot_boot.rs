@@ -962,8 +962,10 @@ mod tests {
     /// or [`LITE_BY_NAME`].
     #[test]
     fn by_name_lookups_are_eager() {
-        let call = regex::Regex::new(r#"(?:deref_core|core_var)\(\s*&?[a-z_.]+\s*,\s*"([^"]+)""#)
-            .expect("pattern");
+        let call = regex::Regex::new(
+            r#"(?:deref_core|core_var)\((?-u:\s*)&?[a-z_.]+(?-u:\s*),(?-u:\s*)"([^"]+)""#,
+        )
+        .expect("pattern");
         let mut dirs = vec![std::path::PathBuf::from(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src"

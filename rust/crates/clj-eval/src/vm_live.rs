@@ -18,18 +18,35 @@
 //! order, tracking which of the fn's own lexical locals (indexes at
 //! or past its `base`) are still read later. `recur` jumps to its
 //! target's head, whose live set comes from a fixed point; every
-//! form the analysis does not model precisely — `try` (a handler may
-//! still read anything), closure creation (captures copy), escapes
-//! to the tree evaluator, `:or` defaults — reads every visible local,
-//! so no read before it is a last use.
+//! form the analysis does not model precisely, including `try`,
+//! escapes to the tree evaluator, and `:or` defaults, reads every
+//! visible local. An anonymous fn reads only its free vars (see
+//! [`Walk::fn_free`]), and the compiler can move its actual captures
+//! if nothing that runs after closure creation reads them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::expr::{DirectCall, Expr, Pattern, pattern_count};
+use crate::expr::{DirectCall, Expr, FunExpr, InlineCall, Pattern, pattern_count};
 
-/// The last-use reads of one body, by node address (the analyzed
-/// tree outlives its compilation).
-pub(crate) type LastUses = HashSet<*const Expr>;
+/// Last-use reads and the locals live after closure creation, keyed
+/// by expression address. The analyzed tree outlives compilation.
+#[derive(Default)]
+pub(crate) struct LastUses {
+    reads: HashSet<*const Expr>,
+    after_closure: HashMap<*const Expr, Live>,
+}
+
+impl LastUses {
+    pub(crate) fn contains(&self, expr: &Expr) -> bool {
+        self.reads.contains(&(expr as *const Expr))
+    }
+
+    pub(crate) fn can_move_capture(&self, expr: &Expr, local: usize) -> bool {
+        self.after_closure
+            .get(&(expr as *const Expr))
+            .is_some_and(|after| !after.contains(local))
+    }
+}
 
 /// Lexical locals at or past `base`, as a bit set.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -68,6 +85,14 @@ impl Live {
         }
         self
     }
+
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(i, w)| {
+            (0..64)
+                .filter(move |b| w & (1 << b) != 0)
+                .map(move |b| i * 64 + b)
+        })
+    }
 }
 
 /// The last uses in a body whose locals start at lexical index
@@ -78,11 +103,69 @@ pub(crate) fn last_uses(body: &[Expr], base: usize, visible: usize) -> LastUses 
         visible,
         recur_after: Live::default(),
         record: true,
-        last: HashSet::new(),
+        last: LastUses::default(),
+        free_memo: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+        collecting: false,
     };
     let mut live = Live::default();
     w.seq(body, &mut live);
     w.last
+}
+
+/// The enclosing locals (indexes below `base`) an inlined fn body
+/// may read, for bodies whose params take `base..base + total`
+/// (the `fn_free` inner walk's setup): conservative — every form
+/// the analysis does not model reads every visible local. The
+/// params' `:or` defaults read the visible frame per bind, outside
+/// the body, so they join the walk. Callers freeze exactly these
+/// before the operands evaluate (native closure semantics) and
+/// move everything else.
+pub(crate) fn free_enclosing(
+    body: &[Expr],
+    pats: &[&Pattern],
+    total: usize,
+    base: usize,
+) -> Vec<usize> {
+    let mut w = Walk {
+        base: 0,
+        visible: base + total,
+        recur_after: Live::default(),
+        record: false,
+        last: LastUses::default(),
+        free_memo: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+        collecting: true,
+    };
+    let mut live = Live::default();
+    w.seq(body, &mut live);
+    // Defaults walk apart (their binds must not kill body reads).
+    let mut defaults = Vec::new();
+    for pat in pats {
+        pattern_defaults(pat, &mut defaults);
+    }
+    for d in &defaults {
+        let mut grown = live.clone();
+        w.walk(d, &mut grown);
+        live.union(&grown);
+    }
+    live.iter().filter(|r| *r < base).collect()
+}
+
+/// Every `:or` default expression under `pat` (see [`has_defaults`]).
+fn pattern_defaults<'a>(pat: &'a Pattern, out: &mut Vec<&'a Expr>) {
+    match pat {
+        Pattern::Symbol(_) => {}
+        Pattern::Vec(v) => {
+            for p in v.fixed.iter().chain(v.rest.as_deref()) {
+                pattern_defaults(p, out);
+            }
+        }
+        Pattern::Map(m) => {
+            out.extend(m.or.iter().map(|(_, d)| d));
+            for (p, ..) in &m.entries {
+                pattern_defaults(p, out);
+            }
+        }
+    }
 }
 
 /// Whether evaluating `expr` may read lexical local `local` (at or
@@ -94,12 +177,18 @@ pub(crate) fn may_read(expr: &Expr, base: usize, visible: usize, local: usize) -
         visible,
         recur_after: Live::default(),
         record: false,
-        last: HashSet::new(),
+        last: LastUses::default(),
+        free_memo: std::rc::Rc::new(std::cell::RefCell::new(HashMap::new())),
+        collecting: false,
     };
     let mut live = Live::default();
     w.walk(expr, &mut live);
     local >= base && live.contains(local - base)
 }
+
+/// [`Walk::fn_free`] results by (`fn` node, visible count), shared
+/// with every sub-walk (single-threaded analysis).
+type FreeMemo = std::rc::Rc<std::cell::RefCell<HashMap<(*const Expr, usize), Vec<usize>>>>;
 
 struct Walk {
     base: usize,
@@ -109,6 +198,14 @@ struct Walk {
     recur_after: Live,
     record: bool,
     last: LastUses,
+    /// Memoized free vars: loop fixpoints revisit `fn`s, and
+    /// recomputing per visit re-walks bodies exponentially through
+    /// nesting.
+    free_memo: FreeMemo,
+    /// Collecting free vars (not recording last uses): loops walk
+    /// once like `let` instead of fixpointing, since every read
+    /// accumulates into the union either way.
+    collecting: bool,
 }
 
 impl Walk {
@@ -118,7 +215,7 @@ impl Walk {
         }
         let rel = i - self.base;
         if self.record && !live.contains(rel) {
-            self.last.insert(e as *const Expr);
+            self.last.reads.insert(e as *const Expr);
         }
         live.insert(rel);
     }
@@ -134,6 +231,52 @@ impl Walk {
         for i in start.max(self.base)..start + count {
             live.remove(i - self.base);
         }
+    }
+
+    /// A `fn`'s free locals, relative to this walk's base: union over
+    /// arities of what each body reads outside its own params and
+    /// binds. Params sit past this walk's visibles (as in
+    /// [`crate::vm::Compiler::compile_fun`]) and filter out, along
+    /// with inner binds (killed by the shared walk); nested `fn`s
+    /// recurse, so their free vars capture through this one.
+    /// Recording stays off (every read accumulates, so `recur`
+    /// needs no target set), and unmodelled forms keep the shared
+    /// walk's conservative all-visible set.
+    fn fn_free(&mut self, e: *const Expr, fun: &FunExpr) -> Vec<usize> {
+        if let Some(hit) = self.free_memo.borrow().get(&(e, self.visible)).cloned() {
+            return hit;
+        }
+        let mut free = Live::default();
+        for arity in fun.arities.iter() {
+            let total: usize = arity
+                .fixed
+                .iter()
+                .chain(arity.rest.iter())
+                .map(pattern_count)
+                .sum();
+            let mut w = Walk {
+                base: self.base,
+                visible: self.visible + total,
+                recur_after: Live::default(),
+                record: false,
+                last: LastUses::default(),
+                free_memo: std::rc::Rc::clone(&self.free_memo),
+                collecting: true,
+            };
+            let mut live = Live::default();
+            w.seq(&arity.body, &mut live);
+            let cutoff = self.visible.saturating_sub(self.base);
+            for r in live.iter() {
+                if r < cutoff {
+                    free.insert(r);
+                }
+            }
+        }
+        let out: Vec<usize> = free.iter().collect();
+        self.free_memo
+            .borrow_mut()
+            .insert((e, self.visible), out.clone());
+        out
     }
 
     /// Forms in order (walked last to first).
@@ -164,6 +307,7 @@ impl Walk {
                 self.walk(head, live);
             }
             Expr::DirectNative(call) => self.direct(call, live),
+            Expr::InlineCall(inlined) => self.inlined(inlined, live),
             _ => self.walk_form(e, live),
         }
     }
@@ -173,7 +317,7 @@ impl Walk {
     fn walk_form(&mut self, e: &Expr, live: &mut Live) {
         match e {
             Expr::Let { bindings, body } => self.bindings(bindings, body, live, false),
-            Expr::Loop { bindings, body } => self.bindings(bindings, body, live, true),
+            Expr::Loop { bindings, body } => self.bindings(bindings, body, live, !self.collecting),
             Expr::Recur(args) => {
                 *live = self.recur_after.clone();
                 self.seq(args, live);
@@ -226,6 +370,16 @@ impl Walk {
                 live.union(&failing);
                 self.walk(test, live);
             }
+            Expr::Fn(fun) => {
+                if self.record {
+                    self.last
+                        .after_closure
+                        .insert(e as *const Expr, live.clone());
+                }
+                for r in self.fn_free(e as *const Expr, fun) {
+                    live.insert(r);
+                }
+            }
             _ => self.read_all(live),
         }
     }
@@ -243,6 +397,14 @@ impl Walk {
     /// locals in place after (so those reads come last, and never
     /// move); every other direct call evaluates its operands in
     /// order.
+    /// An inlined call: only the args walk. The body runs in its
+    /// own scope with its own analysis; its raw callee indices mean
+    /// nothing here, and walking them would spuriously pin caller
+    /// locals live (killing moves).
+    fn inlined(&mut self, inlined: &InlineCall, live: &mut Live) {
+        self.seq(&inlined.args, live);
+    }
+
     fn direct(&mut self, call: &DirectCall, live: &mut Live) {
         if crate::vm_ops::update_order(call) {
             return self.update(call, live);

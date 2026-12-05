@@ -38,11 +38,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use std::sync::Arc;
 
-use clj_value::{ExtensionValue, Transient, TransientKind, TransientVector, Value, Var};
+use clj_value::{ExtensionValue, Transient, TransientKind, TransientVector, Value, ValueRef, Var};
 use smallvec::SmallVec;
 
 use crate::eval::Evaluator;
-use crate::expr::{Arity, DirectCall, Expr, Pattern, VecPattern};
+use crate::expr::{Arity, DirectCall, Expr, InlineCall, Pattern, VecPattern};
 use crate::vm::{Frame, Loc};
 use crate::vm_ops::{IntCtor, IntOp1, IntOp2, IntTest1, IntTest2, IntTestCtor, Site};
 
@@ -84,6 +84,22 @@ impl Sv {
         Sv {
             k: K::Double,
             v: d.to_bits() as i64,
+        }
+    }
+
+    /// The scalar at a borrowed item (a packed one read without
+    /// building its `Value`).
+    #[inline(always)]
+    fn of_ref(r: ValueRef<'_>) -> Option<Self> {
+        match r {
+            ValueRef::Int(n) => Some(Sv::int(n)),
+            ValueRef::Double(d) => Some(Sv::double(d)),
+            ValueRef::Char(c) => Some(Sv {
+                k: K::Char,
+                v: i64::from(u32::from(c)),
+            }),
+            ValueRef::Ref(v) => Sv::of(v),
+            ValueRef::Str(_) => None,
         }
     }
 
@@ -151,27 +167,27 @@ pub type MathBinarySpec = (&'static str, &'static str, fn(f64, f64) -> f64);
 /// (single source of truth shared by VM scalar execution and AOT lowering).
 pub const MATH_UNARY: &[MathUnarySpec] = &[
     ("exp", "rt_n_math_exp", f64::exp),
-    ("log", "rt_n_math_log", f64::ln),
-    ("log10", "rt_n_math_log10", f64::log10),
-    ("ceil", "rt_n_math_ceil", f64::ceil),
-    ("floor", "rt_n_math_floor", f64::floor),
-    ("sin", "rt_n_math_sin", f64::sin),
-    ("cos", "rt_n_math_cos", f64::cos),
-    ("tan", "rt_n_math_tan", f64::tan),
-    ("asin", "rt_n_math_asin", f64::asin),
-    ("acos", "rt_n_math_acos", f64::acos),
-    ("atan", "rt_n_math_atan", f64::atan),
-    ("sinh", "rt_n_math_sinh", f64::sinh),
-    ("cosh", "rt_n_math_cosh", f64::cosh),
-    ("tanh", "rt_n_math_tanh", f64::tanh),
-    ("cbrt", "rt_n_math_cbrt", f64::cbrt),
+    ("log", "rt_n_math_log", libm::log),
+    ("log10", "rt_n_math_log10", libm::log10),
+    ("ceil", "rt_n_math_ceil", libm::ceil),
+    ("floor", "rt_n_math_floor", libm::floor),
+    ("sin", "rt_n_math_sin", libm::sin),
+    ("cos", "rt_n_math_cos", libm::cos),
+    ("tan", "rt_n_math_tan", libm::tan),
+    ("asin", "rt_n_math_asin", libm::asin),
+    ("acos", "rt_n_math_acos", libm::acos),
+    ("atan", "rt_n_math_atan", libm::atan),
+    ("sinh", "rt_n_math_sinh", libm::sinh),
+    ("cosh", "rt_n_math_cosh", libm::cosh),
+    ("tanh", "rt_n_math_tanh", libm::tanh),
+    ("cbrt", "rt_n_math_cbrt", libm::cbrt),
 ];
 
 /// Binary `java.lang.Math` functions lowered as direct `(f64, f64) -> f64` shims.
 pub const MATH_BINARY: &[MathBinarySpec] = &[
-    ("pow", "rt_n_math_pow", f64::powf),
-    ("atan2", "rt_n_math_atan2", f64::atan2),
-    ("hypot", "rt_n_math_hypot", f64::hypot),
+    ("pow", "rt_n_math_pow", crate::classemu::math_pow),
+    ("atan2", "rt_n_math_atan2", libm::atan2),
+    ("hypot", "rt_n_math_hypot", libm::hypot),
 ];
 
 /// A unary math operation over scalars (`abs`, `sqrt`, or a [`MATH_UNARY`] index).
@@ -208,13 +224,19 @@ pub enum Calc {
     Op1(IntOp1, IExpr),
     Op2(IntOp2, IExpr, IExpr),
     Fp(FpCalc),
-    /// `(nth coll i)` over an invariant collection.
-    Nth(Loc, IExpr),
+    /// Read a scalar at an index in an invariant collection.
+    Index(Loc, IExpr, IndexRead),
     /// `(count coll)` over an invariant collection.
     Count(Loc),
     /// Item `j` of the vector at `coll[i]` (destructured `(let [[a b …] (nth coll i)] …)`
-    /// or nested `(nth (nth coll i) j)`).
+    /// nested `(nth (nth coll i) j)`, or `(get-in coll [i j])`).
     Nth2(Loc, IExpr, IExpr),
+}
+
+#[derive(Clone, Copy)]
+pub enum IndexRead {
+    Nth,
+    Aget,
 }
 
 /// Floating-point, math, and numeric cast operations.
@@ -263,12 +285,43 @@ pub enum Cmp {
 /// A transient vector mutation.
 #[derive(Clone)]
 pub enum Effect {
-    /// `(assoc! t k v)` (`k` at most the count, which appends).
-    Assoc(Loc, IExpr, IExpr),
+    /// `(assoc! t k v)` (`k` at most the count, which appends), or an
+    /// owned `(assoc-in t [i k] v)` on row `i` (see [`Path`]).
+    Assoc(Loc, Path, IExpr),
     /// `(conj! t v)`.
     Conj(Loc, IExpr),
     /// `(pop! t)`.
     Pop(Loc),
+}
+
+/// Where an [`Effect::Assoc`] stores: index `k` of the target, or
+/// index `k` of the vector at index `i` (an owned loop variable's
+/// `(assoc-in v [i k] x)`, see [`Host::owned_vectors`]; never built
+/// for AOT, which has no transient form of it).
+#[derive(Clone)]
+pub enum Path {
+    Flat(IExpr),
+    Row(IExpr, IExpr),
+}
+
+impl Path {
+    /// The one index of a flat path (`None` for a row's).
+    #[must_use]
+    pub fn flat(&self) -> Option<&IExpr> {
+        match self {
+            Path::Flat(k) => Some(k),
+            Path::Row(..) => None,
+        }
+    }
+
+    /// The path's index expressions, in source order.
+    pub fn exprs(&self) -> impl Iterator<Item = &IExpr> {
+        let (first, second) = match self {
+            Path::Flat(k) => (k, None),
+            Path::Row(i, k) => (i, Some(k)),
+        };
+        std::iter::once(first).chain(second)
+    }
 }
 
 /// A form run for its effect, in source order.
@@ -359,6 +412,7 @@ enum FpStep {
 #[derive(Clone, Copy)]
 enum Co {
     Nth(Sl, u16, Sl),
+    Aget(Sl, u16, Sl),
     Count(Sl, u16),
     /// Result, collection index, outer index slot, inner index slot.
     Nth2(Sl, u16, Sl, Sl),
@@ -409,7 +463,7 @@ impl Ins {
                     | FpStep::Cast(_, d, _),
                 ),
             )
-            | Ins::Co(Co::Nth(d, ..) | Co::Count(d, _) | Co::Nth2(d, ..)) => d,
+            | Ins::Co(Co::Nth(d, ..) | Co::Aget(d, ..) | Co::Count(d, _) | Co::Nth2(d, ..)) => d,
             _ => return false,
         };
         let hit = *d == from;
@@ -423,6 +477,8 @@ impl Ins {
 /// An effect over slots and a collection index.
 enum EffI {
     Assoc(u16, Sl, Sl),
+    /// [`Path::Row`]: row, index, value.
+    AssocIn(u16, Sl, Sl, Sl),
     Conj(u16, Sl),
     Pop(u16),
 }
@@ -435,6 +491,8 @@ enum UndoOp {
     Pops(usize),
     /// Put the replaced item back.
     Put(usize, Old),
+    /// Put the replaced item of a row back.
+    PutIn(usize, usize, Old),
     /// Append the popped item back.
     Push(Old),
 }
@@ -509,6 +567,11 @@ enum ExitI {
 pub(crate) struct ScalarLoop {
     /// Per loop target: whether its value lives in a slot.
     scalar: Box<[bool]>,
+    /// Per loop target: whether the runner holds it as an owned
+    /// transient (see [`own_vectors`]); whether some `recur` leaf runs
+    /// without such an update.
+    owned: Box<[bool]>,
+    plain: bool,
     /// The slot file at entry: constants in place, zeros elsewhere.
     init: Box<[Sv]>,
     code: Box<[Ins]>,
@@ -562,6 +625,7 @@ enum Coll<'v> {
     Str(&'v std::sync::Arc<str>),
     Vec(&'v clj_value::Vector),
     Trans(&'v clj_value::Transient),
+    Array(&'v clj_value::Array),
     Other,
 }
 
@@ -571,6 +635,7 @@ fn coll_of(v: &Value) -> Coll<'_> {
         Value::Str(s) => Coll::Str(s),
         Value::Vector(v) => Coll::Vec(v),
         Value::Transient(t) => Coll::Trans(t),
+        Value::Array(a) => Coll::Array(a),
         _ => Coll::Other,
     }
 }
@@ -593,18 +658,25 @@ fn nth(coll: &Coll<'_>, i: Sv) -> Option<Sv> {
             TransientKind::Vector(tv) => tv.read_at(idx, Sv::of),
             _ => None,
         },
-        Coll::Other => None,
+        Coll::Array(_) | Coll::Other => None,
     }
 }
 
-/// The scalar item `j` of the vector at `coll[i]` (a destructured
-/// `(nth coll i)` or nested `(nth (nth coll i) j)`): anything but a vector
-/// there, or a non-scalar or missing item, misses.
+fn aget(coll: &Coll<'_>, i: Sv) -> Option<Sv> {
+    let Coll::Array(array) = coll else {
+        return None;
+    };
+    let index = usize::try_from(i.int_of()?).ok()?;
+    Sv::of(&crate::arrays::aget_fast(array, index)?)
+}
+
+/// A scalar at two vector indexes. Wider indexes take the general path,
+/// where `get-in` narrows integer keys and `nth` checks them.
 fn nth2(coll: &Coll<'_>, i: Sv, j: Sv) -> Option<Sv> {
-    let idx = usize::try_from(i.int_of()?).ok()?;
-    let k = usize::try_from(j.int_of()?).ok()?;
+    let idx = i32::try_from(i.int_of()?).and_then(usize::try_from).ok()?;
+    let k = i32::try_from(j.int_of()?).and_then(usize::try_from).ok()?;
     let item = |v: &Value| match v {
-        Value::Vector(inner) => inner.read_at(k, Sv::of),
+        Value::Vector(inner) => inner.get_val_ref(k).and_then(Sv::of_ref),
         _ => None,
     };
     match coll {
@@ -624,7 +696,7 @@ fn count(coll: &Coll<'_>) -> Option<Sv> {
             TransientKind::Vector(tv) => tv.len().ok()?,
             _ => return None,
         },
-        Coll::Other => return None,
+        Coll::Array(_) | Coll::Other => return None,
     };
     i64::try_from(n).ok().map(Sv::int)
 }
@@ -685,7 +757,7 @@ fn index(i: i64) -> Option<usize> {
 /// change nothing when they fail. `false`: it cannot run.
 #[inline(always)]
 fn effect_bare(e: &EffI, s: &[Sv], colls: &[Coll<'_>]) -> bool {
-    let (EffI::Assoc(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
+    let (EffI::Assoc(c, ..) | EffI::AssocIn(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
     let Coll::Trans(t) = &colls[usize::from(*c)] else {
         return false;
     };
@@ -699,8 +771,16 @@ fn effect_bare(e: &EffI, s: &[Sv], colls: &[Coll<'_>]) -> bool {
             .int_of()
             .and_then(index)
             .is_some_and(|i| store(tv, i, s[usize::from(*v)])),
+        EffI::AssocIn(_, i, k, v) => cell(s, *i, *k)
+            .is_some_and(|(i, k)| tv.assoc_in_row(i, k, s[usize::from(*v)].value()).is_some()),
         EffI::Pop(_) => tv.pop().is_ok(),
     }
+}
+
+/// A row effect's two `int` indexes (see [`index`]).
+fn cell(s: &[Sv], i: Sl, k: Sl) -> Option<(usize, usize)> {
+    let at = |x: Sl| s[usize::from(x)].int_of().and_then(index);
+    Some((at(i)?, at(k)?))
 }
 
 /// Run one effect now and log its undo: `false` (nothing changed)
@@ -710,7 +790,7 @@ fn effect_bare(e: &EffI, s: &[Sv], colls: &[Coll<'_>]) -> bool {
 /// the effect runs).
 #[inline(never)]
 fn effect_logged<'v>(e: &EffI, s: &[Sv], colls: &[Coll<'v>], log: &mut Log<'v>) -> bool {
-    let (EffI::Assoc(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
+    let (EffI::Assoc(c, ..) | EffI::AssocIn(c, ..) | EffI::Conj(c, _) | EffI::Pop(c)) = e;
     let (Coll::Trans(t), true) = (&colls[usize::from(*c)], log.undos.len() < MAX_UNDO) else {
         return false;
     };
@@ -730,26 +810,40 @@ fn logged(tv: &mut TransientVector, e: &EffI, s: &[Sv], boxed: &mut Vec<Value>) 
         EffI::Conj(_, v) => push(tv, s[usize::from(*v)]).then_some(UndoOp::Pops(1)),
         EffI::Assoc(_, k, v) => {
             let i = s[usize::from(*k)].int_of().and_then(index)?;
-            let v = s[usize::from(*v)];
-            // A packed-int buffer swaps in place.
-            let swapped = match v {
-                Sv { k: K::Int, v: n } => tv.swap_int(i, n),
-                _ => None,
-            };
-            if let Some(old) = swapped {
-                return Some(old.map_or(UndoOp::Pops(1), |o| UndoOp::Put(i, Old::Int(o))));
-            }
-            // `None` exactly when the index is the count (an append);
-            // past it the store fails and nothing changes.
-            let old = tv.nth_opt(i);
-            store(tv, i, v)
-                .then(|| old.map_or(UndoOp::Pops(1), |old| UndoOp::Put(i, Old::of(old, boxed))))
+            logged_assoc(tv, i, s[usize::from(*v)], boxed)
+        }
+        EffI::AssocIn(_, i, k, v) => {
+            let (i, k) = cell(s, *i, *k)?;
+            let old = tv.assoc_in_row(i, k, s[usize::from(*v)].value())?;
+            Some(UndoOp::PutIn(i, k, Old::of(old, boxed)))
         }
         EffI::Pop(_) => {
             let old = tv.nth_opt(tv.len().ok()?.checked_sub(1)?)?;
             tv.pop().is_ok().then(|| UndoOp::Push(Old::of(old, boxed)))
         }
     }
+}
+
+/// [`logged`]'s `assoc!` at index `i`: its undo, or `None` when the
+/// store fails (nothing changed).
+fn logged_assoc(
+    tv: &mut TransientVector,
+    i: usize,
+    v: Sv,
+    boxed: &mut Vec<Value>,
+) -> Option<UndoOp> {
+    // A packed-int buffer swaps in place.
+    let swapped = match v {
+        Sv { k: K::Int, v: n } => tv.swap_int(i, n),
+        _ => None,
+    };
+    if let Some(old) = swapped {
+        return Some(old.map_or(UndoOp::Pops(1), |o| UndoOp::Put(i, Old::Int(o))));
+    }
+    // `None` exactly when the index is the count (an append); past it
+    // the store fails and nothing changes.
+    let old = tv.nth_opt(i);
+    store(tv, i, v).then(|| old.map_or(UndoOp::Pops(1), |old| UndoOp::Put(i, Old::of(old, boxed))))
 }
 
 /// Log an undo, folding an append into the run of appends to the
@@ -786,6 +880,7 @@ fn undo(t: &Transient, op: UndoOp, boxed: &mut [Value]) -> Option<()> {
     match op {
         UndoOp::Pops(k) => (0..k).try_for_each(|_| tv.pop()).ok(),
         UndoOp::Put(i, v) => tv.assoc(i, v.value(boxed)).ok(),
+        UndoOp::PutIn(i, k, v) => tv.assoc_in_row(i, k, v.value(boxed)).map(drop),
         UndoOp::Push(v) => tv.conj(v.value(boxed)).ok(),
     }
 }
@@ -946,6 +1041,7 @@ fn step_fp(fp: FpStep, s: &[Sv]) -> Option<(Sl, Sv)> {
 fn co_step(co: Co, s: &mut [Sv], colls: &[Coll<'_>]) -> Option<()> {
     let (d, v) = match co {
         Co::Nth(d, c, i) => (d, nth(&colls[usize::from(c)], s[usize::from(i)])?),
+        Co::Aget(d, c, i) => (d, aget(&colls[usize::from(c)], s[usize::from(i)])?),
         Co::Nth2(d, c, i, j) => (
             d,
             nth2(&colls[usize::from(c)], s[usize::from(i)], s[usize::from(j)])?,
@@ -1069,6 +1165,11 @@ fn exec<'v, const COUNT: bool, const LOGS: bool>(
 /// iteration that missed, for the boxed tiers to resume.
 #[inline(never)]
 fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]) -> Option<Value> {
+    // A program that recurs only through owned updates runs only when
+    // they may convert (the boxed tiers are cheaper for short loops).
+    if !sc.plain && !own_worth(sc) {
+        return None;
+    }
     let mut buf: SmallVec<[Sv; 16]> = SmallVec::from_slice(&sc.init);
     let s: &mut [Sv] = &mut buf;
     for (p, r) in targets.iter().enumerate() {
@@ -1076,17 +1177,13 @@ fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]
             s[p] = Sv::of(&f.regs[*r])?;
         }
     }
-    for (slot, l) in sc.loads.iter() {
-        s[usize::from(*slot)] = Sv::of(f.get(*l))?;
-    }
-    for (slot, var) in sc.globals.iter() {
-        let val = ev.deref_var_cached(var.id, &var.sym);
-        s[usize::from(*slot)] = Sv::of(&val)?;
-    }
+    load_scalar_inputs(ev, f, sc, s)?;
     if !may_enter(ev, sc) {
         return None;
     }
+    let swapped = own_vectors(f, sc, targets)?;
     let out = run_program(ev, f, sc, s);
+    let out = release_vectors(f, swapped, out);
     if out.is_none() {
         for (p, r) in targets.iter().enumerate() {
             if sc.scalar[p] {
@@ -1095,6 +1192,91 @@ fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]
         }
     }
     out
+}
+
+/// Hold each owned loop variable (see [`Host::owned_vectors`]) that is
+/// a vector no other place holds (nothing can then observe the swap,
+/// identity included), and short enough for the loop's usual trips to
+/// repay the copy a trie's items take, as a transient over its items,
+/// so its persistent updates run in place. Any other value stays: an
+/// update on it misses, which the boxed road answers. `None` (nothing
+/// changed) when one holds a transient, which a persistent op must
+/// not touch; else the registers swapped, with their transients.
+fn own_vectors(f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]) -> Option<Swapped> {
+    let owned: SmallVec<[usize; 4]> = sc
+        .owned
+        .iter()
+        .zip(targets)
+        .filter(|(o, _)| **o)
+        .map(|(_, r)| *r)
+        .collect();
+    if owned
+        .iter()
+        .any(|r| matches!(f.regs[*r], Value::Transient(_)))
+    {
+        return None;
+    }
+    let worth = own_worth(sc);
+    let span = OWN_SPAN + OWN_PER_TRIP * own_trips(sc) as usize;
+    let mut swapped = SmallVec::new();
+    for r in owned {
+        f.regs[r] = match std::mem::replace(&mut f.regs[r], Value::Nil) {
+            Value::Vector(v) if worth && v.is_unique() && v.len() <= span => {
+                let meta = v.meta().cloned();
+                let tv = clj_value::TransientVector::from_vector_owned(v);
+                let t = clj_value::Transient::with_meta(clj_value::TransientKind::Vector(tv), meta);
+                swapped.push((r, t.clone()));
+                Value::Transient(t)
+            }
+            other => other,
+        };
+    }
+    Some(swapped)
+}
+
+/// The registers [`own_vectors`] swapped, with the transients they got.
+type Swapped = SmallVec<[(usize, clj_value::Transient); 4]>;
+
+/// Vectors an owned loop variable may hold beyond [`OWN_PER_TRIP`] per
+/// usual trip (a trie's items copy in and out once per entry).
+const OWN_SPAN: usize = 1024;
+const OWN_PER_TRIP: usize = 32;
+
+/// The usual trips per entry a loop needs before its owned variables
+/// convert: the conversion and the tier's setup cost about as much as
+/// that many boxed iterations save.
+const OWN_MIN_TRIPS: u32 = 24;
+
+/// The loop's average trips per entry so far (judged entries and the
+/// boxed history, see [`judge`]).
+fn own_trips(sc: &ScalarLoop) -> u32 {
+    sc.iters.load(Ordering::Relaxed) / sc.entries.load(Ordering::Relaxed).max(1)
+}
+
+/// Whether the loop's owned variables may convert: no history yet, or
+/// [`OWN_MIN_TRIPS`] per entry.
+fn own_worth(sc: &ScalarLoop) -> bool {
+    sc.entries.load(Ordering::Relaxed) == 0 || own_trips(sc) >= OWN_MIN_TRIPS
+}
+
+/// Turn the `swapped` registers back into the vectors they stand for
+/// (see [`own_vectors`]), the loop's value included when it is one.
+fn release_vectors(f: &mut Frame<'_>, swapped: Swapped, mut out: Option<Value>) -> Option<Value> {
+    for (r, t) in swapped {
+        let in_out = matches!(&out, Some(Value::Transient(x)) if x.same_cell(&t));
+        let v = owned_vector(t);
+        out = if in_out { Some(v.clone()) } else { out };
+        f.regs[r] = v;
+    }
+    out
+}
+
+/// The vector an owned transient (see [`own_vectors`]) stands for
+/// (nothing else reaches it, so it is live and holds a vector).
+fn owned_vector(t: clj_value::Transient) -> Value {
+    let meta = t.source_meta().cloned();
+    let frozen = vector(&mut t.lock()).and_then(|tv| tv.persistent().ok());
+    frozen.map_or(Value::Transient(t), |v| Value::Vector(v.with_meta(meta)))
 }
 
 /// Run the program over a loaded slot file; a miss undoes the
@@ -1132,6 +1314,280 @@ fn run_program(ev: &mut Evaluator, f: &Frame<'_>, sc: &ScalarLoop, s: &mut [Sv])
         rollback(&mut log);
     }
     out
+}
+
+/// Load captured scalars and dereference globals in the current evaluator.
+fn load_scalar_inputs(
+    ev: &mut Evaluator,
+    frame: &Frame<'_>,
+    sc: &ScalarLoop,
+    slots: &mut [Sv],
+) -> Option<()> {
+    for (slot, loc) in &sc.loads {
+        slots[usize::from(*slot)] = Sv::of(frame.get(*loc))?;
+    }
+    for (slot, var) in &sc.globals {
+        slots[usize::from(*slot)] = Sv::of(&ev.deref_var_cached(var.id, &var.sym))?;
+    }
+    Some(())
+}
+
+pub(crate) struct ScalarFunction {
+    scalar: ScalarLoop,
+    dot: Option<[DotRead; 2]>,
+    scale: Option<Sl>,
+}
+
+#[inline(never)]
+pub(crate) fn run_scalar_call(
+    ev: &mut Evaluator,
+    frame: &Frame<'_>,
+    plan: &ScalarFunction,
+) -> Option<Value> {
+    if plan.scalar.code.len() < 8 {
+        return None;
+    }
+    run_scalar_value(ev, frame, plan)
+}
+
+pub(crate) fn run_scalar_value(
+    ev: &mut Evaluator,
+    frame: &Frame<'_>,
+    plan: &ScalarFunction,
+) -> Option<Value> {
+    let sc = &plan.scalar;
+    let snap = ev.direct_snapshot();
+    if !may_enter(ev, sc) {
+        return None;
+    }
+    let mut slots: SmallVec<[Sv; 64]> = SmallVec::from_slice(&sc.init);
+    for (index, used) in sc.scalar.iter().copied().enumerate() {
+        if used {
+            slots[index] = Sv::of(frame.get(Loc::Reg(index)))?;
+        }
+    }
+    load_scalar_inputs(ev, frame, sc, &mut slots)?;
+    let colls: SmallVec<[Coll<'_>; 8]> = sc.colls.iter().map(|l| coll_of(frame.get(*l))).collect();
+    if !immutable_reads(&colls) {
+        return None;
+    }
+    let mut watch = Watch {
+        snap,
+        trips: 0,
+        done: 0,
+        iters: 0,
+        logged: 0,
+    };
+    let result = exec::<false, false>(
+        sc,
+        ev,
+        frame,
+        &mut slots,
+        &colls,
+        &mut Log::default(),
+        &mut watch,
+    )?;
+    (ev.direct_snapshot() == snap).then_some(result)
+}
+
+fn immutable_reads(colls: &[Coll<'_>]) -> bool {
+    colls
+        .iter()
+        .all(|c| matches!(c, Coll::Ascii(_) | Coll::Str(_) | Coll::Vec(_)))
+}
+
+/// Attempt a pure range fold. On a miss, the caller can restart the
+/// general reduction because this program observes immutable inputs only.
+pub(crate) fn run_reduce(
+    ev: &mut Evaluator,
+    frame: &Frame<'_>,
+    plan: &ScalarFunction,
+    acc: &Value,
+    mut index: i64,
+    step: i64,
+    count: usize,
+) -> Option<Value> {
+    let sc = &plan.scalar;
+    let mut acc = Sv::of(acc)?;
+    let snap = ev.direct_snapshot();
+    if !may_enter(ev, sc) {
+        return None;
+    }
+    let mut watch = Watch {
+        snap,
+        trips: 0,
+        done: 0,
+        iters: 0,
+        logged: 0,
+    };
+    let mut slots: SmallVec<[Sv; 16]> = SmallVec::from_slice(&sc.init);
+    load_scalar_inputs(ev, frame, sc, &mut slots)?;
+    let colls: SmallVec<[Coll<'_>; 8]> = sc.colls.iter().map(|l| coll_of(frame.get(*l))).collect();
+    if !immutable_reads(&colls) {
+        return None;
+    }
+    if let (Some(dot), K::Double) = (plan.dot, acc.k) {
+        if let Some(out) = reduce_double_dot(dot, acc, index, step, count, &slots, &colls) {
+            return (ev.direct_snapshot() == watch.snap).then_some(out);
+        }
+    }
+    let mut log = Log::default();
+    for _ in 0..count {
+        slots[0] = acc;
+        slots[1] = Sv::int(index);
+        let result = exec::<false, false>(sc, ev, frame, &mut slots, &colls, &mut log, &mut watch)?;
+        acc = Sv::of(&result)?;
+        index = index.wrapping_add(step);
+    }
+    (ev.direct_snapshot() == watch.snap).then(|| acc.value())
+}
+
+pub(crate) fn run_reverse_fold(
+    ev: &mut Evaluator,
+    frame: &Frame<'_>,
+    plan: &ScalarFunction,
+    acc: &Value,
+    items: &[f64],
+) -> Option<Value> {
+    let scale = usize::from(plan.scale?);
+    let sc = &plan.scalar;
+    let Value::Double(initial) = *acc else {
+        return None;
+    };
+    let snap = ev.direct_snapshot();
+    if !may_enter(ev, sc) {
+        return None;
+    }
+    let mut slots: SmallVec<[Sv; 16]> = SmallVec::from_slice(&sc.init);
+    load_scalar_inputs(ev, frame, sc, &mut slots)?;
+    let factor = slots[scale].f64_of()?;
+    let result = reverse_scale_add(initial, factor, items);
+    (ev.direct_snapshot() == snap).then_some(Value::Double(result))
+}
+
+pub(crate) fn reverse_scale_add(initial: f64, factor: f64, items: &[f64]) -> f64 {
+    items
+        .iter()
+        .rev()
+        .fold(initial, |acc, &item| acc * factor + item)
+}
+
+/// The straight-line double fold `(+ (* acc factor) item)` in its
+/// original operand order. The factor is a constant or a captured scalar.
+fn double_scale_add(code: &[Ins], out: Sl) -> Option<Sl> {
+    let [
+        Ins::Do(Step::Op2(IntOp2::Mul, product, 0, scale)),
+        Ins::Do(Step::Op2(IntOp2::Add, result, addend, 1)),
+        Ins::Exit(0),
+    ] = code
+    else {
+        return None;
+    };
+    (*product == *addend && *result == out && *scale > 1 && ![product, result].contains(&scale))
+        .then_some(*scale)
+}
+
+/// The two packed reads in a sequential sum of products. Analyze the
+/// shape once, when the reducer is compiled.
+fn double_dot(code: &[Ins], out: Sl) -> Option<[DotRead; 2]> {
+    let [
+        Ins::Co(a),
+        Ins::Co(b),
+        Ins::Do(Step::Op2(IntOp2::Mul, product, lhs, rhs)),
+        Ins::Do(Step::Op2(IntOp2::Add, result, 0, addend)),
+        Ins::Exit(0),
+    ] = code
+    else {
+        return None;
+    };
+    let (ad, a) = DotRead::from_read(*a)?;
+    let (bd, b) = DotRead::from_read(*b)?;
+    let written = [0, ad, bd, *product, *result];
+    if *lhs != ad
+        || *rhs != bd
+        || addend != product
+        || *result != out
+        || !a.invariant_indices(&written)
+        || !b.invariant_indices(&written)
+    {
+        return None;
+    }
+    Some([a, b])
+}
+
+fn reduce_double_dot(
+    [a, b]: [DotRead; 2],
+    acc: Sv,
+    mut index: i64,
+    step: i64,
+    count: usize,
+    slots: &[Sv],
+    colls: &[Coll<'_>],
+) -> Option<Value> {
+    let mut total = acc.f64_of()?;
+    for _ in 0..count {
+        let x = a.item(index, slots, colls)?;
+        let y = b.item(index, slots, colls)?;
+        total += x * y;
+        index = index.wrapping_add(step);
+    }
+    Some(Value::Double(total))
+}
+
+#[derive(Clone, Copy)]
+struct DotRead {
+    coll: u16,
+    index: Sl,
+    column: Option<Sl>,
+}
+
+impl DotRead {
+    fn from_read(read: Co) -> Option<(Sl, Self)> {
+        let (dest, coll, index, column) = match read {
+            Co::Nth(dest, coll, index) => (dest, coll, index, None),
+            Co::Nth2(dest, coll, index, column) => (dest, coll, index, Some(column)),
+            _ => return None,
+        };
+        Some((
+            dest,
+            Self {
+                coll,
+                index,
+                column,
+            },
+        ))
+    }
+
+    fn invariant_indices(self, written: &[Sl]) -> bool {
+        !written.contains(&self.index) && self.column.is_none_or(|c| !written.contains(&c))
+    }
+
+    #[inline]
+    fn item(self, index: i64, slots: &[Sv], colls: &[Coll<'_>]) -> Option<f64> {
+        let Coll::Vec(vector) = colls[usize::from(self.coll)] else {
+            return None;
+        };
+        let i = dot_index(self.index, index, slots)?;
+        let Some(column) = self.column else {
+            return vector.as_flat_doubles()?.get(i).copied();
+        };
+        let Value::Vector(row) = vector.get_ref(i)? else {
+            return None;
+        };
+        row.as_flat_doubles()?
+            .get(dot_index(column, index, slots)?)
+            .copied()
+    }
+}
+
+#[inline]
+fn dot_index(slot: Sl, index: i64, slots: &[Sv]) -> Option<usize> {
+    let n = if slot == 1 {
+        index
+    } else {
+        slots[usize::from(slot)].int_of()?
+    };
+    i32::try_from(n).and_then(usize::try_from).ok()
 }
 
 /// Whether a run may start: the sites validate (one cached verdict
@@ -1205,7 +1661,33 @@ struct Lower<'b> {
     targets: &'b [usize],
 }
 
-impl Lower<'_> {
+impl<'a> Lower<'a> {
+    fn new(nslots: usize, scalar: &'a [bool], targets: &'a [usize]) -> Self {
+        Self {
+            code: Vec::new(),
+            nslots,
+            consts: Vec::new(),
+            loads: Vec::new(),
+            globals: Vec::new(),
+            colls: Vec::new(),
+            effs: Vec::new(),
+            exits: Vec::new(),
+            labels: vec![0],
+            scalar,
+            targets,
+        }
+    }
+
+    /// Slot, effect, exit and collection ids are written as `u16`s.
+    fn ids_fit(&self) -> bool {
+        let ids = self
+            .nslots
+            .max(self.effs.len())
+            .max(self.exits.len())
+            .max(self.colls.len());
+        ids < usize::from(Sl::MAX)
+    }
+
     /// A fresh slot (indexes wrap past `Sl::MAX`; [`compile`]
     /// rejects such programs).
     fn sl(&mut self) -> Sl {
@@ -1299,9 +1781,14 @@ impl Lower<'_> {
                 Ins::Do(Step::Op2(*op, self.sl(), a, b))
             }
             Calc::Fp(fp) => Ins::Do(Step::Fp(self.fp_calc_val(fp))),
-            Calc::Nth(l, i) => {
-                let (c, i) = (self.coll(*l), self.val(i));
-                Ins::Co(Co::Nth(self.sl(), c, i))
+            Calc::Index(l, i, read) => {
+                let i = self.val(i);
+                let c = self.coll(*l);
+                let d = self.sl();
+                Ins::Co(match read {
+                    IndexRead::Nth => Co::Nth(d, c, i),
+                    IndexRead::Aget => Co::Aget(d, c, i),
+                })
             }
             Calc::Count(l) => {
                 let c = self.coll(*l);
@@ -1520,10 +2007,15 @@ impl Lower<'_> {
     /// An effect: its operands in order, then the effect itself.
     fn effect(&mut self, e: &Effect) {
         let eff = match e {
-            Effect::Assoc(t, k, v) => {
+            Effect::Assoc(t, Path::Flat(k), v) => {
                 let c = self.coll(*t);
                 let k = self.val(k);
                 EffI::Assoc(c, k, self.val(v))
+            }
+            Effect::Assoc(t, Path::Row(i, k), v) => {
+                let c = self.coll(*t);
+                let (i, k) = (self.val(i), self.val(k));
+                EffI::AssocIn(c, i, k, self.val(v))
             }
             Effect::Conj(t, v) => {
                 let c = self.coll(*t);
@@ -1618,14 +2110,49 @@ impl Lower<'_> {
         self.place(after);
     }
 
-    /// Resolve label ids to code indexes (label 0 is the head).
-    fn finish(mut self) -> Vec<Ins> {
+    fn finish(
+        mut self,
+        sites: Vec<Site>,
+        roots: Vec<RootSite>,
+        depth: usize,
+        (entries, trips): (u32, u32),
+    ) -> Option<ScalarLoop> {
+        self.ids_fit().then_some(())?;
+        let mut init = vec![Sv::ZERO; self.nslots];
+        for (slot, v) in self.consts {
+            init[usize::from(slot)] = v;
+        }
+        // Resolve label ids to code indexes (label 0 is the head).
         for ins in &mut self.code {
             if let Ins::Br(_, t) | Ins::Jmp(t) = ins {
                 *t = self.labels[*t as usize];
             }
         }
-        self.code
+        let logs = !self.effs.is_empty() && mark_unlogged(&mut self.code);
+        Some(ScalarLoop {
+            scalar: self.scalar.into(),
+            owned: Box::default(),
+            plain: true,
+            init: init.into(),
+            code: self.code.into(),
+            loads: self.loads.into(),
+            globals: self.globals.into(),
+            colls: self.colls.into(),
+            effs: self.effs.into(),
+            exits: self.exits.into(),
+            sites: sites.into(),
+            roots: roots.into(),
+            depth,
+            logs,
+            gid: crate::vm::next_site(),
+            log_iters: AtomicUsize::new(0),
+            logged: AtomicUsize::new(0),
+            entries: AtomicU32::new(entries),
+            iters: AtomicU32::new(trips),
+            runs: AtomicU32::new(0),
+            misses: AtomicU32::new(0),
+            off: AtomicBool::new(false),
+        })
     }
 }
 
@@ -1662,6 +2189,24 @@ fn mark_unlogged(code: &mut [Ins]) -> bool {
     logs
 }
 
+/// The transient op a self-updating `recur` operand named `name` runs,
+/// and whether it is the persistent form of one (allowed when
+/// `owned`, see [`Host::owned_vectors`]).
+fn self_effect_op(name: &str, owned: bool) -> Option<(&'static str, bool)> {
+    const OPS: [(&str, &str, bool); 7] = [
+        ("assoc!", "assoc!", false),
+        ("conj!", "conj!", false),
+        ("pop!", "pop!", false),
+        ("assoc", "assoc!", true),
+        ("assoc-in", "assoc-in", true),
+        ("conj", "conj!", true),
+        ("pop", "pop!", true),
+    ];
+    OPS.iter()
+        .find(|(n, _, persistent)| *n == name && (owned || !persistent))
+        .map(|(_, op, persistent)| (*op, *persistent))
+}
+
 /// Whether `n` is a tree of tests and temps over leaves reading no
 /// collection (effects before it may then run at its leaves instead:
 /// nothing in it can observe them).
@@ -1680,7 +2225,7 @@ fn sinks(n: &Node) -> bool {
 fn reads_coll(e: &IExpr) -> bool {
     match e {
         IExpr::Calc(c) => match &**c {
-            Calc::Nth(..) | Calc::Count(_) | Calc::Nth2(..) => true,
+            Calc::Index(..) | Calc::Count(_) | Calc::Nth2(..) => true,
             Calc::Op1(_, a) | Calc::Fp(FpCalc::Math1(_, a) | FpCalc::Cast(_, a)) => reads_coll(a),
             Calc::Op2(_, a, b) | Calc::Fp(FpCalc::Div(a, b) | FpCalc::Math2(_, a, b)) => {
                 reads_coll(a) || reads_coll(b)
@@ -1718,6 +2263,7 @@ fn loc_eq(a: Loc, b: Loc) -> bool {
 /// the call-site records, and the closures calls may inline.
 pub(crate) trait Host {
     fn resolve_local(&mut self, idx: usize) -> Loc;
+
     /// Whether `expr` may read local `g` (`vm_live::may_read` over
     /// the compiling scope).
     fn reads(&self, expr: &Expr, g: usize) -> bool;
@@ -1729,10 +2275,21 @@ pub(crate) trait Host {
     fn can_defer_row_read(&self) -> bool {
         false
     }
+    /// Mutable array reads use the VM's locking array accessor.
+    fn supports_array_read(&self) -> bool {
+        true
+    }
     /// Resolve a read-only global collection (`Expr::Global(var)`) to a
     /// host-managed `Loc` (used by AOT for stable top-level vectors/tables).
     fn resolve_global_coll(&mut self, _var: &Var) -> Option<Loc> {
         None
+    }
+    /// Whether a loop variable recurring as `(assoc v k x)`, `(conj v
+    /// x)` or `(pop v)` in its own slot may run as an owned transient
+    /// (the VM's runner converts a uniquely held vector at entry and
+    /// back at every exit, see [`own_vectors`]).
+    fn owned_vectors(&self) -> bool {
+        false
     }
 }
 
@@ -1834,6 +2391,13 @@ struct Builder<'h> {
     /// Whether any primed operator can execute after an effect in the same iteration.
     primed_after_effect: bool,
     deferred_row_read: bool,
+    /// Per loop variable: updated persistently in its own `recur` slot
+    /// (see [`Host::owned_vectors`]), or by a transient effect.
+    owned: Vec<bool>,
+    banged: Vec<bool>,
+    /// Whether some `recur` leaf runs without an owned update (the
+    /// program is worth entering without converting, see [`run`]).
+    plain: bool,
 }
 
 /// The analyzed scalar AST of a `loop` body (shared by the VM's
@@ -1843,6 +2407,11 @@ pub struct ScalarAst {
     pub nslots: usize,
     pub scalar: Vec<bool>,
     pub boxed: Vec<bool>,
+    /// Loop variables the runner holds as owned transients (see
+    /// [`Host::owned_vectors`]; never set for AOT), and whether some
+    /// `recur` leaf runs without such an update.
+    pub owned: Vec<bool>,
+    pub plain: bool,
     pub primed: bool,
     pub primed_after_effect: bool,
     pub deferred_row_read: bool,
@@ -1858,29 +2427,13 @@ fn build_ast(
     targets: &[usize],
     body_base: usize,
 ) -> Option<ScalarAst> {
-    let n = targets.len();
-    let mut b = Builder {
-        host,
-        body_base,
-        lex: Vec::new(),
-        nslots: n,
-        targets: targets.to_vec(),
-        scalar: vec![false; n],
-        boxed: vec![false; n],
-        sites: Vec::new(),
-        roots: Vec::new(),
-        stack: Vec::new(),
-        max_depth: 0,
-        inlined: 0,
-        inner: None,
-        primed: false,
-        seen_effect: false,
-        primed_after_effect: false,
-        deferred_row_read: false,
-    };
+    let mut b = Builder::new(host, body_base, targets);
     let node = b.body(body);
     let clash = b.scalar.iter().zip(&b.boxed).any(|(s, x)| *s && *x);
-    if clash || !productive(&node) {
+    // A variable both updated persistently and banged would let a
+    // transient op run on what the source holds as a persistent one.
+    let mixed = b.owned.iter().zip(&b.banged).any(|(o, x)| *o && *x);
+    if clash || mixed || !productive(&node) {
         return None;
     }
     Some(ScalarAst {
@@ -1888,6 +2441,8 @@ fn build_ast(
         nslots: b.nslots,
         scalar: b.scalar,
         boxed: b.boxed,
+        owned: b.owned,
+        plain: b.plain,
         primed: b.primed,
         primed_after_effect: b.primed_after_effect,
         deferred_row_read: b.deferred_row_read,
@@ -1919,6 +2474,10 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
 
     fn can_defer_row_read(&self) -> bool {
         true
+    }
+
+    fn supports_array_read(&self) -> bool {
+        false
     }
 
     fn callee(&self, var: &Var, argc: usize) -> Option<Callee> {
@@ -1968,25 +2527,9 @@ pub fn compile_aot_expr(
         can_read_global_coll,
         global_colls: Vec::new(),
     };
-    let mut b = Builder {
-        host: &mut host,
-        body_base,
-        lex: (0..n_params).map(Lex::Slot).collect(),
-        nslots: n_params,
-        targets: Vec::new(),
-        scalar: Vec::new(),
-        boxed: Vec::new(),
-        sites: Vec::new(),
-        roots: Vec::new(),
-        stack: Vec::new(),
-        max_depth: 0,
-        inlined: 0,
-        inner: None,
-        primed: false,
-        seen_effect: false,
-        primed_after_effect: false,
-        deferred_row_read: false,
-    };
+    let mut b = Builder::new(&mut host, body_base, &[]);
+    b.lex = (0..n_params).map(Lex::Slot).collect();
+    b.nslots = n_params;
     let expr = b.seq_expr(body);
     if b.seen_effect || misses(&expr) {
         return None;
@@ -2033,59 +2576,42 @@ pub(crate) fn compile(
 ) -> Option<ScalarLoop> {
     (entries < JUDGE_AFTER || trips >= MIN_TRIPS.saturating_mul(entries)).then_some(())?;
     let ast = build_ast(host, body, targets, body_base)?;
-    let mut lw = Lower {
-        code: vec![Ins::Top],
-        nslots: ast.nslots,
-        consts: Vec::new(),
-        loads: Vec::new(),
-        globals: Vec::new(),
-        colls: Vec::new(),
-        effs: Vec::new(),
-        exits: Vec::new(),
-        labels: vec![0],
-        scalar: &ast.scalar,
-        targets,
-    };
+    let mut lw = Lower::new(ast.nslots, &ast.scalar, targets);
+    lw.code.push(Ins::Top);
     lw.node(&ast.node, &Ctx::Outer);
-    // Slot, effect, exit and collection ids are `u16`s.
-    let ids = lw
-        .nslots
-        .max(lw.effs.len())
-        .max(lw.exits.len())
-        .max(lw.colls.len());
-    (ids < usize::from(Sl::MAX)).then_some(())?;
-    let mut init = vec![Sv::ZERO; lw.nslots];
-    for (slot, v) in &lw.consts {
-        init[usize::from(*slot)] = *v;
+    let mut prog = lw.finish(ast.sites, ast.roots, ast.max_depth, (entries, trips))?;
+    prog.owned = ast.owned.into();
+    prog.plain = ast.plain;
+    Some(prog)
+}
+
+pub(crate) fn compile_scalar_function(
+    host: &mut dyn Host,
+    body: &[Expr],
+    body_base: usize,
+    targets: &[usize],
+) -> Option<ScalarFunction> {
+    let mut b = Builder::new(host, body_base, targets);
+    let expr = b.seq_expr(body);
+    let clash = b.scalar.iter().zip(&b.boxed).any(|(s, x)| *s && *x);
+    if b.seen_effect || b.inner.is_some() || clash || misses(&expr) {
+        return None;
     }
-    let loads = std::mem::take(&mut lw.loads);
-    let globals = std::mem::take(&mut lw.globals);
-    let (colls, effs) = (std::mem::take(&mut lw.colls), std::mem::take(&mut lw.effs));
-    let exits = std::mem::take(&mut lw.exits);
-    let mut code = lw.finish();
-    let logs = mark_unlogged(&mut code);
-    Some(ScalarLoop {
-        scalar: ast.scalar.into(),
-        init: init.into(),
-        code: code.into(),
-        loads: loads.into(),
-        globals: globals.into(),
-        colls: colls.into(),
-        effs: effs.into(),
-        exits: exits.into(),
-        sites: ast.sites.into(),
-        roots: ast.roots.into(),
-        depth: ast.max_depth,
-        logs,
-        gid: crate::vm::next_site(),
-        log_iters: AtomicUsize::new(0),
-        logged: AtomicUsize::new(0),
-        entries: AtomicU32::new(entries),
-        iters: AtomicU32::new(trips),
-        runs: AtomicU32::new(0),
-        misses: AtomicU32::new(0),
-        off: AtomicBool::new(false),
-    })
+    let mut lw = Lower::new(b.nslots, &b.scalar, targets);
+    let result = lw.val(&expr);
+    lw.effs.is_empty().then_some(())?;
+    lw.exits.push(ExitI::Slot(result));
+    lw.code.push(Ins::Exit(0));
+    let scalar = lw.finish(b.sites, b.roots, b.max_depth + 1, (0, 0))?;
+    let (dot, scale) = if targets.len() == 2 {
+        (
+            double_dot(&scalar.code, result),
+            double_scale_add(&scalar.code, result),
+        )
+    } else {
+        (None, None)
+    };
+    Some(ScalarFunction { scalar, dot, scale })
 }
 
 /// Whether some `recur` leaf can run on scalars (a body that
@@ -2103,7 +2629,7 @@ fn productive(n: &Node) -> bool {
 /// Whether running a statement always misses.
 fn stmt_misses(s: &Stmt) -> bool {
     match s {
-        Stmt::Effect(Effect::Assoc(_, k, v)) => misses(k) || misses(v),
+        Stmt::Effect(Effect::Assoc(_, path, v)) => path.exprs().any(misses) || misses(v),
         Stmt::Effect(Effect::Conj(_, v)) | Stmt::Expr(v) => misses(v),
         Stmt::Effect(Effect::Pop(_)) | Stmt::Loop(_) => false,
         // Each branch runs only on its side of the test.
@@ -2131,9 +2657,9 @@ fn misses(e: &IExpr) -> bool {
 
 fn calc_misses(c: &Calc) -> bool {
     match c {
-        Calc::Op1(_, a) | Calc::Fp(FpCalc::Math1(_, a) | FpCalc::Cast(_, a)) | Calc::Nth(_, a) => {
-            misses(a)
-        }
+        Calc::Op1(_, a)
+        | Calc::Fp(FpCalc::Math1(_, a) | FpCalc::Cast(_, a))
+        | Calc::Index(_, a, _) => misses(a),
         Calc::Op2(_, a, b)
         | Calc::Fp(FpCalc::Div(a, b) | FpCalc::Math2(_, a, b))
         | Calc::Nth2(_, a, b) => misses(a) || misses(b),
@@ -2160,7 +2686,33 @@ fn cond_misses(c: &Cond) -> bool {
     }
 }
 
-impl Builder<'_> {
+impl<'h> Builder<'h> {
+    fn new(host: &'h mut dyn Host, body_base: usize, targets: &[usize]) -> Self {
+        let n = targets.len();
+        Self {
+            host,
+            body_base,
+            lex: Vec::new(),
+            nslots: n,
+            targets: targets.to_vec(),
+            scalar: vec![false; n],
+            boxed: vec![false; n],
+            sites: Vec::new(),
+            roots: Vec::new(),
+            stack: Vec::new(),
+            max_depth: 0,
+            inlined: 0,
+            inner: None,
+            primed: false,
+            seen_effect: false,
+            primed_after_effect: false,
+            deferred_row_read: false,
+            owned: vec![false; n],
+            banged: vec![false; n],
+            plain: false,
+        }
+    }
+
     fn slot(&mut self) -> usize {
         let s = self.nslots;
         self.nslots += 1;
@@ -2258,6 +2810,7 @@ impl Builder<'_> {
             Expr::Local(idx) => self.local(*idx),
             Expr::Global(var) => IExpr::Global(var.clone()),
             Expr::DirectNative(call) => self.call(call),
+            Expr::InlineCall(inlined) => self.inline_call(inlined),
             Expr::Invoke { head, args, .. } => self.invoke_expr(head, args),
             Expr::If { test, then, els } => self.if_expr(test, then, els),
             Expr::Let { bindings, body } => self.let_expr(bindings, body),
@@ -2573,6 +3126,35 @@ impl Builder<'_> {
         self.stack.len() < MAX_INLINE && self.inlined < MAX_INLINED && !self.stack.contains(&var.id)
     }
 
+    /// An analyzer-inlined call: the body already sits in the
+    /// caller's frame, so it compiles like the site's own `let`
+    /// (within the inlining budget), validated by a root site.
+    fn inline_call(&mut self, inlined: &InlineCall) -> IExpr {
+        if self.inlined >= MAX_INLINED {
+            return IExpr::Deopt;
+        }
+        self.inlined += 1;
+        let mark = self.lex.len();
+        let fresh = self.body_base + mark;
+        let mut binds = Vec::with_capacity(inlined.args.len());
+        for a in &inlined.args {
+            let e = self.expr(a);
+            let s = self.slot();
+            self.lex.push(Lex::Slot(s));
+            binds.push((s, e));
+        }
+        let shifted =
+            crate::expr::shift_inline_body(&inlined.body, inlined.base, fresh).expect("validated");
+        let out = IExpr::Ctl(Box::new(Ctl::Let(binds.into(), self.seq_expr(&shifted))));
+        self.lex.truncate(mark);
+        self.roots.push(RootSite {
+            sid: crate::vm::next_site(),
+            var: inlined.var.clone(),
+            expect: Arc::clone(&inlined.expect),
+        });
+        out
+    }
+
     /// A direct core call in value position.
     fn call(&mut self, call: &DirectCall) -> IExpr {
         let e = self.call_expr(call);
@@ -2618,6 +3200,12 @@ impl Builder<'_> {
         Some(match (name, args) {
             ("/", args) if !args.is_empty() => self.div_expr(args),
             ("nth", [coll, i]) => self.nth_expr(coll, i),
+            ("get-in", [coll, Expr::VecLit(keys, None)]) => return self.get_in_expr(coll, keys),
+            ("aget", [coll, i]) if self.host.supports_array_read() => {
+                self.read_coll(coll).map_or(IExpr::Deopt, |l| {
+                    calc(Calc::Index(l, self.expr(i), IndexRead::Aget))
+                })
+            }
             ("count", [coll]) => self
                 .read_coll(coll)
                 .map_or(IExpr::Deopt, |l| calc(Calc::Count(l))),
@@ -2627,6 +3215,15 @@ impl Builder<'_> {
             ("abs", [x]) => calc(Calc::Fp(FpCalc::Math1(MathOp1::Abs, self.expr(x)))),
             _ => return None,
         })
+    }
+
+    fn get_in_expr(&mut self, coll: &Expr, keys: &[Expr]) -> Option<IExpr> {
+        let [row, col] = keys else {
+            return None;
+        };
+        let coll = self.read_coll(coll)?;
+        let row = self.expr(row);
+        Some(calc(Calc::Nth2(coll, row, self.expr(col))))
     }
 
     fn div_expr(&mut self, args: &[Expr]) -> IExpr {
@@ -2642,7 +3239,7 @@ impl Builder<'_> {
 
     fn nth_expr(&mut self, coll: &Expr, idx: &Expr) -> IExpr {
         if let Some(loc) = self.read_coll(coll) {
-            return calc(Calc::Nth(loc, self.expr(idx)));
+            return calc(Calc::Index(loc, self.expr(idx), IndexRead::Nth));
         }
         if let Expr::Local(i) = coll {
             if let Some(Lex::NthRef(loc, row_slot)) = self.lookup(*i) {
@@ -2814,10 +3411,25 @@ impl Builder<'_> {
     /// `(assoc! t k v)`, `(conj! t v)` or `(pop! t)` over a boxed
     /// local: its target and the effect.
     fn effect_call(&mut self, call: &DirectCall) -> Option<(Loc, Effect)> {
-        let (t, effect) = match (crate::vm_ops::core_name(call)?, call.args.as_slice()) {
+        self.effect_of(call, crate::vm_ops::core_name(call)?, false)
+    }
+
+    /// [`Self::effect_call`] as `name` (a transient op), on an `owned`
+    /// loop variable for its persistent form (see
+    /// [`Host::owned_vectors`]).
+    fn effect_of(&mut self, call: &DirectCall, name: &str, owned: bool) -> Option<(Loc, Effect)> {
+        let (t, effect) = match (name, call.args.as_slice()) {
             ("assoc!", [t, k, v]) => {
                 let t = self.boxed_local(t)?;
-                (t, Effect::Assoc(t, self.expr(k), self.expr(v)))
+                (t, Effect::Assoc(t, Path::Flat(self.expr(k)), self.expr(v)))
+            }
+            ("assoc-in", [t, Expr::VecLit(path, None), v]) if owned => {
+                let [i, k] = path.as_slice() else {
+                    return None;
+                };
+                let t = self.boxed_local(t)?;
+                let path = Path::Row(self.expr(i), self.expr(k));
+                (t, Effect::Assoc(t, path, self.expr(v)))
             }
             ("conj!", [t, v]) => {
                 let t = self.boxed_local(t)?;
@@ -2829,6 +3441,16 @@ impl Builder<'_> {
             }
             _ => return None,
         };
+        if let Loc::Reg(r) = t {
+            if let Some(p) = self.targets.iter().position(|x| *x == r) {
+                let marks = if owned {
+                    &mut self.owned
+                } else {
+                    &mut self.banged
+                };
+                marks[p] = true;
+            }
+        }
         let site = self.host.site(call);
         self.sites.push(site);
         self.seen_effect = true;
@@ -2838,9 +3460,12 @@ impl Builder<'_> {
     /// The iteration's end: a `recur`, or an exit value.
     fn leaf(&mut self, e: &Expr) -> Node {
         if let Expr::Recur(args) = e {
-            return self
-                .recur(args)
-                .map_or(Node::Deopt, |ops| Node::Leaf(Leaf::Recur(ops.into())));
+            if let Some(node) = self.recur_self_effects(args) {
+                return node;
+            }
+            let ops = self.recur(args);
+            self.plain |= ops.is_some();
+            return ops.map_or(Node::Deopt, |ops| Node::Leaf(Leaf::Recur(ops.into())));
         }
         // `(assoc! t …)`/`(conj! t …)`/`(pop! t)` answers the transient.
         if let Expr::DirectNative(call) = e {
@@ -2850,6 +3475,64 @@ impl Builder<'_> {
             }
         }
         Node::Leaf(Leaf::Exit(self.exit(e)))
+    }
+
+    /// A `recur` whose operands update their own target's transient
+    /// (`(assoc! v k x)`, `(conj! v x)` or `(pop! v)` in `v`'s slot):
+    /// each runs as an effect and its slot passes through (an
+    /// effect answers its transient). `None` when no operand is one.
+    /// The effects run after the other operands' values, in slot
+    /// order, so the other operands must read no collection (see
+    /// [`sinks`]): otherwise the leaf misses, as the operand would.
+    fn recur_self_effects(&mut self, args: &[Expr]) -> Option<Node> {
+        let mut rest: Option<Vec<Expr>> = None;
+        let mut calls = Vec::new();
+        for (p, a) in args.iter().enumerate() {
+            let Some((t, call, op)) = self.self_effect_target(p, a) else {
+                continue;
+            };
+            rest.get_or_insert_with(|| args.to_vec())[p] = Expr::Local(t);
+            calls.push((call, op));
+        }
+        let Some(ops) = self.recur(&rest?) else {
+            return Some(Node::Deopt);
+        };
+        if ops.iter().flatten().any(reads_coll) {
+            return Some(Node::Deopt);
+        }
+        let mut effects = Vec::with_capacity(calls.len());
+        let mut plain = true;
+        for (call, (name, owned)) in calls {
+            match self.effect_of(call, name, owned) {
+                Some((_, eff)) => effects.push(Stmt::Effect(eff)),
+                None => return Some(Node::Deopt),
+            }
+            plain &= !owned;
+        }
+        self.plain |= plain;
+        let leaf = Node::Leaf(Leaf::Recur(ops.into()));
+        Some(Node::Seq(effects.into(), Box::new(leaf)))
+    }
+
+    /// The lexical index of outer loop target `p` when `a` is an
+    /// `assoc!`, `conj!` or `pop!` on it, with the transient op and
+    /// whether `a` is its persistent form (`assoc`, `conj`, `pop`; see
+    /// [`Host::owned_vectors`]).
+    fn self_effect_target<'e>(
+        &mut self,
+        p: usize,
+        a: &'e Expr,
+    ) -> Option<(usize, &'e DirectCall, (&'static str, bool))> {
+        let Expr::DirectNative(call) = a else {
+            return None;
+        };
+        let owned = self.host.owned_vectors() && self.stack.is_empty();
+        let op = self_effect_op(crate::vm_ops::core_name(call)?, owned)?;
+        let Some(Expr::Local(idx)) = call.args.first() else {
+            return None;
+        };
+        let own = self.inner.is_none() && *idx < self.body_base;
+        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, &**call, op))
     }
 
     /// A `recur`'s operands (`None` for a passthrough variable).
@@ -3031,8 +3714,8 @@ mod tests {
 
     use super::{
         Cast, Co, ExitVal, FpStep, Ins, IntOp1, IntOp2, IntTest1, IntTest2, Leaf, MathOp1, MathOp2,
-        Node, Step, Sv, compile_aot_loop, expr_str, math1_op, math1_sv, math2_op, op1_sv, op2_sv,
-        test1_sv, test2_sv,
+        Node, Path, Step, Sv, compile_aot_loop, expr_str, math1_op, math1_sv, math2_op, op1_sv,
+        op2_sv, test1_sv, test2_sv,
     };
     use crate::aot_front::front_end;
     use crate::expr::Expr;
@@ -3166,6 +3849,211 @@ mod tests {
         assert!(ast.primed);
         assert_eq!(ast.scalar, vec![true, true]);
         assert!(compile_aot_loop(&[Expr::Local(1)], &[1], 2, &callees, |_| false).is_none());
+    }
+
+    #[test]
+    fn owned_vector_loops_keep_persistent_semantics() {
+        // A vector loop variable recurring as `(assoc v k x)`, `(conj v
+        // x)` or `(pop v)` runs in place only while nothing else holds
+        // it; every answer, error and untouched shared vector matches
+        // the boxed road.
+        let mut ev = boot();
+        ev.set_eager_tier(true);
+        let src = r#"
+(defn fill [n] (loop [j 1 v (vec (repeat (inc n) false))]
+  (if (> j n) v (recur (inc j) (assoc v j (or (odd? j) (nth v (dec j))))))))
+(defn sq [v n] (loop [i 0 v v] (if (< i n) (recur (inc i) (assoc v i (* i i))) v)))
+(defn grow [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (conj v i)) v)))
+(defn skip [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (assoc v (* 2 i) i)) v)))
+(defn shrink [v n] (loop [i 0 v v] (if (< i n) (recur (inc i) (pop v)) v)))
+(defn wide [n] (loop [i 0 v (vec (range 3000))] (if (< i n) (recur (inc i) (assoc v i 0)) (reduce + v))))
+(defn mixed [n] (loop [i 0 v [0]]
+  (cond (>= i n) v (odd? i) (recur (inc i) (assoc v 0 i)) :else (recur (inc i) (assoc! v 0 i)))))
+(defn banged [n] (loop [i 0 v (transient [0 0])] (if (< i n) (recur (inc i) (assoc! v (mod i 2) i)) (persistent! v))))
+(defn reads [n] (loop [i 1 v [1]] (if (< i n) (recur (inc i) (conj v (+ (nth v (dec i)) i))) v)))
+(defn rc [n] (loop [i 0 v [0 0] s 0] (if (< i n) (recur (inc i) (assoc v (mod i 2) i) (+ s (nth v 1))) [v s])))
+(defn rn [n] (loop [i 0 v []] (if (< i n) (recur (+ i (count (str i))) (conj v i)) v)))
+(defn c1 [n] (loop [i 0 v [1]] (if (< i n) (recur (inc i) (conj v)) v)))
+(defn nl [n] (loop [i 0 v [0]] (if (< i n) (recur (inc i) (assoc (vec v) 0 i)) v)))
+(defn lw [n] (loop [i 0 v [0]] (if (< i n) (let [w v] (recur (inc i) (assoc w 0 i))) v)))
+(defn sw [n] (loop [i 0 a [0] b [1]] (if (< i n) (recur (inc i) (assoc b 0 i) a) [a b])))
+(defn gb [n] (loop [i 0 v (transient [])] (if (< i n) (recur (inc i) (conj! v i)) (persistent! v))))
+(defn pb [n] (loop [i 0 v (transient [1 2 3])] (if (< i n) (recur (inc i) (pop! v)) (persistent! v))))
+(defn cnt [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (conj v i)) (count v))))
+(defn ot [n] (let [t (transient [])] (loop [i 0] (if (< i n) (do (conj! t i) (recur (inc i))) (persistent! t)))))
+(defn ut [n] (loop [i 0 v (transient [0])] (if (< i n) (recur (inc i) (assoc v 0 i)) v)))
+(defn pw [n] (loop [i 0 v [0] s 0]
+  (cond (>= i n) [v s] (odd? i) (recur (inc i) v (+ s i)) :else (recur (inc i) (conj v i) s))))
+(defn bm [n] (loop [j 0 mp {} t (transient [0 0 0])]
+  (if (= j n) [mp (persistent! t)] (if (odd? j) (do (assoc! t 0 j) (recur (inc j) mp t)) (recur (inc j) (assoc mp j j) t)))))
+(defn a1 [n] (loop [i 0 v (vec (range 1)) w nil]
+  (cond (>= i n) [v w] (= i 1) (recur (inc i) v v) :else (recur (inc i) (conj v i) w))))
+(defn a2 [n] (loop [i 0 v (vec (range 1)) w [7]]
+  (cond (>= i n) [v w] (= i 2) (recur (inc i) w w) :else (recur (inc i) (conj v i) w))))
+(defn a3 [n] (loop [i 0 v (vec (range 1)) w nil] (if (< i n) (recur (inc i) (conj v i) v) [v w])))
+(defn a4 [n] (loop [i 0 v (vec (range 1)) w nil]
+  (cond (>= i n) [v w] (= i 1) (recur (inc i) v v) :else (recur (inc i) (assoc v 0 i) w))))
+(defn two [n] (loop [i 0 a (vec (range 1)) b (vec (range 1))]
+  (if (< i n) (recur (inc i) (conj a i) (conj b (- i))) [a b])))
+(let [shared (vec (range 6))]
+  [(fill 6)
+   (sq (vec (range 40)) 40)
+   [shared (sq shared 3)]
+   (meta (sq (with-meta [1 2] {:m 1}) 2))
+   (grow 5)
+   (shrink [1 2 3 4] 2)
+   (try (shrink [1] 2) (catch IllegalStateException _ :empty))
+   (try (skip 3) (catch IndexOutOfBoundsException _ :oob))
+   (wide 2)
+   (sq {} 2)
+   (try (mixed 3) (catch Exception _ :mixed))
+   (banged 5)
+   (reads 5)
+   (with-redefs [assoc (fn [& _] [:r])] (sq [0] 2))
+   [(rc 4) (rn 3) (c1 2) (nl 2) (lw 2) (sw 2) (gb 3) (pb 2) (cnt 4) (ot 3) (try (ut 2) (catch Throwable _ :ut)) (bm 4)]
+   [(grow 3) (grow 3) (pw 4) (pw 4)]
+   [(a1 3) (a2 4) (a3 3) (a4 3) (two 3)]])"#;
+        let values = ev.eval_source(src).expect("owned vector loops");
+        assert_eq!(
+            clj_value::pr_to_string(values.last().unwrap(), &clj_value::PrintOpts::pr()),
+            "[[false true true true true true true] \
+             [0 1 4 9 16 25 36 49 64 81 100 121 144 169 196 225 256 289 324 361 400 441 484 529 576 625 676 729 784 841 900 961 1024 1089 1156 1225 1296 1369 1444 1521] \
+             [[0 1 2 3 4 5] [0 1 4 3 4 5]] {:m 1} [0 1 2 3 4] [1 2] :empty :oob 4498499 {0 0, 1 1} :mixed [4 3] [1 2 4 7 11] [:r] \
+             [[[2 3] 2] [0 1 2] [1] [1] [1] [[1] [0]] [0 1 2] [1] 4 [0 1 2] :ut [{0 0, 2 2} [3 0 0]]] \
+             [[0 1 2] [0 1 2] [[0 0 2] 4] [[0 0 2] 4]] \
+             [[[0 0 2] [0 0]] [[7 3] [7]] [[0 0 1 2] [0 0 1]] [[2] [0]] [[0 0 1 2] [0 0 -1 -2]]]]"
+        );
+    }
+
+    #[test]
+    fn owned_matrix_rows_update_in_place() {
+        // `(assoc-in m [i k] x)` on an owned vector-of-vectors loop
+        // variable updates the row copy-on-write: a row another value
+        // holds never changes, and every miss answers like the boxed
+        // road.
+        let mut ev = boot();
+        ev.set_eager_tier(true);
+        let src = r#"
+(defn lu [m] (loop [i 1 a m]
+  (if (>= i (count a)) a
+    (recur (inc i)
+      (loop [j 0 r (assoc-in a [i 0] 0.5)]
+        (if (>= j (count (nth r i))) r
+          (recur (inc j) (assoc-in r [i j] (- (nth (nth r i) j) (* 0.5 (nth (nth r 0) j)))))))))))
+(defn sr [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [0 j] 9)) r)))
+(defmacro at [m c] `(loop [j# 0 r# (into [] ~m)] (if (< j# 1) (recur (inc j#) (assoc-in r# [0 ~c] 7)) r#)))
+(defn one [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [j] [j])) r)))
+(defn three [m] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r [0 0 j] j)) r)))
+(defn pth [m p] (loop [j 0 r (vec m)] (if (< j 2) (recur (inc j) (assoc-in r p j)) r)))
+(defn st [m] (loop [j 0 r (vec m)] (if (< j 2) (do (assoc-in r [0 0] 5) (recur (inc j) r)) r)))
+(defn rb [w] (loop [j 0 r (into [] [[0 0] [0 0]]) w w]
+  (if (< j 2) (recur (inc j) (assoc-in r [1 0] (inc j)) (conj w j)) [r w])))
+(defn s0 [m] (loop [i 0 acc 0] (if (< i (count m)) (recur (inc i) (+ acc (nth (nth m i) 0))) acc)))
+(defn c0 [m] (loop [i 0 acc 0] (if (< i (count m)) (recur (inc i) (+ acc (int (nth (nth m i) 0)))) acc)))
+(let [m [[1 2] [3 4]]]
+  [(lu [[1.0 2.0 3.0] [4.0 5.0 6.0] [7.0 8.0 9.0]])
+   [(sr m) m]
+   (at m 2)
+   (try (at m 3) (catch IndexOutOfBoundsException _ :oob))
+   (at [{0 1}] 0)
+   (try (at [1 2] 0) (catch Exception _ :row))
+   (try (at (vec (range 2)) 0) (catch Exception _ :ints))
+   (one m)
+   (three [[[0 0]]])
+   (pth m [1 1])
+   (st m)
+   (let [w [9]] [(rb w) w])
+   [(s0 [[1 2] [3 4]]) (s0 [[1.5] [2.5]]) (s0 [[1 :a] [2 :b]]) (c0 [[\a] [\b]])
+    (try (s0 [(mapv str (range 300))]) (catch ClassCastException _ :str))]])"#;
+        let values = ev.eval_source(src).expect("owned matrices");
+        assert_eq!(
+            clj_value::pr_to_string(values.last().unwrap(), &clj_value::PrintOpts::pr()),
+            "[[[1.0 2.0 3.0] [0.0 4.0 4.5] [0.0 7.0 7.5]] \
+             [[[9 9] [3 4]] [[1 2] [3 4]]] \
+             [[1 2 7] [3 4]] :oob [{0 7}] :row :ints [[0] [1]] [[[0 1]]] [[1 2] [3 1]] [[1 2] [3 4]] \
+             [[[[0 0] [2 0]] [9 0 1]] [9]] [4 4.0 3 195 :str]]"
+        );
+        let k = super::IExpr::Kst(Sv::int(0));
+        assert!(Path::Flat(k.clone()).flat().is_some());
+        assert!(Path::Row(k.clone(), k).flat().is_none());
+    }
+
+    #[test]
+    fn scalar_array_reads_preserve_redefinition_and_errors() {
+        let mut ev = boot();
+        ev.set_eager_tier(true);
+        let src = r#"
+(defn sum-array [xs n]
+  (loop [i 0 sum 0]
+    (if (< i n) (recur (inc i) (+ sum (aget xs i))) sum)))
+(let [xs (int-array [3 4 5])]
+  [(sum-array xs 3)
+   (with-redefs [aget (fn [_ _] 7)] (sum-array xs 3))
+   (try (sum-array xs 4) (catch ArrayIndexOutOfBoundsException _ :bounds))
+   (try (sum-array [3 4 5] 3) (catch Throwable _ :type))])"#;
+        let values = ev.eval_source(src).expect("array loops");
+        assert_eq!(
+            clj_value::pr_to_string(values.last().unwrap(), &clj_value::PrintOpts::pr()),
+            "[12 21 :bounds :type]"
+        );
+    }
+
+    #[test]
+    fn array_read_is_collection_access_and_leaves_nth_and_count_boxed() {
+        use super::{Calc, IExpr, IndexRead, Loc, calc, coll_of, count, nth, reads_coll};
+
+        let mut ev = boot();
+        let array = ev.eval_source("(int-array 1)").unwrap().pop().unwrap();
+        let coll = coll_of(&array);
+        assert!(nth(&coll, Sv::int(0)).is_none());
+        assert!(count(&coll).is_none());
+        assert!(reads_coll(&calc(Calc::Index(
+            Loc::Reg(0),
+            IExpr::Kst(Sv::int(0)),
+            IndexRead::Aget,
+        ))));
+    }
+
+    #[test]
+    fn aot_scalar_loop_keeps_array_reads_on_its_general_path() {
+        let src = "(def xs (int-array [3 4 5]))
+                   (loop [i 0 sum 0]
+                     (if (< i 3) (recur (inc i) (+ sum (aget xs i))) sum))";
+        let mut ev = boot();
+        let front = front_end(&mut ev, src, "array-loop.clj").expect("plan");
+        let body = front
+            .units
+            .iter()
+            .find_map(|unit| match &unit.expr {
+                Expr::Loop { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect("array loop");
+        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_none());
+    }
+
+    #[test]
+    fn vm_scalar_two_key_lookup_keeps_general_get_in_semantics() {
+        let mut ev = boot();
+        let src = r#"
+(defn sum-column [m row col]
+  (loop [i 0 total 0]
+    (if (< i 5000)
+      (recur (inc i) (+ total (get-in m [row col])))
+      total)))
+[(sum-column [[2 3]] 0 1)
+ (sum-column [[2 3]] 4294967296 1)
+ (sum-column [[2 3]] 0 4294967297)
+ (sum-column {0 {:x 3}} 0 :x)
+ (with-redefs [get-in (fn [_ _] 2)] (sum-column nil 0 1))
+ (loop [i 0 n 0] (if (= i 5000) n (recur (inc i) (+ n (get-in [0] [0])))))
+ (loop [i 0 n 0] (if (= i 5000) n (recur (inc i) (+ n (get-in [[0]] [0 0])))))]
+"#;
+        let forms = ev.eval_source(src).unwrap();
+        let expected = ev
+            .eval_source("[15000 15000 15000 15000 10000 0 0]")
+            .unwrap();
+        assert_eq!(forms.last(), expected.last());
     }
 
     #[test]

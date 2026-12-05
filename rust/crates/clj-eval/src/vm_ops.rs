@@ -229,10 +229,39 @@ fn native2(ev: &mut Evaluator, c: &Site, a: &Value, b: &Value) -> Result<Value, 
     native(ev, c, smallvec![a.clone(), b.clone()])
 }
 
+/// [`native3`] over owned args: a computed temporary moves in rather
+/// than being cloned (see [`native1_owned`]).
+#[cold]
+#[inline(never)]
+fn native3_owned(
+    ev: &mut Evaluator,
+    c: &Site,
+    a: Value,
+    b: Value,
+    d: Value,
+) -> Result<Value, Signal> {
+    native(ev, c, smallvec![a, b, d])
+}
+
+/// [`native2`] over owned args: a computed temporary moves in rather
+/// than being cloned (see [`native1_owned`]).
+#[cold]
+#[inline(never)]
+fn native2_owned(ev: &mut Evaluator, c: &Site, a: Value, b: Value) -> Result<Value, Signal> {
+    native(ev, c, smallvec![a, b])
+}
+
 #[cold]
 #[inline(never)]
 fn native1(ev: &mut Evaluator, c: &Site, a: &Value) -> Result<Value, Signal> {
     native(ev, c, smallvec![a.clone()])
+}
+
+/// [`native1`] over an owned temporary: moving (not cloning) keeps
+/// sole lazy seqs sole, so consumers like `count` still walk them
+/// without realizing cells (#277).
+fn native1_owned(ev: &mut Evaluator, c: &Site, a: Value) -> Result<Value, Signal> {
+    native(ev, c, smallvec![a])
 }
 
 /// Both operands in place.
@@ -257,7 +286,7 @@ fn xs<B: Src, O: Op2, T: Out>(c: Site, a: Exec, b: B) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native2(ev, &c, &va, b.read(f)).map(T::of)
+        native2_owned(ev, &c, va, b.read(f).clone()).map(T::of)
     })
 }
 
@@ -271,7 +300,7 @@ fn sx<A: Src, O: Op2, T: Out>(c: Site, a: A, b: Exec) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native2(ev, &c, a.read(f), &vb).map(T::of)
+        native2_owned(ev, &c, a.read(f).clone(), vb).map(T::of)
     })
 }
 
@@ -286,7 +315,7 @@ fn xx<O: Op2, T: Out>(c: Site, a: Exec, b: Exec) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native2(ev, &c, &va, &vb).map(T::of)
+        native2_owned(ev, &c, va, vb).map(T::of)
     })
 }
 
@@ -312,7 +341,7 @@ fn x1<O: Op1, T: Out>(c: Site, a: Exec) -> Code<T::T> {
                 return Ok(v);
             }
         }
-        native1(ev, &c, &va).map(T::of)
+        native1_owned(ev, &c, va).map(T::of)
     })
 }
 
@@ -381,7 +410,7 @@ fn sxs<A: Src, C: Src, O: Op3>(c: Site, a: A, b: Exec, d: C) -> Exec {
                 return Ok(v);
             }
         }
-        native3(ev, &c, a.read(f), &vb, d.read(f))
+        native3_owned(ev, &c, a.read(f).clone(), vb, d.read(f).clone())
     })
 }
 
@@ -394,7 +423,7 @@ fn ssx<A: Src, B: Src, O: Op3>(c: Site, a: A, b: B, d: Exec) -> Exec {
                 return Ok(v);
             }
         }
-        native3(ev, &c, a.read(f), b.read(f), &vd)
+        native3_owned(ev, &c, a.read(f).clone(), b.read(f).clone(), vd)
     })
 }
 
@@ -521,11 +550,49 @@ fn nary<T: Out>(c: Site, ops: Vec<Operand>, step: fn(&[&Value]) -> Option<T::T>)
 }
 
 fn fold_n<O: Op2, T: Out>(c: Site, ops: Vec<Operand>) -> Code<T::T> {
-    nary::<T>(c, ops, |args| fold::<O>(args).map(T::of))
+    match <[Operand; 3]>::try_from(ops) {
+        Ok(ops) => three::<T>(c, ops, |a, b, x| {
+            O::apply(a, b).and_then(|ab| O::apply(&ab, x)).map(T::of)
+        }),
+        Err(ops) => nary::<T>(c, ops, |args| fold::<O>(args).map(T::of)),
+    }
 }
 
 fn chain_n<O: Op2, T: Out>(c: Site, ops: Vec<Operand>) -> Code<T::T> {
-    nary::<T>(c, ops, |args| chain::<O>(args).map(T::of_bool))
+    match <[Operand; 3]>::try_from(ops) {
+        Ok(ops) => three::<T>(c, ops, |a, b, x| match O::test(a, b)? {
+            true => O::test(b, x).map(T::of_bool),
+            false => Some(T::of_bool(false)),
+        }),
+        Err(ops) => nary::<T>(c, ops, |args| chain::<O>(args).map(T::of_bool)),
+    }
+}
+
+/// [`nary`] over exactly three operands (`(+ a b c)`, `(< lo x hi)`):
+/// the computed ones evaluate in order, then all three read in place,
+/// without the n-ary buffers; a miss calls the native on all three.
+fn three<T: Out>(
+    c: Site,
+    [a, b, x]: [Operand; 3],
+    step: fn(&Value, &Value, &Value) -> Option<T::T>,
+) -> Code<T::T> {
+    Box::new(move |ev, f| {
+        let valid = ev.site_direct_valid(c.sid, &c.call);
+        let ca = a.computed(ev, f)?;
+        let cb = b.computed(ev, f)?;
+        let cx = x.computed(ev, f)?;
+        let (ra, rb, rx) = (
+            a.read(f, ca.as_ref()),
+            b.read(f, cb.as_ref()),
+            x.read(f, cx.as_ref()),
+        );
+        if valid {
+            if let Some(v) = step(ra, rb, rx) {
+                return Ok(v);
+            }
+        }
+        native3(ev, &c, ra, rb, rx).map(T::of)
+    })
 }
 
 type CtorN<T> = fn(Site, Vec<Operand>) -> Code<T>;
@@ -543,6 +610,7 @@ const NARY: &[RowN] = &[
     ("+'", fold_n::<Add, AsValue>, None),
     ("-'", fold_n::<Sub, AsValue>, None),
     ("*'", fold_n::<Mul, AsValue>, None),
+    ("/", fold_n::<Div, AsValue>, None),
     ("min", fold_n::<Min, AsValue>, None),
     ("max", fold_n::<Max, AsValue>, None),
     ("bit-and", fold_n::<BitAnd, AsValue>, None),
@@ -557,6 +625,16 @@ const NARY: &[RowN] = &[
         chain_n::<NumEq, AsValue>,
         Some(chain_n::<NumEq, AsTest>),
     ),
+];
+
+/// The [`NARY`] names alone, for [`is_value_op`]: asking whether an
+/// op specializes must not root the shape instantiations (liveness
+/// runs inside every binary, while only the interpreter compiles
+/// through the tables — #277). Kept in step with [`NARY`] (pinned
+/// by `specialized_op_names_cover_every_specialized_op`).
+const NARY_NAMES: &[&str] = &[
+    "+", "-", "*", "+'", "-'", "*'", "/", "min", "max", "bit-and", "bit-or", "bit-xor", "<", "<=",
+    ">", ">=", "==",
 ];
 
 type Ctor3<T> = fn(Site, Operand, Operand, Operand) -> Code<T>;
@@ -616,6 +694,7 @@ pub(crate) const APPLY1: &[(&str, Apply1)] = &[
     ("deref", <DerefCell as Op1>::apply),
     ("char", <CharOf as Op1>::apply),
     ("second", <Second as Op1>::apply),
+    ("range", <Range1 as Op1>::apply),
 ];
 
 pub(crate) const APPLY2: &[(&str, Apply2)] = &[
@@ -625,6 +704,7 @@ pub(crate) const APPLY2: &[(&str, Apply2)] = &[
     ("+'", <Add as Op2>::apply),
     ("-'", <Sub as Op2>::apply),
     ("*'", <Mul as Op2>::apply),
+    ("/", <Div as Op2>::apply),
     ("<", <Lt as Op2>::apply),
     ("<=", <Lte as Op2>::apply),
     (">", <Gt as Op2>::apply),
@@ -653,6 +733,8 @@ pub(crate) const APPLY2: &[(&str, Apply2)] = &[
     ("unchecked-subtract", <UncheckedSub as Op2>::apply),
     ("unchecked-multiply", <UncheckedMul as Op2>::apply),
     ("compare", <CompareNum as Op2>::apply),
+    ("subvec", <Subvec2 as Op2>::apply),
+    ("range", <Range2 as Op2>::apply),
 ];
 
 /// Specialized regex matcher kept outside [`APPLY2`] so non-regex AOT binaries
@@ -664,6 +746,7 @@ pub(crate) const APPLY3: &[(&str, Apply3)] = &[
     ("nth", <Nth3 as Op3>::apply),
     ("get", <Get3 as Op3>::apply),
     ("aset", <Aset as Op3>::apply),
+    ("subvec", <Subvec3 as Op3>::apply),
 ];
 
 /// The 3+-argument forms over borrowed args for native code (#259):
@@ -677,6 +760,7 @@ pub(crate) const APPLYN: &[(&str, Apply2, bool)] = &[
     ("+'", <Add as Op2>::apply, false),
     ("-'", <Sub as Op2>::apply, false),
     ("*'", <Mul as Op2>::apply, false),
+    ("/", <Div as Op2>::apply, false),
     ("min", <Min as Op2>::apply, false),
     ("max", <Max as Op2>::apply, false),
     ("bit-and", <BitAnd as Op2>::apply, false),
@@ -695,7 +779,11 @@ const TERNARY: &[Row3] = &[
     ("nth", shape3::<Nth3>),
     ("get", shape3::<Get3>),
     ("aset", shape3::<Aset>),
+    ("subvec", shape3::<Subvec3>),
 ];
+
+/// The [`TERNARY`] names alone (see [`NARY_NAMES`]).
+const TERNARY_NAMES: &[&str] = &["assoc!", "nth", "get", "aset", "subvec"];
 
 /// The two-argument ops by core name: the value code, and the
 /// test code for the predicates.
@@ -709,6 +797,7 @@ const BINARY: &[Row2] = &[
     ("+'", shape2::<Add, AsValue>, None),
     ("-'", shape2::<Sub, AsValue>, None),
     ("*'", shape2::<Mul, AsValue>, None),
+    ("/", shape2::<Div, AsValue>, None),
     ("<", shape2::<Lt, AsValue>, Some(shape2::<Lt, AsTest>)),
     ("<=", shape2::<Lte, AsValue>, Some(shape2::<Lte, AsTest>)),
     (">", shape2::<Gt, AsValue>, Some(shape2::<Gt, AsTest>)),
@@ -749,11 +838,55 @@ const BINARY: &[Row2] = &[
     ("unchecked-subtract", shape2::<UncheckedSub, AsValue>, None),
     ("unchecked-multiply", shape2::<UncheckedMul, AsValue>, None),
     ("compare", shape2::<CompareNum, AsValue>, None),
+    ("subvec", shape2::<Subvec2, AsValue>, None),
+    ("range", shape2::<Range2, AsValue>, None),
     (
         "re-matches",
         shape2::<ReMatches, AsValue>,
         Some(shape2::<ReMatches, AsTest>),
     ),
+];
+
+/// The [`BINARY`] names alone (see [`NARY_NAMES`]).
+const BINARY_NAMES: &[&str] = &[
+    "+",
+    "-",
+    "*",
+    "+'",
+    "-'",
+    "*'",
+    "/",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "==",
+    "=",
+    "not=",
+    "quot",
+    "rem",
+    "mod",
+    "bit-and",
+    "bit-or",
+    "bit-xor",
+    "bit-shift-left",
+    "bit-shift-right",
+    "unsigned-bit-shift-right",
+    "min",
+    "max",
+    "nth",
+    "get",
+    "dissoc",
+    "contains?",
+    "conj!",
+    "aget",
+    "unchecked-add",
+    "unchecked-subtract",
+    "unchecked-multiply",
+    "compare",
+    "subvec",
+    "range",
+    "re-matches",
 ];
 
 /// The one-argument ops by core name (see [`BINARY`]).
@@ -822,6 +955,44 @@ const UNARY: &[Row1] = &[
     ("deref", shape1::<DerefCell, AsValue>, None),
     ("char", shape1::<CharOf, AsValue>, None),
     ("second", shape1::<Second, AsValue>, None),
+    ("range", shape1::<Range1, AsValue>, None),
+];
+
+/// The [`UNARY`] names alone (see [`NARY_NAMES`]).
+const UNARY_NAMES: &[&str] = &[
+    "inc",
+    "-",
+    "dec",
+    "inc'",
+    "-'",
+    "dec'",
+    "zero?",
+    "pos?",
+    "neg?",
+    "even?",
+    "odd?",
+    "not",
+    "nil?",
+    "some?",
+    "string?",
+    "parse-long",
+    "count",
+    "peek",
+    "pop!",
+    "bit-not",
+    "first",
+    "seq",
+    "empty?",
+    "int",
+    "long",
+    "double",
+    "unchecked-inc",
+    "unchecked-dec",
+    "unchecked-negate",
+    "deref",
+    "char",
+    "second",
+    "range",
 ];
 
 /// The analyzed native's `clojure.core` name (its display).
@@ -940,9 +1111,22 @@ pub(crate) fn test_ctor(call: &DirectCall) -> Option<Ctor<bool>> {
     }
 }
 
+/// Whether a core op of `argc` arguments has specialized value code:
+/// [`value_ctor`] without building it, so liveness can ask without
+/// linking the shape instantiations (see [`NARY_NAMES`]).
+pub(crate) fn is_value_op(name: &str, argc: usize) -> bool {
+    match argc {
+        1 => UNARY_NAMES.contains(&name),
+        2 => BINARY_NAMES.contains(&name),
+        3 => TERNARY_NAMES.contains(&name) || NARY_NAMES.contains(&name),
+        4.. => NARY_NAMES.contains(&name),
+        _ => false,
+    }
+}
+
 /// Whether `call` compiles to specialized code (see [`value_ctor`]).
 pub(crate) fn in_place(call: &DirectCall) -> bool {
-    value_ctor(call).is_some()
+    core_name(call).is_some_and(|name| is_value_op(name, call.args.len()))
 }
 
 /// `pop!` for effect only: the mutation, no transient clone.
@@ -1008,6 +1192,16 @@ pub(crate) enum Coll {
     Exec(Exec),
     /// Any other local or literal (cloned).
     Read(Operand),
+}
+
+impl From<Operand> for Coll {
+    fn from(operand: Operand) -> Self {
+        match operand {
+            Operand::Loc(Loc::Reg(r), true) => Self::Take(r),
+            Operand::Exec(e) => Self::Exec(e),
+            other => Self::Read(other),
+        }
+    }
 }
 
 /// An update op (`assoc`, `conj`): a computed collection runs
@@ -1117,6 +1311,226 @@ fn upd_native(c: Site, coll: Coll, rest: Vec<Operand>) -> Exec {
     })
 }
 
+fn eval_literal_keys(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    keys: &[Exec],
+) -> Result<SmallVec<[Value; 4]>, Signal> {
+    keys.iter().map(|key| key(ev, f)).collect()
+}
+
+/// Read a two-dimensional vector without cloning the intermediate row.
+fn lookup_matrix_cell(coll: &Value, row: &Value, col: &Value) -> Option<Value> {
+    let Value::Vector(matrix) = coll else {
+        return None;
+    };
+    let row = crate::vm_intrinsics::index(row)?;
+    let col = crate::vm_intrinsics::index(col)?;
+    let Value::Vector(cells) = matrix.get_ref(row)? else {
+        return None;
+    };
+    cells.get(col)
+}
+
+/// A two-key lookup whose collection and keys are readable in place.
+/// Only a redefined `get-in` needs the original path vector.
+pub(crate) fn get_in_pair(
+    call: Arc<DirectCall>,
+    coll: Operand,
+    row: Operand,
+    col: Operand,
+) -> Exec {
+    let c = Site::new(call);
+    Box::new(move |ev, f| {
+        let coll = coll.read(f, None);
+        let row = row.read(f, None);
+        let col = col.read(f, None);
+        if !c.valid(ev) {
+            let path = Value::Vector(clj_value::Vector::from_vec(vec![row.clone(), col.clone()]));
+            return native(ev, &c, smallvec![coll.clone(), path]);
+        }
+        if let Some(v) = lookup_matrix_cell(coll, row, col) {
+            return Ok(v);
+        }
+        let Some(inner) = crate::coll::lookup_present(ev, coll, row).map_err(|e| ev.throw(e))?
+        else {
+            return Ok(Value::Nil);
+        };
+        Ok(crate::coll::lookup_present(ev, &inner, col)
+            .map_err(|e| ev.throw(e))?
+            .unwrap_or(Value::Nil))
+    })
+}
+
+/// `(get-in coll [k ...])` / `(get-in coll [k ...] not-found)` over a
+/// vector-literal path (#277): the keys evaluate as operands (in the
+/// JVM's order: collection, keys, not-found) and the lookups nest, so no
+/// path vector is built or stepped per call. A redefined `get-in` (an
+/// invalid site) gets its vector and is called through the var.
+pub(crate) fn get_in_literal(
+    call: Arc<DirectCall>,
+    coll: Exec,
+    keys: Vec<Exec>,
+    nf: Option<Exec>,
+) -> Exec {
+    let c = Site::new(call);
+    Box::new(move |ev, f| {
+        let mut cur = coll(ev, f)?;
+        let ks = eval_literal_keys(ev, f, &keys)?;
+        let nf = match &nf {
+            Some(e) => Some(e(ev, f)?),
+            None => None,
+        };
+        if !ev.site_direct_valid(c.sid, &c.call) {
+            let path = Value::Vector(clj_value::Vector::from_vec(ks.into_vec()));
+            let mut args: SmallVec<[Value; 4]> = smallvec![cur, path];
+            args.extend(nf);
+            return native(ev, &c, args);
+        }
+        if let [row, col] = ks.as_slice() {
+            if let Some(cell) = lookup_matrix_cell(&cur, row, col) {
+                return Ok(cell);
+            }
+        }
+        for k in &ks {
+            match crate::coll::lookup_present(ev, &cur, k).map_err(|e| ev.throw(e))? {
+                Some(v) => cur = v,
+                None => return Ok(nf.unwrap_or(Value::Nil)),
+            }
+        }
+        Ok(cur)
+    })
+}
+
+/// Move a pair collection out of its slot: a computed form ran
+/// first (its value is `m`), a last-use register moves, anything
+/// else evaluates.
+#[inline]
+fn pair_take_coll(
+    coll: &Coll,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    m: Value,
+) -> Result<Value, Signal> {
+    match coll {
+        Coll::Take(r) => Ok(std::mem::replace(&mut f.regs[*r], Value::Nil)),
+        Coll::Read(o) => o.eval(ev, f),
+        Coll::Exec(_) => Ok(m),
+    }
+}
+
+/// A redefined pair site: the path vector is built from pre-take
+/// reads and the call goes through the var.
+#[inline]
+fn pair_invalid(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    c: &Site,
+    coll: &Coll,
+    keys: (&Operand, &Operand),
+    m: Value,
+    v: Value,
+) -> Result<Value, Signal> {
+    let rk = keys.0.read(f, None).clone();
+    let ck = keys.1.read(f, None).clone();
+    let path = Value::Vector(clj_value::Vector::from_vec(vec![rk, ck]));
+    let m = pair_take_coll(coll, ev, f, m)?;
+    native(ev, c, smallvec![m, path, v])
+}
+
+/// The pair update once the site is valid and the indexes are out:
+/// an in-place matrix cell hit, else the general keyed path over
+/// re-read values (the compiler keeps aliasing keys on the general
+/// literal path, so the take nilled no key register).
+#[inline]
+fn pair_update(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    row: &Operand,
+    col: &Operand,
+    mut m: Value,
+    mut v: Value,
+    idx: Option<(usize, usize)>,
+) -> Result<Value, Signal> {
+    if let Some((r, c)) = idx {
+        if crate::vm_intrinsics::assoc_matrix_cell_idx(&mut m, r, c, &mut v) {
+            return Ok(m);
+        }
+    }
+    let ks = [row.read(f, None).clone(), col.read(f, None).clone()];
+    crate::coll::assoc_in_keys(ev, m, &ks, v).map_err(|e| ev.throw(e))
+}
+
+/// `(assoc-in coll [k1 k2] v)` with local or literal keys (#277):
+/// like [`get_in_pair`], the keys read in place instead of running
+/// key closures per call, while a last-use collection register
+/// still moves out for the in-place matrix update. A computed
+/// collection runs first, as in [`assoc_in_literal`]; a redefined
+/// `assoc-in` gets its path vector and is called through the var.
+pub(crate) fn assoc_in_pair(
+    call: Arc<DirectCall>,
+    coll: Operand,
+    row: Operand,
+    col: Operand,
+    val: Exec,
+) -> Exec {
+    let c = Site::new(call);
+    let coll = Coll::from(coll);
+    Box::new(move |ev, f| {
+        let m = match &coll {
+            Coll::Exec(e) => e(ev, f)?,
+            _ => Value::Nil,
+        };
+        // The value before the move: it may read the collection's
+        // register. The keys are pure local/literal reads, so
+        // running them after is unobservable.
+        let v = val(ev, f)?;
+        // Only indexes cross the take: values re-read intact below.
+        if !ev.site_direct_valid(c.sid, &c.call) {
+            return pair_invalid(ev, f, &c, &coll, (&row, &col), m, v);
+        }
+        let rk = row.read(f, None);
+        let ck = col.read(f, None);
+        let idx = crate::vm_intrinsics::index(rk)
+            .and_then(|r| crate::vm_intrinsics::index(ck).map(|c| (r, c)));
+        let m = pair_take_coll(&coll, ev, f, m)?;
+        pair_update(ev, f, &row, &col, m, v, idx)
+    })
+}
+
+/// `(assoc-in coll [k ...] v)` over a vector-literal path (#277): like
+/// the update ops (a last-use collection register moves out, so unique
+/// nests update in place), with the keys as operands, so no path vector
+/// is built or stepped per call. A redefined `assoc-in` (an invalid site)
+/// gets its vector and is called through the var.
+pub(crate) fn assoc_in_literal(
+    call: Arc<DirectCall>,
+    coll: Operand,
+    keys: Vec<Exec>,
+    val: Exec,
+) -> Exec {
+    let c = Site::new(call);
+    let coll = Coll::from(coll);
+    Box::new(move |ev, f| {
+        let mut m = match &coll {
+            Coll::Exec(e) => e(ev, f)?,
+            _ => Value::Nil,
+        };
+        let ks = eval_literal_keys(ev, f, &keys)?;
+        let v = val(ev, f)?;
+        match &coll {
+            Coll::Take(r) => m = std::mem::replace(&mut f.regs[*r], Value::Nil),
+            Coll::Read(o) => m = o.eval(ev, f)?,
+            Coll::Exec(_) => {}
+        }
+        if !ev.site_direct_valid(c.sid, &c.call) {
+            let path = Value::Vector(clj_value::Vector::from_vec(ks.into_vec()));
+            return native(ev, &c, smallvec![m, path, v]);
+        }
+        crate::coll::assoc_in_keys(ev, m, &ks, v).map_err(|e| ev.throw(e))
+    })
+}
+
 /// The update ops by core name and arg count.
 /// An update-op table row: core name, arg count, code constructor.
 type UpdRow = (&'static str, usize, UpdCtor);
@@ -1127,6 +1541,16 @@ const UPDATES: &[UpdRow] = &[
     ("pop", 1, upd::<Pop>),
     ("next", 1, upd::<Next>),
     ("rest", 1, upd::<Rest>),
+];
+
+/// The [`UPDATES`] name/arity pairs alone, for [`is_update_op`]
+/// (see [`NARY_NAMES`]).
+const UPDATES_SHAPES: &[(&str, usize)] = &[
+    ("assoc", 3),
+    ("conj", 2),
+    ("pop", 1),
+    ("next", 1),
+    ("rest", 1),
 ];
 
 /// An update op's code constructor (see [`upd`]).
@@ -1150,19 +1574,30 @@ pub(crate) fn update_ctor(call: &DirectCall) -> Option<UpdCtor> {
 }
 
 /// Whether `call` compiles as an update op (see [`update_ctor`]).
+/// Whether a core op of `argc` arguments has update code:
+/// [`update_ctor`] without building it (see [`NARY_NAMES`]).
+pub(crate) fn is_update_op(name: &str, argc: usize) -> bool {
+    if UPDATES_SHAPES.contains(&(name, argc)) {
+        return true;
+    }
+    match name {
+        "assoc" if argc >= 5 && argc % 2 == 1 => true,
+        "assoc-in" if argc == 3 => true,
+        "update" | "update-in" if argc >= 3 => true,
+        "transient" | "persistent!" if argc == 1 => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn update_order(call: &DirectCall) -> bool {
-    update_ctor(call).is_some()
+    core_name(call).is_some_and(|name| is_update_op(name, call.args.len()))
 }
 
 /// An update op's code over its compiled operands (the collection
 /// operand a last-use register moves out).
 pub(crate) fn update_code(ctor: UpdCtor, site: Arc<DirectCall>, mut ops: Vec<Operand>) -> Exec {
     let rest = ops.split_off(1);
-    let coll = match ops.pop().expect("the collection operand") {
-        Operand::Loc(Loc::Reg(r), true) => Coll::Take(r),
-        Operand::Exec(e) => Coll::Exec(e),
-        other => Coll::Read(other),
-    };
+    let coll = Coll::from(ops.pop().expect("the collection operand"));
     ctor(Site::new(site), coll, rest)
 }
 
@@ -1362,6 +1797,9 @@ pub(crate) fn apply_update3(args: &mut [Value]) -> Option<Value> {
 /// 4 args `[coll, k1, k2, v]`.
 pub(crate) fn apply_assoc_in2(args: &mut [Value]) -> Option<Value> {
     let [coll, k1, k2, v] = args else { return None };
+    if crate::vm_intrinsics::assoc_matrix_cell(coll, k1, k2, v) {
+        return Some(take(coll));
+    }
     match try_step_in2(take(coll), k1, |inner| try_assoc_leaf(inner, k2, v)) {
         Ok(out) => Some(out),
         Err(orig) => {
@@ -1490,7 +1928,7 @@ pub(crate) enum InPlace {
 
 impl InPlace {
     #[inline(always)]
-    fn get<'v>(&'v self, f: &'v Frame<'_>) -> &'v Value {
+    pub(crate) fn get<'v>(&'v self, f: &'v Frame<'_>) -> &'v Value {
         match self {
             InPlace::Reg(r) => &f.regs[*r],
             InPlace::Up(u) => &f.up[*u],
@@ -1569,6 +2007,74 @@ pub(crate) fn assoc_conj_in_cell(cell: &clj_value::Transient, i: usize, xv: &mut
     ok
 }
 
+/// The fused `(conj (disj h k) v)` over a sorted set (see
+/// `Compiler::try_conj_disj`): one guard for both vars, then one
+/// removal plus one insertion. Anything else (invalid sites, a
+/// non-sorted `h`) runs the generic code; a moved `h` is restored
+/// first so the generic re-reads it.
+pub(crate) fn conj_disj_code(
+    sites: [Site; 2],
+    h: Operand,
+    k: PureSrc,
+    v: PureSrc,
+    restore: Option<usize>,
+    generic: Exec,
+) -> Exec {
+    let conj_span = sites[0].call.span;
+    let disj_span = sites[1].call.span;
+    Box::new(move |ev, f| {
+        if !sites.iter().all(|s| s.valid(ev)) {
+            return generic(ev, f);
+        }
+        let h = h.eval(ev, f)?;
+        let k = k.value(f);
+        let v = v.value(f);
+        match h {
+            Value::Set(s) if s.is_sorted() => {
+                let kpos = crate::coll::conj_disj_kpos(ev, &s, &k)
+                    .map_err(|e| ev.with_native_span(disj_span, |ev| ev.throw(e)))?;
+                crate::coll::sorted_conj_disj_at(ev, s, kpos, v)
+                    .map(Value::Set)
+                    .map_err(|e| ev.with_native_span(conj_span, |ev| ev.throw(e)))
+            }
+            other => {
+                if let Some(r) = restore {
+                    f.regs[r] = other;
+                }
+                generic(ev, f)
+            }
+        }
+    })
+}
+
+/// A fused `(= local "lit")` chain over one local (see
+/// `Compiler::try_cond_dispatch`): one guard and one read, then
+/// the literals in order; a non-string matches nothing. Anything
+/// else runs the generic code. Bodies and tails are shared (not
+/// recompiled) between the fused arms and the generic fallback.
+pub(crate) fn cond_dispatch_code(
+    site: Site,
+    local: InPlace,
+    arms: Vec<(Arc<str>, Arc<Exec>)>,
+    els: Arc<Exec>,
+    generic: Arc<Exec>,
+) -> Exec {
+    Box::new(move |ev, f| {
+        if !site.valid(ev) {
+            return generic(ev, f);
+        }
+        let Value::Str(s) = local.get(f) else {
+            return els(ev, f);
+        };
+        for (lit, body) in &arms {
+            if s.as_bytes() == lit.as_bytes() {
+                return body(ev, f);
+            }
+        }
+        els(ev, f)
+    })
+}
+
 #[inline]
 fn assoc_conj_hit(t: &Value, k: &Value, x: &PureSrc, f: &Frame<'_>) -> bool {
     let (Value::Transient(cell), Value::Int(n)) = (t, k) else {
@@ -1593,6 +2099,18 @@ impl Upd for Conj {
             Value::Vector(v) => Some(Value::Vector(v.push_back(take(x)))),
             Value::List(l) => Some(Value::List(l.push_front(take(x)))),
             Value::Nil => Some(Value::List(clj_value::List::from_vec(vec![take(x)]))),
+            // A uniquely held queue (#277) grows in place; a shared
+            // one takes the persistent native.
+            Value::Extension(mut e) => match crate::coll::queue_mut(&mut e) {
+                Some(q) => {
+                    q.push_mut(take(x));
+                    Some(Value::Extension(e))
+                }
+                None => {
+                    *coll = Value::Extension(e);
+                    None
+                }
+            },
             Value::Set(s) if !s.is_sorted() && crate::vm_intrinsics::is_scalar_key(x) => {
                 Some(Value::Set(s.insert(take(x))))
             }
@@ -1755,6 +2273,15 @@ macro_rules! pred1 {
 op2!(Add, |a, b| arith(a, b, i64::checked_add, |x, y| x + y));
 op2!(Sub, |a, b| arith(a, b, i64::checked_sub, |x, y| x - y));
 op2!(Mul, |a, b| arith(a, b, i64::checked_mul, |x, y| x * y));
+// A `Double` on either side divides as `f64`, like the native; two
+// longs answer an exact quotient inline (a ratio, `MIN`, or the zero
+// divisor take the native).
+op2!(Div, |a, b| arith(
+    a,
+    b,
+    |x, y| (y != 0 && x != i64::MIN && y != i64::MIN && x % y == 0).then(|| x / y),
+    |x, y| x / y
+));
 cmp2!(Lt, |a, b| compare(a, b, |x, y| x < y, |x, y| x < y));
 cmp2!(Lte, |a, b| compare(a, b, |x, y| x <= y, |x, y| x <= y));
 cmp2!(Gt, |a, b| compare(a, b, |x, y| x > y, |x, y| x > y));
@@ -2287,7 +2814,24 @@ pub(crate) struct CompareNum;
 impl Op2 for CompareNum {
     #[inline(always)]
     fn apply(a: &Value, b: &Value) -> Option<Value> {
-        crate::core::compare_long_double(a, b).map(|o| Value::Int(o as i64))
+        if let Some(o) = crate::core::compare_long_double(a, b) {
+            return Some(Value::Int(o as i64));
+        }
+        // Vectors compare length-first, then packed slices, like
+        // `compare_vectors` (anything else runs the native).
+        let (Value::Vector(x), Value::Vector(y)) = (a, b) else {
+            return None;
+        };
+        if x.len() != y.len() {
+            return Some(Value::Int(x.len().cmp(&y.len()) as i64));
+        }
+        if let (Some(xs), Some(ys)) = (x.as_flat_ints(), y.as_flat_ints()) {
+            return Some(Value::Int(xs.cmp(ys) as i64));
+        }
+        if let (Some(xs), Some(ys)) = (x.as_flat_doubles(), y.as_flat_doubles()) {
+            return Some(Value::Int(crate::core::compare_f64_slices(xs, ys) as i64));
+        }
+        None
     }
 }
 
@@ -2326,7 +2870,8 @@ impl Op1 for Peek {
             } else {
                 x.get(x.len() - 1).unwrap_or(Value::Nil)
             }),
-            _ => None,
+            // A queue's front item (#277).
+            _ => crate::coll::as_queue(a).map(clj_value::QueueValue::peek),
         }
     }
 }
@@ -2343,6 +2888,17 @@ impl Upd for Pop {
             Value::Vector(x) if !x.is_empty() && x.meta().is_none() => {
                 x.drop_last_owned().map(Value::Vector)
             }
+            // A uniquely held queue (#277) drops its front in place.
+            Value::Extension(mut e) => match crate::coll::queue_mut(&mut e) {
+                Some(q) => {
+                    q.pop_mut();
+                    Some(Value::Extension(e))
+                }
+                None => {
+                    *coll = Value::Extension(e);
+                    None
+                }
+            },
             other => {
                 *coll = other;
                 None
@@ -2629,6 +3185,62 @@ impl Op3 for Aset {
     }
 }
 
+/// `subvec` over two indices (#277): the native's own
+/// [`crate::coll::subvec3`] answered inline, without the general call's
+/// argument buffer; anything it rejects runs the native for its error.
+pub(crate) struct Subvec3;
+
+impl Op3 for Subvec3 {
+    #[inline(always)]
+    fn apply(a: &Value, b: &Value, c: &Value) -> Option<Value> {
+        crate::coll::subvec3(a, b, c).ok()
+    }
+}
+
+/// `(subvec v start)` over a vector or subvector: [`Subvec3`] to its
+/// count (anything else counts through the native).
+pub(crate) struct Subvec2;
+
+impl Op2 for Subvec2 {
+    #[inline(always)]
+    fn apply(a: &Value, b: &Value) -> Option<Value> {
+        let n = match a {
+            Value::Vector(v) => v.len(),
+            Value::Extension(e) => e
+                .as_any()
+                .downcast_ref::<clj_value::SubVectorValue>()?
+                .len(),
+            _ => return None,
+        };
+        crate::coll::subvec3(a, b, &Value::Int(i64::try_from(n).ok()?)).ok()
+    }
+}
+
+/// `(range end)` over a long: the native's own `LongRange` (#277),
+/// without the general call; anything else runs the native.
+pub(crate) struct Range1;
+
+impl Op1 for Range1 {
+    #[inline(always)]
+    fn apply(a: &Value) -> Option<Value> {
+        let Value::Int(end) = a else { return None };
+        Some(crate::lazy::long_range(0, *end, 1))
+    }
+}
+
+/// `(range start end)` over longs, like [`Range1`].
+pub(crate) struct Range2;
+
+impl Op2 for Range2 {
+    #[inline(always)]
+    fn apply(a: &Value, b: &Value) -> Option<Value> {
+        let (Value::Int(start), Value::Int(end)) = (a, b) else {
+            return None;
+        };
+        Some(crate::lazy::long_range(*start, *end, 1))
+    }
+}
+
 pub(crate) struct Nth3;
 
 impl Op3 for Nth3 {
@@ -2742,6 +3354,158 @@ mod tests {
         assert_eq!(<Get as Op2>::test(&Value::Nil, &Value::Int(0)), Some(false));
         assert_eq!(<Inc as Op1>::test(&Value::Int(1)), Some(true));
         assert_eq!(<Count as Op1>::test(&Value::Bool(true)), None);
+    }
+
+    #[test]
+    fn division_answers_doubles_inline_and_leaves_longs_to_the_native() {
+        let (int, dbl) = (Value::Int, Value::Double);
+        assert_eq!(Div::apply(&dbl(3.0), &int(2)), Some(dbl(1.5)));
+        assert_eq!(Div::apply(&int(3), &dbl(2.0)), Some(dbl(1.5)));
+        assert_eq!(Div::apply(&dbl(1.0), &dbl(0.0)), Some(dbl(f64::INFINITY)));
+        assert_eq!(Div::apply(&int(6), &int(-2)), Some(int(-3)));
+        assert_eq!(Div::apply(&int(3), &int(2)), None);
+        assert_eq!(Div::apply(&int(3), &int(0)), None);
+        assert_eq!(Div::apply(&int(i64::MIN), &int(-1)), None);
+        assert_eq!(Div::apply(&int(4), &int(i64::MIN)), None);
+        assert_eq!(Div::apply(&Value::Nil, &int(2)), None);
+        // Compiled `/` sites answer exactly like the native, longs
+        // (exact quotients, ratios, the zero divisor) included.
+        let mut eval = crate::boot();
+        eval.eval_source("(defn d2 [a b] (/ a b)) (defn d3 [a b c] (/ a b c))")
+            .unwrap();
+        for src in [
+            "(= (d2 3.0 2) 1.5)",
+            "(= (d2 3 2) 3/2)",
+            "(= (d2 4 2) 2)",
+            "(= (d3 12.0 2 3) 2.0)",
+            "(= (d3 12 2 4) 3/2)",
+            "(Double/isInfinite (d2 1.0 0))",
+            "(= (try (d2 1 0) (catch ArithmeticException _ :err)) :err)",
+            "(= (with-redefs [/ (fn [& _] :div)] (d2 1.0 2)) :div)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn three_operand_folds_and_chains_answer_like_the_native() {
+        // Three operands read in place; a miss anywhere (overflow, a
+        // non-number, a ratio) calls the native on all three, and a
+        // chain stops at its first false pair like the native.
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn a3 [a b c] (+ a b c)) (defn m3 [a b c] (* a b c)) \
+             (defn d3 [a b c] (/ a b c)) (defn lt3 [a b c] (< a b c)) \
+             (defn in3 [a b c] (if (<= a b c) :in :out)) (defn a4 [a b c d] (+ a b c d))",
+        )
+        .unwrap();
+        for src in [
+            "(= (a3 1 2 3) 6)",
+            "(= (a3 1.5 2 (inc 0.5)) 5.0)",
+            "(= (m3 2 3 4) 24)",
+            "(= (d3 12 3 2) 2)",
+            "(= (d3 1 3 2) 1/6)",
+            "(= (a4 1 2 3 4) 10)",
+            "(= (try (a3 9223372036854775807 1 0) (catch ArithmeticException _ :err)) :err)",
+            "(= (try (a3 1 2 \"x\") (catch ClassCastException _ :err)) :err)",
+            "(= [(lt3 1 2 3) (lt3 1 3 2) (lt3 3 1 2)] [true false false])",
+            "(= (lt3 2 1 \"x\") false)",
+            "(= (try (lt3 1 2 \"x\") (catch ClassCastException _ :err)) :err)",
+            "(= [(in3 0 5 9) (in3 0 10 9)] [:in :out])",
+            "(= (with-redefs [+ (fn [& xs] (count xs))] (a3 1 2 3)) 3)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_ops_answer_like_the_native() {
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn r1 [n] (range n)) (defn r2 [a b] (range a b)) \
+             (defn rs [n] (reduce + (map inc (range n))))",
+        )
+        .unwrap();
+        for src in [
+            "(= [(r1 3) (r1 0) (r1 -2)] [[0 1 2] [] []])",
+            "(= (r1 2.5) [0 1 2])",
+            "(= (try (r1 :x) (catch ClassCastException _ :cce)) :cce)",
+            "(= [(r2 2 5) (r2 5 2) (r2 1.5 3)] [[2 3 4] [] [1.5 2.5]])",
+            "(= (rs 4) 10)",
+            "(= (with-redefs [range (fn [& xs] (count xs))] [(r1 3) (r2 1 2)]) [1 2])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_peek_and_empty_answer_inline() {
+        let q = |xs: &[i64]| {
+            let mut q = clj_value::QueueValue::empty();
+            for x in xs {
+                q = q.conj(Value::Int(*x));
+            }
+            Value::Extension(Arc::new(q))
+        };
+        assert_eq!(<Peek as Op1>::apply(&q(&[3, 4])), Some(Value::Int(3)));
+        assert_eq!(<Peek as Op1>::apply(&q(&[])), Some(Value::Nil));
+        assert_eq!(<EmptyP as Op1>::test(&q(&[])), Some(true));
+        assert_eq!(<EmptyP as Op1>::test(&q(&[1])), Some(false));
+        assert_eq!(
+            <Peek as Op1>::apply(&Value::Map(clj_value::new_map())),
+            None
+        );
+    }
+
+    #[test]
+    fn subvec_ops_answer_like_the_native() {
+        // Vectors and subvectors window inline; a bad index or a
+        // non-vector runs the native for its error, and the two-arg form
+        // ends at the count. Computed operands move into the native on a
+        // miss (`=` of two subvecs compares through it).
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn s3 [v a b] (subvec v a b)) (defn s2 [v a] (subvec v a)) \
+             (defn sx [v a] (subvec v (inc a) 3)) (defn sxx [v a] (subvec v 0 (inc a))) \
+             (defn pre [x y n] (= (subvec x 0 n) (subvec y 0 n)))",
+        )
+        .unwrap();
+        for src in [
+            "(= (s3 [1 2 3 4] 1 3) [2 3])",
+            "(= (s3 (s3 [1 2 3 4 5] 1 5) 1 3) [3 4])",
+            "(= (s3 [:a :b] 1 1) [])",
+            "(= (try (s3 [1 2] 1 3) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= (try (s3 '(1 2) 0 1) (catch ClassCastException _ :cce)) :cce)",
+            "(= (s3 (first {:a 1}) 0 1) [:a])",
+            "(= (s2 [1 2 3] 1) [2 3])",
+            "(= (s2 (s2 [1 2 3 4] 1) 2) [4])",
+            "(= (s2 (first {:a 1}) 1) [1])",
+            "(= (try (s2 [1 2] 3) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= (try (s2 #{1} 0) (catch ClassCastException _ :cce)) :cce)",
+            "(= [(sx [1 2 3 4] 0) (sxx [1 2 3] 1)] [[2 3] [1 2]])",
+            "(= (try (sx [1 2] 5) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= (try (sxx [1 2] 5) (catch IndexOutOfBoundsException _ :ioobe)) :ioobe)",
+            "(= [(pre [1 2 3] [1 2 4] 2) (pre [1 2 3] [1 5 3] 2)] [true false])",
+            "(= (with-redefs [subvec (fn [& xs] (count xs))] [(s3 [1] 0 1) (s2 [1] 0)]) [3 2])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
     }
 
     #[test]
@@ -3049,6 +3813,77 @@ mod apply_tests {
     }
 
     #[test]
+    fn specialized_op_names_cover_every_specialized_op() {
+        use super::{
+            BINARY, BINARY_NAMES, NARY, NARY_NAMES, TERNARY, TERNARY_NAMES, UNARY, UNARY_NAMES,
+            UPDATES, UPDATES_SHAPES, is_update_op, is_value_op,
+        };
+        assert_eq!(
+            UNARY_NAMES,
+            UNARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            BINARY_NAMES,
+            BINARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            TERNARY_NAMES,
+            TERNARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            NARY_NAMES,
+            NARY.iter().map(|r| r.0).collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(
+            UPDATES_SHAPES,
+            UPDATES
+                .iter()
+                .map(|r| (r.0, r.1))
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        // The predicates answer what the ctors would build.
+        for (table, argc) in [
+            (UNARY_NAMES, 1),
+            (BINARY_NAMES, 2),
+            (TERNARY_NAMES, 3),
+            (NARY_NAMES, 4),
+        ] {
+            for name in table {
+                assert!(is_value_op(name, argc), "{name}/{argc}");
+            }
+        }
+        assert!(is_value_op("+", 3));
+        assert!(!is_value_op("map", 1));
+        assert!(!is_value_op("map", 2));
+        assert!(!is_value_op("map", 3));
+        assert!(!is_value_op("map", 4));
+        assert!(!is_value_op("+", 0));
+        assert!(!is_value_op("nth", 1));
+        for (name, argc) in UPDATES_SHAPES {
+            assert!(is_update_op(name, *argc), "{name}/{argc}");
+        }
+        for (name, argc, want) in [
+            ("assoc", 5, true),
+            ("assoc", 7, true),
+            ("assoc", 6, false),
+            ("assoc", 4, false),
+            ("assoc-in", 3, true),
+            ("assoc-in", 2, false),
+            ("update", 3, true),
+            ("update", 2, false),
+            ("update-in", 4, true),
+            ("transient", 1, true),
+            ("transient", 2, false),
+            ("persistent!", 1, true),
+            ("conj", 3, false),
+            ("map", 2, false),
+        ] {
+            assert_eq!(is_update_op(name, argc), want, "{name}/{argc}");
+        }
+    }
+
+    #[test]
     fn owned_update_in2_and_swap_in_place_271() {
         use super::{apply_assoc_in2, apply_update_in2, apply_update3, try_swap_in_place};
         use crate::native_abi::{
@@ -3187,6 +4022,22 @@ mod apply_tests {
         );
 
         // Outer vector in try_step_in2
+        let mut owned = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_ints(
+                vec![7],
+            ))])),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Int(8),
+        ];
+        assert_eq!(
+            apply_assoc_in2(&mut owned),
+            Some(Value::Vector(Vector::from_vec(vec![Value::Vector(
+                Vector::from_ints(vec![8])
+            )])))
+        );
+        assert_eq!(owned[0], Value::Nil);
+
         let nested_vec = Value::Vector(Vector::from_vec(vec![
             Value::Vector(Vector::from_vec(vec![Value::Int(7)])),
             Value::Nil,

@@ -18,6 +18,13 @@ use clj_value::Value;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+/// Linux builds allocate through the size-class allocator (#277):
+/// fewer instructions per small block than glibc malloc and no block
+/// headers (see `clj_value::alloc`).
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOC: clj_value::alloc::ClassAlloc = clj_value::alloc::ClassAlloc;
+
 #[derive(Parser)]
 #[command(
     name = "clojure-rs",

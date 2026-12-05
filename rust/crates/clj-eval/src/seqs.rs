@@ -333,7 +333,7 @@ fn native_drop_while(eval: &mut Evaluator, args: &[Value]) -> Result<Value, Nati
 }
 
 fn native_concat(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
-    Ok(concat_thunk(args.to_vec()))
+    Ok(concat_thunk(args))
 }
 
 fn native_cycle(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -582,6 +582,21 @@ pub(crate) fn native_reduce_owned(
     Ok(acc)
 }
 
+fn try_reduce_long_range(
+    eval: &mut Evaluator,
+    f: &Value,
+    acc: &Value,
+    coll: &Value,
+) -> Option<Value> {
+    let hooks = eval.lazy_hooks?;
+    let (start, step, count) = long_range(coll)?;
+    let n = usize::try_from(count).ok()?;
+    if n < 8 {
+        return None;
+    }
+    (hooks.vm_reduce_range)(eval, f, acc, start, step, n)
+}
+
 /// The `reduce` shapes answered before the general walk: an eduction
 /// (`IReduce`-less, completing in 3-arg) and a numeric `(reduce + …)`
 /// over a vector (`None`: walk).
@@ -610,7 +625,9 @@ fn reduce_early(
             ecoll.clone(),
         ));
     }
-    reduce_add_vector(f, (args.len() == 3).then(|| &args[1]), coll).map(Ok)
+    let init = (args.len() == 3).then(|| &args[1]);
+    let scalar = init.and_then(|acc| try_reduce_long_range(eval, f, acc, coll));
+    scalar.or_else(|| reduce_add_vector(f, init, coll)).map(Ok)
 }
 
 /// A long or double operand of [`reduce_add_vector`].
@@ -660,7 +677,7 @@ fn reduce_add_vector(f: &Value, init: Option<&Value>, coll: &Value) -> Option<Va
         return None;
     }
     let Value::Vector(v) = coll else {
-        return None;
+        return crate::lazy::sum_mapped_products(coll, init);
     };
     let mut items = v.iter();
     let first = match init {
@@ -699,6 +716,32 @@ fn reduce_step(
             call_checked_owned(eval, f, step_args)
         }
     }
+}
+
+pub(crate) fn reduce_reversed_vector(
+    eval: &mut Evaluator,
+    f: &Value,
+    mut acc: Value,
+    coll: &Vector,
+) -> Result<Value, NativeError> {
+    if coll.is_empty() {
+        return Ok(acc);
+    }
+    let scalar = coll
+        .as_flat_doubles()
+        .and_then(|items| crate::vm::reduce_reversed_doubles(eval, f, &acc, items));
+    if let Some(result) = scalar {
+        return Ok(result);
+    }
+    let prepared = crate::vm::Prepared::of(f, 2);
+    for index in (0..coll.len()).rev() {
+        let head = coll.get(index).expect("item index is in range");
+        acc = reduce_step(eval, f, prepared.as_ref(), acc, &head)?;
+        if let Some(result) = as_reduced(&acc) {
+            return Ok(result.clone());
+        }
+    }
+    Ok(acc)
 }
 
 fn reduce_kv_step(
@@ -1037,7 +1080,7 @@ fn sort_by_checked(
     Ok(())
 }
 
-/// A stable sort of 64-byte items through an index permutation:
+/// A stable sort of boxed values through an index permutation:
 /// comparisons and the sort's moves traffic in `usize`s, then
 /// each item moves once when the permutation is applied. Small
 /// inputs sort in place. The comparator must be total (the
@@ -1357,8 +1400,41 @@ fn native_sort_by(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
 
 pub(crate) fn native_sort_by_owned(
     eval: &mut Evaluator,
-    mut args: SmallVec<[Value; 4]>,
+    args: SmallVec<[Value; 4]>,
 ) -> Result<Value, NativeError> {
+    Ok(sorted_seq(sort_by_items_owned(eval, args)?))
+}
+
+/// `(sort-by keyfn [comp] coll)` as sorted items (projection,
+/// then cached keys, then per-comparison — shared by the seq
+/// and vector returns).
+/// `sort_by_items_owned` fast paths under the default comparator:
+/// projected integer keys, else cached keys for longer runs with a
+/// pure keyfn (one call per item beats per-comparison calls from
+/// about eight items up; below that the key vector costs more than
+/// the comparisons it saves). `Some` (hit or error) finishes the
+/// sort.
+fn sort_default_fast(
+    eval: &mut Evaluator,
+    keyfn: &Value,
+    default_compare: bool,
+    items: &mut [Value],
+) -> Option<Result<(), NativeError>> {
+    if default_compare && sort_integer_keys(eval, keyfn, items).is_some() {
+        return Some(Ok(()));
+    }
+    if default_compare && items.len() >= 8 && pure_keyfn(keyfn) {
+        // The guards pin `Some` (comparator valid, long run):
+        // `None` only routes through the unguarded entry below.
+        return cached_sort_by_items(eval, keyfn, items);
+    }
+    None
+}
+
+fn sort_by_items_owned(
+    eval: &mut Evaluator,
+    mut args: SmallVec<[Value; 4]>,
+) -> Result<Vec<Value>, NativeError> {
     check_arity("clojure.core/sort-by", &args, &[2, 3])?;
     let keyfn = args[0].clone();
     let comp = if args.len() == 2 {
@@ -1373,8 +1449,12 @@ pub(crate) fn native_sort_by_owned(
     // `compare` as `jvm_compare` itself (each was a checked general
     // call, three per comparison).
     let key = crate::vm::Prepared::of(&keyfn, 1);
-    let cmp = crate::vm::Prepared::of(&comp, 2);
     let default_compare = is_core_fn(&comp, "clojure.core/compare");
+    if let Some(result) = sort_default_fast(eval, &keyfn, default_compare, &mut items) {
+        result?;
+        return Ok(items);
+    }
+    let cmp = crate::vm::Prepared::of(&comp, 2);
     sort_by_checked(&mut items, |a, b| {
         // `(comp (keyfn x) (keyfn y))` directly (the keyfn runs per
         // comparison; no int mapping).
@@ -1386,7 +1466,56 @@ pub(crate) fn native_sort_by_owned(
         let r = sort_cmp(eval, cmp.as_ref(), &comp, &ka, &kb)?;
         afunction_order(r, || sort_cmp(eval, cmp.as_ref(), &comp, &kb, &ka))
     })?;
-    Ok(sorted_seq(items))
+    Ok(items)
+}
+
+/// `(sort-by keyfn [comp] coll)` as a sorted vector (no lazy
+/// seq between the sort and its realization).
+pub(crate) fn sort_by_vector(
+    eval: &mut Evaluator,
+    args: SmallVec<[Value; 4]>,
+) -> Result<Value, NativeError> {
+    let items = sort_by_items_owned(eval, args)?;
+    if matches!(items.first(), Some(Value::Str(_))) {
+        // The standard collector may pack an initial run of strings.
+        return collect_packed(eval, sorted_seq(items))
+            .map(Value::Vector)
+            .map_err(signal_to_native);
+    }
+    Ok(Value::Vector(Vector::from_vec(items)))
+}
+
+/// A stable sort with integer or integer vector keys. Every key
+/// must project successfully before the first item moves.
+fn sort_integer_keys(eval: &mut Evaluator, key: &Value, items: &mut [Value]) -> Option<()> {
+    // Scalar keys plus an index sort beat per-comparison calls
+    // down to pairs (no keyfn calls at all once tiered up).
+    if items.len() < 2 {
+        return None;
+    }
+    let projection = crate::vm::SortProjection::compile(eval, key)?;
+    if projection.is_scalar() {
+        sort_projected::<1>(eval, &projection, items)
+    } else {
+        sort_projected::<4>(eval, &projection, items)
+    }
+}
+
+fn sort_projected<const N: usize>(
+    eval: &mut Evaluator,
+    projection: &crate::vm::SortProjection<'_>,
+    items: &mut [Value],
+) -> Option<()> {
+    let snapshot = eval.direct_snapshot();
+    let keys = items
+        .iter()
+        .map(|item| projection.key::<N>(eval, item))
+        .collect::<Option<Vec<_>>>()?;
+    (eval.direct_snapshot() == snapshot).then(|| {
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by_key(|&i| keys[i]);
+        permute(items, &mut order);
+    })
 }
 
 /// `(keyfn x)` for `sort-by`: the prepared callee when the keyfn has one
@@ -1425,6 +1554,138 @@ fn sort_cmp(
 /// something else).
 fn is_core_fn(f: &Value, display: &str) -> bool {
     crate::ext::as_native(f).is_some_and(|n| &*n.display == display)
+}
+
+/// Whether a sort-by keyfn body is observably pure (locals, literals,
+/// metadata-free vector literals, and non-calling core fns only), so
+/// calling it once per item instead of per comparison cannot change
+/// the sort (#277). Deliberately narrow: anything else (closures
+/// over effectful calls, control flow, interop) keeps the general
+/// path. Shared by the interpreter fallback and AOT lowering.
+pub fn is_pure_sort_key(body: &[crate::expr::Expr]) -> bool {
+    let [one] = body else {
+        return false;
+    };
+    pure_sort_expr(one)
+}
+
+/// Out of line (like `clone_item` in `clj-bc`): fully inlined, its
+/// regions dissolve into callers and llvm-cov records nothing.
+#[inline(never)]
+fn pure_sort_expr(e: &crate::expr::Expr) -> bool {
+    use crate::expr::Expr;
+    match e {
+        Expr::Local(_) | Expr::Literal(_) => true,
+        Expr::VecLit(items, None) => items.iter().all(pure_sort_expr),
+        // Reads and arithmetic with no user code, rebinding, or IO
+        // surface (deliberately narrow).
+        Expr::DirectNative(call) => {
+            call.var.sym.namespace() == Some("clojure.core")
+                && matches!(
+                    call.var.sym.name(),
+                    "nth"
+                        | "get"
+                        | "+"
+                        | "-"
+                        | "*"
+                        | "/"
+                        | "quot"
+                        | "rem"
+                        | "mod"
+                        | "inc"
+                        | "dec"
+                        | "min"
+                        | "max"
+                        | "long"
+                        | "int"
+                        | "double"
+                )
+                && call.args.iter().all(pure_sort_expr)
+        }
+        _ => false,
+    }
+}
+
+/// The fast paths of [`native_sort_by_owned`]: scalar projection
+/// first, then cached keys for pure but unprojectable keyfns
+/// (`None`: sort generally).
+/// Cached keys over already-collected items: one keyfn call per
+/// item, then a stable index sort (`None` revalidates the
+/// comparator root or the size gate).
+fn cached_sort_by_items(
+    eval: &mut Evaluator,
+    keyfn: &Value,
+    items: &mut [Value],
+) -> Option<Result<(), NativeError>> {
+    let comp = deref_core(eval, "compare");
+    if !is_core_fn(&comp, "clojure.core/compare") {
+        return None;
+    }
+    if items.len() < 8 {
+        return None;
+    }
+    let key = crate::vm::Prepared::of(keyfn, 1);
+    // No snapshot check: a pure keyfn cannot rebind mid-sort (the
+    // allowlist has no rebinding surface and evaluation is
+    // single-threaded), and the comparator root was just validated.
+    let mut keys = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        match sort_key(eval, key.as_ref(), keyfn, item) {
+            Ok(k) => keys.push(k),
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let mut err: Option<NativeError> = None;
+    order.sort_by(|&a, &b| {
+        if err.is_some() {
+            return Ordering::Equal;
+        }
+        match jvm_compare(&keys[a], &keys[b]) {
+            Ok(o) => o,
+            Err(e) => {
+                err = Some(e);
+                Ordering::Equal
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Some(Err(e));
+    }
+    permute(items, &mut order);
+    Some(Ok(()))
+}
+
+fn pure_keyfn(keyfn: &Value) -> bool {
+    let Some((code, _)) = crate::vm::fixed_target(keyfn, 1) else {
+        return false;
+    };
+    // Symbol params only: a destructuring bind runs outside the body
+    // and is not purity-checked (an `:or` default could call out).
+    code.fun
+        .source
+        .iter()
+        .find(|a| {
+            matches!(a.fixed.as_slice(), [crate::expr::Pattern::Symbol(_)]) && a.rest.is_none()
+        })
+        .is_some_and(|a| is_pure_sort_key(&a.body))
+}
+
+/// `(sort-by keyfn coll)` over cached keys: one keyfn call per item,
+/// then a stable index sort by the default comparator (#277). `None`
+/// (small inputs or a rebound `compare`) takes the general path;
+/// `Some(Err)` is a user error from the keyfn, the collection, or
+/// the comparator. The caller guarantees a pure keyfn.
+pub fn cached_sort_by_owned(
+    eval: &mut Evaluator,
+    keyfn: Value,
+    coll: Value,
+) -> Option<Result<Value, NativeError>> {
+    let mut items = match crate::lazy::collect_all(eval, coll) {
+        Ok(items) => items,
+        Err(e) => return Some(Err(signal_to_native(e))),
+    };
+    cached_sort_by_items(eval, &keyfn, &mut items).map(|r| r.map(|()| sorted_seq(items)))
 }
 
 fn native_dorun(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -1561,6 +1822,11 @@ pub(crate) fn native_mapv_owned(
     {
         if let Some(res) = try_mapv_parse_long(&inputs[0]) {
             return Ok(res);
+        }
+    }
+    if let [input] = inputs.as_slice() {
+        if let Some(parsed) = crate::classemu::try_mapv_static_parse(eval, &args[0], input) {
+            return Ok(parsed);
         }
     }
     // One input under a VM/native fn walks it in place (#226): no lazy map
@@ -1912,35 +2178,87 @@ fn some_fn_rest_by_pred(
 }
 
 fn native_max_key(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
-    check_min_arity("clojure.core/max-key", args, 2)?;
-    let k = args[0].clone();
-    let mut best = args[1].clone();
-    let mut kbest = call_checked(eval, &k, std::slice::from_ref(&best))?;
-    for cand in &args[2..] {
-        let kcand = call_checked(eval, &k, std::slice::from_ref(cand))?;
-        let ge = deref_core(eval, ">=");
-        if call_checked(eval, &ge, &[kcand.clone(), kbest.clone()])?.is_truthy() {
-            best = cand.clone();
-            kbest = kcand;
-        }
-    }
-    Ok(best)
+    key_extremum(eval, args, "clojure.core/max-key", ">=")
 }
 
 fn native_min_key(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
-    check_min_arity("clojure.core/min-key", args, 2)?;
-    let k = args[0].clone();
-    let mut best = args[1].clone();
-    let mut kbest = call_checked(eval, &k, std::slice::from_ref(&best))?;
+    key_extremum(eval, args, "clojure.core/min-key", "<=")
+}
+
+fn key_extremum(
+    eval: &mut Evaluator,
+    args: &[Value],
+    name: &str,
+    compare: &'static str,
+) -> Result<Value, NativeError> {
+    check_min_arity(name, args, 2)?;
+    let key = &args[0];
+    let first = &args[1];
+    let mut best = (
+        first.clone(),
+        call_checked(eval, key, std::slice::from_ref(first))?,
+    );
     for cand in &args[2..] {
-        let kcand = call_checked(eval, &k, std::slice::from_ref(cand))?;
-        let le = deref_core(eval, "<=");
-        if call_checked(eval, &le, &[kcand.clone(), kbest.clone()])?.is_truthy() {
-            best = cand.clone();
-            kbest = kcand;
-        }
+        consider_key(eval, key, cand, compare, &mut best)?;
     }
-    Ok(best)
+    Ok(best.0)
+}
+
+fn consider_key(
+    eval: &mut Evaluator,
+    key: &Value,
+    candidate: &Value,
+    compare: &'static str,
+    best: &mut (Value, Value),
+) -> Result<(), NativeError> {
+    let k = call_checked(eval, key, std::slice::from_ref(candidate))?;
+    let cmp = deref_core(eval, compare);
+    if call_checked(eval, &cmp, &[k.clone(), best.1.clone()])?.is_truthy() {
+        *best = (candidate.clone(), k);
+    }
+    Ok(())
+}
+
+/// Apply a key extremum to a counted range without materializing the
+/// spread. The immutable range has no effects to run before the key fn.
+pub(crate) fn apply_key_extremum(
+    eval: &mut Evaluator,
+    args: &[Value],
+) -> Option<Result<Value, NativeError>> {
+    let [f, key, range] = args else {
+        return None;
+    };
+    let crate::ext::NativeTarget::Ptr(f) = crate::ext::as_native(f)?.func else {
+        return None;
+    };
+    let compare = if std::ptr::fn_addr_eq(f, native_max_key as crate::ns::NativeFnPtr) {
+        ">="
+    } else if std::ptr::fn_addr_eq(f, native_min_key as crate::ns::NativeFnPtr) {
+        "<="
+    } else {
+        return None;
+    };
+    let (start, step, count) = long_range(range)?;
+    let count = usize::try_from(count).ok().filter(|&n| n > 0)?;
+    Some(key_extremum_range(eval, key, compare, start, step, count))
+}
+
+fn key_extremum_range(
+    eval: &mut Evaluator,
+    key: &Value,
+    compare: &'static str,
+    start: i64,
+    step: i64,
+    count: usize,
+) -> Result<Value, NativeError> {
+    let first = Value::Int(start);
+    let mut best = (first.clone(), call_checked(eval, key, &[first])?);
+    let mut next = start;
+    for _ in 1..count {
+        next = next.wrapping_add(step);
+        consider_key(eval, key, &Value::Int(next), compare, &mut best)?;
+    }
+    Ok(best.0)
 }
 
 fn native_comp(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -2213,14 +2531,26 @@ pub(crate) fn native_some_owned(
     };
     let mut found = Value::Nil;
     let prep = crate::vm::Prepared::of(&pred, 1);
-    walk_seq(eval, coll, |eval, head| {
+    let mut visit = |eval: &mut Evaluator, head: &Value| {
         let r = call_pred1(eval, &pred, prep.as_ref(), head)?;
         if r.is_truthy() {
             found = r;
             return Ok(Walk::Stop);
         }
         Ok(Walk::Continue)
-    })?;
+    };
+    if let Value::Map(map) = coll {
+        // Walk entries in seq order. An early hit never constructs
+        // the remaining entries or a sequence over them.
+        for (key, value) in map.iter() {
+            let entry = clj_value::map_entry(key.clone(), value.clone());
+            if matches!(visit(eval, &entry)?, Walk::Stop) {
+                break;
+            }
+        }
+    } else {
+        walk_seq(eval, coll, visit)?;
+    }
     Ok(found)
 }
 

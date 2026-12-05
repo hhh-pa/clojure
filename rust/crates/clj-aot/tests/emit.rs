@@ -1508,6 +1508,80 @@ fn native_emit_ir_fuses_filter_some_and_in2_moves_271() {
 }
 
 #[test]
+fn native_emit_ir_binds_kv_items_strictly() {
+    // `[k v]` items read a map entry's key and value directly; vector
+    // and range items unpack through `nth` in the same loop. The report
+    // pins native lowering (a failure would embed the source instead).
+    let ir = tmp("kv-items.ll");
+    let source = "\
+(defn kv-some [m x] (some (fn [[k v]] (when (= v x) k)) m))
+(defn kv-sum [m] (reduce (fn [n [k v]] (+ n k v)) 0 m))
+(defn kv-firsts [xs] (mapv (fn [[a b]] a) xs))
+(println (kv-some {:a 1} 1) (kv-sum {1 2}) (kv-firsts [[1 2]]))
+";
+    let report = clj_aot::build_str(
+        source,
+        "f.clj",
+        &tmp("nope-kv-items"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    assert!(!report.contains("(native:"), "{report}");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    for name in ["user_kv_some(", "user_kv_sum(", "user_kv_firsts("] {
+        let body = text
+            .split("\ndefine ")
+            .find(|d| d.contains(name))
+            .expect(name);
+        assert_eq!(general_paths(body), 1, "{body}");
+        assert!(body.contains("@rt_n_vec_item_kv("), "{body}");
+    }
+}
+
+#[test]
+fn native_emit_ir_inlines_destructured_accumulator_patterns() {
+    let ir = tmp("fold-pattern.ll");
+    let source = "\
+(defn fixed-fold [xs]
+  (reduce (fn [[q d] x] [(conj q x) (+ d x)]) [[] 0] xs))
+(defn rest-fold [xs]
+  (reduce (fn [[d & more] x] [(+ d x) more]) [0] xs))
+(println (fixed-fold [1 2]) (rest-fold [1 2]))
+";
+    clj_aot::build_str(
+        source,
+        "f.clj",
+        &tmp("nope-fold-pattern"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    let fixed = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_fixed_fold("))
+        .expect("fixed fold");
+    assert_eq!(general_paths(fixed), 1, "{fixed}");
+    let rest = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_rest_fold("))
+        .expect("rest fold");
+    // A rest pattern binds through a seq per step, inline too.
+    assert_eq!(general_paths(rest), 1, "{rest}");
+}
+
+#[test]
 fn native_emit_ir_plans_range_loops_directly_271() {
     let ir = tmp("range-plans.ll");
     clj_aot::build_str(
@@ -1612,7 +1686,7 @@ fn native_emit_ir_lowers_double_scalar_loops_and_gvec_271() {
            (loop [i 0 acc 0.0]\n\
              (if (< i n)\n\
                (let [x (nth xs i)\n\
-                     y (nth (nth mat 0) i)\n\
+                     y (get-in mat [0 i])\n\
                      a (+ (- (* x G_SCALE) G_SCALE) *dyn-bias*)\n\
                      b (/ (inc (dec (- a))) 2.0)\n\
                      m (min (max b 0.0) 10.0)\n\
@@ -1650,6 +1724,7 @@ fn native_emit_ir_lowers_double_scalar_loops_and_gvec_271() {
         .find(|d| d.contains("user_fp_loop("))
         .expect("fp-loop fn");
     assert!(fp_body.contains("sc_nth_gvec"), "{fp_body}");
+    assert!(fp_body.contains("sc_nth2_ok"), "{fp_body}");
     assert!(fp_body.contains("@rt_n_math_log"), "{fp_body}");
     assert!(fp_body.contains("@rt_n_math_pow"), "{fp_body}");
     assert!(fp_body.contains("llvm.sqrt.f64"), "{fp_body}");
@@ -2159,4 +2234,66 @@ fn runtime_declarations_carry_their_abi_attributes_271() {
     assert!(group(&op2).contains("nounwind"), "{}", group(&op2));
     let sin = decl("rt_n_math_sin");
     assert!(group(&sin).contains("memory(none)"), "{}", group(&sin));
+}
+
+#[test]
+fn native_emit_ir_reads_key_pairs_inline_277() {
+    let ir = tmp("get-in2.ll");
+    clj_aot::build_str(
+        "(defn g [m a b] (get-in m [a b]))\n\
+         (println (g [[1 2] [3 4]] 0 1) (get-in [7 8] [1]))\n",
+        "f.clj",
+        &tmp("nope-get-in2"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    let body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_g("))
+        .expect("g fn");
+    assert!(body.contains("@rt_bc_get_in2_flat"), "{body}");
+    assert!(body.contains("get_in2_general"), "{body}");
+    assert!(body.contains("@rt_n_vec_lit"), "{body}");
+}
+
+#[test]
+fn native_emit_ir_sorts_pure_keys_cached_277() {
+    let ir = tmp("sort-cached.ll");
+    clj_aot::build_str(
+        "(defn spure [rows] (sort-by (fn [r] [(nth r 0) (nth r 1)]) rows))\n\
+         (defn seffect [rows calls] (sort-by (fn [r] (do (swap! calls inc) [(nth r 0)])) rows))\n\
+         (println (spure [[2 1] [1 2]]) (seffect [[2 1] [1 2]] (atom 0)))\n",
+        "f.clj",
+        &tmp("nope-sort-cached"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    let pure_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_spure("))
+        .expect("spure fn");
+    assert!(pure_body.contains("@rt_n_cached_sort_by"), "{pure_body}");
+    assert!(pure_body.contains("sort_cached_slow"), "{pure_body}");
+    let effect_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_seffect("))
+        .expect("seffect fn");
+    assert!(
+        !effect_body.contains("@rt_n_cached_sort_by"),
+        "{effect_body}"
+    );
 }
