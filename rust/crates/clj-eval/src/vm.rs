@@ -2577,24 +2577,24 @@ fn kd_field(e: &Expr, node: usize) -> Option<clj_value::Keyword> {
 /// params `[node q0 q1 q2 q3 b0 b1 b2 b3]`, a disjoint prune, an
 /// inside report, a point leaf, and a split visit over two arms
 /// with per-child bound updates.
-struct KdVisit<'e> {
-    self_var: Var,
+pub(crate) struct KdVisit<'e> {
+    pub(crate) self_var: Var,
     disj_var: Var,
     ins_var: Var,
-    rep_var: Var,
-    leaf_kw: clj_value::Keyword,
-    pt_kw: clj_value::Keyword,
-    split_kw: clj_value::Keyword,
-    axis_kw: clj_value::Keyword,
-    arms: [[KdArm; 2]; 2],
+    pub(crate) rep_var: Var,
+    pub(crate) leaf_kw: clj_value::Keyword,
+    pub(crate) pt_kw: clj_value::Keyword,
+    pub(crate) split_kw: clj_value::Keyword,
+    pub(crate) axis_kw: clj_value::Keyword,
+    pub(crate) arms: [[KdArm; 2]; 2],
     sites: Vec<&'e DirectCall>,
 }
 
 /// One arm child: its field plus its `(bound slot, s2 or
 /// `(inc s2)`)` updates (`true` = incremented).
-struct KdArm {
-    kid_kw: clj_value::Keyword,
-    updates: Vec<(usize, bool)>,
+pub(crate) struct KdArm {
+    pub(crate) kid_kw: clj_value::Keyword,
+    pub(crate) updates: Vec<(usize, bool)>,
 }
 
 /// Match `(D x-bounds y-bounds)` with the exact bound slots for
@@ -2915,6 +2915,23 @@ fn kd_else_shape<'e>(
 
 /// Match `(if T1 [] (if T2 (rep node) (if (:leaf node) leaf
 /// else)))` over nine symbol params (anything else declines).
+/// A build-time kd-visit match (see `aot_kern`): the visit shape
+/// plus the report helper's keywords, its three helpers taken from
+/// the program's own defns (`code_of` by var id).
+pub(crate) fn kd_static_match<'e>(
+    arity: &'e Arity,
+    code_of: &dyn Fn(u64) -> Option<Arc<[Arity]>>,
+) -> Option<(KdVisit<'e>, KdRepKws)> {
+    let shape = kd_visit_shape(arity, 0)?;
+    let dcode = code_of(shape.disj_var.id);
+    let icode = code_of(shape.ins_var.id);
+    let rcode = code_of(shape.rep_var.id);
+    kd_disj_shape(kd_find_arity(&dcode, 4)?)?;
+    kd_ins_shape(kd_find_arity(&icode, 4)?)?;
+    let (kws, _) = kd_rep_shape(kd_find_arity(&rcode, 1)?, shape.rep_var.id)?;
+    Some((shape, kws))
+}
+
 fn kd_visit_shape(arity: &Arity, base: usize) -> Option<KdVisit<'_>> {
     if arity.rest.is_some() {
         return None;
@@ -5493,11 +5510,11 @@ fn bw_xis_fallback(
 
 /// A matched report helper's field keywords.
 #[derive(Clone)]
-struct KdRepKws {
-    leaf: clj_value::Keyword,
-    pt: clj_value::Keyword,
-    left: clj_value::Keyword,
-    right: clj_value::Keyword,
+pub(crate) struct KdRepKws {
+    pub(crate) leaf: clj_value::Keyword,
+    pub(crate) pt: clj_value::Keyword,
+    pub(crate) left: clj_value::Keyword,
+    pub(crate) right: clj_value::Keyword,
 }
 
 /// Runtime-matched helper state: identity baselines, the report
@@ -5623,32 +5640,32 @@ fn kd_rep_shape(arity: &Arity, rep_id: u64) -> Option<(KdRepKws, Vec<&DirectCall
 /// One native arm child: the child field plus bound updates
 /// (`true` = `(inc s2)`).
 #[derive(Clone)]
-struct KdArmRt {
-    kid: Value,
-    updates: Vec<(usize, bool)>,
+pub(crate) struct KdArmRt {
+    pub(crate) kid: Value,
+    pub(crate) updates: Vec<(usize, bool)>,
 }
 
 /// The native report helper: field keywords plus the ordinary
 /// root for exotic nodes.
-struct KdRepRt {
-    leaf: Value,
-    pt: Value,
-    left: Value,
-    right: Value,
-    root: Value,
+pub(crate) struct KdRepRt {
+    pub(crate) leaf: Value,
+    pub(crate) pt: Value,
+    pub(crate) left: Value,
+    pub(crate) right: Value,
+    pub(crate) root: Value,
 }
 
 /// A native kd-visit run: query bounds, field keywords, arms,
 /// the report helper, and the ordinary body for exotic nodes.
-struct KdCtx {
-    q: [i64; 4],
-    leaf: Value,
-    pt: Value,
-    split: Value,
-    axis: Value,
-    arms: [[KdArmRt; 2]; 2],
-    rep: KdRepRt,
-    body: KernBody,
+pub(crate) struct KdCtx {
+    pub(crate) q: [i64; 4],
+    pub(crate) leaf: Value,
+    pub(crate) pt: Value,
+    pub(crate) split: Value,
+    pub(crate) axis: Value,
+    pub(crate) arms: [[KdArmRt; 2]; 2],
+    pub(crate) rep: KdRepRt,
+    pub(crate) body: KernBody,
 }
 
 /// `(or (and (some? hi) (< hi rl)) (and (some? lo) (> lo
@@ -5687,7 +5704,7 @@ fn kd_body_fallback(
 
 /// Unpack `try_kd_exec` regs: the node plus four `Int` query
 /// bounds and four `Int`-or-`nil` box bounds.
-fn kd_exec_regs(regs: &[Value]) -> Option<(Value, [i64; 4], [Option<i64>; 4])> {
+pub(crate) fn kd_exec_regs(regs: &[Value]) -> Option<(Value, [i64; 4], [Option<i64>; 4])> {
     let node = regs[0].clone();
     let mut q = [0i64; 4];
     for (i, slot) in q.iter_mut().enumerate() {
@@ -5709,13 +5726,15 @@ fn kd_exec_regs(regs: &[Value]) -> Option<(Value, [i64; 4], [Option<i64>; 4])> {
 
 /// One native visit level (guarded, like an ordinary call):
 /// prune, report, or descend, falling back per exotic node.
-fn kd_visit(
+pub(crate) fn kd_visit(
     ev: &mut Evaluator,
     ctx: &KdCtx,
     node: &Value,
     b: [Option<i64>; 4],
     out: &mut Vec<Value>,
 ) -> Result<(), Signal> {
+    #[cfg(test)]
+    KD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     ev.guarded_call(|ev| kd_visit_inner(ev, ctx, node, b, out).map(|()| Value::Nil))
         .map(|_| ())
 }
@@ -11154,8 +11173,6 @@ impl Compiler {
                 },
             };
             let mut out: Vec<Value> = Vec::new();
-            #[cfg(test)]
-            KD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             kd_visit(ev, &ctx, &node, b, &mut out)?;
             Ok(Value::Vector(Vector::from_vec(out)))
         })
@@ -17025,7 +17042,7 @@ static KD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Native kd-visit runs executed (test-only runtime witness).
 #[cfg(test)]
-static KD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static KD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fused partition builds compiled (test-only witness).
 #[cfg(test)]

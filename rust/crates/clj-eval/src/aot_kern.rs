@@ -46,10 +46,10 @@ use crate::eval::Evaluator;
 use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
-    KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames, kd_find_arity,
-    memo_rec_match, memo_store, nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape,
-    pt_build, pt_build_shape, pt_triangle_shape, redgw_exec, redgw_static_match, table_probe_exact,
-    table_probe_scan,
+    KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames,
+    kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, memo_rec_match, memo_store,
+    nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape,
+    pt_triangle_shape, redgw_exec, redgw_static_match, table_probe_exact, table_probe_scan,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -64,6 +64,8 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-probe-ok?", native_probe_ok),
     ("__k-probe-get", native_probe_get),
     ("__k-pt", native_pt),
+    ("__k-kd?", native_kd_ok),
+    ("__k-kd", native_kd),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -360,6 +362,7 @@ fn rewrite_fn(
     };
     let body = nq_rewrite(eval, arity, self_id)
         .or_else(|| pt_rewrite(eval, arity, self_id, fns))
+        .or_else(|| kd_rewrite(eval, arity, self_id, fns))
         .or_else(|| memo_rewrite(eval, arity, self_id))?;
     Some(FunExpr {
         display: fun.display.clone(),
@@ -1067,6 +1070,155 @@ fn native_pt(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     pt_build(ev, &ctx, idx).map_err(crate::ns::signal_to_native)
 }
 
+// ---- kd range search -----------------------------------------------
+
+/// `(if (__k-kd? n q… b…) (__k-kd n q… b… SHAPE REP (fn* [n q… b…]
+/// BODY)) ORIGINAL)` for a kd-visit arity (see
+/// `vm::kd_static_match`): `SHAPE` holds the node and report
+/// keywords plus each arm's child key and bound updates (`slot*2 +
+/// inc`), `REP` is the report helper (its exotic nodes' ordinary
+/// road), the callback the visit's own ordinary body.
+fn kd_rewrite(
+    eval: &mut Evaluator,
+    arity: &Arity,
+    self_id: u64,
+    fns: &HashMap<u64, Arc<[Arity]>>,
+) -> Option<Expr> {
+    let (shape, rep) = kd_static_match(arity, &|id| fns.get(&id).cloned())?;
+    if shape.self_var.id != self_id {
+        return None;
+    }
+    let kw = |k: &clj_value::Keyword| Value::Keyword(k.clone());
+    let mut items = vec![
+        kw(&shape.leaf_kw),
+        kw(&shape.pt_kw),
+        kw(&shape.split_kw),
+        kw(&shape.axis_kw),
+    ];
+    for arm in shape.arms.iter().flatten() {
+        let mut a = vec![kw(&arm.kid_kw)];
+        a.extend(
+            arm.updates
+                .iter()
+                .map(|(slot, inc)| Value::Int(*slot as i64 * 2 + i64::from(*inc))),
+        );
+        items.push(Value::Vector(Vector::from_vec(a)));
+    }
+    items.extend([kw(&rep.leaf), kw(&rep.pt), kw(&rep.left), kw(&rep.right)]);
+    let lit = Value::Vector(Vector::from_vec(items));
+    let body = shifted(&arity.body[0], 9)?;
+    let a = "a0 a1 a2 a3 a4 a5 a6 a7 a8";
+    let template = analyze(
+        eval,
+        &format!(
+            "(fn* [{a}] (if (clojure.core/__k-kd? {a})
+               (clojure.core/__k-kd {a} :shape :rep (fn* [b0 b1 b2 b3 b4 b5 b6 b7 b8] :body))
+               :orig))"
+        ),
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "shape" => Some(Expr::Literal(lit.clone())),
+        "rep" => Some(Expr::Global(shape.rep_var.clone())),
+        "body" => Some(body.clone()),
+        "orig" => Some(arity.body[0].clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-kd? n q… b…)`: int query bounds and int-or-nil box
+/// bounds (`vm::kd_exec_regs`).
+fn native_kd_ok(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    Ok(Value::Bool(args.len() == 9 && kd_exec_regs(args).is_some()))
+}
+
+/// The kd run context a `__k-kd` shape literal encodes.
+fn kd_ctx_of(shape: &Value, rep_root: &Value, body: &Value, q: [i64; 4]) -> Option<KdCtx> {
+    let Value::Vector(v) = shape else {
+        return None;
+    };
+    let v: Vec<Value> = v.iter().collect();
+    let [
+        leaf,
+        pt,
+        split,
+        axis,
+        a00,
+        a01,
+        a10,
+        a11,
+        rl,
+        rp,
+        rleft,
+        rright,
+    ] = v.as_slice()
+    else {
+        return None;
+    };
+    let arm = |a: &Value| -> Option<KdArmRt> {
+        let Value::Vector(a) = a else {
+            return None;
+        };
+        let a: Vec<Value> = a.iter().collect();
+        let [kid, ups @ ..] = a.as_slice() else {
+            return None;
+        };
+        let mut updates = Vec::new();
+        for u in ups {
+            let Value::Int(u) = u else {
+                return None;
+            };
+            updates.push((usize::try_from(u / 2).ok()?, u % 2 == 1));
+        }
+        Some(KdArmRt {
+            kid: kid.clone(),
+            updates,
+        })
+    };
+    Some(KdCtx {
+        q,
+        leaf: leaf.clone(),
+        pt: pt.clone(),
+        split: split.clone(),
+        axis: axis.clone(),
+        arms: [[arm(a00)?, arm(a01)?], [arm(a10)?, arm(a11)?]],
+        rep: KdRepRt {
+            leaf: rl.clone(),
+            pt: rp.clone(),
+            left: rleft.clone(),
+            right: rright.clone(),
+            root: rep_root.clone(),
+        },
+        body: KernBody::Fn(body.clone()),
+    })
+}
+
+/// `(__k-kd n q… b… shape rep body-fn)`: the native visit
+/// (`vm::kd_visit`), collecting the hits into a vector.
+fn native_kd(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let declined = || {
+        NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-kd: declined args".into(),
+        )
+    };
+    let [regs @ .., shape, rep, body] = args else {
+        return Err(declined());
+    };
+    let (node, q, b) = (regs.len() == 9)
+        .then(|| kd_exec_regs(regs))
+        .flatten()
+        .ok_or_else(declined)?;
+    let ctx = kd_ctx_of(shape, rep, body, q).ok_or_else(declined)?;
+    let mut out = Vec::new();
+    kd_visit(ev, &ctx, &node, b, &mut out).map_err(crate::ns::signal_to_native)?;
+    Ok(Value::Vector(Vector::from_vec(out)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1649,5 +1801,88 @@ mod tests {
         let Expr::Fn(fun) = e else { panic!("fn") };
         let body = &fun.arities[0].body[0];
         assert!(shifted(body, 3).is_some());
+    }
+
+    const KD: &str = "(defn kd-d [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh))))
+     (defn kd-i [lo hi rl rh] (and (some? lo) (some? hi) (>= lo rl) (<= hi rh)))
+     (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node))))))
+     (defn kd-v [node qxl qxr qyl qyh xlo xhi ylo yhi]
+       (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) []
+             (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node)
+             (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))
+             :else (let [s2 (* 2 (:split node))]
+                     (if (zero? (:axis node))
+                       (vec (concat (kd-v (:left node) qxl qxr qyl qyh xlo s2 ylo yhi)
+                                    (kd-v (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))
+                       (vec (concat (kd-v (:left node) qxl qxr qyl qyh xlo xhi ylo s2)
+                                    (kd-v (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi)))))))
+     (def kd-tree {:leaf false :axis 0 :split 5
+                   :left {:leaf false :axis 1 :split 4 :left {:leaf true :pt [3 2]} :right {:leaf true :pt [3 7]}}
+                   :right {:leaf true :pt [8 1]}})
+     (def kd-oc <)";
+
+    #[test]
+    fn kd_rewrite_visits_with_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(KD);
+        assert_eq!(sites, ["__k-kd?", "__k-kd"]);
+        let mut plain = boot();
+        plain.eval_source(KD).expect("plain");
+        let before = crate::vm::KD_RAN.load(Ordering::Relaxed);
+        for call in [
+            "(kd-v kd-tree 0 20 0 20 nil nil nil nil)",
+            "(kd-v kd-tree 0 10 0 20 nil nil nil nil)",
+            "(kd-v kd-tree 0 20 0 6 nil nil nil nil)",
+            "(kd-v kd-tree 100 200 100 200 nil nil nil nil)",
+            "(kd-v kd-tree 0 20 0 20 0 20 0 20)",
+            "(kd-v {:leaf 1 :pt [3 7]} 0 20 0 20 nil nil nil nil)",
+            "(kd-v (sorted-map :leaf true :pt [3 7]) 0 20 0 20 nil nil nil nil)",
+            "(kd-v kd-tree 0.5 20 0 20 nil nil nil nil)",
+        ] {
+            let ordinary = format!("(with-redefs [< (fn [a b] (kd-oc a b))] {call})");
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, &ordinary),
+                "{call}"
+            );
+        }
+        assert!(crate::vm::KD_RAN.load(Ordering::Relaxed) > before);
+        // A helper of another shape, or defined twice: ordinary.
+        for other in [
+            KD.replace("(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))", "false"),
+            format!("{KD} (defn kd-r [node] [])"),
+        ] {
+            assert!(rewritten_eval(&other).1.is_empty(), "{other}");
+        }
+    }
+
+    #[test]
+    fn kd_entry_points_check_their_shape() {
+        let (mut eval, _) = rewritten_eval(KD);
+        assert_eq!(
+            src_str(
+                &mut eval,
+                "[(clojure.core/__k-kd? nil 0 1 0 1 nil nil nil nil) (clojure.core/__k-kd? nil 0.5 1 0 1 nil nil nil nil) (clojure.core/__k-kd? nil)]"
+            ),
+            "[true false false]"
+        );
+        let good = "[:leaf :pt :split :axis [:left 3] [:right 2] [:left 7] [:right 6] :leaf :pt :left :right]";
+        let call = |shape: &str| {
+            format!(
+                "(clojure.core/__k-kd kd-tree 0 20 0 20 nil nil nil nil {shape} kd-r (fn [& _] []))"
+            )
+        };
+        assert_eq!(src_str(&mut eval, &call(good)), "[[3 2] [3 7] [8 1]]");
+        for bad in [
+            "(clojure.core/__k-kd)".to_owned(),
+            "(clojure.core/__k-kd kd-tree 0.5 20 0 20 nil nil nil nil [] kd-r identity)".to_owned(),
+            call(":x"),
+            call("[:leaf]"),
+            call(&good.replace("[:left 3]", ":left")),
+            call(&good.replace("[:left 3]", "[]")),
+            call(&good.replace("[:left 3]", "[:left :x]")),
+            call(&good.replace("[:left 3]", "[:left -3]")),
+        ] {
+            assert!(eval.eval_source(&bad).is_err(), "{bad}");
+        }
     }
 }
