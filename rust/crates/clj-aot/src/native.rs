@@ -1428,20 +1428,35 @@ impl<'ctx> Lowerer<'ctx> {
         let n_param = f.func.get_nth_param(2).expect("n").into_int_value();
         let mut targets = Vec::with_capacity(pats.len());
         let mut sym_params = Vec::new();
+        let mut destructured = Vec::new();
         for (i, pat) in pats.iter().enumerate() {
             let arg = self.elem(args, i);
             let env_idx = f.env.len();
             let slots = self.bind_param(&mut f, pat, arg, n_param, i, owned)?;
-            if !owned && matches!(pat, Pattern::Symbol(_)) {
-                sym_params.push((env_idx, i));
+            if matches!(pat, Pattern::Symbol(_)) {
+                sym_params.extend((!owned).then_some((env_idx, i)));
+            } else {
+                destructured.extend(env_idx..f.env.len());
             }
             targets.push(((*pat).clone(), slots));
         }
         let min_slot = if owned { captures_end } else { f.env.len() };
+        // A destructured param's locals are the fn's own slots (bound out
+        // of the argument, which then drops when handed over), so their
+        // last uses move like a `let`'s: a `[acc xs]` reduce step's
+        // `(conj xs x)` then updates in place.
         let taken = if owned {
             (captures_end..f.env.len()).collect()
         } else {
-            self.own_consumed_params(&mut f, &arity.body, captures_end, &sym_params, &mut targets)
+            let mut taken = self.own_consumed_params(
+                &mut f,
+                &arity.body,
+                captures_end,
+                &sym_params,
+                &mut targets,
+            );
+            taken.extend(destructured);
+            taken
         };
         let min_slot = if taken.is_empty() {
             min_slot
