@@ -1508,7 +1508,7 @@ fn native_emit_ir_fuses_filter_some_and_in2_moves_271() {
 }
 
 #[test]
-fn native_emit_ir_inlines_a_fixed_accumulator_pattern() {
+fn native_emit_ir_inlines_destructured_accumulator_patterns() {
     let ir = tmp("fold-pattern.ll");
     let source = "\
 (defn fixed-fold [xs]
@@ -1540,7 +1540,8 @@ fn native_emit_ir_inlines_a_fixed_accumulator_pattern() {
         .split("\ndefine ")
         .find(|d| d.contains("user_rest_fold("))
         .expect("rest fold");
-    assert_eq!(general_paths(rest), 0, "{rest}");
+    // A rest pattern binds through a seq per step, inline too.
+    assert_eq!(general_paths(rest), 1, "{rest}");
 }
 
 #[test]

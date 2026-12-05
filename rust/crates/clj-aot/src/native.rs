@@ -5519,14 +5519,20 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         let mut bindings = Vec::new();
         for (pattern, &param) in arity.fixed.iter().zip(params) {
-            if let Pattern::Vec(v) = pattern {
-                // Only the fold plan admits a destructured accumulator.
-                debug_assert!(own_params);
-                bindings.extend(self.bind_vec(f, v, param)?);
+            // A destructured item or accumulator (`[k v]`, `{:keys …}`)
+            // binds out of its slot like a `let`; an owned one is spent
+            // there, a filter's item stays for collecting.
+            let bound = match pattern {
+                Pattern::Symbol(_) => {
+                    f.env.push(Some(LocalRef::Slot(param)));
+                    continue;
+                }
+                Pattern::Vec(v) => self.bind_vec(f, v, param)?,
+                Pattern::Map(m) => self.bind_map(f, m, pattern, param)?,
+            };
+            bindings.extend(bound);
+            if own_params {
                 self.drop_and_nil_slots(f.func, &[param]);
-            } else {
-                debug_assert!(matches!(pattern, Pattern::Symbol(_)));
-                f.env.push(Some(LocalRef::Slot(param)));
             }
         }
         let owned: Vec<usize> = if own_params {
@@ -9503,7 +9509,8 @@ fn parse_static_num_arity(body: &Expr, base: usize) -> Option<u8> {
 }
 
 fn parse_num_arity(arity: &Arity, base: usize) -> Option<u8> {
-    let [body] = arity.body.as_slice() else {
+    // The probe reads local `base` as the whole item: a symbol param.
+    let ([Pattern::Symbol(_)], [body]) = (&arity.fixed[..], arity.body.as_slice()) else {
         return None;
     };
     if let Expr::If { test, then, els } = body
@@ -9609,7 +9616,8 @@ impl LoopFns<'_, '_> {
     /// `fe` taking `params` args per item: a literal `fn`, or a fn by name
     /// ([`Lowerer::named_fn`]).
     fn of<'a>(&self, fe: &'a Expr, params: usize) -> Option<LoopFn<'a>> {
-        if let Some((fun, arity)) = inline_fn(fe, params) {
+        // Params may destructure: each binds per item like a `let`.
+        if let Some((fun, arity)) = fixed_inline_fn(fe, params) {
             return Some(LoopFn {
                 fun,
                 arity,
@@ -9688,11 +9696,7 @@ fn one_hof_loop<'a>(
     } else {
         1
     };
-    let lf = if kind == HofKind::Reduce {
-        destructuring_reducer(fe).or_else(|| fns.of(fe, n_params))
-    } else {
-        fns.of(fe, n_params)
-    }?;
+    let lf = fns.of(fe, n_params)?;
     if lf.eta.is_some() && lazy_colls(coll, coll2) {
         return None;
     }
@@ -9901,26 +9905,6 @@ fn fixed_inline_fn(e: &Expr, params: usize) -> Option<(&FunExpr, &Arity)> {
     };
     (arity.rest.is_none() && arity.fixed.len() == params && !self_recurs(&arity.body))
         .then_some((fun, arity))
-}
-
-/// A fold that destructures its accumulator into a fixed vector of locals.
-fn destructuring_reducer(e: &Expr) -> Option<LoopFn<'_>> {
-    let (fun, arity) = fixed_inline_fn(e, 2)?;
-    let [Pattern::Vec(v), Pattern::Symbol(_)] = arity.fixed.as_slice() else {
-        return None;
-    };
-    if v.rest.is_some()
-        || v.as_sym.is_some()
-        || v.fixed.is_empty()
-        || !v.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)))
-    {
-        return None;
-    }
-    Some(LoopFn {
-        fun,
-        arity,
-        eta: None,
-    })
 }
 
 /// Whether every use of local `i` in `body` is a read-only call operand
@@ -10927,7 +10911,8 @@ fn char_selection(
 }
 
 fn char_predicate(arity: &Arity, local: usize) -> Option<u32> {
-    let [body] = arity.body.as_slice() else {
+    // Local `local` must be the whole item: a symbol param.
+    let ([Pattern::Symbol(_)], [body]) = (&arity.fixed[..], arity.body.as_slice()) else {
         return None;
     };
     let ("=", [a, b]) = core_call(body)? else {

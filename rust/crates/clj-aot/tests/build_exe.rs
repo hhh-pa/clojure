@@ -883,6 +883,41 @@ fn native_loops_walk_small_and_sorted_maps_by_entry() {
 }
 
 #[test]
+fn native_loops_inline_destructuring_fns() {
+    // Loop bodies bind a destructured item (or accumulator) per item
+    // like a `let`: vectors with rest and `:as`, nested vectors, and map
+    // patterns with defaults; a filter keeps the whole item it tested.
+    // The parse and character probes need a symbol param, so `[s]` and
+    // `[c]` items take the plain loop.
+    let source = r#"(def m (sorted-map 1 {:s "ST" :pid 7} 2 {:s "FG" :pid 9}))
+                  (def rows [[1 [2 3]] [4 [5 6]]])
+                  (println (some (fn [[k j]] (when (= (:s j) "FG") k)) m)
+                           (mapv (fn [[k {:keys [pid]}]] (+ k pid)) m)
+                           (filterv (fn [[k _]] (odd? k)) m)
+                           (reduce (fn [acc [k j]] (+ acc k (:pid j))) 0 m)
+                           (reduce (fn [[lo hi] [k _]] [(min lo k) (max hi k)]) [9 0] m))
+                  (println (mapv (fn [[a [b c]]] (+ a b c)) rows)
+                           (mapv (fn [[a & more :as all]] [a more (count all)]) [[1 2 3] [4]])
+                           (mapv (fn [{:keys [x y] :or {y 10}}] (+ x y)) [{:x 1} {:x 2 :y 3}])
+                           (every? (fn [[_ [b]]] (pos? b)) rows)
+                           (count (filter (fn [[c]] (= c \a)) [[\a] [\b] [\a]]))
+                           (mapv (fn [[s]] (parse-long s)) [["12"] ["-3"]])
+                           (reduce + (map (fn [[a [b]]] (* a b)) rows)))
+                  (println (mapv (fn [[a b]] [(/ a b) (/ a b 2)]) [[12 3] [1 3] [7.0 2]]))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("destructuring-loops", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "2 [8 11] [[1 {:s ST, :pid 7}]] 19 [1 2]\n\
+             [6 15] [[1 (2 3) 3] [4 nil 1]] [11 5] true 2 [12 -3] 22\n\
+             [[4 2] [1/3 1/6] [3.5 1.75]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
 fn native_packed_character_selection_matches_general_traversal() {
     let source = r#"
         (let [chars (vec "éé.é.as")
