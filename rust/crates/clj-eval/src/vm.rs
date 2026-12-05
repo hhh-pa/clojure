@@ -5761,13 +5761,11 @@ impl Compiler {
         }
         let elems = self.compile_all(elems);
         Box::new(move |ev, f| {
-            // Items pack as they arrive (`[i j]` of longs fills one
-            // `i64` buffer, no staging `Value` vec to scan and drop).
-            let mut out = crate::native_abi::VecBuilder::with_capacity(elems.len());
+            let mut out = Vec::with_capacity(elems.len());
             for e in &elems {
                 out.push(e(ev, f)?);
             }
-            let v = out.freeze();
+            let v = Vector::from_vec(out);
             // Metadata re-mints the identity: only a literal with any.
             Ok(Value::Vector(match &meta {
                 Some(m) => v.with_meta(Some(m.clone())),
