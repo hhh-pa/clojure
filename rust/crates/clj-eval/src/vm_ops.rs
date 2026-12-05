@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use clj_value::Value;
+use clj_value::{Value, Vector};
 use smallvec::{SmallVec, smallvec};
 
 use crate::error::Signal;
@@ -1704,6 +1704,512 @@ fn try_assoc_leaf(coll: Value, k: &mut Value, v: &mut Value) -> Result<Value, Va
         (Value::Extension(ext), Value::Int(i)) => try_assoc_subvec(ext, *i, v),
         (other, _) => Err(other),
     }
+}
+
+/// A DP fill-row step over flat buffers (see `try_fill_row`): row
+/// `m` cells of `(assoc v j (cond (= c star) (or prev dp[j]) ...))`
+/// computed in one pass. `pat` is the ASCII pattern (`pat[j - 1]`
+/// is cell `j`'s `c`), `dp_v` the previous all-`Bool` row, `seed`
+/// the accumulator seed (cell 0 survives; cells `1..=m` are
+/// overwritten), `t` the hoisted row-invariant character. `None`
+/// (any guard fails) runs the generic loop; an empty row (`m < 1`)
+/// is the seed itself, like the loop's immediate exit.
+/// Validated `dp_fill_row` inputs: the pattern string, the previous
+/// row, the seed row, and the seed's first cell. `None` runs the
+/// generic loop.
+fn dp_row_inputs<'v>(
+    pat: &'v Value,
+    dp_v: &'v Value,
+    seed: &'v Value,
+    len: usize,
+) -> Option<(&'v Arc<str>, &'v Vector, &'v Vector, bool)> {
+    let Value::Str(pat) = pat else {
+        return None;
+    };
+    if !pat.is_ascii() {
+        return None;
+    }
+    let Value::Vector(dp) = dp_v else {
+        return None;
+    };
+    if dp.len() != len {
+        return None;
+    }
+    let Value::Vector(seed) = seed else {
+        return None;
+    };
+    if seed.len() != len {
+        return None;
+    }
+    let Some(Value::Bool(prev_out)) = seed.get(0) else {
+        return None;
+    };
+    Some((pat, dp, seed, prev_out))
+}
+
+pub(crate) fn dp_fill_row(
+    pat: &Value,
+    dp_v: &Value,
+    seed: &Value,
+    m: i64,
+    star: char,
+    q: char,
+    t: char,
+) -> Option<Value> {
+    if m < 1 {
+        return Some(seed.clone());
+    }
+    let m = usize::try_from(m).ok()?;
+    let len = m.checked_add(1)?;
+    let (pat, dp, seed, prev_out) = dp_row_inputs(pat, dp_v, seed, len)?;
+    if pat.len() < m {
+        return None;
+    }
+    let mut prev = Vec::with_capacity(len);
+    for i in 0..len {
+        match dp.get(i) {
+            Some(Value::Bool(b)) => prev.push(b),
+            _ => return None,
+        }
+    }
+    let bytes = pat.as_bytes();
+    let mut out = Vec::with_capacity(len);
+    out.push(Value::Bool(prev_out));
+    let mut prev_out = prev_out;
+    for j in 1..=m {
+        let c = bytes[j - 1] as char;
+        let v = if c == star {
+            prev_out || prev[j]
+        } else if c == q || c == t {
+            prev[j - 1]
+        } else {
+            false
+        };
+        prev_out = v;
+        out.push(Value::Bool(v));
+    }
+    let meta = seed.meta().cloned();
+    Some(Value::Vector(
+        clj_value::Vector::from_vec(out).with_meta(meta),
+    ))
+}
+
+/// One best-index element: a vector cell at `i` or `b`, the counter,
+/// the best, or an `Int` literal (see `try_argmin_loop`). Positions
+/// index the kernel's vector row.
+#[derive(Clone, Copy)]
+pub(crate) enum ArgminElem {
+    NthI(usize),
+    NthB(usize),
+    I,
+    B,
+    Lit(i64),
+}
+
+/// A best-index loop step over flat `Int` buffers (see
+/// `try_argmin_loop`): `vecs[0]` is the skip flags, `vecs[1]` the
+/// skip bound's vector, the rest the compared vectors. Skipped cells
+/// (`done[i]` truthy or `arrs[i] > now`) keep `b`; otherwise the
+/// smaller key (element-wise `Int` order) wins. `None` (any guard
+/// fails) runs the generic loop; an empty range is `b0`, like the
+/// loop's immediate exit.
+/// `argmin_select` guard: every vector element indexes a real
+/// compared vector (slot 0 is the skip flags, never compared).
+fn argmin_elems_ok(k: &[ArgminElem], b_elems: &[ArgminElem], vecs_len: usize) -> bool {
+    for e in k.iter().chain(b_elems.iter()) {
+        match e {
+            ArgminElem::NthI(p) | ArgminElem::NthB(p) if *p == 0 || *p >= vecs_len => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// `argmin_select` buffers: slot 0 stays empty (the skip flags are
+/// read raw), the rest flatten to `Int` rows. `None` runs the
+/// generic loop.
+fn argmin_flats(vecs: &[Value], m: usize) -> Option<Vec<Vec<i64>>> {
+    let mut flats: Vec<Vec<i64>> = Vec::with_capacity(vecs.len());
+    for (pos, v) in vecs.iter().enumerate() {
+        let Value::Vector(vv) = v else {
+            return None;
+        };
+        if vv.len() < m {
+            return None;
+        }
+        if pos == 0 {
+            flats.push(Vec::new());
+            continue;
+        }
+        let mut flat = Vec::with_capacity(m);
+        for i in 0..m {
+            match vv.get(i) {
+                Some(Value::Int(n)) => flat.push(n),
+                _ => return None,
+            }
+        }
+        flats.push(flat);
+    }
+    Some(flats)
+}
+
+/// One `argmin_select` key element over the flat buffers.
+fn argmin_elem(flats: &[Vec<i64>], e: &ArgminElem, i: usize, b: i64) -> i64 {
+    match e {
+        ArgminElem::NthI(p) => flats[*p][i],
+        ArgminElem::NthB(p) => flats[*p][b as usize],
+        ArgminElem::I => i as i64,
+        ArgminElem::B => b,
+        ArgminElem::Lit(n) => *n,
+    }
+}
+
+/// `argmin_select` scan: the best index from `i0`, skipping done or
+/// over-`now` cells, comparing keys element-wise.
+#[allow(clippy::too_many_arguments)]
+fn argmin_scan(
+    flats: &[Vec<i64>],
+    done: &Vector,
+    now: i64,
+    i0: usize,
+    m: usize,
+    b0: i64,
+    k: &[ArgminElem],
+    b_elems: &[ArgminElem],
+) -> i64 {
+    let mut b = b0;
+    for (step, arr) in flats[1][i0..m].iter().enumerate() {
+        let i = i0 + step;
+        let skip = done.get(i).is_some_and(|d| d.is_truthy()) || *arr > now;
+        if skip {
+            continue;
+        }
+        if b < 0 {
+            b = i as i64;
+            continue;
+        }
+        let mut less = false;
+        for (ke, be) in k.iter().zip(b_elems.iter()) {
+            let (a, c) = (argmin_elem(flats, ke, i, b), argmin_elem(flats, be, i, b));
+            if a != c {
+                less = a < c;
+                break;
+            }
+        }
+        if less {
+            b = i as i64;
+        }
+    }
+    b
+}
+
+pub(crate) fn argmin_select(
+    vecs: &[Value],
+    now: &Value,
+    m: i64,
+    i0: usize,
+    b0: i64,
+    k: &[ArgminElem],
+    b_elems: &[ArgminElem],
+) -> Option<i64> {
+    if m < 1 || i0 >= m as usize {
+        return Some(b0);
+    }
+    if vecs.len() < 2 || k.len() != b_elems.len() {
+        return None;
+    }
+    if !argmin_elems_ok(k, b_elems, vecs.len()) {
+        return None;
+    }
+    let Value::Int(now) = now else {
+        return None;
+    };
+    let m = m as usize;
+    if b0 >= 0 && b0 as u64 >= m as u64 {
+        return None;
+    }
+    let flats = argmin_flats(vecs, m)?;
+    let Value::Vector(done) = &vecs[0] else {
+        return None;
+    };
+    Some(argmin_scan(&flats, done, *now, i0, m, b0, k, b_elems))
+}
+
+/// A BFS over flat buffers (see `try_bfs_loop`): distances from
+/// the queued starts over an `Int` adjacency, `None` (any guard
+/// fails) running the generic loop. An empty queue is the seed
+/// distances themselves, like the loop's immediate exit.
+pub(crate) fn bfs_distances(q0: &Value, d0: &Value, adj: &Value) -> Option<Value> {
+    let q = crate::coll::as_queue(q0)?;
+    let Value::Vector(dv) = d0 else {
+        return None;
+    };
+    let n = dv.len();
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+    for item in q.iter() {
+        let Value::Int(id) = item else {
+            return None;
+        };
+        let Ok(id) = usize::try_from(id) else {
+            return None;
+        };
+        queue.push_back(id);
+    }
+    if queue.is_empty() {
+        return Some(d0.clone());
+    }
+    let mut dist = Vec::with_capacity(n);
+    for i in 0..n {
+        match dv.get(i) {
+            Some(Value::Int(x)) => dist.push(x),
+            _ => return None,
+        }
+    }
+    let Value::Vector(av) = adj else {
+        return None;
+    };
+    if av.len() < n {
+        return None;
+    }
+    if queue.iter().any(|id| *id >= n) {
+        return None;
+    }
+    // Neighbors read on demand (never a `Vec` per node, whose
+    // headers alone cost megabytes past 100k nodes): the first
+    // exotic row or id restarts the ordinary loop over the same
+    // values, so the abort answers exactly like the source.
+    while let Some(u) = queue.pop_front() {
+        let du = dist[u];
+        let Some(Value::Vector(row)) = av.get(u) else {
+            return None;
+        };
+        bfs_scan_row(&row, &mut dist, &mut queue, du, n)?;
+    }
+    let meta = dv.meta().cloned();
+    Some(Value::Vector(
+        clj_value::Vector::from_ints(dist).with_meta(meta),
+    ))
+}
+
+/// Scan one adjacency row into the BFS frontier (see
+/// [`bfs_distances`]): unvisited integer neighbors below `n` take
+/// their distance and join the queue.
+fn bfs_scan_row(
+    row: &Vector,
+    dist: &mut [i64],
+    queue: &mut std::collections::VecDeque<usize>,
+    du: i64,
+    n: usize,
+) -> Option<()> {
+    for w in row.iter() {
+        let Value::Int(w) = w else {
+            return None;
+        };
+        let Ok(w) = usize::try_from(w) else {
+            return None;
+        };
+        if w >= n {
+            return None;
+        }
+        if dist[w] < 0 {
+            dist[w] = du.checked_add(1)?;
+            queue.push_back(w);
+        }
+    }
+    Some(())
+}
+
+/// A matrix-row arithmetic op (see `try_matrix_row`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+impl MatOp {
+    fn apply(self, a: f64, b: f64) -> f64 {
+        match self {
+            MatOp::Add => a + b,
+            MatOp::Sub => a - b,
+            MatOp::Mul => a * b,
+            MatOp::Div => a / b,
+        }
+    }
+}
+
+/// A matrix-row loop's resolved inputs: the seed, the read
+/// matrices (`None` for the seed itself), the bounds, and the
+/// factor.
+pub(crate) struct MatRowIn<'v> {
+    pub seed: &'v Value,
+    pub r1: Option<&'v Value>,
+    pub r2: Option<&'v Value>,
+    pub m: i64,
+    pub j0: i64,
+    pub row_i: i64,
+    pub row_k: i64,
+    pub f: f64,
+    pub op: MatOp,
+    pub op2: MatOp,
+    pub a_first: bool,
+    pub f_first: bool,
+}
+
+/// One matrix row handle (`None` unless a vector row).
+fn mat_row_vec(mat: &Value, row: usize) -> Option<clj_value::Vector> {
+    let Value::Vector(outer) = mat else {
+        return None;
+    };
+    let row_v = outer.get(row)?;
+    match row_v {
+        Value::Vector(row_v) => Some(row_v),
+        _ => None,
+    }
+}
+
+/// One all-`Double` row's first `m` items, borrowed when packed.
+fn mat_flat_cow(row: &clj_value::Vector, m: usize) -> Option<std::borrow::Cow<'_, [f64]>> {
+    use std::borrow::Cow;
+    if row.len() < m {
+        return None;
+    }
+    if let Some(xs) = row.as_flat_doubles() {
+        return Some(Cow::Borrowed(&xs[..m]));
+    }
+    let mut flat = Vec::with_capacity(m);
+    for j in 0..m {
+        match row.get(j) {
+            Some(Value::Double(x)) => flat.push(x),
+            _ => return None,
+        }
+    }
+    Some(Cow::Owned(flat))
+}
+
+/// `matrix_row_update` bounds plus the seed row flattened: `(m,
+/// j0, row_i, seed_i, row)`. `None` (any guard fails) runs the
+/// generic loop.
+fn mat_row_head(inp: &MatRowIn) -> Option<(usize, usize, usize, Vector, Vec<f64>)> {
+    if inp.j0 < 0 || inp.row_i < 0 || inp.row_k < 0 {
+        return None;
+    }
+    let (m, j0, row_i) = (inp.m as usize, inp.j0 as usize, inp.row_i as usize);
+    let Value::Vector(seed) = inp.seed else {
+        return None;
+    };
+    if seed.len() <= row_i {
+        return None;
+    }
+    let seed_i = mat_row_vec(inp.seed, row_i)?;
+    let row = mat_flat_cow(&seed_i, m)?.into_owned();
+    Some((m, j0, row_i, seed_i, row))
+}
+
+/// `matrix_row_update` compute: `row[j0..m]` from the op pair over
+/// the source rows.
+#[allow(clippy::too_many_arguments)]
+fn mat_row_apply(
+    row: &mut [f64],
+    r1: &[f64],
+    r2: &[f64],
+    j0: usize,
+    m: usize,
+    f: f64,
+    op: MatOp,
+    op2: MatOp,
+    a_first: bool,
+    f_first: bool,
+) {
+    for j in j0..m {
+        let (a, b) = (r1[j], r2[j]);
+        let inner = if f_first {
+            op2.apply(f, b)
+        } else {
+            op2.apply(b, f)
+        };
+        row[j] = if a_first {
+            op.apply(a, inner)
+        } else {
+            op.apply(inner, a)
+        };
+    }
+}
+
+/// `matrix_row_update` first source row: the read matrix's row,
+/// if any (`None` reads the seed row itself, resolved later).
+fn mat_row_src1(r1: Option<&Value>, row_i: usize) -> Option<Option<Vector>> {
+    match r1 {
+        None => Some(None),
+        Some(r1) => Some(Some(mat_row_vec(r1, row_i)?)),
+    }
+}
+
+/// `matrix_row_update` second source row: the read matrix's row, the
+/// seed's own row when no matrix reads a different row, else the
+/// seed row itself (resolved later).
+fn mat_row_src2(
+    r2: Option<&Value>,
+    seed: &Value,
+    row_k: usize,
+    row_i: usize,
+) -> Option<Option<Vector>> {
+    match r2 {
+        None if row_k != row_i => Some(Some(mat_row_vec(seed, row_k)?)),
+        None => Some(None),
+        Some(r2) => Some(Some(mat_row_vec(r2, row_k)?)),
+    }
+}
+
+/// `matrix_row_update` rebuild: the seed with row `row_i` replaced
+/// by `row` (keeping the row's meta). `None` runs the generic loop.
+fn mat_row_store(seed: &Value, row_i: usize, seed_i: &Vector, row: Vec<f64>) -> Option<Value> {
+    let row_meta = seed_i.meta().cloned();
+    let mut out = seed.clone();
+    let Value::Vector(out_v) = &mut out else {
+        return None;
+    };
+    let cell = Value::Vector(clj_value::Vector::from_doubles(row).with_meta(row_meta));
+    let updated = out_v.clone().set_nth_owned(row_i, cell)?;
+    *out_v = updated;
+    Some(out)
+}
+
+/// A matrix-row loop step over flat `Double` buffers (see
+/// `try_matrix_row`): `row[i][j0..m]` recomputed from the op pair,
+/// `None` (any guard fails) running the generic loop.
+pub(crate) fn matrix_row_update(inp: &MatRowIn) -> Option<Value> {
+    if inp.j0 >= inp.m {
+        return Some(inp.seed.clone());
+    }
+    let (m, j0, row_i, seed_i, mut row) = mat_row_head(inp)?;
+    let row_k = inp.row_k as usize;
+    let r1_h = mat_row_src1(inp.r1, row_i)?;
+    let r1: std::borrow::Cow<'_, [f64]> = match &r1_h {
+        None => std::borrow::Cow::Owned(row.clone()),
+        Some(h) => mat_flat_cow(h, m)?,
+    };
+    let r2_h = mat_row_src2(inp.r2, inp.seed, row_k, row_i)?;
+    let r2: std::borrow::Cow<'_, [f64]> = match &r2_h {
+        None => std::borrow::Cow::Owned(row.clone()),
+        Some(h) => mat_flat_cow(h, m)?,
+    };
+    mat_row_apply(
+        &mut row,
+        &r1,
+        &r2,
+        j0,
+        m,
+        inp.f,
+        inp.op,
+        inp.op2,
+        inp.a_first,
+        inp.f_first,
+    );
+    mat_row_store(inp.seed, row_i, &seed_i, row)
 }
 
 fn fast_inc_dec_delta(f: &Value) -> Option<i64> {
@@ -3719,6 +4225,39 @@ mod tests {
         assert_eq!(int_value_named("+", 3), None);
         assert_eq!(int_test_named("zero?", 2), None);
         assert_eq!(int_test_named("<", 3), None);
+    }
+
+    #[test]
+    fn matrix_row_self_sources_stay_fused() {
+        // `None` sources read the seed row itself (no decline):
+        // row[j] = a + f * b over the seed row.
+        let row0 = Value::Vector(Vector::from_doubles(vec![1.0, 2.0]));
+        let row1 = Value::Vector(Vector::from_doubles(vec![3.0, 4.0]));
+        let seed = Value::Vector(Vector::from_vec(vec![row0, row1]));
+        let inp = MatRowIn {
+            seed: &seed,
+            r1: None,
+            r2: None,
+            m: 2,
+            j0: 0,
+            row_i: 0,
+            row_k: 0,
+            f: 10.0,
+            op: MatOp::Add,
+            op2: MatOp::Mul,
+            a_first: true,
+            f_first: true,
+        };
+        let out = matrix_row_update(&inp).expect("self sources fuse");
+        let Value::Vector(outer) = out else {
+            panic!("vector out");
+        };
+        assert_eq!(outer.len(), 2);
+        let Value::Vector(first) = outer.get(0).expect("row") else {
+            panic!("vector row");
+        };
+        assert_eq!(first.get(0), Some(Value::Double(11.0)));
+        assert_eq!(first.get(1), Some(Value::Double(22.0)));
     }
 }
 

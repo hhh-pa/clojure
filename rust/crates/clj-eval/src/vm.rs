@@ -28,10 +28,10 @@
 //! vector (no allocation).
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use clj_value::{Map, Symbol, ThrowClass, Throwable, Value, Var, Vector};
+use clj_value::{Map, Set, Symbol, ThrowClass, Throwable, Value, Var, Vector};
 use smallvec::SmallVec;
 
 use crate::env::{Env, SharedRegistry};
@@ -639,6 +639,25 @@ fn anon_fn_arity(f: &Expr) -> Option<(&FunExpr, &Arity)> {
     Some((fun, arity))
 }
 
+/// A one-arg anonymous fn's vector element pattern: the fn body
+/// plus the fixed symbol count (`None` for any other shape).
+fn anon_vec_body(pred: &Expr) -> Option<(&[Expr], usize)> {
+    let arity = fn_arity_shape(pred)?;
+    let [elem_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = elem_pat else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() {
+        return None;
+    }
+    if !vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    Some((&arity.body, vp.fixed.len()))
+}
+
 /// Match `(mapcat (fn [i] INNER) r1)` with `INNER` a single map
 /// or keep stage over a literal fn, as `for` expands two
 /// bindings (see `for_nest_shape`).
@@ -712,6 +731,597 @@ fn for_nest_shape(for_form: &Expr) -> Option<ForNest<'_>> {
         }
         _ => None,
     }
+}
+
+/// A face-bounds summary's global fn name (`None` unless a plain
+/// global; the runtime display check is the real guard).
+fn face_bounds_core_name(e: &Expr) -> Option<&str> {
+    let Expr::Global(var) = e else {
+        return None;
+    };
+    match var.sym.namespace() {
+        None | Some("clojure.core") => Some(var.sym.name()),
+        _ => None,
+    }
+}
+
+/// Whether a `:when` stage's else branch answers its skip
+/// sentinel: the same var (both reads share the root), or the
+/// same unique const object. Anything else keeps the ordinary
+/// keep (a non-unique sentinel never drops).
+fn face_bounds_same_sentinel(els: &Expr, skip: &Expr) -> bool {
+    match (els, skip) {
+        (Expr::Global(va), Expr::Global(vb)) => va.id == vb.id,
+        (Expr::Literal(x), Expr::Literal(y)) | (Expr::Quote(x), Expr::Quote(y)) => match (x, y) {
+            (Value::Extension(a), Value::Extension(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `v` is the pristine core native `display` (a rebound
+/// root fails closed).
+fn face_bounds_is_core(v: Value, display: &str) -> bool {
+    crate::ext::as_native(&v).is_some_and(|n| &*n.display == display)
+}
+
+/// One face's emit-coordinate ranges over a bounds pass.
+#[derive(Clone, Copy)]
+struct FaceBoundsAcc {
+    n: u64,
+    fmin: i64,
+    fmax: i64,
+    smin: i64,
+    smax: i64,
+}
+
+impl FaceBoundsAcc {
+    const EMPTY: Self = FaceBoundsAcc {
+        n: 0,
+        fmin: 0,
+        fmax: 0,
+        smin: 0,
+        smax: 0,
+    };
+
+    fn add(&mut self, fv: i64, sv: i64) {
+        if self.n == 0 {
+            self.fmin = fv;
+            self.fmax = fv;
+            self.smin = sv;
+            self.smax = sv;
+        } else {
+            self.fmin = self.fmin.min(fv);
+            self.fmax = self.fmax.max(fv);
+            self.smin = self.smin.min(sv);
+            self.smax = self.smax.max(sv);
+        }
+        self.n += 1;
+    }
+}
+
+/// A face-bounds reduce head: `(reduce rfn {} (range nf))`.
+/// Returns the step fn and the bound form.
+fn face_bounds_head(call: &DirectCall) -> Option<(&Expr, &DirectCall, &Expr)> {
+    let ([rfn, init, coll], Some("reduce")) =
+        (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::MapLit(pairs, None) = init else {
+        return None;
+    };
+    if !pairs.is_empty() {
+        return None;
+    }
+    let Expr::DirectNative(range_nf) = coll else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range_nf) != Some("range") {
+        return None;
+    }
+    let [nf_expr] = range_nf.args.as_slice() else {
+        return None;
+    };
+    Some((rfn, range_nf, nf_expr))
+}
+
+/// A face-bounds step: `(fn [acc f] (let [cells for] (assoc
+/// acc f [s0 s1 s2 s3])))`. Returns the comprehension, the
+/// summaries, and the assoc call.
+fn face_bounds_step(rfn: &Expr, base: usize) -> Option<(&Expr, &[Expr], &DirectCall)> {
+    let arity = fn_arity_shape(rfn)?;
+    let [acc_pat, f_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    if !matches!(acc_pat, Pattern::Symbol(_)) || !matches!(f_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let {
+        bindings,
+        body: let_body,
+    } = body
+    else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), for_form)] = bindings.as_slice() else {
+        return None;
+    };
+    let [assoc_form] = let_body.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(assoc_call) = assoc_form else {
+        return None;
+    };
+    if crate::vm_ops::core_name(assoc_call) != Some("assoc") {
+        return None;
+    };
+    let [acc_use, f_use, Expr::VecLit(specs, None)] = assoc_call.args.as_slice() else {
+        return None;
+    };
+    if specs.len() != 4 {
+        return None;
+    }
+    let (Expr::Local(acc_i), Expr::Local(f_i)) = (acc_use, f_use) else {
+        return None;
+    };
+    if *acc_i != base || *f_i != base + 1 {
+        return None;
+    }
+    Some((for_form, specs, assoc_call))
+}
+
+/// One face-bounds summary: `(apply min|max (map first|second
+/// cells))`. Returns `(is_min, is_first)`, the cells slot, the
+/// calls, and the checked fn forms.
+#[allow(clippy::type_complexity)]
+fn face_bounds_spec(
+    s: &Expr,
+) -> Option<((bool, bool), usize, &DirectCall, &DirectCall, &Expr, &Expr)> {
+    let Expr::DirectNative(apply) = s else {
+        return None;
+    };
+    if crate::vm_ops::core_name(apply) != Some("apply") {
+        return None;
+    }
+    let [mm, Expr::DirectNative(map)] = apply.args.as_slice() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(map) != Some("map") {
+        return None;
+    }
+    let [fs, cells_use] = map.args.as_slice() else {
+        return None;
+    };
+    let Expr::Local(c) = cells_use else {
+        return None;
+    };
+    let is_min = match face_bounds_core_name(mm)? {
+        "min" => true,
+        "max" => false,
+        _ => return None,
+    };
+    let is_first = match face_bounds_core_name(fs)? {
+        "first" => true,
+        "second" => false,
+        _ => return None,
+    };
+    Some(((is_min, is_first), *c, apply, map, mm, fs))
+}
+
+/// Face-bounds summaries over one shared `cells` local.
+/// Returns the kinds, the cells slot, the calls, and the
+/// checked fn forms with their displays.
+#[allow(clippy::type_complexity)]
+fn face_bounds_specs(
+    specs: &[Expr],
+) -> Option<(
+    [(bool, bool); 4],
+    usize,
+    Vec<&DirectCall>,
+    Vec<&DirectCall>,
+    Vec<(&Expr, &'static str)>,
+)> {
+    let mut kinds: [(bool, bool); 4] = [(false, false); 4];
+    let mut cells_i: Option<usize> = None;
+    let mut apply_calls: Vec<&DirectCall> = Vec::with_capacity(4);
+    let mut map_calls: Vec<&DirectCall> = Vec::with_capacity(4);
+    let mut fn_exprs: Vec<(&Expr, &'static str)> = Vec::with_capacity(8);
+    for (k, s) in specs.iter().enumerate() {
+        let ((is_min, is_first), c, apply, map, mm, fs) = face_bounds_spec(s)?;
+        if cells_i.replace(c).is_some_and(|prev| prev != c) {
+            return None;
+        }
+        kinds[k] = (is_min, is_first);
+        apply_calls.push(apply);
+        map_calls.push(map);
+        fn_exprs.push((
+            mm,
+            if is_min {
+                "clojure.core/min"
+            } else {
+                "clojure.core/max"
+            },
+        ));
+        fn_exprs.push((
+            fs,
+            if is_first {
+                "clojure.core/first"
+            } else {
+                "clojure.core/second"
+            },
+        ));
+    }
+    Some((kinds, cells_i?, apply_calls, map_calls, fn_exprs))
+}
+
+/// A face-bounds grid nest: the comprehension over `(range
+/// nx)`/`(range ny)` with a two-item emit. Returns the nest,
+/// the range calls and bound forms, the emit pair, the test,
+/// and the else branch.
+#[allow(clippy::type_complexity)]
+fn face_bounds_nest<'e>(
+    for_form: &'e Expr,
+) -> Option<(
+    ForNest<'e>,
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+    &'e Expr,
+)> {
+    let nest = for_nest_shape(for_form)?;
+    if !matches!(nest.outer_pat, Pattern::Symbol(_))
+        || !matches!(nest.inner_pat, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    // Two args: the shared shape matched them already.
+    let outer_coll = &nest.mapcat.args[1];
+    let Expr::DirectNative(range_nx) = outer_coll else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range_nx) != Some("range") {
+        return None;
+    }
+    let [nx_expr] = range_nx.args.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(range_ny) = nest.inner_coll else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range_ny) != Some("range") {
+        return None;
+    }
+    let [ny_expr] = range_ny.args.as_slice() else {
+        return None;
+    };
+    let [inner_one] = nest.inner_body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = inner_one else {
+        return None;
+    };
+    let Expr::VecLit(emit, None) = then.as_ref() else {
+        return None;
+    };
+    let [e1, e2] = emit.as_slice() else {
+        return None;
+    };
+    Some((
+        nest,
+        range_nx,
+        range_ny,
+        nx_expr,
+        ny_expr,
+        e1,
+        e2,
+        test.as_ref(),
+        els.as_ref(),
+    ))
+}
+
+/// A face-bounds emit guard: `(= (get-in face [k1 k2]) f)`
+/// with the skip sentinel on else. Returns the `=` and
+/// get-in calls.
+fn face_bounds_guard<'e>(
+    test: &'e Expr,
+    els: &'e Expr,
+    skip: &'e Expr,
+    base: usize,
+) -> Option<(&'e DirectCall, &'e DirectCall)> {
+    if !face_bounds_same_sentinel(els, skip) {
+        return None;
+    }
+    let Expr::DirectNative(eq) = test else {
+        return None;
+    };
+    if crate::vm_ops::core_name(eq) != Some("=") {
+        return None;
+    }
+    let [a, b] = eq.args.as_slice() else {
+        return None;
+    };
+    let getin_expr = match (a, b) {
+        (Expr::Local(i), g) if *i == base + 1 => g,
+        (g, Expr::Local(i)) if *i == base + 1 => g,
+        _ => return None,
+    };
+    let Expr::DirectNative(getin) = getin_expr else {
+        return None;
+    };
+    if crate::vm_ops::core_name(getin) != Some("get-in") {
+        return None;
+    }
+    Some((eq, getin))
+}
+
+/// Face-bounds roles by scope position: the analyzer pops
+/// each stage, so the stages bind i at base+2 and j at base+3
+/// inside the `for`, while `cells` reuses base+2 after the
+/// init. The get-in path and the emit pair name the two loop
+/// vars (either order). Returns the face form, the path's
+/// outer flags, and whether first emits outer.
+fn face_bounds_roles<'e>(
+    getin: &'e DirectCall,
+    e1: &'e Expr,
+    e2: &'e Expr,
+    base: usize,
+    cells_i: usize,
+) -> Option<(&'e Expr, [bool; 2], bool)> {
+    let [face_expr, Expr::VecLit(path, None)] = getin.args.as_slice() else {
+        return None;
+    };
+    let [k1, k2] = path.as_slice() else {
+        return None;
+    };
+    let (Expr::Local(k1i), Expr::Local(k2i)) = (k1, k2) else {
+        return None;
+    };
+    let (Expr::Local(e1i), Expr::Local(e2i)) = (e1, e2) else {
+        return None;
+    };
+    if k1i == k2i {
+        return None;
+    }
+    if !((e1i == k1i && e2i == k2i) || (e1i == k2i && e2i == k1i)) {
+        return None;
+    }
+    if cells_i != base + 2 {
+        return None;
+    }
+    if !(*k1i == base + 2 && *k2i == base + 3 || *k1i == base + 3 && *k2i == base + 2) {
+        return None;
+    }
+    let path_outer = [*k1i == base + 2, *k2i == base + 2];
+    let first_is_outer = *e1i == base + 2;
+    Some((face_expr, path_outer, first_is_outer))
+}
+
+/// Snapshot face-bounds sites: the fixed calls plus the
+/// summary apply/map calls.
+fn face_bounds_sites(
+    fixed: [&DirectCall; 9],
+    apply_calls: &[&DirectCall],
+    map_calls: &[&DirectCall],
+) -> Vec<crate::vm_ops::Site> {
+    let mut sites: Vec<Arc<DirectCall>> = fixed.iter().map(|c| site_of(c)).collect();
+    sites.extend(apply_calls.iter().map(|c| site_of(c)));
+    sites.extend(map_calls.iter().map(|c| site_of(c)));
+    sites.into_iter().map(crate::vm_ops::Site::new).collect()
+}
+
+/// A face-bounds loop's compiled operands (see
+/// `try_face_bounds`).
+struct FaceBoundsOps {
+    fallback: Exec,
+    nf_ip: crate::vm_ops::InPlace,
+    nx_ip: crate::vm_ops::InPlace,
+    ny_ip: crate::vm_ops::InPlace,
+    face_ip: crate::vm_ops::InPlace,
+    fn_ops: Vec<Operand>,
+    fn_names: Vec<&'static str>,
+    kinds: [(bool, bool); 4],
+    path_outer: [bool; 2],
+    first_is_outer: bool,
+}
+
+/// Face-bounds dimensions: `(nf, nx, ny)` (empty faces answer
+/// the empty map; anything else declines).
+enum FaceDims {
+    Empty,
+    Dims(usize, usize, usize),
+    Decline,
+}
+
+/// Unpack face-bounds dimensions.
+fn face_bounds_dims(ops: &FaceBoundsOps, f: &Frame<'_>) -> FaceDims {
+    let nf = match ops.nf_ip.get(f) {
+        Value::Int(n) => *n,
+        _ => return FaceDims::Decline,
+    };
+    if nf <= 0 {
+        return FaceDims::Empty;
+    }
+    let (Ok(nf), Ok(nx), Ok(ny)) = (
+        usize::try_from(nf),
+        usize::try_from(match ops.nx_ip.get(f) {
+            Value::Int(n) => *n,
+            _ => return FaceDims::Decline,
+        }),
+        usize::try_from(match ops.ny_ip.get(f) {
+            Value::Int(n) => *n,
+            _ => return FaceDims::Decline,
+        }),
+    ) else {
+        return FaceDims::Decline;
+    };
+    if nf > 1_000_000 {
+        return FaceDims::Decline;
+    }
+    if nx == 0 || ny == 0 {
+        // Empty cells throw per face, like `(apply min [])`.
+        return FaceDims::Decline;
+    }
+    FaceDims::Dims(nf, nx, ny)
+}
+
+/// Whether face-bounds bypassed fns still hold their pristine
+/// core roots.
+fn face_bounds_fns(
+    ops: &FaceBoundsOps,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<bool, Signal> {
+    for (op, name) in ops.fn_ops.iter().zip(ops.fn_names.iter()) {
+        if !face_bounds_is_core(op.eval(ev, f)?, name) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A face-bounds grid: the vector with vector rows (missing
+/// rows read nil, like `get-in`).
+fn face_bounds_grid<'v>(ops: &'v FaceBoundsOps, f: &'v Frame<'_>, nx: usize) -> Option<&'v Vector> {
+    let Value::Vector(grid) = ops.face_ip.get(f) else {
+        return None;
+    };
+    for i in 0..nx.min(grid.len()) {
+        if !matches!(grid.get_ref(i), Some(Value::Vector(_))) {
+            return None;
+        }
+    }
+    Some(grid)
+}
+
+/// Fold one face-bounds cell into its face's ranges.
+fn face_bounds_cell(
+    grid: &Vector,
+    oi: usize,
+    ii: usize,
+    nf: usize,
+    path_outer: [bool; 2],
+    first_is_outer: bool,
+    acc: &mut [FaceBoundsAcc],
+) {
+    let rk = if path_outer[0] { oi } else { ii };
+    let ck = if path_outer[1] { oi } else { ii };
+    let row = match grid.get_ref(rk) {
+        Some(Value::Vector(r)) => r,
+        _ => return,
+    };
+    let Some(id) = row.get_int(ck) else {
+        return;
+    };
+    let Ok(k) = usize::try_from(id) else {
+        return;
+    };
+    if k >= nf {
+        return;
+    }
+    let (fv, sv) = if first_is_outer {
+        (oi as i64, ii as i64)
+    } else {
+        (ii as i64, oi as i64)
+    };
+    acc[k].add(fv, sv);
+}
+
+/// Scan one face-bounds grid pass over borrowed rows (no
+/// allocation but the table).
+fn face_bounds_scan(
+    grid: &Vector,
+    nx: usize,
+    ny: usize,
+    nf: usize,
+    path_outer: [bool; 2],
+    first_is_outer: bool,
+) -> Vec<FaceBoundsAcc> {
+    let mut acc = vec![FaceBoundsAcc::EMPTY; nf];
+    for oi in 0..nx {
+        for ii in 0..ny {
+            face_bounds_cell(grid, oi, ii, nf, path_outer, first_is_outer, &mut acc);
+        }
+    }
+    acc
+}
+
+/// Assoc one emitted face box (extracted so the error arm is
+/// directly unit-tested: emission into a fresh map cannot fail).
+fn face_bounds_emit_assoc(
+    ev: &mut Evaluator,
+    out: Value,
+    key: &Value,
+    val: Value,
+) -> Result<Value, Signal> {
+    crate::coll::assoc3(ev, out, key, val).map_err(|e| ev.throw(e))
+}
+
+/// Emit face-bounds boxes in ascending face order.
+fn face_bounds_emit(
+    ev: &mut Evaluator,
+    span: Span,
+    acc: &[FaceBoundsAcc],
+    kinds: &[(bool, bool); 4],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        let mut out = Value::Map(clj_value::new_map());
+        for (f, a) in acc.iter().enumerate() {
+            let mut items = Vec::with_capacity(4);
+            for (is_min, is_first) in kinds {
+                items.push(Value::Int(match (is_min, is_first) {
+                    (true, true) => a.fmin,
+                    (true, false) => a.smin,
+                    (false, true) => a.fmax,
+                    (false, false) => a.smax,
+                }));
+            }
+            let key = Value::Int(f as i64);
+            out = face_bounds_emit_assoc(ev, out, &key, Value::Vector(Vector::from_vec(items)))?;
+        }
+        Ok(out)
+    })
+}
+
+/// Run one face-bounds reduce (see `try_face_bounds`).
+fn face_bounds_run(
+    ops: &FaceBoundsOps,
+    sites: &[crate::vm_ops::Site],
+    span: Span,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<Value, Signal> {
+    if !sites_ok(sites, ev) {
+        return (ops.fallback)(ev, f);
+    }
+    let (nf, nx, ny) = match face_bounds_dims(ops, f) {
+        FaceDims::Empty => return Ok(Value::Map(clj_value::new_map())),
+        FaceDims::Dims(nf, nx, ny) => (nf, nx, ny),
+        FaceDims::Decline => return (ops.fallback)(ev, f),
+    };
+    if !face_bounds_fns(ops, ev, f)? {
+        return (ops.fallback)(ev, f);
+    }
+    // No skip check: the guard matched the sentinel global, whose
+    // root the sites pin, so it always evaluates to it.
+    let Some(grid) = face_bounds_grid(ops, f, nx) else {
+        return (ops.fallback)(ev, f);
+    };
+    let acc = face_bounds_scan(grid, nx, ny, nf, ops.path_outer, ops.first_is_outer);
+    // Every face needs a cell, else the ordinary `(apply
+    // min [])` throws.
+    if acc.iter().any(|a| a.n == 0) {
+        return (ops.fallback)(ev, f);
+    }
+    face_bounds_emit(ev, span, &acc, &ops.kinds)
 }
 
 /// A shared nil for borrowed map-kv lookups.
@@ -979,6 +1589,4856 @@ fn map_kv_plain_eq(a: &Value, b: &Value) -> Option<bool> {
         (Value::Symbol(x), Value::Symbol(y)) => Some(x == y),
         (Value::Nil, Value::Nil) => Some(true),
         _ => None,
+    }
+}
+
+/// A matched probe-table let (see `probe_table_shape`): one
+/// binding builds a geometric-progression table the body loop
+/// probes a bounded number of times.
+struct ProbeTable<'e> {
+    table_pos: usize,
+    j0: &'e Expr,
+    c0: &'e Expr,
+    q: &'e Expr,
+    g: &'e Expr,
+    p: &'e Expr,
+    digit: &'e Expr,
+    k0: &'e Expr,
+    dxinits: [&'e Expr; 3],
+    e: &'e Expr,
+    digit_test: &'e Expr,
+    digit_twt: bool,
+    key: &'e Expr,
+    linits: Vec<Option<&'e Expr>>,
+    dk_pos: usize,
+    steps: Vec<&'e Expr>,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// A table-probe loop's compiled operands (see
+/// `try_table_probes`).
+struct TableProbeOps {
+    full: Exec,
+    inits: Vec<Exec>,
+    regs: Vec<usize>,
+    table_pos: usize,
+    e_ip: crate::vm_ops::InPlace,
+    q_ip: crate::vm_ops::InPlace,
+    g_ip: crate::vm_ops::InPlace,
+    p_ip: crate::vm_ops::InPlace,
+    c0_ip: crate::vm_ops::InPlace,
+    j0_ip: crate::vm_ops::InPlace,
+    k0_ip: crate::vm_ops::InPlace,
+    digit: Exec,
+    dregs: Vec<usize>,
+    dxinits: Vec<Exec>,
+    test: Exec,
+    key: Exec,
+    dk_reg: usize,
+    lexecs: Vec<(usize, Exec)>,
+    lregs: Vec<usize>,
+    steps: Vec<Exec>,
+    digit_twt: bool,
+}
+
+/// A table-probe digit loop (see `try_table_probes`): while the
+/// test misses, scan the table for the key and step the digit
+/// registers.
+#[allow(clippy::too_many_arguments)]
+fn table_probe_loop(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    test: &Exec,
+    key: &Exec,
+    digit_twt: bool,
+    j0: i64,
+    q: i64,
+    c0: i64,
+    g: i64,
+    p: i64,
+    dk_reg: usize,
+    lexecs: &[(usize, Exec)],
+    lregs: &[usize],
+    steps: &[Exec],
+    dregs: &[usize],
+) -> Result<(), Signal> {
+    loop {
+        let done = test(ev, f)?;
+        if done.is_truthy() == digit_twt {
+            break;
+        }
+        let target = key(ev, f)?;
+        let dk = match &target {
+            Value::Int(t) => table_probe_scan(j0, q, c0, g, p, *t),
+            _ => None,
+        };
+        set_reg(
+            &mut f.regs[dk_reg],
+            dk.map(Value::Int).unwrap_or(Value::Nil),
+        );
+        for (li, exec) in lexecs {
+            let v = exec(ev, f)?;
+            set_reg(&mut f.regs[lregs[*li]], v);
+        }
+        let mut vals: SmallVec<[Value; 4]> = SmallVec::new();
+        for s in steps {
+            vals.push(s(ev, f)?);
+        }
+        for (r, v) in dregs.iter().zip(vals.iter_mut()) {
+            set_reg(&mut f.regs[*r], std::mem::replace(v, Value::Nil));
+        }
+    }
+    Ok(())
+}
+
+/// A table-probe seeded fallback: evaluate the table init
+/// into its register, then run the digit road.
+fn table_probe_seeded(
+    ops: &TableProbeOps,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<Value, Signal> {
+    let tv = ops.inits[ops.table_pos](ev, f)?;
+    set_reg(&mut f.regs[ops.regs[ops.table_pos]], tv);
+    (ops.digit)(ev, f)
+}
+
+/// Unpack table-probe hoisted integers: `(e, q, g, p, c0, j0,
+/// k0)` (`None` runs the seeded road).
+#[allow(clippy::type_complexity)]
+fn table_probe_ints(
+    ops: &TableProbeOps,
+    f: &Frame<'_>,
+) -> Option<(i64, i64, i64, i64, i64, i64, i64)> {
+    let Value::Int(e) = ops.e_ip.get(f) else {
+        return None;
+    };
+    if *e > 8 {
+        return None;
+    }
+    let (
+        Value::Int(q),
+        Value::Int(g),
+        Value::Int(p),
+        Value::Int(c0),
+        Value::Int(j0),
+        Value::Int(k0),
+    ) = (
+        ops.q_ip.get(f),
+        ops.g_ip.get(f),
+        ops.p_ip.get(f),
+        ops.c0_ip.get(f),
+        ops.j0_ip.get(f),
+        ops.k0_ip.get(f),
+    )
+    else {
+        return None;
+    };
+    let (q, g, p, c0, j0, k0) = (*q, *g, *p, *c0, *j0, *k0);
+    if p == 0 || p == -1 || k0 < 0 {
+        return None;
+    }
+    if !table_probe_fits(c0, g) || !table_probe_fits(p, g) {
+        return None;
+    }
+    Some((*e, q, g, p, c0, j0, k0))
+}
+
+/// Run one table-probe loop (see `try_table_probes`): seed the
+/// bindings, unpack the hoisted integers, and run the digit
+/// loop — anything exotic runs the seeded ordinary road.
+fn table_probe_run(
+    ops: &TableProbeOps,
+    sites: &[crate::vm_ops::Site],
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<Value, Signal> {
+    if !sites_ok(sites, ev) {
+        return (ops.full)(ev, f);
+    }
+    for (i, init) in ops.inits.iter().enumerate() {
+        if i == ops.table_pos {
+            continue;
+        }
+        let v = init(ev, f)?;
+        set_reg(&mut f.regs[ops.regs[i]], v);
+    }
+    set_reg(&mut f.regs[ops.regs[ops.table_pos]], Value::Nil);
+    let Some((_, q, g, p, c0, j0, k0)) = table_probe_ints(ops, f) else {
+        return table_probe_seeded(ops, ev, f);
+    };
+    set_reg(&mut f.regs[ops.dregs[0]], Value::Int(k0));
+    for (exec, r) in ops.dxinits.iter().zip(ops.dregs.iter().skip(1)) {
+        let v = exec(ev, f)?;
+        set_reg(&mut f.regs[*r], v);
+    }
+    table_probe_loop(
+        ev,
+        f,
+        &ops.test,
+        &ops.key,
+        ops.digit_twt,
+        j0,
+        q,
+        c0,
+        g,
+        p,
+        ops.dk_reg,
+        &ops.lexecs,
+        &ops.lregs,
+        &ops.steps,
+        &ops.dregs,
+    )?;
+    Ok(std::mem::replace(&mut f.regs[ops.dregs[1]], Value::Nil))
+}
+
+/// Match `(let [.. t (loop [j j0 cur c0 t2 {}]
+/// (if (>= j q) t2 (recur (inc j) (rem (* cur g) p)
+/// (assoc t2 cur j)))) ..] digit-loop)` with a digit loop the
+/// table feeds through exactly one `(get t key)`: all-symbol
+/// bindings, the table unread anywhere else, and single-form
+/// bodies throughout.
+/// A probe-table let's head: symbol bindings plus a digit
+/// loop over four symbol bindings. Returns the digit loop, its
+/// bindings, and its body.
+#[allow(clippy::type_complexity)]
+fn probe_let_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+) -> Option<(&'e Expr, &'e [(Pattern, Expr)], &'e [Expr])> {
+    if bindings.is_empty()
+        || !bindings
+            .iter()
+            .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
+    {
+        return None;
+    }
+    let [digit] = body else {
+        return None;
+    };
+    let Expr::Loop {
+        bindings: d_bindings,
+        body: d_body,
+    } = digit
+    else {
+        return None;
+    };
+    if d_bindings.len() != 4
+        || !d_bindings
+            .iter()
+            .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
+    {
+        return None;
+    }
+    Some((digit, d_bindings, d_body))
+}
+
+/// A probe-table digit test: `(if (>= dk e) ...)`. Returns
+/// the test, the call, the bound, and the branches.
+fn probe_digit_test(
+    d_body: &[Expr],
+    d: usize,
+) -> Option<(&Expr, &DirectCall, &Expr, &Expr, &Expr)> {
+    let [
+        Expr::If {
+            test: d_test,
+            then: d_then,
+            els: d_els,
+        },
+    ] = d_body
+    else {
+        return None;
+    };
+    let Expr::DirectNative(d_ge) = d_test.as_ref() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(d_ge) != Some(">=") {
+        return None;
+    }
+    let [Expr::Local(dk), e] = d_ge.args.as_slice() else {
+        return None;
+    };
+    if *dk != d {
+        return None;
+    }
+    Some((d_test.as_ref(), d_ge, e, d_then.as_ref(), d_els.as_ref()))
+}
+
+/// Split a probe-table's recur/term branches: the recur runs
+/// under one inner let, the other branch answers directly.
+/// Returns the let's parts, the term, and whether the test was
+/// flipped.
+#[allow(clippy::type_complexity)]
+fn probe_term_split<'e>(
+    d_then: &'e Expr,
+    d_els: &'e Expr,
+) -> Option<(&'e [(Pattern, Expr)], &'e [Expr], &'e Expr, bool)> {
+    match (d_then, d_els) {
+        (Expr::Let { bindings, body }, term) => Some((bindings, body, term, false)),
+        (term, Expr::Let { bindings, body }) => Some((bindings, body, term, true)),
+        _ => None,
+    }
+}
+
+/// A probe-table recur-let: symbol bindings, a 4-arg recur, and
+/// exactly one `(get t key)` probe. Returns the probe
+/// position, call, key, and table slot plus the bindings and
+/// recur args.
+#[allow(clippy::type_complexity)]
+fn probe_recur_scan<'e>(
+    l_bindings: &'e [(Pattern, Expr)],
+    l_body: &'e [Expr],
+) -> Option<(
+    usize,
+    &'e DirectCall,
+    &'e Expr,
+    usize,
+    &'e [(Pattern, Expr)],
+    &'e [Expr],
+)> {
+    if !l_bindings
+        .iter()
+        .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
+    {
+        return None;
+    }
+    let [Expr::Recur(l_recur)] = l_body else {
+        return None;
+    };
+    // Four args: the recur targets the digit loop, and anything
+    // else is an analyze-time arity error, never a shape.
+    // Exactly one probe `(get t key)` among the inner lets; the
+    // table binding is the one it reads.
+    let mut probe: Option<(usize, &DirectCall, &Expr, usize)> = None;
+    for (i, (_, init)) in l_bindings.iter().enumerate() {
+        let Expr::DirectNative(get) = init else {
+            continue;
+        };
+        if crate::vm_ops::core_name(get) != Some("get") {
+            continue;
+        }
+        let [Expr::Local(t), key] = get.args.as_slice() else {
+            continue;
+        };
+        if probe.replace((i, get, key, *t)).is_some() {
+            return None;
+        }
+    }
+    let (dk_pos, get_call, key, table_idx) = probe?;
+    Some((dk_pos, get_call, key, table_idx, l_bindings, l_recur))
+}
+
+/// A probe-table builder head: a `j0`/`c0`/empty-map loop.
+/// Returns the inits and the loop body.
+fn probe_table_head(table_init: &Expr) -> Option<(&Expr, &Expr, &[Expr])> {
+    let Expr::Loop {
+        bindings: t_bindings,
+        body: t_body,
+    } = table_init
+    else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), j0),
+        (Pattern::Symbol(_), c0),
+        (Pattern::Symbol(_), m0),
+    ] = t_bindings.as_slice()
+    else {
+        return None;
+    };
+    let Expr::MapLit(pairs, None) = m0 else {
+        return None;
+    };
+    if !pairs.is_empty() {
+        return None;
+    }
+    Some((j0, c0, t_body))
+}
+
+/// A probe-table builder test: `(if (>= j q) acc (recur ...))`
+/// (test flipped). Returns the call, the bound, the recur
+/// args, and the term.
+fn probe_table_test(t_body: &[Expr], l: usize) -> Option<(&DirectCall, &Expr, &[Expr], &Expr)> {
+    let [
+        Expr::If {
+            test: t_test,
+            then: t_then,
+            els: t_els,
+        },
+    ] = t_body
+    else {
+        return None;
+    };
+    let Expr::DirectNative(t_ge) = t_test.as_ref() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(t_ge) != Some(">=") {
+        return None;
+    }
+    let [Expr::Local(tj), q] = t_ge.args.as_slice() else {
+        return None;
+    };
+    if *tj != l {
+        return None;
+    }
+    let (t_recur, t_term, table_twt) = match (t_then.as_ref(), t_els.as_ref()) {
+        (Expr::Recur(args), term) => (args, term, false),
+        (term, Expr::Recur(args)) => (args, term, true),
+        _ => return None,
+    };
+    if !table_twt {
+        return None;
+    }
+    Some((t_ge, q, t_recur, t_term))
+}
+
+/// Probe-table builder steps: `(inc j)`, `(rem (* c g) p)`,
+/// and `(assoc t c j)`. Returns the calls plus `g` and `p`.
+fn probe_table_steps<'e>(
+    t_recur: &'e [Expr],
+    t_term: &'e Expr,
+    l: usize,
+) -> Option<(
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e DirectCall,
+    &'e Expr,
+    &'e Expr,
+)> {
+    // Three steps: the recur targets the table loop, and anything
+    // else is an analyze-time arity error, never a shape.
+    let (j_step, c_step, t_step) = (&t_recur[0], &t_recur[1], &t_recur[2]);
+    let Expr::DirectNative(inc) = j_step else {
+        return None;
+    };
+    if crate::vm_ops::core_name(inc) != Some("inc") {
+        return None;
+    }
+    let [Expr::Local(ij)] = inc.args.as_slice() else {
+        return None;
+    };
+    if *ij != l {
+        return None;
+    }
+    let Expr::DirectNative(rem) = c_step else {
+        return None;
+    };
+    if crate::vm_ops::core_name(rem) != Some("rem") {
+        return None;
+    }
+    let [Expr::DirectNative(mul), p] = rem.args.as_slice() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(mul) != Some("*") {
+        return None;
+    }
+    let [Expr::Local(mc), g] = mul.args.as_slice() else {
+        return None;
+    };
+    if *mc != l + 1 {
+        return None;
+    }
+    let Expr::DirectNative(assoc) = t_step else {
+        return None;
+    };
+    if crate::vm_ops::core_name(assoc) != Some("assoc") {
+        return None;
+    }
+    let [Expr::Local(at), Expr::Local(ak), Expr::Local(av)] = assoc.args.as_slice() else {
+        return None;
+    };
+    if *at != l + 2 || *ak != l + 1 || *av != l {
+        return None;
+    }
+    let Expr::Local(t_term) = t_term else {
+        return None;
+    };
+    if *t_term != l + 2 {
+        return None;
+    }
+    Some((inc, rem, mul, assoc, g, p))
+}
+
+/// Whether the table stays unread everywhere but the probe
+/// (its own init is exempt: the table is unbound there, and
+/// the loop's counter reuses the index, so it cannot reference
+/// it).
+#[allow(clippy::too_many_arguments)]
+fn probe_no_table(
+    bindings: &[(Pattern, Expr)],
+    table_pos: usize,
+    d_bindings: &[(Pattern, Expr)],
+    d_test: &Expr,
+    key: &Expr,
+    l_bindings: &[(Pattern, Expr)],
+    dk_pos: usize,
+    l_recur: &[Expr],
+    base: usize,
+) -> Option<()> {
+    let vis = base + bindings.len() + 16;
+    let no_table = |e: &Expr| !crate::vm_live::may_read(e, base, vis, base + table_pos);
+    for (i, (_, init)) in bindings.iter().enumerate() {
+        if i != table_pos && !no_table(init) {
+            return None;
+        }
+    }
+    for (_, init) in d_bindings.iter() {
+        if !no_table(init) {
+            return None;
+        }
+    }
+    if !no_table(d_test) || !no_table(key) {
+        return None;
+    }
+    for (i, (_, init)) in l_bindings.iter().enumerate() {
+        if i != dk_pos && !no_table(init) {
+            return None;
+        }
+    }
+    for arg in l_recur.iter() {
+        if !no_table(arg) {
+            return None;
+        }
+    }
+    Some(())
+}
+
+fn probe_table_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    base: usize,
+) -> Option<ProbeTable<'e>> {
+    let (digit, d_bindings, d_body) = probe_let_head(bindings, body)?;
+    // The digit loop's vars sit past the let's own.
+    let d = base + bindings.len();
+    let (d_test, d_ge, e, d_then, d_els) = probe_digit_test(d_body, d)?;
+    // The recur runs under one inner let holding the probe;
+    // the other branch answers the accumulator directly.
+    let (l_bindings, l_body, d_term, digit_twt) = probe_term_split(d_then, d_els)?;
+    let Expr::Local(d_term) = d_term else {
+        return None;
+    };
+    if *d_term != d + 1 {
+        return None;
+    }
+    let k0 = &d_bindings[0].1;
+    let (dk_pos, get_call, key, table_idx, l_bindings, l_recur) =
+        probe_recur_scan(l_bindings, l_body)?;
+    if table_idx < base || table_idx >= base + bindings.len() {
+        return None;
+    }
+    let table_pos = table_idx - base;
+    // The table binding builds the geometric progression.
+    let (j0, c0, t_body) = probe_table_head(&bindings[table_pos].1)?;
+    // The table loop's vars sit past the let's earlier bindings.
+    let l = base + table_pos;
+    let (t_ge, q, t_recur, t_term) = probe_table_test(t_body, l)?;
+    let (inc, rem, mul, assoc, g, p) = probe_table_steps(t_recur, t_term, l)?;
+    probe_no_table(
+        bindings, table_pos, d_bindings, d_test, key, l_bindings, dk_pos, l_recur, base,
+    )?;
+    let mut linits = Vec::with_capacity(l_bindings.len());
+    for (i, (_, init)) in l_bindings.iter().enumerate() {
+        linits.push(if i == dk_pos { None } else { Some(init) });
+    }
+    let mut steps = Vec::with_capacity(4);
+    for arg in l_recur.iter() {
+        steps.push(arg);
+    }
+    Some(ProbeTable {
+        table_pos,
+        j0,
+        c0,
+        q,
+        g,
+        p,
+        digit,
+        k0,
+        dxinits: [&d_bindings[1].1, &d_bindings[2].1, &d_bindings[3].1],
+        e,
+        digit_test: d_test,
+        digit_twt,
+        key,
+        linits,
+        dk_pos,
+        steps,
+        sites: vec![t_ge, inc, rem, mul, assoc, d_ge, get_call],
+    })
+}
+
+/// Whether an `i64` product fits an `i64` (a probe-table scan
+/// step the checked `*` would promote or throw on fails closed).
+fn table_probe_fits(a: i64, b: i64) -> bool {
+    (a as i128 * b as i128) <= i64::MAX as i128 && (a as i128 * b as i128) >= i64::MIN as i128
+}
+
+/// A probe-table scan: the last `j` in `j0..q` whose
+/// `rem`-stepped value equals `target` (`None` for a miss, like
+/// `get`). The products fit by [`table_probe_fits`], and `p` is
+/// neither `0` nor `-1`, so every step is exact.
+fn table_probe_scan(j0: i64, q: i64, c0: i64, g: i64, p: i64, target: i64) -> Option<i64> {
+    let mut hit = None;
+    let mut j = j0;
+    let mut cur = c0;
+    while j < q {
+        if cur == target {
+            hit = Some(j);
+        }
+        cur = ((cur as i128 * g as i128) % p as i128) as i64;
+        j += 1;
+    }
+    hit
+}
+
+/// A matched memoizable recursion (see `memo_rec_shape`): a pure
+/// body over params that re-enters through one var.
+struct MemoRec<'e> {
+    self_var: clj_value::Var,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Whether a core op is pure (total over values, no effects, no
+/// handles): the memoization allowlist. Anything else runs
+/// unmemoized.
+fn memo_pure_op(name: &str) -> bool {
+    // A table, not an or-pattern: every alternative line of the
+    // pattern form would need its own hit, while the scan stays
+    // one covered line (compile-time only, never hot).
+    const OPS: &[&str] = &[
+        "+",
+        "-",
+        "*",
+        "/",
+        "inc",
+        "dec",
+        "quot",
+        "rem",
+        "mod",
+        "=",
+        "not=",
+        "<",
+        ">",
+        "<=",
+        ">=",
+        "==",
+        "not",
+        "nil?",
+        "some?",
+        "true?",
+        "false?",
+        "zero?",
+        "pos?",
+        "neg?",
+        "even?",
+        "odd?",
+        "int?",
+        "integer?",
+        "number?",
+        "string?",
+        "keyword?",
+        "symbol?",
+        "char?",
+        "boolean?",
+        "fn?",
+        "ifn?",
+        "sequential?",
+        "associative?",
+        "map?",
+        "vector?",
+        "set?",
+        "list?",
+        "coll?",
+        "counted?",
+        "seq?",
+        "min",
+        "max",
+        "bit-and",
+        "bit-or",
+        "bit-xor",
+        "bit-not",
+        "bit-shift-left",
+        "bit-shift-right",
+        "unsigned-bit-shift-right",
+        "bit-clear",
+        "bit-set",
+        "bit-flip",
+        "bit-test",
+        "char",
+        "int",
+        "long",
+        "double",
+        "float",
+        "short",
+        "byte",
+        "boolean",
+        "str",
+        "concat",
+        "vec",
+        "vector",
+        "list",
+        "cons",
+        "conj",
+        "assoc",
+        "dissoc",
+        "assoc-in",
+        "get-in",
+        "get",
+        "nth",
+        "count",
+        "empty?",
+        "not-empty",
+        "first",
+        "second",
+        "rest",
+        "next",
+        "peek",
+        "pop",
+        "keys",
+        "vals",
+        "seq",
+        "identity",
+    ];
+    OPS.contains(&name)
+}
+
+/// Match a memoizable recursive body: structural forms over
+/// locals and literals, pure core calls (collected as sites),
+/// and general invokes through exactly one var with at least
+/// two call sites (branching recursion recomputes). Anything
+/// else — host calls, higher-order natives, closed-over fns,
+/// mutation, IO, time, randomness, bindings, traps — declines.
+/// A `memo_rec_shape` walk: bypassed op sites, the single
+/// self var, and the self-call count.
+struct MemoWalk<'e> {
+    sites: Vec<&'e DirectCall>,
+    var: Option<&'e clj_value::Var>,
+    calls: usize,
+}
+
+/// Whether every form walks memo-clean (see `memo_walk`).
+fn memo_all<'e>(items: &'e [Expr], w: &mut MemoWalk<'e>) -> bool {
+    items.iter().all(|e| memo_walk(e, w))
+}
+
+/// Whether every binding init walks memo-clean.
+fn memo_all_inits<'e>(bindings: &'e [(Pattern, Expr)], w: &mut MemoWalk<'e>) -> bool {
+    bindings.iter().all(|(_, init)| memo_walk(init, w))
+}
+
+/// Whether every map pair walks memo-clean.
+fn memo_all_pairs<'e>(pairs: &'e [(Expr, Expr)], w: &mut MemoWalk<'e>) -> bool {
+    pairs
+        .iter()
+        .all(|(k, v)| memo_walk(k, w) && memo_walk(v, w))
+}
+
+/// One `memo_walk` branching form: `None` for any other form.
+fn memo_walk_branch<'e>(e: &'e Expr, w: &mut MemoWalk<'e>) -> Option<bool> {
+    match e {
+        Expr::If { test, then, els } => {
+            Some(memo_walk(test, w) && memo_walk(then, w) && memo_walk(els, w))
+        }
+        Expr::Do(body) => Some(memo_all(body, w)),
+        Expr::Let { bindings, body } => Some(memo_all_inits(bindings, w) && memo_all(body, w)),
+        Expr::Loop { bindings, body } => Some(memo_all_inits(bindings, w) && memo_all(body, w)),
+        _ => None,
+    }
+}
+
+/// One `memo_walk` direct call: a pure core op over clean args.
+fn memo_walk_native<'e>(call: &'e DirectCall, w: &mut MemoWalk<'e>) -> bool {
+    match crate::vm_ops::core_name(call) {
+        Some(name) if memo_pure_op(name) => {
+            w.sites.push(call);
+            memo_all(&call.args, w)
+        }
+        _ => false,
+    }
+}
+
+/// One `memo_walk` invoke: the single self var over clean args.
+fn memo_walk_invoke<'e>(head: &'e Expr, args: &'e [Expr], w: &mut MemoWalk<'e>) -> bool {
+    let Expr::Global(v) = head else {
+        return false;
+    };
+    match w.var {
+        None => w.var = Some(v),
+        Some(u) if u.id == v.id => {}
+        Some(_) => return false,
+    }
+    w.calls += 1;
+    memo_all(args, w)
+}
+
+/// Whether `e` is memo-clean: atoms, branches, plain literals,
+/// pure core ops, and invokes of the single self var (anything
+/// else declines).
+fn memo_walk<'e>(e: &'e Expr, w: &mut MemoWalk<'e>) -> bool {
+    if let Some(out) = memo_walk_branch(e, w) {
+        return out;
+    }
+    match e {
+        Expr::Local(_) | Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) => true,
+        Expr::Recur(args) => memo_all(args, w),
+        Expr::VecLit(items, None) => memo_all(items, w),
+        Expr::SetLit(items, None) => memo_all(items, w),
+        Expr::MapLit(pairs, None) => memo_all_pairs(pairs, w),
+        Expr::DirectNative(call) => memo_walk_native(call, w),
+        Expr::Invoke { head, args, .. } => memo_walk_invoke(head, args, w),
+        _ => false,
+    }
+}
+
+fn memo_rec_shape<'e>(body: &'e [Expr]) -> Option<MemoRec<'e>> {
+    let mut w = MemoWalk {
+        sites: Vec::new(),
+        var: None,
+        calls: 0,
+    };
+    if !memo_all(body, &mut w) {
+        return None;
+    }
+    if w.calls < 2 {
+        return None;
+    }
+    Some(MemoRec {
+        self_var: w.var?.clone(),
+        sites: w.sites,
+    })
+}
+
+/// Match a memoizable arity: a pure branching body with no
+/// enclosing reads and no `:or` defaults (whose effects would
+/// skip on hits).
+fn memo_rec_match(arity: &Arity, base: usize) -> Option<MemoRec<'_>> {
+    let shape = memo_rec_shape(&arity.body)?;
+    let pats: Vec<&Pattern> = arity.fixed.iter().chain(arity.rest.iter()).collect();
+    let total: usize = pats.iter().map(|p| pattern_count(p)).sum();
+    if !crate::vm_live::free_enclosing(&arity.body, &pats, total, base).is_empty() {
+        return None;
+    }
+    if pats.iter().any(|p| crate::vm_live::has_defaults(p)) {
+        return None;
+    }
+    Some(shape)
+}
+
+/// A memoized recursion's table: results by params under the
+/// recorded code, disabled past capacity (bounded waste for
+/// recomputation-free shapes).
+struct MemoRecTable {
+    map: std::collections::HashMap<Vec<Value>, Value, clj_value::FxBuildHasher>,
+    code: Option<Arc<[Arity]>>,
+}
+
+impl MemoRecTable {
+    fn new() -> Self {
+        MemoRecTable {
+            map: std::collections::HashMap::with_hasher(clj_value::FxBuildHasher::default()),
+            code: None,
+        }
+    }
+}
+
+/// A backtracker guard key: the column, the row, an int, or int
+/// arithmetic over them (`inc`/`dec` normalize to `+`/`-` one).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum QueenKey {
+    Col,
+    Row,
+    Lit(i64),
+    Arith(QueenOp, Box<QueenKey>, Box<QueenKey>),
+}
+
+/// A guard key's integer op.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QueenOp {
+    Add,
+    Sub,
+    Mul,
+    Quot,
+    Rem,
+}
+
+/// Match a guard key over row `r` and column `c` (`inc`/`dec`
+/// normalize; anything else declines).
+/// One `queen_key_match` operator name as a checked op.
+fn queen_op(op: &str) -> Option<QueenOp> {
+    match op {
+        "+" => Some(QueenOp::Add),
+        "-" => Some(QueenOp::Sub),
+        "*" => Some(QueenOp::Mul),
+        "quot" => Some(QueenOp::Quot),
+        "rem" => Some(QueenOp::Rem),
+        _ => None,
+    }
+}
+
+/// One `queen_key_match` arithmetic call: `inc`/`dec` or a
+/// two-arg checked op over matched keys.
+fn queen_key_call(call: &DirectCall, r: usize, c: usize) -> Option<QueenKey> {
+    let name = crate::vm_ops::core_name(call)?;
+    match (name, call.args.as_slice()) {
+        ("inc", [x]) => Some(QueenKey::Arith(
+            QueenOp::Add,
+            Box::new(queen_key_match(x, r, c)?),
+            Box::new(QueenKey::Lit(1)),
+        )),
+        ("dec", [x]) => Some(QueenKey::Arith(
+            QueenOp::Sub,
+            Box::new(queen_key_match(x, r, c)?),
+            Box::new(QueenKey::Lit(1)),
+        )),
+        (op, [a, b]) => Some(QueenKey::Arith(
+            queen_op(op)?,
+            Box::new(queen_key_match(a, r, c)?),
+            Box::new(queen_key_match(b, r, c)?),
+        )),
+        _ => None,
+    }
+}
+
+fn queen_key_match(e: &Expr, r: usize, c: usize) -> Option<QueenKey> {
+    match e {
+        Expr::Local(i) if *i == c => Some(QueenKey::Col),
+        Expr::Local(i) if *i == r => Some(QueenKey::Row),
+        Expr::Literal(Value::Int(n)) => Some(QueenKey::Lit(*n)),
+        Expr::DirectNative(call) => queen_key_call(call, r, c),
+        _ => None,
+    }
+}
+
+/// One `queen_key_eval` arithmetic step, with Clojure's overflow
+/// and divide-by-zero errors.
+#[inline]
+fn queen_arith(op: &QueenOp, x: i64, y: i64) -> Result<i64, NativeError> {
+    let over = || NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned());
+    let div0 = || NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned());
+    match op {
+        QueenOp::Add => x.checked_add(y).ok_or_else(over),
+        QueenOp::Sub => x.checked_sub(y).ok_or_else(over),
+        QueenOp::Mul => x.checked_mul(y).ok_or_else(over),
+        QueenOp::Quot => {
+            if y == 0 {
+                return Err(div0());
+            }
+            x.checked_div(y).ok_or_else(over)
+        }
+        QueenOp::Rem => {
+            if y == 0 {
+                return Err(div0());
+            }
+            x.checked_rem(y).ok_or_else(over)
+        }
+    }
+}
+
+/// Evaluate a guard key with checked arithmetic, throwing exactly
+/// like the ordinary ops (`long overflow`, `/ by zero`).
+fn queen_key_eval(k: &QueenKey, r: i64, c: i64) -> Result<i64, NativeError> {
+    match k {
+        QueenKey::Col => Ok(c),
+        QueenKey::Row => Ok(r),
+        QueenKey::Lit(n) => Ok(*n),
+        QueenKey::Arith(op, a, b) => {
+            let (x, y) = (queen_key_eval(a, r, c)?, queen_key_eval(b, r, c)?);
+            queen_arith(op, x, y)
+        }
+    }
+}
+
+/// A keyword field read `(:kw node)` over one local.
+fn kd_field(e: &Expr, node: usize) -> Option<clj_value::Keyword> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let Expr::Literal(Value::Keyword(kw)) = head.as_ref() else {
+        return None;
+    };
+    let [Expr::Local(n)] = args.as_slice() else {
+        return None;
+    };
+    if *n != node {
+        return None;
+    }
+    Some(kw.clone())
+}
+
+/// A matched kd-visit range search (see `kd_visit_shape`):
+/// params `[node q0 q1 q2 q3 b0 b1 b2 b3]`, a disjoint prune, an
+/// inside report, a point leaf, and a split visit over two arms
+/// with per-child bound updates.
+struct KdVisit<'e> {
+    self_var: Var,
+    disj_var: Var,
+    ins_var: Var,
+    rep_var: Var,
+    leaf_kw: clj_value::Keyword,
+    pt_kw: clj_value::Keyword,
+    split_kw: clj_value::Keyword,
+    axis_kw: clj_value::Keyword,
+    arms: [[KdArm; 2]; 2],
+    sites: Vec<&'e DirectCall>,
+}
+
+/// One arm child: its field plus its `(bound slot, s2 or
+/// `(inc s2)`)` updates (`true` = incremented).
+struct KdArm {
+    kid_kw: clj_value::Keyword,
+    updates: Vec<(usize, bool)>,
+}
+
+/// Match `(D x-bounds y-bounds)` with the exact bound slots for
+/// one axis pair through a single helper var.
+fn kd_axis_call(e: &Expr, base: usize, off: usize, var: &mut Option<Var>) -> Option<()> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    match var {
+        None => *var = Some(v.clone()),
+        Some(u) if u.id == v.id => {}
+        Some(_) => return None,
+    }
+    let [b0, b1, q0, q1] = args.as_slice() else {
+        return None;
+    };
+    let slots = [b0, b1, q0, q1].map(|a| match a {
+        Expr::Local(i) => Some(*i),
+        _ => None,
+    });
+    let [Some(a), Some(b), Some(c), Some(d)] = slots else {
+        return None;
+    };
+    if (a, b, c, d)
+        != (
+            base + 5 + off,
+            base + 6 + off,
+            base + 1 + off,
+            base + 2 + off,
+        )
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// Unroll a two-test `or`/`and` over the axis pairs (anything
+/// else declines).
+fn kd_axis_tests(e: &Expr, base: usize, orred: bool) -> Option<Var> {
+    let mut var: Option<Var> = None;
+    let mut arms: Vec<&Expr> = Vec::new();
+    let mut cur = e;
+    loop {
+        if orred {
+            let Some((a, els, g)) = fill_or_shape(cur) else {
+                arms.push(cur);
+                break;
+            };
+            if fill_local(els) == Some(g) {
+                return None;
+            }
+            arms.push(a);
+            cur = els;
+        } else {
+            let Some((a, b)) = cmp_and_shape(cur) else {
+                arms.push(cur);
+                break;
+            };
+            arms.push(a);
+            cur = b;
+        }
+    }
+    let [x, y] = arms.as_slice() else {
+        return None;
+    };
+    kd_axis_call(x, base, 0, &mut var)?;
+    kd_axis_call(y, base, 2, &mut var)?;
+    var
+}
+
+/// Match the point leaf `(let [[x y] (:pt node)] (if (and
+/// (<= q0 (* 2 x) q1) (<= q2 (* 2 y) q3)) [[x y]] []))`: the
+/// destructure binds two fresh locals, used consistently.
+/// One `kd_leaf_shape` axis check: `(<= lo (* 2 v) hi)` over
+/// the query slots, returning the point slot.
+fn kd_leaf_axis<'e>(
+    le: &'e Expr,
+    qi: usize,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<usize> {
+    let le_call = core_call(le, "<=", 3)?;
+    // Three args: `core_call` pinned the arity.
+    let (lo, mid, hi) = (&le_call.args[0], &le_call.args[1], &le_call.args[2]);
+    if fill_local(lo)? != base + 1 + 2 * qi || fill_local(hi)? != base + 2 + 2 * qi {
+        return None;
+    }
+    let mul = core_call(mid, "*", 2)?;
+    sites.push(mul);
+    let var = match mul.args.as_slice() {
+        [Expr::Literal(Value::Int(2)), v] | [v, Expr::Literal(Value::Int(2))] => v,
+        _ => return None,
+    };
+    let v = fill_local(var)?;
+    if v < base + 9 {
+        return None;
+    }
+    sites.push(le_call);
+    Some(v)
+}
+
+/// A `kd_leaf_shape` emit: `[[x y]]` on hit, `[]` on miss.
+fn kd_leaf_emit(then: &Expr, els: &Expr, x: usize, y: usize) -> Option<()> {
+    let Expr::VecLit(items, None) = then else {
+        return None;
+    };
+    let [Expr::VecLit(pair, None)] = items.as_slice() else {
+        return None;
+    };
+    let [Expr::Local(px), Expr::Local(py)] = pair.as_slice() else {
+        return None;
+    };
+    if (*px, *py) != (x, y) {
+        return None;
+    }
+    let Expr::VecLit(items, None) = els else {
+        return None;
+    };
+    if !items.is_empty() {
+        return None;
+    }
+    Some(())
+}
+
+fn kd_leaf_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    node: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<clj_value::Keyword> {
+    let Expr::Let { bindings, body } = e else {
+        return None;
+    };
+    let [(Pattern::Vec(pat), init)] = bindings.as_slice() else {
+        return None;
+    };
+    let [Pattern::Symbol(_), Pattern::Symbol(_)] = pat.fixed.as_slice() else {
+        return None;
+    };
+    if pat.rest.is_some() || pat.as_sym.is_some() {
+        return None;
+    }
+    let pt_kw = kd_field(init, node)?;
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = b else {
+        return None;
+    };
+    let (le0, le1) = cmp_and_shape(test)?;
+    let mut xy: Option<(usize, usize)> = None;
+    for (le, qi) in [(le0, 0), (le1, 1)] {
+        let v = kd_leaf_axis(le, qi, base, sites)?;
+        xy = match (xy, qi) {
+            (None, 0) => Some((v, usize::MAX)),
+            (Some((x, _)), 1) if v != x => Some((x, v)),
+            _ => return None,
+        };
+    }
+    // Both axes set distinct slots (anything else returned above).
+    let (x, y) = xy?;
+    kd_leaf_emit(then.as_ref(), els.as_ref(), x, y)?;
+    Some(pt_kw)
+}
+
+/// Match one `(vec (concat L R))` arm's child call: the child
+/// field plus bound updates over `s2` (`(inc s2)` allowed).
+fn kd_arm_child<'e>(
+    e: &'e Expr,
+    base: usize,
+    node: usize,
+    self_id: u64,
+    s2: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<KdArm> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    if v.id != self_id {
+        return None;
+    }
+    let [kid, q0, q1, q2, q3, b0, b1, b2, b3] = args.as_slice() else {
+        return None;
+    };
+    let kid_kw = kd_field(kid, node)?;
+    for (q, slot) in [(q0, 1), (q1, 2), (q2, 3), (q3, 4)] {
+        if fill_local(q)? != base + slot {
+            return None;
+        }
+    }
+    let mut updates: Vec<(usize, bool)> = Vec::new();
+    for (i, b) in [b0, b1, b2, b3].into_iter().enumerate() {
+        if fill_local(b) == Some(s2) {
+            updates.push((i, false));
+            continue;
+        }
+        if let Some(slot) = fill_local(b) {
+            if slot != base + 5 + i {
+                return None;
+            }
+            continue;
+        }
+        let inc = core_call(b, "inc", 1)?;
+        // `(inc s2)`: `kd_else_s2` proved the arg a local and the
+        // slot consistent across both arms.
+        sites.push(inc);
+        updates.push((i, true));
+    }
+    Some(KdArm { kid_kw, updates })
+}
+
+/// Match `(vec (concat L R))` over two self calls.
+fn kd_arm_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    node: usize,
+    self_id: u64,
+    s2: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<[KdArm; 2]> {
+    let vec = core_call(e, "vec", 1)?;
+    // One arg: `core_call` pinned the arity.
+    let arg = &vec.args[0];
+    let concat = core_call(arg, "concat", 2)?;
+    // Two args: `core_call` pinned the arity.
+    let (l, r) = (&concat.args[0], &concat.args[1]);
+    sites.push(vec);
+    sites.push(concat);
+    let l = kd_arm_child(l, base, node, self_id, s2, sites)?;
+    let r = kd_arm_child(r, base, node, self_id, s2, sites)?;
+    Some([l, r])
+}
+
+/// Match the split visit `(let [s2 (* 2 (:split node))] (if
+/// (zero? (:axis node)) arm0 arm1))`.
+/// One `kd_else_shape` bound arg: an `(inc s)` or a fresh
+/// local agrees with the `s2` slot (the fresh local the arms
+/// read).
+fn kd_else_slot(b: &Expr, base: usize, s2_slot: &mut Option<usize>) -> Option<()> {
+    if let Some(inc) = core_call(b, "inc", 1) {
+        let [Expr::Local(s)] = inc.args.as_slice() else {
+            return None;
+        };
+        match *s2_slot {
+            None => *s2_slot = Some(*s),
+            Some(t) if t == *s => {}
+            Some(_) => return None,
+        }
+    } else if let Some(s) = fill_local(b) {
+        if s >= base + 9 {
+            match *s2_slot {
+                None => *s2_slot = Some(s),
+                Some(t) if t == s => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    Some(())
+}
+
+/// A `kd_else_shape` `s2` slot: the fresh local both arms' bound
+/// updates read.
+fn kd_else_s2(then: &Expr, els: &Expr, base: usize) -> Option<usize> {
+    let mut s2_slot: Option<usize> = None;
+    for arm_e in [then, els] {
+        let vec = core_call(arm_e, "vec", 1)?;
+        // One arg: `core_call` pinned the arity.
+        let arg = &vec.args[0];
+        let concat = core_call(arg, "concat", 2)?;
+        for call in concat.args.as_slice() {
+            // Non-invokes decline in `kd_arm_child`; the slot scan
+            // skips them.
+            let Expr::Invoke { args, .. } = call else {
+                continue;
+            };
+            for b in args.iter().skip(5) {
+                kd_else_slot(b, base, &mut s2_slot)?;
+            }
+        }
+    }
+    s2_slot
+}
+
+fn kd_else_shape<'e>(
+    parts: &KdElseParts<'e>,
+    base: usize,
+    node: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(clj_value::Keyword, clj_value::Keyword, [[KdArm; 2]; 2])> {
+    let [(Pattern::Symbol(_), init)] = parts.bindings else {
+        return None;
+    };
+    let mul = core_call(init, "*", 2)?;
+    let split_e = match mul.args.as_slice() {
+        [Expr::Literal(Value::Int(2)), s] | [s, Expr::Literal(Value::Int(2))] => s,
+        _ => return None,
+    };
+    let split_kw = kd_field(split_e, node)?;
+    sites.push(mul);
+    let zero = core_call(parts.test, "zero?", 1)?;
+    // One arg: `core_call` pinned the arity.
+    let ax = &zero.args[0];
+    let axis_kw = kd_field(ax, node)?;
+    sites.push(zero);
+    let s2 = kd_else_s2(parts.then, parts.els, base)?;
+    let arms = [
+        kd_arm_shape(parts.then, base, node, parts.var.id, s2, sites)?,
+        kd_arm_shape(parts.els, base, node, parts.var.id, s2, sites)?,
+    ];
+    Some((split_kw, axis_kw, arms))
+}
+
+/// Match `(if T1 [] (if T2 (rep node) (if (:leaf node) leaf
+/// else)))` over nine symbol params (anything else declines).
+fn kd_visit_shape(arity: &Arity, base: usize) -> Option<KdVisit<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 9 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If {
+        test: t1,
+        then: e1,
+        els: r1,
+    } = body
+    else {
+        return None;
+    };
+    let Expr::VecLit(items, None) = e1.as_ref() else {
+        return None;
+    };
+    if !items.is_empty() {
+        return None;
+    }
+    let Expr::If {
+        test: t2,
+        then: e2,
+        els: r2,
+    } = r1.as_ref()
+    else {
+        return None;
+    };
+    let Expr::If {
+        test: t3,
+        then: leaf,
+        els,
+    } = r2.as_ref()
+    else {
+        return None;
+    };
+    // The `:else` arm arrives as `(if <truthy> else nil)`.
+    let Expr::If {
+        test: etest,
+        then: eelse,
+        els: enil,
+    } = els.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Literal(etest) = etest.as_ref() else {
+        return None;
+    };
+    if matches!(etest, Value::Nil | Value::Bool(false)) {
+        return None;
+    }
+    let Expr::Literal(Value::Nil) = enil.as_ref() else {
+        return None;
+    };
+    let els = eelse;
+    let node = base;
+    let disj_var = kd_axis_tests(t1.as_ref(), base, true)?;
+    let ins_var = kd_axis_tests(t2.as_ref(), base, false)?;
+    let Expr::Invoke { head, args, .. } = e2.as_ref() else {
+        return None;
+    };
+    let Expr::Global(rep_var) = head.as_ref() else {
+        return None;
+    };
+    let [Expr::Local(n)] = args.as_slice() else {
+        return None;
+    };
+    if *n != node {
+        return None;
+    }
+    let leaf_kw = kd_field(t3.as_ref(), node)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let pt_kw = kd_leaf_shape(leaf.as_ref(), base, node, &mut sites)?;
+    let rep_var = rep_var.clone();
+    let parts = kd_self_var(els.as_ref())?;
+    let (split_kw, axis_kw, arms) = kd_else_shape(&parts, base, node, &mut sites)?;
+    Some(KdVisit {
+        self_var: parts.var,
+        disj_var,
+        ins_var,
+        rep_var,
+        leaf_kw,
+        pt_kw,
+        split_kw,
+        axis_kw,
+        arms,
+        sites,
+    })
+}
+
+/// A kd else's deconstructed split visit (matched once, shared
+/// by `kd_self_var` and `kd_else_shape`): the self var, the `s2`
+/// bindings, and the axis if's test and arms.
+struct KdElseParts<'e> {
+    var: Var,
+    bindings: &'e [(Pattern, Expr)],
+    test: &'e Expr,
+    then: &'e Expr,
+    els: &'e Expr,
+}
+
+/// The recursion target: the first self call's head in the
+/// else arms (every self call must target it).
+fn kd_self_var<'e>(els: &'e Expr) -> Option<KdElseParts<'e>> {
+    let Expr::Let { bindings, body } = els else {
+        return None;
+    };
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = b else {
+        return None;
+    };
+    let vec = core_call(then, "vec", 1)?;
+    // One arg: `core_call` pinned the arity.
+    let arg = &vec.args[0];
+    let concat = core_call(arg, "concat", 2)?;
+    // Two args: the first child call always exists.
+    let l = &concat.args[0];
+    let Expr::Invoke { head, .. } = l else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    Some(KdElseParts {
+        var: v.clone(),
+        bindings: bindings.as_slice(),
+        test,
+        then,
+        els,
+    })
+}
+
+/// The serving arity of a helper's code (fixed symbols, no rest).
+fn kd_find_arity(code: &Option<Arc<[Arity]>>, n: usize) -> Option<&Arity> {
+    code.as_ref()?.iter().find(|a| {
+        a.rest.is_none()
+            && a.fixed.len() == n
+            && a.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)))
+    })
+}
+
+/// A top-level helper's single body (`kd_find_arity` proved the
+/// fixed symbol params).
+fn kd_helper_body(arity: &Arity) -> Option<&Expr> {
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    Some(body)
+}
+
+/// Match `(or (and (some? hi) (< hi rl)) (and (some? lo) (>
+/// lo rh)))` over `[lo hi rl rh]`: the bypassed op sites.
+fn kd_disj_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
+    let body = kd_helper_body(arity)?;
+    let (a0, els, g) = fill_or_shape(body)?;
+    if fill_local(els) == Some(g) {
+        return None;
+    }
+    let (a0a, a0b) = cmp_and_shape(a0)?;
+    let (a1a, a1b) = cmp_and_shape(els)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    kd_some_slot(a0a, 1, &mut sites)?;
+    kd_cmp_slots(a0b, "<", 1, 2, &mut sites)?;
+    kd_some_slot(a1a, 0, &mut sites)?;
+    kd_cmp_slots(a1b, ">", 0, 3, &mut sites)?;
+    Some(sites)
+}
+
+/// Match `(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))`
+/// over `[lo hi rl rh]`: the bypassed op sites.
+/// Match `(some? v)` over the `slot` local, recording the site.
+fn kd_some_slot<'e>(e: &'e Expr, slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let sp = core_call(e, "some?", 1)?;
+    if fill_local(&sp.args[0])? != slot {
+        return None;
+    }
+    sites.push(sp);
+    Some(())
+}
+
+/// Match `(op x y)` over the `s0`/`s1` locals, recording the site.
+fn kd_cmp_slots<'e>(
+    e: &'e Expr,
+    op: &str,
+    s0: usize,
+    s1: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let cmp = core_call(e, op, 2)?;
+    if fill_local(&cmp.args[0])? != s0 || fill_local(&cmp.args[1])? != s1 {
+        return None;
+    }
+    sites.push(cmp);
+    Some(())
+}
+
+fn kd_ins_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
+    let body = kd_helper_body(arity)?;
+    let mut arms: Vec<&Expr> = Vec::new();
+    let mut cur = body;
+    loop {
+        let Some((a, b)) = cmp_and_shape(cur) else {
+            arms.push(cur);
+            break;
+        };
+        arms.push(a);
+        cur = b;
+    }
+    let [a, b, c, d] = arms.as_slice() else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    kd_some_slot(a, 0, &mut sites)?;
+    kd_some_slot(b, 1, &mut sites)?;
+    kd_cmp_slots(c, ">=", 0, 2, &mut sites)?;
+    kd_cmp_slots(d, "<=", 1, 3, &mut sites)?;
+    Some(sites)
+}
+
+/// Match `(nth (nth pts i) k)` with exact slots (either `k`
+/// A projected index key: the axis param, one-minus it, or a
+/// literal index.
+fn pt_nth2_key(key: &Expr, k: PtKey) -> Option<()> {
+    match k {
+        PtKey::Axis(a) => {
+            if fill_local(key)? != a {
+                return None;
+            }
+        }
+        PtKey::Other(a) => {
+            let sub = core_call(key, "-", 2)?;
+            let [one, av] = sub.args.as_slice() else {
+                return None;
+            };
+            if !matches!(one, Expr::Literal(Value::Int(1))) || fill_local(av)? != a {
+                return None;
+            }
+        }
+        PtKey::Lit(n) => {
+            if !matches!(key, Expr::Literal(Value::Int(m)) if *m == n) {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+/// shape: a local or `(- 1 local)`).
+fn pt_nth2(e: &Expr, pts: usize, i: usize, k: PtKey) -> Option<()> {
+    let nth = core_call(e, "nth", 2)?;
+    let [coll, key] = nth.args.as_slice() else {
+        return None;
+    };
+    let inner = core_call(coll, "nth", 2)?;
+    let [pts_e, i_e] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(pts_e)? != pts || fill_local(i_e)? != i {
+        return None;
+    }
+    pt_nth2_key(key, k)
+}
+
+/// A projected coordinate: the axis param, one-minus it, or a
+/// literal index.
+#[derive(Clone, Copy)]
+enum PtKey {
+    Axis(usize),
+    Other(usize),
+    Lit(i64),
+}
+
+/// A matched bisect helper (see `pt_bisect_shape`): top-level
+/// `[pts idx ax]`, tuple sort plus subvec split.
+struct PtBisect<'e> {
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(if (<= (count idx) 1) [idx] (let [srt (vec
+/// (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i)
+/// (- 1 ax)) i]) idx)) mid (quot (+ (count srt) 1) 2)]
+/// [(subvec srt 0 mid) (subvec srt mid)]))` over slots 0..3.
+/// A `pt_bisect_shape` guard: `(if (<= (count idx) 1) [idx]
+/// ...)`.
+fn pt_bisect_test<'e>(
+    test: &'e Expr,
+    then: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let le = core_call(test, "<=", 2)?;
+    let [cnt, one] = le.args.as_slice() else {
+        return None;
+    };
+    let count = core_call(cnt, "count", 1)?;
+    if fill_local(&count.args[0])? != 1 {
+        return None;
+    }
+    if !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    sites.push(le);
+    sites.push(count);
+    let Expr::VecLit(items, None) = then else {
+        return None;
+    };
+    let [Expr::Local(n)] = items.as_slice() else {
+        return None;
+    };
+    if *n != 1 {
+        return None;
+    }
+    Some(())
+}
+
+/// A `pt_bisect_shape` sort: `(vec (sort-by keyfn idx))` with a
+/// projected-coordinate keyfn.
+fn pt_bisect_sort<'e>(srt_init: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let srt_vec = core_call(srt_init, "vec", 1)?;
+    let [srt_arg] = srt_vec.args.as_slice() else {
+        return None;
+    };
+    let sort = core_call(srt_arg, "sort-by", 2)?;
+    let [keyfn_e, coll_e] = sort.args.as_slice() else {
+        return None;
+    };
+    if fill_local(coll_e)? != 1 {
+        return None;
+    }
+    sites.push(srt_vec);
+    sites.push(sort);
+    let Expr::Fn(keyfn) = keyfn_e else {
+        return None;
+    };
+    let [karity] = &keyfn.arities[..] else {
+        return None;
+    };
+    if karity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    // The keyfn nests in `srt`'s init (visible 3): `i` at 3.
+    let Expr::VecLit(keys, None) = kbody else {
+        return None;
+    };
+    let [k0, k1, k2] = keys.as_slice() else {
+        return None;
+    };
+    pt_nth2(k0, 0, 3, PtKey::Axis(2))?;
+    pt_nth2(k1, 0, 3, PtKey::Other(2))?;
+    if fill_local(k2)? != 3 {
+        return None;
+    }
+    for nth in [k0, k1] {
+        let outer = core_call(nth, "nth", 2)?;
+        let inner = core_call(&outer.args[0], "nth", 2)?;
+        sites.push(outer);
+        sites.push(inner);
+    }
+    let sub = core_call(k1, "nth", 2)?;
+    let sub = core_call(&sub.args[1], "-", 2)?;
+    sites.push(sub);
+    Some(())
+}
+
+/// A `pt_bisect_shape` midpoint: `(quot (+ (count srt) 1) 2)`.
+fn pt_bisect_mid<'e>(mid_init: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let quot = core_call(mid_init, "quot", 2)?;
+    let [plus, two] = quot.args.as_slice() else {
+        return None;
+    };
+    let plus = core_call(plus, "+", 2)?;
+    let [cnt, one] = plus.args.as_slice() else {
+        return None;
+    };
+    let count = core_call(cnt, "count", 1)?;
+    if fill_local(&count.args[0])? != 3 {
+        return None;
+    }
+    if !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    if !matches!(two, Expr::Literal(Value::Int(2))) {
+        return None;
+    }
+    sites.push(quot);
+    sites.push(plus);
+    sites.push(count);
+    Some(())
+}
+
+/// `pt_bisect_shape` splits: `[(subvec srt 0 mid) (subvec srt
+/// mid)]`.
+fn pt_bisect_splits<'e>(b: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let Expr::VecLit(splits, None) = b else {
+        return None;
+    };
+    let [l, r] = splits.as_slice() else {
+        return None;
+    };
+    let sub = core_call(l, "subvec", 3)?;
+    let [s, z, m] = sub.args.as_slice() else {
+        return None;
+    };
+    if fill_local(s)? != 3 || !matches!(z, Expr::Literal(Value::Int(0))) || fill_local(m)? != 4 {
+        return None;
+    }
+    sites.push(sub);
+    let sub = core_call(r, "subvec", 2)?;
+    let [s, m] = sub.args.as_slice() else {
+        return None;
+    };
+    if fill_local(s)? != 3 || fill_local(m)? != 4 {
+        return None;
+    }
+    sites.push(sub);
+    Some(())
+}
+
+fn pt_bisect_shape(arity: &Arity) -> Option<PtBisect<'_>> {
+    let body = kd_helper_body(arity)?;
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    pt_bisect_test(test, then.as_ref(), &mut sites)?;
+    let Expr::Let { bindings, body } = els.as_ref() else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), srt_init),
+        (Pattern::Symbol(_), mid_init),
+    ] = bindings.as_slice()
+    else {
+        return None;
+    };
+    pt_bisect_sort(srt_init, &mut sites)?;
+    pt_bisect_mid(mid_init, &mut sites)?;
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    pt_bisect_splits(b, &mut sites)?;
+    Some(PtBisect { sites })
+}
+
+/// A matched triangle helper (see `pt_triangle_shape`):
+/// top-level `[pts idx]`, min/max over projected coordinates.
+struct PtTriangle<'e> {
+    /// The four extremum vars in xmin/xmax/ymin/ymax order.
+    minmax: [Var; 4],
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(map (fn [%] (nth (nth pts %) lit)) idx)`: the
+/// projection keyfn over one coordinate.
+fn pt_map_of<'e>(
+    map_init: &'e Expr,
+    coord: i64,
+    pct: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let map = core_call(map_init, "map", 2)?;
+    let [keyfn_e, coll_e] = map.args.as_slice() else {
+        return None;
+    };
+    if fill_local(coll_e)? != 1 {
+        return None;
+    }
+    sites.push(map);
+    let Expr::Fn(keyfn) = keyfn_e else {
+        return None;
+    };
+    let [karity] = &keyfn.arities[..] else {
+        return None;
+    };
+    if karity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    // The keyfn nests in its map's init: `%` at `pct`.
+    pt_nth2(kbody, 0, pct, PtKey::Lit(coord))?;
+    let nth = core_call(kbody, "nth", 2)?;
+    let inner = core_call(&nth.args[0], "nth", 2)?;
+    sites.push(nth);
+    sites.push(inner);
+    Some(())
+}
+
+/// Match `(let [xs (map kx idx) ys (map ky idx) xmin (apply
+/// a xs) xmax (apply b xs) ymin (apply c ys) ymax (apply d
+/// ys) w (- xmax xmin) h (- ymax ymin)] [xmin ymin (+ xmax h
+/// 1) ymin xmin (+ ymax w 1)])` over slots 0..10.
+/// A `pt_triangle_shape` bounds let: the map/apply inits plus
+/// the `w`/`h` forms. Returns the minmax vars and the forms.
+fn pt_tri_bounds<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<([Var; 4], &'e Expr, &'e Expr)> {
+    let [
+        (Pattern::Symbol(_), xs),
+        (Pattern::Symbol(_), ys),
+        (Pattern::Symbol(_), xmin),
+        (Pattern::Symbol(_), xmax),
+        (Pattern::Symbol(_), ymin),
+        (Pattern::Symbol(_), ymax),
+        (Pattern::Symbol(_), w),
+        (Pattern::Symbol(_), h),
+    ] = bindings
+    else {
+        return None;
+    };
+    pt_map_of(xs, 0, 2, sites)?;
+    pt_map_of(ys, 1, 3, sites)?;
+    let minmax = [
+        pt_apply_of(xmin, 2, sites)?,
+        pt_apply_of(xmax, 2, sites)?,
+        pt_apply_of(ymin, 3, sites)?,
+        pt_apply_of(ymax, 3, sites)?,
+    ];
+    Some((minmax, w, h))
+}
+
+/// One `pt_triangle_shape` extent: `(- s0 s1)`.
+fn pt_tri_sub<'e>(
+    e: &'e Expr,
+    s0: usize,
+    s1: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let sub = core_call(e, "-", 2)?;
+    let [a, b] = sub.args.as_slice() else {
+        return None;
+    };
+    if fill_local(a)? != s0 || fill_local(b)? != s1 {
+        return None;
+    }
+    sites.push(sub);
+    Some(())
+}
+
+/// One `pt_triangle_shape` corner: `(+ s0 s1 1)`.
+fn pt_tri_plus<'e>(
+    e: &'e Expr,
+    s0: usize,
+    s1: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let plus = core_call(e, "+", 3)?;
+    let [a, x, one] = plus.args.as_slice() else {
+        return None;
+    };
+    if fill_local(a)? != s0 || fill_local(x)? != s1 || !matches!(one, Expr::Literal(Value::Int(1)))
+    {
+        return None;
+    }
+    sites.push(plus);
+    Some(())
+}
+
+/// A `pt_triangle_shape` emit: `[xmin ymin (+ xmax h 1) ymin
+/// xmin (+ ymax w 1)]`.
+fn pt_tri_items<'e>(body: &'e [Expr], sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let [b] = body else {
+        return None;
+    };
+    let Expr::VecLit(items, None) = b else {
+        return None;
+    };
+    let [v0, v1, v2, v3, v4, v5] = items.as_slice() else {
+        return None;
+    };
+    if fill_local(v0)? != 4 || fill_local(v1)? != 6 {
+        return None;
+    }
+    pt_tri_plus(v2, 5, 9, sites)?;
+    if fill_local(v3)? != 6 || fill_local(v4)? != 4 {
+        return None;
+    }
+    pt_tri_plus(v5, 7, 8, sites)
+}
+
+fn pt_triangle_shape(arity: &Arity) -> Option<PtTriangle<'_>> {
+    let body = kd_helper_body(arity)?;
+    let Expr::Let { bindings, body } = body else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let (minmax, w, h) = pt_tri_bounds(bindings, &mut sites)?;
+    pt_tri_sub(w, 5, 4, &mut sites)?;
+    pt_tri_sub(h, 7, 6, &mut sites)?;
+    pt_tri_items(body, &mut sites)?;
+    Some(PtTriangle { minmax, sites })
+}
+
+/// A matched partition build (see `pt_build_shape`):
+/// params `[pts idx]`, a point leaf, bisect classes, built kids,
+/// and a count node.
+struct PtBuild<'e> {
+    self_var: Var,
+    bisect_var: Var,
+    tri_var: Var,
+    leaf_keys: [Value; 3],
+    leaf_flag: Value,
+    leaf_count: Value,
+    node_keys: [Value; 3],
+    node_flag: Value,
+    wleaf_kw: Value,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match the leaf `{:leaf bool :pt (nth pts (first idx))
+/// :count int}` (keys in order, any literal flag/count).
+fn pt_leaf_map<'e>(
+    e: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<([Value; 3], Value, Value)> {
+    let Expr::MapLit(pairs, None) = e else {
+        return None;
+    };
+    let [(k0, v0), (k1, v1), (k2, v2)] = pairs.as_slice() else {
+        return None;
+    };
+    let (Expr::Literal(k0), Expr::Literal(k1), Expr::Literal(k2)) = (k0, k1, k2) else {
+        return None;
+    };
+    let Expr::Literal(flag) = v0 else {
+        return None;
+    };
+    let nth = core_call(v1, "nth", 2)?;
+    let [pts_e, fst_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(pts_e)? != base {
+        return None;
+    }
+    let fst = core_call(fst_e, "first", 1)?;
+    if fill_local(&fst.args[0])? != base + 1 {
+        return None;
+    }
+    sites.push(nth);
+    sites.push(fst);
+    let Expr::Literal(count) = v2 else {
+        return None;
+    };
+    Some((
+        [k0.clone(), k1.clone(), k2.clone()],
+        flag.clone(),
+        count.clone(),
+    ))
+}
+
+/// Match `(vec (mapcat (fn [c] (bisect pts c 1)) (bisect pts
+/// idx 0)))`: the class computation through one bisect var.
+fn pt_classes_shape<'e>(e: &'e Expr, base: usize, sites: &mut Vec<&'e DirectCall>) -> Option<Var> {
+    let vec = core_call(e, "vec", 1)?;
+    let [arg] = vec.args.as_slice() else {
+        return None;
+    };
+    let mapcat = core_call(arg, "mapcat", 2)?;
+    let [bfn_e, bis0] = mapcat.args.as_slice() else {
+        return None;
+    };
+    sites.push(vec);
+    sites.push(mapcat);
+    let Expr::Fn(bfn) = bfn_e else {
+        return None;
+    };
+    let [barity] = &bfn.arities[..] else {
+        return None;
+    };
+    if barity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = barity.fixed.as_slice() else {
+        return None;
+    };
+    let [bbody] = barity.body.as_slice() else {
+        return None;
+    };
+    // `c` nests in the classes init (visible base+2).
+    let Expr::Invoke { head, args, .. } = bbody else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    let [p, c, one] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base
+        || fill_local(c)? != base + 2
+        || !matches!(one, Expr::Literal(Value::Int(1)))
+    {
+        return None;
+    }
+    let Expr::Invoke { head, args, .. } = bis0 else {
+        return None;
+    };
+    let Expr::Global(w) = head.as_ref() else {
+        return None;
+    };
+    if w.id != v.id {
+        return None;
+    }
+    let [p, c, z] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base
+        || fill_local(c)? != base + 1
+        || !matches!(z, Expr::Literal(Value::Int(0)))
+    {
+        return None;
+    }
+    Some(v.clone())
+}
+
+/// The build recursion target: the self call inside the kids
+/// fn (every build call must target it).
+fn pt_self_var(kids_init: &Expr) -> Option<Var> {
+    let mapv = core_call(kids_init, "mapv", 2)?;
+    let [kfn_e, _] = mapv.args.as_slice() else {
+        return None;
+    };
+    let Expr::Fn(kfn) = kfn_e else {
+        return None;
+    };
+    let [karity] = &kfn.arities[..] else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, .. } = kbody else {
+        return None;
+    };
+    let [(_, init)] = bindings.as_slice() else {
+        return None;
+    };
+    let Expr::Invoke { head, .. } = init else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    Some(v.clone())
+}
+
+/// Match `(mapv (fn [c] (let [u (self pts c)] [(if (:leaf
+/// u) nil (tri pts c)) u])) classes)`: built kids with
+/// reported triangles.
+/// A `pt_kids_shape` self call: `(let [u (self p c)] b)`
+/// with `c` in the kids init (visible base+3). Returns the
+/// let's body.
+fn pt_kids_call(kfn_e: &Expr, base: usize, self_id: u64) -> Option<&Expr> {
+    let Expr::Fn(kfn) = kfn_e else {
+        return None;
+    };
+    let [karity] = &kfn.arities[..] else {
+        return None;
+    };
+    if karity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
+        return None;
+    };
+    let [kbody] = karity.body.as_slice() else {
+        return None;
+    };
+    // `c` nests in the kids init (visible base+3), `u` past it.
+    let Expr::Let { bindings, body } = kbody else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), init)] = bindings.as_slice() else {
+        return None;
+    };
+    let Expr::Invoke { head, args, .. } = init else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    if v.id != self_id {
+        return None;
+    }
+    let [p, c] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base || fill_local(c)? != base + 3 {
+        return None;
+    }
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    Some(b)
+}
+
+/// A `pt_kids_shape` triangle: `(if wleaf nil (tri p c))`
+/// (allowing a one-form `do` around the call). Returns the
+/// wleaf keyword and the triangle var.
+fn pt_kids_tri(tri: &Expr, base: usize) -> Option<(clj_value::Keyword, Var)> {
+    let Expr::If { test, then, els } = tri else {
+        return None;
+    };
+    let Expr::Literal(Value::Nil) = then.as_ref() else {
+        return None;
+    };
+    let wleaf = kd_field(test, base + 4)?;
+    let els = match els.as_ref() {
+        Expr::Do(inner) => match inner.as_slice() {
+            [one] => one,
+            _ => return None,
+        },
+        other => other,
+    };
+    let Expr::Invoke { head, args, .. } = els else {
+        return None;
+    };
+    let Expr::Global(t) = head.as_ref() else {
+        return None;
+    };
+    let [p, c] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(p)? != base || fill_local(c)? != base + 3 {
+        return None;
+    }
+    Some((wleaf, t.clone()))
+}
+
+fn pt_kids_shape<'e>(
+    e: &'e Expr,
+    base: usize,
+    self_id: u64,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(Var, Value)> {
+    let mapv = core_call(e, "mapv", 2)?;
+    let [kfn_e, coll_e] = mapv.args.as_slice() else {
+        return None;
+    };
+    if fill_local(coll_e)? != base + 2 {
+        return None;
+    }
+    sites.push(mapv);
+    let b = pt_kids_call(kfn_e, base, self_id)?;
+    let Expr::VecLit(items, None) = b else {
+        return None;
+    };
+    let [tri, u] = items.as_slice() else {
+        return None;
+    };
+    if fill_local(u)? != base + 4 {
+        return None;
+    }
+    let (wleaf, t) = pt_kids_tri(tri, base)?;
+    Some((t, Value::Keyword(wleaf)))
+}
+
+/// Match `{:leaf bool :kids kids :count (count idx)}` (keys
+/// in order, any literal flag).
+fn pt_node_map<'e>(
+    e: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<([Value; 3], Value)> {
+    let Expr::MapLit(pairs, None) = e else {
+        return None;
+    };
+    let [(k0, v0), (k1, v1), (k2, v2)] = pairs.as_slice() else {
+        return None;
+    };
+    let (Expr::Literal(k0), Expr::Literal(k1), Expr::Literal(k2)) = (k0, k1, k2) else {
+        return None;
+    };
+    let Expr::Literal(flag) = v0 else {
+        return None;
+    };
+    if fill_local(v1)? != base + 3 {
+        return None;
+    }
+    let count = core_call(v2, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 1 {
+        return None;
+    }
+    sites.push(count);
+    Some(([k0.clone(), k1.clone(), k2.clone()], flag.clone()))
+}
+
+/// Match `(if (= (count idx) 1) leaf (let [classes ... kids
+/// ...] node))` over two symbol params (else declines).
+fn pt_build_shape(arity: &Arity, base: usize) -> Option<PtBuild<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 2 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let eq = core_call(test, "=", 2)?;
+    let [cnt, one] = eq.args.as_slice() else {
+        return None;
+    };
+    let count = core_call(cnt, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 1 {
+        return None;
+    }
+    if !matches!(one, Expr::Literal(Value::Int(1))) {
+        return None;
+    }
+    sites.push(eq);
+    sites.push(count);
+    let (leaf_keys, leaf_flag, leaf_count) = pt_leaf_map(then.as_ref(), base, &mut sites)?;
+    let Expr::Let { bindings, body } = els.as_ref() else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), classes), (Pattern::Symbol(_), kids)] = bindings.as_slice() else {
+        return None;
+    };
+    let bisect_var = pt_classes_shape(classes, base, &mut sites)?;
+    let self_var = pt_self_var(kids)?;
+    let (tri_var, wleaf_kw) = pt_kids_shape(kids, base, self_var.id, &mut sites)?;
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let (node_keys, node_flag) = pt_node_map(b, base, &mut sites)?;
+    Some(PtBuild {
+        self_var,
+        bisect_var,
+        tri_var,
+        leaf_keys,
+        leaf_flag,
+        leaf_count,
+        node_keys,
+        node_flag,
+        wleaf_kw,
+        sites,
+    })
+}
+
+/// A native partition run: the points, map shapes, the
+/// triangle fn vars, and the ordinary body for exotic nodes.
+struct PtCtx {
+    pts: Value,
+    leaf_keys: [Value; 3],
+    leaf_flag: Value,
+    leaf_count: Value,
+    node_keys: [Value; 3],
+    node_flag: Value,
+    wleaf: Value,
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// Runtime-matched helper state: identity baselines, the
+/// triangle's extremum vars, plus baked op sites.
+struct PtHelpers {
+    bisect: Option<Arc<[Arity]>>,
+    tri: Option<Arc<[Arity]>>,
+    minmax: Option<[Var; 4]>,
+    sites: Vec<crate::vm_ops::Site>,
+}
+
+/// Whether a value is the named core native (entry-checked per
+/// call, like a site).
+fn pt_is_core(f: &Value, display: &str) -> bool {
+    crate::ext::as_native(f).is_some_and(|n| &*n.display == display)
+}
+
+/// Whether two optional arity tables are the same tables (a
+/// `pt_helpers` cache hit compares both pairs).
+fn same_code_tables<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+/// Whether the cached `pt_helpers` minmax vars still resolve to the
+/// core min/max pair.
+fn pt_minmax_ok(ev: &mut Evaluator, minmax: &[Var; 4]) -> bool {
+    for (v, want) in minmax.iter().zip([
+        "clojure.core/min",
+        "clojure.core/max",
+        "clojure.core/min",
+        "clojure.core/max",
+    ]) {
+        let root = ev.deref_var_cached(v.id, &v.sym);
+        if !pt_is_core(&root, want) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Resolve and shape-match the bisect/triangle helpers (cached
+/// by code identity) and check the extremum vars still hold
+/// core min/max in role order. Anything else declines.
+fn pt_helpers(
+    ev: &mut Evaluator,
+    cache: &Mutex<PtHelpers>,
+    bisect_var: &Var,
+    tri_var: &Var,
+) -> Option<()> {
+    let broot = ev.deref_var_cached(bisect_var.id, &bisect_var.sym);
+    let troot = ev.deref_var_cached(tri_var.id, &tri_var.sym);
+    let bcode = crate::ext::as_closure(&broot).map(|c| Arc::clone(&c.arities));
+    let tcode = crate::ext::as_closure(&troot).map(|c| Arc::clone(&c.arities));
+    let Ok(mut h) = cache.lock() else {
+        return None;
+    };
+    let hit = same_code_tables(&h.bisect, &bcode) && same_code_tables(&h.tri, &tcode);
+    if !hit {
+        let bsites = pt_bisect_shape(kd_find_arity(&bcode, 3)?)?;
+        let tsites = pt_triangle_shape(kd_find_arity(&tcode, 2)?)?;
+        h.bisect = bcode.clone();
+        h.tri = tcode.clone();
+        h.minmax = Some(tsites.minmax);
+        h.sites = bsites
+            .sites
+            .iter()
+            .chain(tsites.sites.iter())
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+    }
+    if !sites_ok(&h.sites, ev) {
+        return None;
+    }
+    let minmax = h.minmax.clone()?;
+    if !pt_minmax_ok(ev, &minmax) {
+        return None;
+    }
+    Some(())
+}
+
+/// Build a literal-ordered map (like `eval_pairs` over literal
+/// keys: realized keys, last wins).
+fn pt_map3(ev: &mut Evaluator, keys: &[Value; 3], vals: [&Value; 3]) -> Result<Value, Signal> {
+    let mut out = Vec::with_capacity(3);
+    for (k, v) in keys.iter().zip(vals) {
+        out.push((crate::lazy::realize_key(ev, k)?, v.clone()));
+    }
+    Ok(Value::Map(Map::from_kvs_last_wins(out)))
+}
+
+/// Run the ordinary body over one exotic node in a synthesized
+/// frame (params only, like the top call).
+fn pt_body_fallback(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = ctx.pts.clone();
+    regs[1] = idx.clone();
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+}
+
+/// One native bisect over materialized index items: int
+/// triples in order, a stable index sort, and two subvector
+/// views over the sorted vector (like `subvec`).
+fn pt_bisect_native(pts: &Vector, items: &[Value], ax: usize) -> Option<Vec<Value>> {
+    // Short inputs wrap (the caller handles them); splits of two
+    // or more always yield two non-empty views.
+    debug_assert!(items.len() >= 2);
+    if items.len() < 2 {
+        return None;
+    }
+    let mut keys: Vec<(i64, i64, i64)> = Vec::with_capacity(items.len());
+    for v in items {
+        let Value::Int(i) = v else {
+            return None;
+        };
+        let Ok(j) = usize::try_from(*i) else {
+            return None;
+        };
+        let pt = pts.get(j)?;
+        let Value::Vector(ptv) = &pt else {
+            return None;
+        };
+        let (Some(a), Some(b)) = (ptv.get_int(ax), ptv.get_int(1 - ax)) else {
+            return None;
+        };
+        keys.push((a, b, *i));
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&p| keys[p]);
+    let sorted: Vec<Value> = order.iter().map(|&p| items[p].clone()).collect();
+    let mid = sorted.len().div_ceil(2);
+    let backing = Vector::from_vec(sorted);
+    let l = clj_value::SubVectorValue::new(backing.clone(), 0, mid);
+    let r = clj_value::SubVectorValue::new(backing, mid, items.len());
+    Some(vec![
+        Value::Extension(Arc::new(l)),
+        Value::Extension(Arc::new(r)),
+    ])
+}
+
+/// Materialize an index collection (vector or subvector view).
+fn pt_items(idx: &Value) -> Option<Vec<Value>> {
+    match idx {
+        Value::Vector(v) => Some(v.iter().collect()),
+        _ => crate::lazy::as_subvector(idx).map(|sv| sv.items()),
+    }
+}
+
+/// One native triangle over materialized index items: a single
+/// min/max pass plus the seven-element box vector.
+/// One `pt_triangle_native` point's coordinates.
+fn pt_native_pt(pts: &Vector, v: &Value) -> Option<(i64, i64)> {
+    let Value::Int(i) = v else {
+        return None;
+    };
+    let Ok(j) = usize::try_from(*i) else {
+        return None;
+    };
+    let pt = pts.get(j)?;
+    let Value::Vector(ptv) = &pt else {
+        return None;
+    };
+    let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
+        return None;
+    };
+    Some((x, y))
+}
+
+/// Fold one point into `pt_triangle_native` bounds (strict wins
+/// from the first point, like the `min`/`max` left fold: ties
+/// keep the incumbent).
+fn pt_native_fold(bounds: &mut Option<(i64, i64, i64, i64)>, x: i64, y: i64) {
+    match bounds {
+        None => *bounds = Some((x, x, y, y)),
+        Some((xmin, xmax, ymin, ymax)) => {
+            if x < *xmin {
+                *xmin = x;
+            }
+            if x > *xmax {
+                *xmax = x;
+            }
+            if y < *ymin {
+                *ymin = y;
+            }
+            if y > *ymax {
+                *ymax = y;
+            }
+        }
+    }
+}
+
+fn pt_triangle_native(pts: &Vector, items: &[Value]) -> Option<Value> {
+    let mut bounds: Option<(i64, i64, i64, i64)> = None;
+    for v in items {
+        let (x, y) = pt_native_pt(pts, v)?;
+        pt_native_fold(&mut bounds, x, y);
+    }
+    let (xmin, xmax, ymin, ymax) = bounds?;
+    let w = xmax.checked_sub(xmin)?;
+    let h = ymax.checked_sub(ymin)?;
+    let x1 = xmax.checked_add(h)?.checked_add(1)?;
+    let y1 = ymax.checked_add(w)?.checked_add(1)?;
+    Some(Value::Vector(Vector::from_vec(vec![
+        Value::Int(xmin),
+        Value::Int(ymin),
+        Value::Int(x1),
+        Value::Int(ymin),
+        Value::Int(xmin),
+        Value::Int(y1),
+    ])))
+}
+
+/// One native build level (guarded, like an ordinary call):
+/// leaf, classes, kids, node — falling back per exotic node.
+fn pt_build(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+    ev.guarded_call(|ev| pt_build_inner(ev, ctx, idx))
+}
+
+/// One `pt_build_inner` leaf: the point map for a singleton.
+fn pt_build_leaf(
+    ev: &mut Evaluator,
+    ctx: &PtCtx,
+    ptsv: &Vector,
+    items: &[Value],
+    idx: &Value,
+) -> Result<Value, Signal> {
+    let Value::Int(j) = items[0] else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    let Ok(j) = usize::try_from(j) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    let Some(pt) = ptsv.get(j) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    pt_map3(ev, &ctx.leaf_keys, [&ctx.leaf_flag, &pt, &ctx.leaf_count])
+}
+
+/// `pt_build_inner` classes in mapcat order: bisect-0, then
+/// bisect-1 per half. (`items` is never a singleton here (the
+/// leaf took it), so bisect-0 always splits; empty regresses
+/// like ordinary.)
+fn pt_build_classes(ptsv: &Vector, items: &[Value], idx: &Value) -> Option<Vec<Value>> {
+    let mut classes: Vec<Value> = Vec::new();
+    if items.is_empty() {
+        classes.push(idx.clone());
+    } else {
+        let halves = pt_bisect_native(ptsv, items, 0)?;
+        for half in &halves {
+            let half_items = pt_items(half)?;
+            if half_items.len() <= 1 {
+                classes.push(half.clone());
+                continue;
+            }
+            classes.extend(pt_bisect_native(ptsv, &half_items, 1)?);
+        }
+    }
+    Some(classes)
+}
+
+fn pt_build_inner(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value, Signal> {
+    let Value::Vector(ptsv) = &ctx.pts else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    let Some(items) = pt_items(idx) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    if items.len() == 1 {
+        return pt_build_leaf(ev, ctx, ptsv, &items, idx);
+    }
+    let Some(classes) = pt_build_classes(ptsv, &items, idx) else {
+        return pt_body_fallback(ev, ctx, idx);
+    };
+    let mut kids: Vec<Value> = Vec::with_capacity(classes.len());
+    for c in &classes {
+        let u = pt_build(ev, ctx, c)?;
+        let wleaf = crate::vm_intrinsics::get_of(&u, &ctx.wleaf, None).expect("pt kid map");
+        let tri = if matches!(wleaf, Value::Nil | Value::Bool(false)) {
+            let Some(c_items) = pt_items(c) else {
+                return pt_body_fallback(ev, ctx, idx);
+            };
+            match pt_triangle_native(ptsv, &c_items) {
+                Some(t) => t,
+                None => return pt_body_fallback(ev, ctx, idx),
+            }
+        } else {
+            Value::Nil
+        };
+        kids.push(Value::Vector(Vector::from_vec(vec![tri, u])));
+    }
+    let kids_v = Value::Vector(Vector::from_vec(kids));
+    let count_v = Value::Int(items.len() as i64);
+    pt_map3(ev, &ctx.node_keys, [&ctx.node_flag, &kids_v, &count_v])
+}
+
+/// Match `(apply f (map ...))`'s apply half: the fn var over
+/// one map local.
+fn pt_apply_of<'e>(e: &'e Expr, map_slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<Var> {
+    let apply = core_call(e, "apply", 2)?;
+    let [f_e, coll_e] = apply.args.as_slice() else {
+        return None;
+    };
+    let Expr::Global(v) = f_e else {
+        return None;
+    };
+    if fill_local(coll_e)? != map_slot {
+        return None;
+    }
+    sites.push(apply);
+    Some(v.clone())
+}
+
+/// A matched accumulate (see `bw_accumulate_shape`): five
+/// symbol params, pi/a/b writes with exact paths and sources.
+struct BwAccumulate<'e> {
+    /// Acc keys in pi/a-den/a-num/b-den/b-num order.
+    keys: [Value; 5],
+    /// The `+` vars (verified core at entry).
+    plus_vars: Vec<Var>,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(reduce (fn [a x] BODY) INIT COLL)` with two symbol
+/// params: the body plus init/coll.
+fn bw_reduce<'e>(
+    e: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e Expr, &'e Expr, &'e Expr)> {
+    let red = core_call(e, "reduce", 3)?;
+    let [f_e, init_e, coll_e] = red.args.as_slice() else {
+        return None;
+    };
+    sites.push(red);
+    let Expr::Fn(fun) = f_e else {
+        return None;
+    };
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_), Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let [fbody] = arity.body.as_slice() else {
+        return None;
+    };
+    Some((fbody, init_e, coll_e))
+}
+
+/// Match `(nth (nth gam tt) i)` (`j` none) / `(nth (nth
+/// (nth xi tt) i) j)` over known slots.
+/// One `bw_gamut` single index: `(nth gam-coll i)` with coll
+/// `(nth gam tt)`.
+fn bw_gamut_1(coll: &Expr, last: &Expr, base: usize, tt: usize, i: usize) -> Option<()> {
+    if fill_local(last)? != i {
+        return None;
+    }
+    let inner = core_call(coll, "nth", 2)?;
+    let [g, t] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(g)? != base + 3 || fill_local(t)? != tt {
+        return None;
+    }
+    Some(())
+}
+
+/// One `bw_gamut` double index: `(nth xi-coll j)` with coll
+/// `(nth (nth xi tt) i)`.
+fn bw_gamut_2(coll: &Expr, last: &Expr, base: usize, tt: usize, i: usize, j: usize) -> Option<()> {
+    if fill_local(last)? != j {
+        return None;
+    }
+    let mid = core_call(coll, "nth", 2)?;
+    let [coll2, ii] = mid.args.as_slice() else {
+        return None;
+    };
+    if fill_local(ii)? != i {
+        return None;
+    }
+    let inner = core_call(coll2, "nth", 2)?;
+    let [x, t] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(x)? != base + 4 || fill_local(t)? != tt {
+        return None;
+    }
+    Some(())
+}
+
+fn bw_gamut(e: &Expr, base: usize, tt: usize, i: usize, j: Option<usize>) -> Option<()> {
+    let nth = core_call(e, "nth", 2)?;
+    let [coll, last] = nth.args.as_slice() else {
+        return None;
+    };
+    match j {
+        None => bw_gamut_1(coll, last, base, tt, i),
+        Some(j) => bw_gamut_2(coll, last, base, tt, i, j),
+    }
+}
+
+/// Match `(update ac kw (fn [v] (mapv + v (nth gam 0))))`.
+fn bw_pi_update<'e>(
+    e: &'e Expr,
+    base: usize,
+    ac: usize,
+    gam: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(Value, Var)> {
+    let upd = core_call(e, "update", 3)?;
+    let [who, kw_e, f_e] = upd.args.as_slice() else {
+        return None;
+    };
+    if fill_local(who)? != ac {
+        return None;
+    }
+    let Expr::Literal(kw) = kw_e else {
+        return None;
+    };
+    sites.push(upd);
+    let Expr::Fn(fun) = f_e else {
+        return None;
+    };
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let [fbody] = arity.body.as_slice() else {
+        return None;
+    };
+    // `v` nests in the update (visible base+6).
+    let mapv = core_call(fbody, "mapv", 3)?;
+    let [plus_e, v_e, gam0] = mapv.args.as_slice() else {
+        return None;
+    };
+    let Expr::Global(p) = plus_e else {
+        return None;
+    };
+    if p.sym.namespace() != Some("clojure.core") || p.sym.name() != "+" {
+        return None;
+    }
+    let plus_var = p.clone();
+    if fill_local(v_e)? != base + 6 {
+        return None;
+    }
+    let nth = core_call(gam0, "nth", 2)?;
+    let [g, z] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(g)? != gam || !matches!(z, Expr::Literal(Value::Int(0))) {
+        return None;
+    }
+    sites.push(mapv);
+    sites.push(nth);
+    Some((kw.clone(), plus_var))
+}
+
+/// Match `(update-in base [kw idx...] + val)`: the key plus
+/// index/value exprs (checked by the caller).
+fn bw_update_in<'e>(
+    e: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e Expr, &'e Value, &'e [Expr], &'e Expr, Var)> {
+    let upd = core_call(e, "update-in", 4)?;
+    let [who, path_e, f_e, val] = upd.args.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(items, None) = path_e else {
+        return None;
+    };
+    let [kw_e, idx @ ..] = items.as_slice() else {
+        return None;
+    };
+    let Expr::Literal(kw) = kw_e else {
+        return None;
+    };
+    let Expr::Global(p) = f_e else {
+        return None;
+    };
+    if p.sym.namespace() != Some("clojure.core") || p.sym.name() != "+" {
+        return None;
+    }
+    let plus_var = p.clone();
+    sites.push(upd);
+    Some((who, kw, idx, val, plus_var))
+}
+
+/// Match the accumulate triple nest plus b nest (see
+/// `bw_accumulate_shape` for slots): keys and plus vars.
+/// A `bw_accumulate_shape` head: five symbol params, `(count
+/// a)` plus the pi update. Returns the pi key, the a-nest,
+/// and the let's body.
+fn bw_acc_head<'e>(
+    arity: &'e Arity,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<(Value, &'e Expr, &'e [Expr])> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 5 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let {
+        bindings,
+        body: lbody,
+    } = body
+    else {
+        return None;
+    };
+    let [
+        (Pattern::Symbol(_), t_init),
+        (Pattern::Symbol(_), ac1_init),
+        (Pattern::Symbol(_), ac2_init),
+    ] = bindings.as_slice()
+    else {
+        return None;
+    };
+    let count = core_call(t_init, "count", 1)?;
+    if fill_local(&count.args[0])? != base + 2 {
+        return None;
+    }
+    sites.push(count);
+    let (k_pi, p_pi) = bw_pi_update(ac1_init, base, base, base + 3, sites)?;
+    plus_vars.push(p_pi);
+    Some((k_pi, ac2_init, lbody))
+}
+
+/// A `bw_accumulate_shape` a-outer: RFN [ac tt] at base+7 over
+/// `(range (dec t))`. Returns the nest body.
+fn bw_acc_a_outer<'e>(
+    ac2_init: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<&'e Expr> {
+    let (abody, ainit, acoll) = bw_reduce(ac2_init, sites)?;
+    if fill_local(ainit)? != base + 6 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(acoll, sites)?;
+    if bslot != base + 5 || !dec {
+        return None;
+    }
+    Some(abody)
+}
+
+/// A `bw_accumulate_shape` a-mid: RFN2 [ac2 i] at base+9 over
+/// `(range s)` plus the aden update. Returns the key and the
+/// inner nest.
+fn bw_acc_a_mid<'e>(
+    abody: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<(&'e Value, &'e Expr)> {
+    let (mbody, minit, mcoll) = bw_reduce(abody, sites)?;
+    if fill_local(minit)? != base + 7 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(mcoll, sites)?;
+    if bslot != base + 1 || dec {
+        return None;
+    }
+    let Expr::Let { bindings, body } = mbody else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), upd1)] = bindings.as_slice() else {
+        return None;
+    };
+    let [inner] = body.as_slice() else {
+        return None;
+    };
+    let (who, k_aden, idx, val, p_aden) = bw_update_in(upd1, sites)?;
+    plus_vars.push(p_aden);
+    if fill_local(who)? != base + 9 {
+        return None;
+    }
+    let [i_e] = idx else {
+        return None;
+    };
+    if fill_local(i_e)? != base + 10 {
+        return None;
+    }
+    bw_gamut(val, base, base + 8, base + 10, None)?;
+    Some((k_aden, inner))
+}
+
+/// A `bw_accumulate_shape` a-inner: RFN3 [mm j] at base+12 over
+/// `(range s)` plus the anum update. Returns the key.
+fn bw_acc_a_inner<'e>(
+    inner: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<&'e Value> {
+    let (nbody, ninit, ncoll) = bw_reduce(inner, sites)?;
+    if fill_local(ninit)? != base + 11 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(ncoll, sites)?;
+    if bslot != base + 1 || dec {
+        return None;
+    }
+    let (who, k_anum, idx, val, p_anum) = bw_update_in(nbody, sites)?;
+    plus_vars.push(p_anum);
+    if fill_local(who)? != base + 12 {
+        return None;
+    }
+    let [i_e, j_e] = idx else {
+        return None;
+    };
+    if fill_local(i_e)? != base + 10 || fill_local(j_e)? != base + 13 {
+        return None;
+    }
+    bw_gamut(val, base, base + 8, base + 10, Some(base + 13))?;
+    Some(k_anum)
+}
+
+/// A `bw_accumulate_shape` b-outer: BFN [ac tt] at base+8 over
+/// `(range t)`. Returns the nest body.
+fn bw_acc_b_outer<'e>(
+    lbody: &'e [Expr],
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<&'e Expr> {
+    let [b] = lbody else {
+        return None;
+    };
+    let (bbody, binit, bcoll) = bw_reduce(b, sites)?;
+    if fill_local(binit)? != base + 7 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(bcoll, sites)?;
+    if bslot != base + 5 || dec {
+        return None;
+    }
+    Some(bbody)
+}
+
+/// A `bw_accumulate_shape` obs index: `(nth obs tt)`.
+fn bw_acc_obs<'e>(o_e: &'e Expr, base: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let nth = core_call(o_e, "nth", 2)?;
+    let [oo, tt_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(oo)? != base + 2 || fill_local(tt_e)? != base + 9 {
+        return None;
+    }
+    sites.push(nth);
+    Some(())
+}
+
+/// A `bw_accumulate_shape` b-mid: BFN2 [ac2 j] at base+10 over
+/// `(range s)` plus the bnum update. Returns the key and the
+/// bden form.
+fn bw_acc_b_mid<'e>(
+    bbody: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<(&'e Value, &'e Expr)> {
+    let (mbody, minit, mcoll) = bw_reduce(bbody, sites)?;
+    if fill_local(minit)? != base + 8 {
+        return None;
+    }
+    let (bslot, dec) = bw_range(mcoll, sites)?;
+    if bslot != base + 1 || dec {
+        return None;
+    }
+    let (who, k_bnum, idx, val, p_bnum) = bw_update_in(mbody, sites)?;
+    plus_vars.push(p_bnum);
+    let [j_e, o_e] = idx else {
+        return None;
+    };
+    if fill_local(j_e)? != base + 11 {
+        return None;
+    }
+    bw_acc_obs(o_e, base, sites)?;
+    bw_gamut(val, base, base + 9, base + 11, None)?;
+    Some((k_bnum, who))
+}
+
+/// A `bw_accumulate_shape` b-den: the bden update over the b-mid
+/// form. Returns the key.
+fn bw_acc_b_den<'e>(
+    who: &'e Expr,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+    plus_vars: &mut Vec<Var>,
+) -> Option<&'e Value> {
+    let (who, k_bden, idx, val, p_bden) = bw_update_in(who, sites)?;
+    plus_vars.push(p_bden);
+    if fill_local(who)? != base + 10 {
+        return None;
+    }
+    let [j_e] = idx else {
+        return None;
+    };
+    if fill_local(j_e)? != base + 11 {
+        return None;
+    }
+    bw_gamut(val, base, base + 9, base + 11, None)?;
+    Some(k_bden)
+}
+
+fn bw_accumulate_shape(arity: &Arity, base: usize) -> Option<BwAccumulate<'_>> {
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let mut plus_vars: Vec<Var> = Vec::new();
+    let (k_pi, ac2_init, lbody) = bw_acc_head(arity, base, &mut sites, &mut plus_vars)?;
+    let abody = bw_acc_a_outer(ac2_init, base, &mut sites)?;
+    let (k_aden, inner) = bw_acc_a_mid(abody, base, &mut sites, &mut plus_vars)?;
+    let k_anum = bw_acc_a_inner(inner, base, &mut sites, &mut plus_vars)?;
+    let bbody = bw_acc_b_outer(lbody, base, &mut sites)?;
+    let (k_bnum, who) = bw_acc_b_mid(bbody, base, &mut sites, &mut plus_vars)?;
+    let k_bden = bw_acc_b_den(who, base, &mut sites, &mut plus_vars)?;
+    Some(BwAccumulate {
+        keys: [
+            k_pi.clone(),
+            k_aden.clone(),
+            k_anum.clone(),
+            k_bden.clone(),
+            k_bnum.clone(),
+        ],
+        plus_vars,
+        sites,
+    })
+}
+
+/// A native accumulate run: acc keys, plus vars, and the
+/// ordinary body for exotic inputs.
+struct BwAccCtx {
+    keys: [Value; 5],
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// Read a double-or-int value as f64 (ratios and big numbers
+/// stay ordinary).
+fn bw_num(v: &Value) -> Option<f64> {
+    match v {
+        Value::Double(x) => Some(*x),
+        Value::Int(n) => Some(*n as f64),
+        _ => None,
+    }
+}
+
+/// Read a vector of doubles-or-ints into a flat buffer.
+fn bw_row(v: &Value) -> Option<Vec<f64>> {
+    let Value::Vector(vec) = v else {
+        return None;
+    };
+    vec.iter().map(|x| bw_num(&x)).collect()
+}
+
+/// Run the ordinary body over exotic inputs in a synthesized
+/// frame (params only, like the top call).
+fn bw_body_fallback(
+    ev: &mut Evaluator,
+    ctx: &BwAccCtx,
+    ac: &Value,
+    s: &Value,
+    obs: &Value,
+    gam: &Value,
+    xi: &Value,
+) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = ac.clone();
+    regs[1] = s.clone();
+    regs[2] = obs.clone();
+    regs[3] = gam.clone();
+    regs[4] = xi.clone();
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+}
+
+/// Read a matrix (vector of double rows) into nested buffers.
+fn bw_matrix(v: &Value) -> Option<Vec<Vec<f64>>> {
+    let Value::Vector(outer) = v else {
+        return None;
+    };
+    outer.iter().map(|row| bw_row(&row)).collect()
+}
+
+/// One native accumulate: validated buffers, direct writes,
+/// and an ordinary-shaped acc map back.
+/// `bw_accumulate_run` accumulator rows: `(pi, aden, anum,
+/// bden, bnum)` buffers (`None` declines to ordinary).
+#[allow(clippy::type_complexity)]
+fn bw_acc_rows(
+    acm: &Map,
+    keys: &[Value; 5],
+    s: usize,
+    obs_idx: &[usize],
+) -> Option<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>, Vec<f64>, Vec<Vec<f64>>)> {
+    let get = |k: &Value| acm.get(k).cloned();
+    let (Some(pi0), Some(aden0), Some(anum0), Some(bden0), Some(bnum0)) = (
+        get(&keys[0]),
+        get(&keys[1]),
+        get(&keys[2]),
+        get(&keys[3]),
+        get(&keys[4]),
+    ) else {
+        return None;
+    };
+    let (Some(pi), Some(aden), Some(bden)) = (bw_row(&pi0), bw_row(&aden0), bw_row(&bden0)) else {
+        return None;
+    };
+    if aden.len() < s || bden.len() < s {
+        return None;
+    }
+    let anum = bw_matrix(&anum0)?;
+    let bnum = bw_matrix(&bnum0)?;
+    if anum.len() < s || bnum.len() < s {
+        return None;
+    }
+    if anum.iter().any(|r| r.len() < s) {
+        return None;
+    }
+    if bnum
+        .iter()
+        .any(|r| r.len() <= obs_idx.iter().copied().max().unwrap_or(0))
+    {
+        return None;
+    }
+    Some((pi, aden, anum, bden, bnum))
+}
+
+/// `bw_accumulate_run` xi slices as matrices (`None` declines to
+/// ordinary).
+fn bw_acc_xi(xi_v: &Vector, t: usize, s: usize) -> Option<Vec<Vec<Vec<f64>>>> {
+    if t >= 2 && xi_v.len() < t - 1 {
+        return None;
+    }
+    let mut xi_m: Vec<Vec<Vec<f64>>> = Vec::with_capacity(xi_v.len());
+    for tt in xi_v.iter() {
+        let m = bw_matrix(&tt)?;
+        if m.len() < s || m.iter().any(|r| r.len() < s) {
+            return None;
+        }
+        xi_m.push(m);
+    }
+    Some(xi_m)
+}
+
+/// `bw_accumulate_run` phases: pi (mapv-2 shortest), a (triple
+/// loop), b (double loop).
+#[allow(clippy::too_many_arguments)]
+fn bw_acc_phases(
+    pi: &mut Vec<f64>,
+    aden: &mut [f64],
+    anum: &mut [Vec<f64>],
+    bden: &mut [f64],
+    bnum: &mut [Vec<f64>],
+    gam_m: &[Vec<f64>],
+    xi_m: &[Vec<Vec<f64>>],
+    obs_idx: &[usize],
+    s: usize,
+    t: usize,
+) {
+    // pi phase (mapv-2 shortest).
+    let n = pi.len().min(gam_m.first().map_or(0, Vec::len));
+    pi.truncate(n);
+    for (i, p) in pi.iter_mut().enumerate() {
+        *p += gam_m[0][i];
+    }
+    // a phase (triple loop).
+    for tt in 0..t.saturating_sub(1) {
+        for i in 0..s {
+            aden[i] += gam_m[tt][i];
+            for j in 0..s {
+                anum[i][j] += xi_m[tt][i][j];
+            }
+        }
+    }
+    // b phase (double loop).
+    for tt in 0..t {
+        let o = obs_idx[tt];
+        for j in 0..s {
+            let g = gam_m[tt][j];
+            bden[j] += g;
+            bnum[j][o] += g;
+        }
+    }
+}
+
+/// `bw_accumulate_run` rebuild: the map with the five keys
+/// replaced (every other entry kept; assoc3 carries full maplike
+/// semantics).
+#[allow(clippy::too_many_arguments)]
+fn bw_acc_rebuild(
+    ev: &mut Evaluator,
+    ctx: &BwAccCtx,
+    acm: &Map,
+    pi: Vec<f64>,
+    aden: Vec<f64>,
+    anum: Vec<Vec<f64>>,
+    bden: Vec<f64>,
+    bnum: Vec<Vec<f64>>,
+) -> Result<Value, Signal> {
+    let pi_v = Value::Vector(Vector::from_vec(
+        pi.into_iter().map(Value::Double).collect(),
+    ));
+    let aden_v = Value::Vector(Vector::from_vec(
+        aden.into_iter().map(Value::Double).collect(),
+    ));
+    let bden_v = Value::Vector(Vector::from_vec(
+        bden.into_iter().map(Value::Double).collect(),
+    ));
+    let anum_v = Value::Vector(Vector::from_vec(
+        anum.into_iter()
+            .map(|r| Value::Vector(Vector::from_vec(r.into_iter().map(Value::Double).collect())))
+            .collect(),
+    ));
+    let bnum_v = Value::Vector(Vector::from_vec(
+        bnum.into_iter()
+            .map(|r| Value::Vector(Vector::from_vec(r.into_iter().map(Value::Double).collect())))
+            .collect(),
+    ));
+    let mut out = Value::Map(acm.clone());
+    for (k, v) in [
+        (&ctx.keys[0], pi_v),
+        (&ctx.keys[1], aden_v),
+        (&ctx.keys[2], anum_v),
+        (&ctx.keys[3], bden_v),
+        (&ctx.keys[4], bnum_v),
+    ] {
+        out = crate::coll::assoc3(ev, out, k, v).map_err(|e| ev.throw(e))?;
+    }
+    Ok(out)
+}
+
+fn bw_accumulate_run(
+    ev: &mut Evaluator,
+    ctx: &BwAccCtx,
+    ac: &Value,
+    s: &Value,
+    obs: &Value,
+    gam: &Value,
+    xi: &Value,
+) -> Result<Value, Signal> {
+    macro_rules! ordinary {
+        () => {
+            bw_body_fallback(ev, ctx, ac, s, obs, gam, xi)
+        };
+    }
+    let Value::Int(s) = s else {
+        return ordinary!();
+    };
+    let Ok(s) = usize::try_from(*s) else {
+        return ordinary!();
+    };
+    let Value::Vector(obsv) = obs else {
+        return ordinary!();
+    };
+    let t = obsv.len();
+    let Some(obs_idx) = bw_obs_idx(obsv) else {
+        return ordinary!();
+    };
+    let Value::Map(acm) = ac else {
+        return ordinary!();
+    };
+    let Some((mut pi, mut aden, mut anum, mut bden, mut bnum)) =
+        bw_acc_rows(acm, &ctx.keys, s, &obs_idx)
+    else {
+        return ordinary!();
+    };
+    let Some(gam_m) = bw_matrix(gam) else {
+        return ordinary!();
+    };
+    if gam_m.len() < t.max(1) || gam_m.iter().any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    let Value::Vector(xi_v) = xi else {
+        return ordinary!();
+    };
+    let Some(xi_m) = bw_acc_xi(xi_v, t, s) else {
+        return ordinary!();
+    };
+    bw_acc_phases(
+        &mut pi, &mut aden, &mut anum, &mut bden, &mut bnum, &gam_m, &xi_m, &obs_idx, s, t,
+    );
+    bw_acc_rebuild(ev, ctx, acm, pi, aden, anum, bden, bnum)
+}
+
+/// Match `(range e)` / `(range (dec e))` bounds.
+fn bw_range<'e>(e: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<(usize, bool)> {
+    let range = core_call(e, "range", 1)?;
+    let [arg] = range.args.as_slice() else {
+        return None;
+    };
+    sites.push(range);
+    if let Some(slot) = fill_local(arg) {
+        return Some((slot, false));
+    }
+    if let Some(dec) = core_call(arg, "dec", 1) {
+        let [inner] = dec.args.as_slice() else {
+            return None;
+        };
+        sites.push(dec);
+        return Some((fill_local(inner)?, true));
+    }
+    if let Some(sub) = core_call(arg, "-", 2) {
+        let [inner, one] = sub.args.as_slice() else {
+            return None;
+        };
+        if !matches!(one, Expr::Literal(Value::Int(1))) {
+            return None;
+        }
+        sites.push(sub);
+        return Some((fill_local(inner)?, true));
+    }
+    None
+}
+
+/// A matched xi-prod helper (see `bw_xiprod_shape`):
+/// eight params, one nested product over matrix reads.
+struct BwXiProd<'e> {
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(* (* (* A B) C) D)` with A/B/C/D the four matrix
+/// reads over `[al be a b obs tt i j]` (slots 0..8).
+/// A `bw_xiprod_shape` spine: `(* (* (* A B) C) D)`.
+/// Returns the operands.
+fn bw_xiprod_spine<'e>(
+    body: &'e Expr,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e Expr, &'e Expr, &'e Expr, &'e Expr)> {
+    let m3 = core_call(body, "*", 2)?;
+    let [m2e, d] = m3.args.as_slice() else {
+        return None;
+    };
+    sites.push(m3);
+    let m2 = core_call(m2e, "*", 2)?;
+    let [m1e, c] = m2.args.as_slice() else {
+        return None;
+    };
+    sites.push(m2);
+    let m1 = core_call(m1e, "*", 2)?;
+    let [a, b] = m1.args.as_slice() else {
+        return None;
+    };
+    sites.push(m1);
+    Some((a, b, c, d))
+}
+
+/// One `bw_xiprod_shape` double-nth: `(nth (nth m x) y)`.
+fn bw_xiprod_nth2<'e>(
+    e: &'e Expr,
+    m: usize,
+    x: usize,
+    y: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let nth = core_call(e, "nth", 2)?;
+    let [coll, jj] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(jj)? != y {
+        return None;
+    }
+    let inner = core_call(coll, "nth", 2)?;
+    let [mm, ii] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(mm)? != m || fill_local(ii)? != x {
+        return None;
+    }
+    sites.push(nth);
+    sites.push(inner);
+    Some(())
+}
+
+/// `bw_xiprod_shape` C: `(nth (nth b j) (nth obs (inc tt)))`.
+fn bw_xiprod_c<'e>(c: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let couter = core_call(c, "nth", 2)?;
+    let [coll, o_e] = couter.args.as_slice() else {
+        return None;
+    };
+    let inner = core_call(coll, "nth", 2)?;
+    let [bb, jj] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(bb)? != 3 || fill_local(jj)? != 7 {
+        return None;
+    }
+    let nth = core_call(o_e, "nth", 2)?;
+    let [oo, inc_e] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(oo)? != 4 {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    if fill_local(&inc.args[0])? != 5 {
+        return None;
+    }
+    sites.push(couter);
+    sites.push(nth);
+    sites.push(inner);
+    sites.push(inc);
+    Some(())
+}
+
+/// `bw_xiprod_shape` D: `(nth (nth be (inc tt)) j)`.
+fn bw_xiprod_d<'e>(d: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let nth = core_call(d, "nth", 2)?;
+    let [coll, jj] = nth.args.as_slice() else {
+        return None;
+    };
+    if fill_local(jj)? != 7 {
+        return None;
+    }
+    let inner = core_call(coll, "nth", 2)?;
+    let [bb, inc_e] = inner.args.as_slice() else {
+        return None;
+    };
+    if fill_local(bb)? != 1 {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    if fill_local(&inc.args[0])? != 5 {
+        return None;
+    }
+    sites.push(nth);
+    sites.push(inner);
+    sites.push(inc);
+    Some(())
+}
+
+fn bw_xiprod_shape(arity: &Arity) -> Option<BwXiProd<'_>> {
+    let body = kd_helper_body(arity)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let (a, b, c, d) = bw_xiprod_spine(body, &mut sites)?;
+    // A=(nth (nth al tt) i), B=(nth (nth a i) j).
+    for (e, m, x, y) in [(a, 0, 5, 6), (b, 2, 6, 7)] {
+        bw_xiprod_nth2(e, m, x, y, &mut sites)?;
+    }
+    bw_xiprod_c(c, &mut sites)?;
+    bw_xiprod_d(d, &mut sites)?;
+    Some(BwXiProd { sites })
+}
+
+/// A matched xis (see `bw_xis_shape`): five params, per-row
+/// totals plus normalized matrices over xi-prod calls.
+struct BwXis<'e> {
+    xiprod_var: Var,
+    plus_var: Var,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(range s)` over the `s` slot, recording the site.
+fn bw_range_slot<'e>(r: &'e Expr, s_slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let range = core_call(r, "range", 1)?;
+    if fill_local(&range.args[0])? != s_slot {
+        return None;
+    }
+    sites.push(range);
+    Some(())
+}
+
+/// Match an 8-arg xi-prod call's slots: the five `xis` params,
+/// `tt`, and the `i`/`j` nest slots.
+fn bw_prod_slots(
+    args: &[Expr],
+    base: usize,
+    tt: usize,
+    i_slot: usize,
+    j_slot: usize,
+) -> Option<()> {
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = args else {
+        return None;
+    };
+    let slots: Vec<Option<usize>> = [a0, a1, a2, a3, a4, a5, a6, a7]
+        .iter()
+        .map(|a| fill_local(a))
+        .collect();
+    let expected = [
+        Some(base),
+        Some(base + 1),
+        Some(base + 2),
+        Some(base + 3),
+        Some(base + 4),
+        Some(tt),
+        Some(i_slot),
+        Some(j_slot),
+    ];
+    if slots.as_slice() != expected.as_slice() {
+        return None;
+    }
+    Some(())
+}
+
+/// Match `(reduce + (for [i (range s) j (range s)] (prod al
+/// be a b obs tt i j)))`: the total over one xi-prod var.
+fn bw_xis_total<'e>(
+    e: &'e Expr,
+    base: usize,
+    tt: usize,
+    s_slot: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(Var, Var)> {
+    let red = core_call(e, "reduce", 2)?;
+    let [plus_e, for_e] = red.args.as_slice() else {
+        return None;
+    };
+    let Expr::Global(p) = plus_e else {
+        return None;
+    };
+    if p.sym.namespace() != Some("clojure.core") || p.sym.name() != "+" {
+        return None;
+    }
+    let plus_var = p.clone();
+    sites.push(red);
+    let mapcat = core_call(for_e, "mapcat", 2)?;
+    let [ofn_e, r1] = mapcat.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapcat);
+    bw_range_slot(r1, s_slot, sites)?;
+    let oarity = fn_arity_shape(ofn_e)?;
+    let [Pattern::Symbol(_)] = oarity.fixed.as_slice() else {
+        return None;
+    };
+    let [obody] = oarity.body.as_slice() else {
+        return None;
+    };
+    let map = core_call(obody, "map", 2)?;
+    let [ifn_e, r2] = map.args.as_slice() else {
+        return None;
+    };
+    sites.push(map);
+    bw_range_slot(r2, s_slot, sites)?;
+    let iarity = fn_arity_shape(ifn_e)?;
+    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
+        return None;
+    };
+    let [ibody] = iarity.body.as_slice() else {
+        return None;
+    };
+    // `i`/`j` nest in the fors (`tot` unbound in its own
+    // init: visible base+8/+9).
+    let Expr::Invoke { head, args, .. } = ibody else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    bw_prod_slots(args.as_slice(), base, tt, base + 8, base + 9)?;
+    Some((v.clone(), plus_var))
+}
+
+/// Match `(mapv (fn [i] (mapv (fn [j] (/ (prod ...) tot))
+/// (range s))) (range s))`: the normalized matrix.
+fn bw_xis_mat<'e>(
+    e: &'e Expr,
+    base: usize,
+    tt: usize,
+    tot: usize,
+    s_slot: usize,
+    prod_id: u64,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<()> {
+    let mapv = core_call(e, "mapv", 2)?;
+    let [ifn_e, r1] = mapv.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapv);
+    bw_range_slot(r1, s_slot, sites)?;
+    let iarity = fn_arity_shape(ifn_e)?;
+    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
+        return None;
+    };
+    let [ibody] = iarity.body.as_slice() else {
+        return None;
+    };
+    let mapv = core_call(ibody, "mapv", 2)?;
+    let [jfn_e, r2] = mapv.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapv);
+    bw_range_slot(r2, s_slot, sites)?;
+    let iarity = fn_arity_shape(jfn_e)?;
+    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
+        return None;
+    };
+    let [jbody] = iarity.body.as_slice() else {
+        return None;
+    };
+    let div = core_call(jbody, "/", 2)?;
+    let [prod_e, tot_e] = div.args.as_slice() else {
+        return None;
+    };
+    sites.push(div);
+    if fill_local(tot_e)? != tot {
+        return None;
+    }
+    let Expr::Invoke { head, args, .. } = prod_e else {
+        return None;
+    };
+    let Expr::Global(v) = head.as_ref() else {
+        return None;
+    };
+    if v.id != prod_id {
+        return None;
+    }
+    bw_prod_slots(args.as_slice(), base, tt, base + 9, base + 10)
+}
+
+/// Match `(let [s (count a) t (count obs)] (mapv (fn [tt]
+/// Match `(count v)` over the `slot` local, recording the site.
+fn bw_count_slot<'e>(init: &'e Expr, slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
+    let count = core_call(init, "count", 1)?;
+    if fill_local(&count.args[0])? != slot {
+        return None;
+    }
+    sites.push(count);
+    Some(())
+}
+
+/// (let [tot TOTAL] MAT)) (range (dec t))))`.
+fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 5 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, body } = body else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), s_init), (Pattern::Symbol(_), t_init)] = bindings.as_slice() else {
+        return None;
+    };
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    bw_count_slot(s_init, base + 2, &mut sites)?;
+    bw_count_slot(t_init, base + 4, &mut sites)?;
+    let [b] = body.as_slice() else {
+        return None;
+    };
+    let mapv = core_call(b, "mapv", 2)?;
+    let [tfn_e, trange] = mapv.args.as_slice() else {
+        return None;
+    };
+    sites.push(mapv);
+    let (tslot, dec) = bw_range(trange, &mut sites)?;
+    if tslot != base + 6 || !dec {
+        return None;
+    }
+    let tarity = fn_arity_shape(tfn_e)?;
+    let [Pattern::Symbol(_)] = tarity.fixed.as_slice() else {
+        return None;
+    };
+    let [tbody] = tarity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, body } = tbody else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), tot_init)] = bindings.as_slice() else {
+        return None;
+    };
+    let [mat_e] = body.as_slice() else {
+        return None;
+    };
+    let (prod_var, plus_var) = bw_xis_total(tot_init, base, base + 7, base + 5, &mut sites)?;
+    bw_xis_mat(
+        mat_e,
+        base,
+        base + 7,
+        base + 8,
+        base + 5,
+        prod_var.id,
+        &mut sites,
+    )?;
+    Some(BwXis {
+        xiprod_var: prod_var,
+        plus_var,
+        sites,
+    })
+}
+
+/// A native xis run: the ordinary body for exotic inputs.
+struct BwXisCtx {
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// Runtime-matched xi-prod state: identity baseline plus the
+/// helper's baked op sites.
+struct BwXisHelpers {
+    code: Option<Arc<[Arity]>>,
+    sites: Vec<crate::vm_ops::Site>,
+}
+
+/// Resolve and shape-match xi-prod (cached by code identity).
+fn bw_xis_helper(ev: &mut Evaluator, cache: &Mutex<BwXisHelpers>, xiprod_var: &Var) -> Option<()> {
+    let root = ev.deref_var_cached(xiprod_var.id, &xiprod_var.sym);
+    let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
+    let Ok(mut h) = cache.lock() else {
+        return None;
+    };
+    let hit = match (&h.code, &code) {
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    };
+    if !hit {
+        let psites = bw_xiprod_shape(kd_find_arity(&code, 8)?)?;
+        h.code = code.clone();
+        h.sites = psites
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+    }
+    if !sites_ok(&h.sites, ev) {
+        return None;
+    }
+    Some(())
+}
+
+/// One native xis: validated matrices, per-row totals plus
+/// normalized matrices, ordinary-shaped vectors back.
+/// One `bw_xis_run` observation row as indices.
+fn bw_obs_idx(obs_v: &Vector) -> Option<Vec<usize>> {
+    let mut obs_idx: Vec<usize> = Vec::with_capacity(obs_v.len());
+    for o in obs_v.iter() {
+        let Value::Int(i) = o else {
+            return None;
+        };
+        let Ok(j) = usize::try_from(i) else {
+            return None;
+        };
+        obs_idx.push(j);
+    }
+    Some(obs_idx)
+}
+
+/// One `bw_xis_run` `tt` slice: the total (folded from the first,
+/// in row-major for order) plus the normalized matrix over the
+/// xi-prod calls.
+#[allow(clippy::too_many_arguments)]
+fn bw_xis_slice(
+    al_m: &[Vec<f64>],
+    a_m: &[Vec<f64>],
+    b_m: &[Vec<f64>],
+    be_m: &[Vec<f64>],
+    obs_idx: &[usize],
+    s: usize,
+    tt: usize,
+) -> Value {
+    let mut tot: Option<f64> = None;
+    for i in 0..s {
+        for j in 0..s {
+            let p = bw_prod(al_m, a_m, b_m, be_m, obs_idx, tt, i, j);
+            tot = Some(tot.map_or(p, |t| t + p));
+        }
+    }
+    let mut mat: Vec<Value> = Vec::with_capacity(s);
+    for i in 0..s {
+        let mut row: Vec<Value> = Vec::with_capacity(s);
+        for j in 0..s {
+            let p = bw_prod(al_m, a_m, b_m, be_m, obs_idx, tt, i, j);
+            row.push(Value::Double(p / tot.unwrap_or(0.0)));
+        }
+        mat.push(Value::Vector(Vector::from_vec(row)));
+    }
+    Value::Vector(Vector::from_vec(mat))
+}
+
+fn bw_xis_run(
+    ev: &mut Evaluator,
+    ctx: &BwXisCtx,
+    al: &Value,
+    be: &Value,
+    a: &Value,
+    b: &Value,
+    obs: &Value,
+) -> Result<Value, Signal> {
+    macro_rules! ordinary {
+        () => {
+            bw_xis_fallback(ev, ctx, al, be, a, b, obs)
+        };
+    }
+    let Value::Vector(a_v) = a else {
+        return ordinary!();
+    };
+    let s = a_v.len();
+    let Value::Vector(obs_v) = obs else {
+        return ordinary!();
+    };
+    let t = obs_v.len();
+    let Some(obs_idx) = bw_obs_idx(obs_v) else {
+        return ordinary!();
+    };
+    let Some(a_m) = bw_matrix(a) else {
+        return ordinary!();
+    };
+    if a_m.iter().any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    let Some(b_m) = bw_matrix(b) else {
+        return ordinary!();
+    };
+    if b_m.len() != s {
+        return ordinary!();
+    }
+    if b_m
+        .iter()
+        .any(|r| r.len() <= obs_idx.iter().copied().max().unwrap_or(0))
+    {
+        return ordinary!();
+    }
+    let Some(al_m) = bw_matrix(al) else {
+        return ordinary!();
+    };
+    let Some(be_m) = bw_matrix(be) else {
+        return ordinary!();
+    };
+    if al_m.len() < t || be_m.len() < t {
+        return ordinary!();
+    }
+    if al_m.iter().chain(be_m.iter()).any(|r| r.len() < s) {
+        return ordinary!();
+    }
+    let mut out: Vec<Value> = Vec::with_capacity(t.saturating_sub(1));
+    for tt in 0..t.saturating_sub(1) {
+        out.push(bw_xis_slice(&al_m, &a_m, &b_m, &be_m, &obs_idx, s, tt));
+    }
+    Ok(Value::Vector(Vector::from_vec(out)))
+}
+
+/// `(* (* (* A B) C) D)` in source nesting order over flat
+/// buffers (identical bits to the ordinary nesting).
+#[allow(clippy::too_many_arguments)]
+fn bw_prod(
+    al: &[Vec<f64>],
+    a: &[Vec<f64>],
+    b: &[Vec<f64>],
+    be: &[Vec<f64>],
+    obs: &[usize],
+    tt: usize,
+    i: usize,
+    j: usize,
+) -> f64 {
+    let m1 = al[tt][i] * a[i][j];
+    let m2 = m1 * b[j][obs[tt + 1]];
+    m2 * be[tt + 1][j]
+}
+
+/// Run the ordinary body over exotic inputs in a synthesized
+/// frame (params only, like the top call).
+fn bw_xis_fallback(
+    ev: &mut Evaluator,
+    ctx: &BwXisCtx,
+    al: &Value,
+    be: &Value,
+    a: &Value,
+    b: &Value,
+    obs: &Value,
+) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = al.clone();
+    regs[1] = be.clone();
+    regs[2] = a.clone();
+    regs[3] = b.clone();
+    regs[4] = obs.clone();
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))
+}
+
+/// A matched report helper's field keywords.
+#[derive(Clone)]
+struct KdRepKws {
+    leaf: clj_value::Keyword,
+    pt: clj_value::Keyword,
+    left: clj_value::Keyword,
+    right: clj_value::Keyword,
+}
+
+/// Runtime-matched helper state: identity baselines, the report
+/// keywords, and the helpers' baked op sites.
+struct KdHelpers {
+    disj: Option<Arc<[Arity]>>,
+    ins: Option<Arc<[Arity]>>,
+    rep: Option<Arc<[Arity]>>,
+    rep_kws: Option<KdRepKws>,
+    sites: Vec<crate::vm_ops::Site>,
+}
+
+/// Resolve and shape-match the three helpers (cached by code
+/// identity): the report root and keywords on success. A site
+/// miss, a lock miss, or an unmatched helper declines.
+/// Refill the `kd_helpers` cache: shape-match the disjoint,
+/// inside, and report helpers and their op sites.
+fn kd_helpers_refill(
+    h: &mut KdHelpers,
+    dcode: &Option<Arc<[Arity]>>,
+    icode: &Option<Arc<[Arity]>>,
+    rcode: &Option<Arc<[Arity]>>,
+    rep_id: u64,
+) -> Option<()> {
+    let dsites = kd_disj_shape(kd_find_arity(dcode, 4)?)?;
+    let isites = kd_ins_shape(kd_find_arity(icode, 4)?)?;
+    let (rep_kws, rsites) = kd_rep_shape(kd_find_arity(rcode, 1)?, rep_id)?;
+    h.disj = dcode.clone();
+    h.ins = icode.clone();
+    h.rep = rcode.clone();
+    h.rep_kws = Some(rep_kws);
+    h.sites = dsites
+        .iter()
+        .chain(isites.iter())
+        .chain(rsites.iter())
+        .map(|c| crate::vm_ops::Site::new(site_of(c)))
+        .collect();
+    Some(())
+}
+
+fn kd_helpers(
+    ev: &mut Evaluator,
+    cache: &Mutex<KdHelpers>,
+    disj_var: &Var,
+    ins_var: &Var,
+    rep_var: &Var,
+) -> Option<(Value, KdRepKws)> {
+    let droot = ev.deref_var_cached(disj_var.id, &disj_var.sym);
+    let iroot = ev.deref_var_cached(ins_var.id, &ins_var.sym);
+    let rroot = ev.deref_var_cached(rep_var.id, &rep_var.sym);
+    let dcode = crate::ext::as_closure(&droot).map(|c| Arc::clone(&c.arities));
+    let icode = crate::ext::as_closure(&iroot).map(|c| Arc::clone(&c.arities));
+    let rcode = crate::ext::as_closure(&rroot).map(|c| Arc::clone(&c.arities));
+    let Ok(mut h) = cache.lock() else {
+        return None;
+    };
+    let hit = same_code_tables(&h.disj, &dcode)
+        && same_code_tables(&h.ins, &icode)
+        && same_code_tables(&h.rep, &rcode);
+    if !hit {
+        kd_helpers_refill(&mut h, &dcode, &icode, &rcode, rep_var.id)?;
+    }
+    if !sites_ok(&h.sites, ev) {
+        return None;
+    }
+    Some((rroot, h.rep_kws.clone()?))
+}
+
+/// Match `(if (:leaf n) [(:pt n)] (vec (concat (rep (:left
+/// n)) (rep (:right n)))))`: field keywords plus op sites.
+fn kd_rep_shape(arity: &Arity, rep_id: u64) -> Option<(KdRepKws, Vec<&DirectCall>)> {
+    let body = kd_helper_body(arity)?;
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let leaf = kd_field(test, 0)?;
+    let Expr::VecLit(items, None) = then.as_ref() else {
+        return None;
+    };
+    let [one] = items.as_slice() else {
+        return None;
+    };
+    let pt = kd_field(one, 0)?;
+    let mut sites: Vec<&DirectCall> = Vec::new();
+    let vec = core_call(els, "vec", 1)?;
+    let [arg] = vec.args.as_slice() else {
+        return None;
+    };
+    let concat = core_call(arg, "concat", 2)?;
+    let [l, r] = concat.args.as_slice() else {
+        return None;
+    };
+    sites.push(vec);
+    sites.push(concat);
+    let mut kws: Vec<clj_value::Keyword> = Vec::new();
+    for call in [l, r] {
+        let Expr::Invoke { head, args, .. } = call else {
+            return None;
+        };
+        let Expr::Global(v) = head.as_ref() else {
+            return None;
+        };
+        if v.id != rep_id {
+            return None;
+        }
+        let [kid] = args.as_slice() else {
+            return None;
+        };
+        kws.push(kd_field(kid, 0)?);
+    }
+    let [left, right] = kws.try_into().ok()?;
+    Some((
+        KdRepKws {
+            leaf,
+            pt,
+            left,
+            right,
+        },
+        sites,
+    ))
+}
+
+/// One native arm child: the child field plus bound updates
+/// (`true` = `(inc s2)`).
+#[derive(Clone)]
+struct KdArmRt {
+    kid: Value,
+    updates: Vec<(usize, bool)>,
+}
+
+/// The native report helper: field keywords plus the ordinary
+/// root for exotic nodes.
+struct KdRepRt {
+    leaf: Value,
+    pt: Value,
+    left: Value,
+    right: Value,
+    root: Value,
+}
+
+/// A native kd-visit run: query bounds, field keywords, arms,
+/// the report helper, and the ordinary body for exotic nodes.
+struct KdCtx {
+    q: [i64; 4],
+    leaf: Value,
+    pt: Value,
+    split: Value,
+    axis: Value,
+    arms: [[KdArmRt; 2]; 2],
+    rep: KdRepRt,
+    body: Arc<Exec>,
+    nregs: usize,
+}
+
+/// `(or (and (some? hi) (< hi rl)) (and (some? lo) (> lo
+/// rh)))` over int-or-open bounds.
+fn kd_disjoint(lo: Option<i64>, hi: Option<i64>, rl: i64, rh: i64) -> bool {
+    hi.is_some_and(|h| h < rl) || lo.is_some_and(|l| l > rh)
+}
+
+/// `(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))` over
+/// int-or-open bounds.
+fn kd_inside(lo: Option<i64>, hi: Option<i64>, rl: i64, rh: i64) -> bool {
+    matches!((lo, hi), (Some(l), Some(h)) if l >= rl && h <= rh)
+}
+
+/// Run the ordinary body over one exotic node in a synthesized
+/// frame (params only, like the top call) and splice its
+/// realized vector into the output.
+fn kd_body_fallback(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    let mut regs = vec![Value::Nil; ctx.nregs];
+    regs[0] = node.clone();
+    for (i, q) in ctx.q.iter().enumerate() {
+        regs[1 + i] = Value::Int(*q);
+    }
+    for (i, bound) in b.iter().enumerate() {
+        regs[5 + i] = bound.map_or(Value::Nil, Value::Int);
+    }
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    let result = ev.guarded_call(|ev| (*ctx.body)(ev, &mut frame))?;
+    let Value::Vector(v) = result else {
+        unreachable!("kd body vector");
+    };
+    out.extend(v.iter());
+    Ok(())
+}
+
+/// Unpack `try_kd_exec` regs: the node plus four `Int` query
+/// bounds and four `Int`-or-`nil` box bounds.
+fn kd_exec_regs(regs: &[Value]) -> Option<(Value, [i64; 4], [Option<i64>; 4])> {
+    let node = regs[0].clone();
+    let mut q = [0i64; 4];
+    for (i, slot) in q.iter_mut().enumerate() {
+        let Value::Int(v) = regs[1 + i].clone() else {
+            return None;
+        };
+        *slot = v;
+    }
+    let mut b = [None; 4];
+    for (i, slot) in b.iter_mut().enumerate() {
+        match regs[5 + i].clone() {
+            Value::Int(v) => *slot = Some(v),
+            Value::Nil => {}
+            _ => return None,
+        }
+    }
+    Some((node, q, b))
+}
+
+/// One native visit level (guarded, like an ordinary call):
+/// prune, report, or descend, falling back per exotic node.
+fn kd_visit(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    ev.guarded_call(|ev| kd_visit_inner(ev, ctx, node, b, out).map(|()| Value::Nil))
+        .map(|_| ())
+}
+
+fn kd_visit_inner(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    if kd_disjoint(b[0], b[1], ctx.q[0], ctx.q[1]) || kd_disjoint(b[2], b[3], ctx.q[2], ctx.q[3]) {
+        return Ok(());
+    }
+    if kd_inside(b[0], b[1], ctx.q[0], ctx.q[1]) && kd_inside(b[2], b[3], ctx.q[2], ctx.q[3]) {
+        return kd_report(ev, ctx, node, out);
+    }
+    let Value::Map(_) = node else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let Some(leaf) = crate::vm_intrinsics::get_of(node, &ctx.leaf, None) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    if matches!(leaf, Value::Nil | Value::Bool(false)) {
+        return kd_visit_split(ev, ctx, node, b, out);
+    }
+    // The leaf read proved an unsorted map, so this lookup always
+    // answers; a missing or exotic point still falls back.
+    let ptv = match crate::vm_intrinsics::get_of(node, &ctx.pt, None) {
+        Some(Value::Vector(ptv)) => ptv,
+        _ => return kd_body_fallback(ev, ctx, node, b, out),
+    };
+    let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let (Some(x2), Some(y2)) = (x.checked_mul(2), y.checked_mul(2)) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    if ctx.q[0] <= x2 && x2 <= ctx.q[1] && ctx.q[2] <= y2 && y2 <= ctx.q[3] {
+        out.push(Value::Vector(Vector::from_vec(vec![
+            Value::Int(x),
+            Value::Int(y),
+        ])));
+    }
+    Ok(())
+}
+
+/// The split descent: read the split/axis, pick the arm, and
+/// visit each child with its updated bounds.
+fn kd_visit_split(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    b: [Option<i64>; 4],
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    // The leaf read proved an unsorted map, so both lookups always
+    // answer; missing or exotic coordinates still fall back.
+    let (Some(Value::Int(split)), Some(Value::Int(axis))) = (
+        crate::vm_intrinsics::get_of(node, &ctx.split, None),
+        crate::vm_intrinsics::get_of(node, &ctx.axis, None),
+    ) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let Some(s2) = split.checked_mul(2) else {
+        return kd_body_fallback(ev, ctx, node, b, out);
+    };
+    let arm = if axis == 0 { 0 } else { 1 };
+    for kid in &ctx.arms[arm] {
+        // The coordinate reads proved an unsorted map, so this
+        // lookup always answers (a missing child reads nil).
+        let kid_node =
+            crate::vm_intrinsics::get_of(node, &kid.kid, None).expect("kd unsorted child lookup");
+        let mut nb = b;
+        // `s2` is even and below max (its double never overflowed),
+        // so `inc` never overflows either.
+        debug_assert!(s2 < i64::MAX);
+        for (pos, inc) in &kid.updates {
+            nb[*pos] = Some(if *inc { s2 + 1 } else { s2 });
+        }
+        kd_visit(ev, ctx, &kid_node, nb, out)?;
+    }
+    Ok(())
+}
+
+/// The native report: push every `:pt` below a map node (guarded
+/// per level); exotic nodes run the ordinary report root.
+fn kd_report(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    ev.guarded_call(|ev| kd_report_inner(ev, ctx, node, out).map(|()| Value::Nil))
+        .map(|_| ())
+}
+
+/// An exotic report node runs the ordinary report root and
+/// splices its realized vector into the output.
+fn kd_report_exotic(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    let result = ev.call(&ctx.rep.root, std::slice::from_ref(node))?;
+    let Value::Vector(v) = result else {
+        unreachable!("kd report vector");
+    };
+    out.extend(v.iter());
+    Ok(())
+}
+
+fn kd_report_inner(
+    ev: &mut Evaluator,
+    ctx: &KdCtx,
+    node: &Value,
+    out: &mut Vec<Value>,
+) -> Result<(), Signal> {
+    let Value::Map(_) = node else {
+        return kd_report_exotic(ev, ctx, node, out);
+    };
+    let Some(leaf) = crate::vm_intrinsics::get_of(node, &ctx.rep.leaf, None) else {
+        return kd_report_exotic(ev, ctx, node, out);
+    };
+    // The leaf read proved an unsorted map, so these lookups
+    // always answer (missing fields read nil).
+    if !matches!(leaf, Value::Nil | Value::Bool(false)) {
+        let pt = crate::vm_intrinsics::get_of(node, &ctx.rep.pt, None)
+            .expect("kd unsorted report point");
+        out.push(pt);
+        return Ok(());
+    }
+    for kid in [&ctx.rep.left, &ctx.rep.right] {
+        let kid_node =
+            crate::vm_intrinsics::get_of(node, kid, None).expect("kd unsorted report child");
+        kd_report(ev, ctx, &kid_node, out)?;
+    }
+    Ok(())
+}
+
+/// A matched backtracking search (see `nq_backtrack_shape`):
+/// params `[n r cur s1 s2 s3]`, a base over `cur` alone, and an
+/// `or` of membership guards feeding same-shaped conjuncts.
+struct NqShape<'e> {
+    self_var: Var,
+    base: &'e Expr,
+    guards: Vec<(usize, QueenKey)>,
+    conj: [QueenKey; 3],
+    hit_prunes: bool,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(if (= r n) base (mapcat (fn [c] (if (or (contains?
+/// s k) ...) [] (self n (inc r) (conj cur c) ...))) (range n)))`
+/// over six symbol params (anything else declines).
+fn nq_backtrack_shape(arity: &Arity, base: usize) -> Option<NqShape<'_>> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 6 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let Expr::DirectNative(eq) = test.as_ref() else {
+        return None;
+    };
+    if crate::vm_ops::core_name(eq) != Some("=") {
+        return None;
+    }
+    match eq.args.as_slice() {
+        [Expr::Local(a), Expr::Local(b)]
+            if (*a == base + 1 && *b == base) || (*a == base && *b == base + 1) => {}
+        _ => return None,
+    }
+    let mut sites: Vec<&DirectCall> = vec![eq];
+    // The `else` branch steps the search; the `then` branch is the
+    // base (a step in `then` fans one level instead of searching,
+    // so it stays ordinary). A clean base reads `cur` alone, which
+    // a step shape (reading `n`, `r`, and the sets) never does.
+    let step = nq_step_shape(els.as_ref(), base)?;
+    let base_e = then.as_ref();
+    if !nq_base_clean(base_e, base) {
+        return None;
+    }
+    sites.extend(step.sites);
+    Some(NqShape {
+        self_var: step.var,
+        base: base_e,
+        guards: step.guards,
+        conj: step.conj,
+        hit_prunes: step.hit_prunes,
+        sites,
+    })
+}
+
+/// A matched search step: the self var, guards over set indices
+/// 0..3, the three conjoined keys the driver places (one per set,
+/// in set order), the prune sense, and the call sites bypassed.
+struct NqStep<'e> {
+    var: Var,
+    guards: Vec<(usize, QueenKey)>,
+    conj: [QueenKey; 3],
+    hit_prunes: bool,
+    sites: Vec<&'e DirectCall>,
+}
+
+/// Match `(mapcat (fn [c] (if guard [] (self ...))) (range n))`.
+/// An `nq_step_shape` head: `(mapcat (fn [c] body)
+/// (range n))`. Returns the calls and the unwrapped body.
+fn nq_step_head(e: &Expr, base: usize) -> Option<(&DirectCall, &DirectCall, &Expr)> {
+    let Expr::DirectNative(mapcat) = e else {
+        return None;
+    };
+    if crate::vm_ops::core_name(mapcat) != Some("mapcat") {
+        return None;
+    }
+    let [fun, range] = mapcat.args.as_slice() else {
+        return None;
+    };
+    let Expr::DirectNative(range) = range else {
+        return None;
+    };
+    if crate::vm_ops::core_name(range) != Some("range") {
+        return None;
+    };
+    let [Expr::Local(rr)] = range.args.as_slice() else {
+        return None;
+    };
+    if *rr != base {
+        return None;
+    }
+    let Expr::Fn(fun) = fun else {
+        return None;
+    };
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let [fbody] = arity.body.as_slice() else {
+        return None;
+    };
+    let fbody = match fbody {
+        Expr::Do(inner) => match inner.as_slice() {
+            [one] => one,
+            _ => return None,
+        },
+        other => other,
+    };
+    Some((mapcat, range, fbody))
+}
+
+/// `nq_step_shape` guards: the unrolled `or` (or lone guard) of
+/// `(contains? set key)` over the sets.
+fn nq_step_guards<'e>(
+    test: &'e Expr,
+    r: usize,
+    c: usize,
+    base: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<Vec<(usize, QueenKey)>> {
+    let mut arms: Vec<&Expr> = Vec::new();
+    let mut cur = test;
+    loop {
+        match fill_or_shape(cur) {
+            Some((a, els, _)) => {
+                arms.push(a);
+                cur = els;
+            }
+            None => {
+                arms.push(cur);
+                break;
+            }
+        }
+    }
+    let mut guards: Vec<(usize, QueenKey)> = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let Expr::DirectNative(contains) = arm else {
+            return None;
+        };
+        if crate::vm_ops::core_name(contains) != Some("contains?") {
+            return None;
+        }
+        let [Expr::Local(s), key] = contains.args.as_slice() else {
+            return None;
+        };
+        if !(base + 3..base + 6).contains(s) {
+            return None;
+        }
+        guards.push((*s, queen_key_match(key, r, c)?));
+        sites.push(contains);
+    }
+    Some(guards)
+}
+
+/// An `nq_step_shape` recursive call: `(self n (inc r) (conj
+/// cur c) a3 a4 a5)`. Returns the var and the set args.
+fn nq_step_recur<'e>(
+    call_e: &'e Expr,
+    base: usize,
+    r: usize,
+    c: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<(&'e clj_value::Var, [&'e Expr; 3])> {
+    let Expr::Invoke { head, args, .. } = call_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    let [an, ar, acur, a3, a4, a5] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Local(nu) = an else {
+        return None;
+    };
+    if *nu != base {
+        return None;
+    };
+    let Expr::DirectNative(inc) = ar else {
+        return None;
+    };
+    if crate::vm_ops::core_name(inc) != Some("inc") {
+        return None;
+    }
+    let [Expr::Local(ir)] = inc.args.as_slice() else {
+        return None;
+    };
+    if *ir != r {
+        return None;
+    }
+    sites.push(inc);
+    let Expr::DirectNative(conj) = acur else {
+        return None;
+    };
+    if crate::vm_ops::core_name(conj) != Some("conj") {
+        return None;
+    }
+    let [Expr::Local(cc), Expr::Local(ck)] = conj.args.as_slice() else {
+        return None;
+    };
+    if *cc != base + 2 || *ck != c {
+        return None;
+    }
+    sites.push(conj);
+    Some((var, [a3, a4, a5]))
+}
+
+/// `nq_step_shape` set conjs: each repeats some guard key over
+/// its set (it is what the driver places — guards only check).
+/// Returns the three placed keys.
+fn nq_step_conjs<'e>(
+    args: [&'e Expr; 3],
+    guards: &[(usize, QueenKey)],
+    base: usize,
+    r: usize,
+    c: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<[QueenKey; 3]> {
+    let mut conjs: Vec<QueenKey> = Vec::with_capacity(3);
+    for (i, a) in args.iter().enumerate() {
+        let Expr::DirectNative(conj) = *a else {
+            return None;
+        };
+        if crate::vm_ops::core_name(conj) != Some("conj") {
+            return None;
+        };
+        let [Expr::Local(cs), ck] = conj.args.as_slice() else {
+            return None;
+        };
+        if *cs != base + 3 + i {
+            return None;
+        }
+        let want = queen_key_match(ck, r, c)?;
+        if !guards.iter().any(|(s, k)| *s == *cs && *k == want) {
+            return None;
+        }
+        conjs.push(want);
+        sites.push(conj);
+    }
+    // Three args push exactly three keys.
+    Some([conjs[0].clone(), conjs[1].clone(), conjs[2].clone()])
+}
+
+fn nq_step_shape(e: &Expr, base: usize) -> Option<NqStep<'_>> {
+    let (mapcat, range, fbody) = nq_step_head(e, base)?;
+    let Expr::If { test, then, els } = fbody else {
+        return None;
+    };
+    // The column binds past the six params (calls bind nothing).
+    let c = base + 6;
+    let r = base + 1;
+    let mut sites: Vec<&DirectCall> = vec![mapcat, range];
+    let guards = nq_step_guards(test.as_ref(), r, c, base, &mut sites)?;
+    // Prune branch `[]` (either side) versus the recursive call:
+    // `[]` on `then` prunes on a guard hit, on `else` on a miss.
+    let (call_e, hit_prunes) = match (then.as_ref(), els.as_ref()) {
+        (call, Expr::VecLit(items, None)) if items.is_empty() => (call, false),
+        (Expr::VecLit(items, None), call) if items.is_empty() => (call, true),
+        _ => return None,
+    };
+    // The recursive call (a general invoke through one var).
+    let (var, set_args) = nq_step_recur(call_e, base, r, c, &mut sites)?;
+    let conj = nq_step_conjs(set_args, &guards, base, r, c, &mut sites)?;
+    Some(NqStep {
+        var: var.clone(),
+        guards: guards
+            .into_iter()
+            .map(|(s, k)| (s - (base + 3), k))
+            .collect(),
+        conj,
+        hit_prunes,
+        sites,
+    })
+}
+
+/// One `nq_base_walk` compound form (`if`, `do`, and plain
+/// collection literals): `None` for any other form.
+fn nq_base_form(e: &Expr, cur: usize) -> Option<bool> {
+    match e {
+        Expr::If { test, then, els } => {
+            Some(nq_base_walk(test, cur) && nq_base_walk(then, cur) && nq_base_walk(els, cur))
+        }
+        Expr::Do(body) => Some(body.iter().all(|e| nq_base_walk(e, cur))),
+        Expr::VecLit(items, None) => Some(items.iter().all(|e| nq_base_walk(e, cur))),
+        Expr::SetLit(items, None) => Some(items.iter().all(|e| nq_base_walk(e, cur))),
+        Expr::MapLit(pairs, None) => Some(
+            pairs
+                .iter()
+                .all(|(k, v)| nq_base_walk(k, cur) && nq_base_walk(v, cur)),
+        ),
+        _ => None,
+    }
+}
+
+/// Whether `e` reads only the `cur` local (direct calls and
+/// invokes recurse; anything effectful or out-of-range fails).
+fn nq_base_walk(e: &Expr, cur: usize) -> bool {
+    if let Some(ok) = nq_base_form(e, cur) {
+        return ok;
+    }
+    match e {
+        Expr::Local(i) => *i == cur,
+        Expr::Literal(_) | Expr::Quote(_) | Expr::VarRef(_) | Expr::Global(_) => true,
+        Expr::DirectNative(call) => call.args.iter().all(|e| nq_base_walk(e, cur)),
+        Expr::Invoke { head, args, .. } => {
+            nq_base_walk(head, cur) && args.iter().all(|e| nq_base_walk(e, cur))
+        }
+        Expr::Throw(inner) => nq_base_walk(inner, cur),
+        _ => false,
+    }
+}
+
+/// Whether a base expr is driver-clean: no binders (the
+/// stepping frame binds only `cur`) and no reads outside
+/// literals and that `cur` (anything else — other params,
+/// enclosing state, exotic forms — declines).
+fn nq_base_clean(e: &Expr, base: usize) -> bool {
+    nq_base_walk(e, base + 2)
+}
+
+/// One DFS row in the fused n-queens search: the row, the next
+/// column to try, and the conjoined values this frame's parent
+/// placed (owned here so popping a frame unplaces its entry).
+#[derive(Clone, Debug)]
+struct QueenFrame {
+    row: i64,
+    next_col: i64,
+    placed: Option<[i64; 3]>,
+}
+
+/// A search base compiled under the fn's own scope: the `Exec`
+/// plus its frame size and the `cur` register. Solutions run it
+/// in a synthesized frame (one guarded level, like ordinary).
+pub(crate) struct NqBase {
+    exec: Exec,
+    nregs: usize,
+    cur: usize,
+}
+
+/// The fused n-queens generator: membership counts plus a
+/// window-overflow path for out-of-range keys, the path values,
+/// an explicit DFS stack, and the compiled base.
+pub(crate) struct QueenGen {
+    n: i64,
+    guards: SmallVec<[(usize, QueenKey); 4]>,
+    conj: [QueenKey; 3],
+    hit_prunes: bool,
+    stack: Vec<QueenFrame>,
+    /// Membership counts over the `[-32, 64)` window (biased by
+    /// `+32`; out-of-window keys spill to `overflow`). Covers
+    /// `r±c` for `n <= 32`.
+    counts: [[u32; 96]; 3],
+    overflow: Vec<(usize, i64)>,
+    path: Vec<Value>,
+    base: Arc<NqBase>,
+}
+
+impl std::fmt::Debug for QueenGen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueenGen")
+            .field("n", &self.n)
+            .field("guards", &self.guards)
+            .field("stack", &self.stack)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Unpack `try_nq_exec` regs: `n`, the start row, the path,
+/// and the three seed sets.
+fn nq_exec_regs(regs: &[Value]) -> Option<(i64, i64, Vector, Set, Set, Set)> {
+    let Value::Int(n) = regs[0].clone() else {
+        return None;
+    };
+    let Value::Int(r0) = regs[1].clone() else {
+        return None;
+    };
+    let Value::Vector(cur0) = regs[2].clone() else {
+        return None;
+    };
+    let Value::Set(s1) = regs[3].clone() else {
+        return None;
+    };
+    let Value::Set(s2) = regs[4].clone() else {
+        return None;
+    };
+    let Value::Set(s3) = regs[5].clone() else {
+        return None;
+    };
+    Some((n, r0, cur0, s1, s2, s3))
+}
+
+/// Seed members join the counts (non-int members never match an
+/// int key, like a type-strict `contains?`).
+fn nq_seed_counts(search: &mut QueenGen, seeds: [&Set; 3]) {
+    for (set, seed) in seeds.into_iter().enumerate() {
+        for m in seed.iter() {
+            if let Value::Int(v) = m {
+                queen_insert(search, set, *v);
+            }
+        }
+    }
+}
+
+fn queen_present(g: &QueenGen, set: usize, v: i64) -> bool {
+    if (-32..64).contains(&v) {
+        return g.counts[set][(v + 32) as usize] > 0;
+    }
+    g.overflow.iter().any(|&(s, x)| s == set && x == v)
+}
+
+fn queen_insert(g: &mut QueenGen, set: usize, v: i64) {
+    if (-32..64).contains(&v) {
+        g.counts[set][(v + 32) as usize] += 1;
+    } else {
+        g.overflow.push((set, v));
+    }
+}
+
+fn queen_remove(g: &mut QueenGen, set: usize, v: i64) {
+    if (-32..64).contains(&v) {
+        g.counts[set][(v + 32) as usize] -= 1;
+    } else if let Some(i) = g.overflow.iter().rposition(|&(s, x)| s == set && x == v) {
+        g.overflow.swap_remove(i);
+    }
+}
+
+fn queen_place(g: &mut QueenGen, c: i64, keys: &[i64; 3]) {
+    g.path.push(Value::Int(c));
+    for (set, &v) in keys.iter().enumerate() {
+        queen_insert(g, set, v);
+    }
+}
+
+fn queen_unplace(g: &mut QueenGen, keys: &[i64; 3]) {
+    for (set, &v) in keys.iter().enumerate() {
+        queen_remove(g, set, v);
+    }
+    g.path.pop();
+}
+
+/// Run a search base over one board: a `Nil`-filled frame with
+/// the board at `cur`, one guarded level like an ordinary call.
+fn nq_run_base(ev: &mut Evaluator, base: &NqBase, board: Value) -> Result<Value, Signal> {
+    let mut regs = vec![Value::Nil; base.nregs];
+    regs[base.cur] = board;
+    let mut frame = Frame {
+        regs: &mut regs,
+        up: &[],
+        rec: &[],
+    };
+    ev.guarded_call(|ev| (base.exec)(ev, &mut frame))
+}
+
+/// One forced step of the fused n-queens search: advance the DFS
+/// until a solution is ready (via the compiled base closure) or the
+/// search exhausts. Sites and var identity are entry-checked like
+/// every fused loop; a mid-search core rebind keeps baked semantics.
+/// Whether the guards attack `(row, col)`: keys evaluate with
+/// `or` short-circuit (the first attacked key stops evaluation,
+/// exactly like ordinary).
+#[inline]
+fn queen_attacked(eval: &mut Evaluator, g: &QueenGen, row: i64, col: i64) -> Result<bool, Signal> {
+    for (set, key) in &g.guards {
+        let v = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
+        if queen_present(g, *set, v) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Pop an exhausted column frame, unplacing its keys. Returns
+/// whether the frame backtracked (the search continues up).
+#[inline]
+fn queen_backtrack(g: &mut QueenGen, col: i64) -> bool {
+    if col >= g.n {
+        let frame = g.stack.pop().expect("last exists");
+        if let Some(keys) = frame.placed {
+            queen_unplace(g, &keys);
+        }
+        return true;
+    }
+    false
+}
+
+/// Evaluate the conjoined keys in set order (like the call's args)
+/// before anything is placed, so an error retries the same column
+/// with the cursor unadvanced.
+#[inline]
+fn queen_conj_keys(
+    eval: &mut Evaluator,
+    conj: &[QueenKey; 3],
+    row: i64,
+    col: i64,
+) -> Result<[i64; 3], Signal> {
+    let mut keys = [0i64; 3];
+    for (set, key) in conj.iter().enumerate() {
+        keys[set] = queen_key_eval(key, row, col).map_err(|e| eval.throw(e))?;
+    }
+    Ok(keys)
+}
+
+/// Splice one solution (like the leaf `mapcat`): the base value's
+/// first unit yields now, its tail concats ahead of the resumed
+/// search; an empty base contributes nothing (`None` resumes).
+fn queen_splice(
+    eval: &mut Evaluator,
+    g: &mut QueenGen,
+    state: &Arc<Mutex<QueenGen>>,
+    col: i64,
+    keys: &[i64; 3],
+) -> Result<Option<crate::lazy::Forced>, Signal> {
+    let board = Value::Vector(Vector::from_vec(g.path.clone()));
+    let sol = match nq_run_base(eval, &g.base, board) {
+        Ok(v) => v,
+        Err(e) => {
+            queen_unplace(g, keys);
+            return Err(e);
+        }
+    };
+    let step = match crate::lazy::step_items(eval, &sol) {
+        Ok(s) => s,
+        Err(e) => {
+            queen_unplace(g, keys);
+            return Err(e);
+        }
+    };
+    queen_unplace(g, keys);
+    g.stack.last_mut().expect("last exists").next_col = col + 1;
+    let Some((items, rest)) = step else {
+        return Ok(None);
+    };
+    let search = crate::lazy::generate_thunk_shared(Arc::clone(state));
+    Ok(Some(crate::lazy::Forced::Chunk {
+        items: Arc::from(items),
+        tail: crate::lazy::concat2(rest, search),
+    }))
+}
+
+pub(crate) fn queen_step(
+    eval: &mut Evaluator,
+    state: Arc<Mutex<QueenGen>>,
+) -> Result<crate::lazy::Forced, Signal> {
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let top = match g.stack.last() {
+            None => return Ok(crate::lazy::Forced::Empty),
+            Some(t) => t,
+        };
+        let (row, col) = (top.row, top.next_col);
+        if queen_backtrack(&mut g, col) {
+            continue;
+        }
+        let attacked = queen_attacked(eval, &g, row, col)?;
+        let prune = if g.hit_prunes { attacked } else { !attacked };
+        if prune {
+            g.stack.last_mut().expect("last exists").next_col = col + 1;
+            continue;
+        }
+        let keys = queen_conj_keys(eval, &g.conj, row, col)?;
+        queen_place(&mut g, col, &keys);
+        if row + 1 == g.n {
+            if let Some(forced) = queen_splice(eval, &mut g, &state, col, &keys)? {
+                return Ok(forced);
+            }
+            continue;
+        }
+        g.stack.last_mut().expect("last exists").next_col = col + 1;
+        g.stack.push(QueenFrame {
+            row: row + 1,
+            next_col: 0,
+            placed: Some(keys),
+        });
     }
 }
 
@@ -2146,6 +7606,598 @@ fn count_eq_walk(
     }
 }
 
+/// One update-reduce test: `nt > b` element-wise over `Int`
+/// pairs, else the generic comparison.
+fn updred_pos(nt: &Value, b: &Value, swap: bool) -> Result<bool, crate::error::NativeError> {
+    use std::cmp::Ordering;
+    let want = if swap {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    if let (Value::Vector(x), Value::Vector(y)) = (nt, b) {
+        if let (Some(xs), Some(ys)) = (x.as_flat_ints(), y.as_flat_ints()) {
+            if xs.len() == ys.len() {
+                return Ok(xs.cmp(ys) == want);
+            }
+        }
+    }
+    Ok(crate::core::jvm_compare(nt, b)? == want)
+}
+
+/// Fold an update-reduce (see `try_update_reduce`): two value
+/// buffers threaded through the index walk, takes writing cells in
+/// place. `None` (a row the buffers cannot cover) runs the ordinary
+/// call; the first bad index switches to stepping the compiled body
+/// over values, exactly like the source.
+#[allow(clippy::too_many_arguments)]
+/// One `update_reduce_walk` buffer step: take the write cells
+/// in place when the index lands in both rows. A miss just
+/// reports `false` (the walk materializes values and runs the
+/// compiled body instead).
+fn updred_try_step(
+    a: &mut [Value],
+    b: &mut [Value],
+    nt: &Value,
+    va: &Value,
+    vb: &Value,
+    r: &Value,
+    swap: bool,
+) -> Result<bool, crate::error::NativeError> {
+    // One exit: a bad index just leaves `stepped` down (the walk
+    // materializes values), so every line stays covered.
+    let mut stepped = false;
+    if let Value::Int(n) = r {
+        if let Ok(idx) = usize::try_from(*n) {
+            if idx < a.len() && idx < b.len() {
+                if updred_pos(nt, &b[idx], swap)? {
+                    a[idx] = va.clone();
+                    b[idx] = vb.clone();
+                }
+                stepped = true;
+            }
+        }
+    }
+    Ok(stepped)
+}
+
+/// One `update_reduce_walk` values step: the compiled body over
+/// the current rows, exactly like the source step.
+#[allow(clippy::too_many_arguments)]
+fn updred_step_vals(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    cur: &mut Value,
+    r: Value,
+    raw: usize,
+    bind: &Exec,
+    r_raw: usize,
+    body: &[Exec],
+) -> Result<(), crate::error::NativeError> {
+    use crate::ns::signal_to_native;
+    set_reg(&mut f.regs[raw], std::mem::replace(cur, Value::Nil));
+    bind(ev, f).map_err(signal_to_native)?;
+    set_reg(&mut f.regs[r_raw], r);
+    let mut out = Value::Nil;
+    for step in body.iter() {
+        out = step(ev, f).map_err(signal_to_native)?;
+    }
+    *cur = out;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_reduce_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    a0v: Value,
+    b0v: Value,
+    idxs: Value,
+    nt: Value,
+    va: Value,
+    vb: Value,
+    raw: usize,
+    bind: &Exec,
+    r_raw: usize,
+    body: &[Exec],
+    swap: bool,
+) -> Result<Option<Value>, crate::error::NativeError> {
+    use crate::seqs::{Walk, walk_seq};
+    // The shape pinned a two-expr seed; scalar rows decline.
+    let (Value::Vector(a0), Value::Vector(b0)) = (&a0v, &b0v) else {
+        return Ok(None);
+    };
+    let (meta_a, meta_b) = (a0.meta().cloned(), b0.meta().cloned());
+    let mut state = UpdRedState {
+        bufs: Some((a0.iter().collect(), b0.iter().collect())),
+        vals: Value::Nil,
+    };
+    // Buffers step while the index lands; the first miss
+    // materializes values, and every step after runs the compiled
+    // body over them.
+    let mut step = |ev: &mut Evaluator, r: Value| -> Result<(), crate::error::NativeError> {
+        if let Some((a, b)) = state.bufs.as_mut() {
+            if updred_try_step(a, b, &nt, &va, &vb, &r, swap)? {
+                return Ok(());
+            }
+        }
+        if let Some((a, b)) = state.bufs.take() {
+            let avec = Value::Vector(clj_value::Vector::from_vec(a).with_meta(meta_a.clone()));
+            let bvec = Value::Vector(clj_value::Vector::from_vec(b).with_meta(meta_b.clone()));
+            state.vals = Value::Vector(clj_value::Vector::from_vec(vec![avec, bvec]));
+        }
+        updred_step_vals(ev, f, &mut state.vals, r, raw, bind, r_raw, body)
+    };
+    if let Value::Map(m) = &idxs {
+        for (key, value) in m.iter() {
+            let entry = clj_value::map_entry(key.clone(), value.clone());
+            step(ev, entry)?;
+        }
+    } else {
+        walk_seq(ev, idxs, |ev, head| {
+            step(ev, head.clone())?;
+            Ok(Walk::Continue)
+        })?;
+    }
+    match state.bufs.take() {
+        Some((a, b)) => {
+            let avec = Value::Vector(clj_value::Vector::from_vec(a).with_meta(meta_a));
+            let bvec = Value::Vector(clj_value::Vector::from_vec(b).with_meta(meta_b));
+            Ok(Some(Value::Vector(clj_value::Vector::from_vec(vec![
+                avec, bvec,
+            ]))))
+        }
+        None => Ok(Some(state.vals)),
+    }
+}
+
+/// An update-reduce walk's state: flat buffers until the first
+/// bad index, then the materialized rows the compiled body steps.
+struct UpdRedState {
+    bufs: Option<(Vec<Value>, Vec<Value>)>,
+    vals: Value,
+}
+
+/// A RED-gateway reduce's params: the seven arrival re-reads plus
+/// the two scale globals (see [`redgw_shape`]).
+struct RedParams {
+    wqn: i64,
+    wqd: i64,
+    mn: i64,
+    mx: i64,
+    pn: i64,
+    pd: i64,
+    cap: i64,
+    scale: i64,
+    m: i64,
+}
+
+/// The five fields `red-advance`/`red-arrive` thread through `st`.
+#[derive(Clone, Copy)]
+struct RedState {
+    q: i64,
+    avg: i64,
+    now: i64,
+    count: i64,
+    rng: i64,
+}
+
+/// A RED-gateway walk's state: native fields plus the pending
+/// lines, or the materialized accumulator once an item needs the
+/// ordinary road (exactly like [`UpdRedState`]).
+enum RedWalk {
+    Native {
+        acc: Value,
+        st: Map,
+        st_meta: Option<Map>,
+        params: RedParams,
+        state: RedState,
+        o_base: Vec<Value>,
+        o_meta: Option<Map>,
+        lines: Vec<Value>,
+        touched: bool,
+    },
+    Vals(Value),
+}
+
+/// Floored `mod` (the sign follows the divisor; `b != 0`): the
+/// correction adds `b` to a remainder strictly inside `(-|b|,
+/// |b|)` of the opposite sign, so `r + b` stays inside
+/// `(-|b|, |b|)` and cannot overflow.
+fn red_mod(a: i64, b: i64) -> i64 {
+    let r = a.wrapping_rem(b);
+    if r != 0 && (r < 0) != (b < 0) {
+        r + b
+    } else {
+        r
+    }
+}
+
+/// One `red-advance` tick loop over `t`, in evaluation order (the
+/// `quot` wraps `MIN / -1` like the native; anything else checked
+/// throws the native's error).
+fn red_advance(p: &RedParams, s: &mut RedState, t: i64) -> Result<(), NativeError> {
+    let over = || NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned());
+    let div0 = || NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned());
+    while s.now <= t {
+        if s.q > 0 {
+            s.q -= 1;
+        } else {
+            let d = p.wqd.checked_sub(p.wqn).ok_or_else(over)?;
+            let num = s.avg.checked_mul(d).ok_or_else(over)?;
+            if p.wqd == 0 {
+                return Err(div0());
+            }
+            s.avg = num.wrapping_div(p.wqd);
+        }
+        s.now = s.now.checked_add(1).ok_or_else(over)?;
+    }
+    Ok(())
+}
+
+/// The checked `long overflow` (C1: always checked, never wraps).
+fn red_over() -> NativeError {
+    NativeError::new(ThrowClass::ArithmeticException, "long overflow".to_owned())
+}
+
+/// The integer `/ by zero` (`quot` int path) and `Divide by zero`
+/// (`mod` int path).
+fn red_div0() -> NativeError {
+    NativeError::new(ThrowClass::ArithmeticException, "/ by zero".to_owned())
+}
+
+fn red_divz() -> NativeError {
+    NativeError::new(ThrowClass::ArithmeticException, "Divide by zero".to_owned())
+}
+
+/// One `red-arrive` step: `Ok(true)` enqueues, `Ok(false)` drops
+/// (checked in evaluation order, like [`red_advance`]).
+fn red_arrive(p: &RedParams, s: &mut RedState) -> Result<bool, NativeError> {
+    match red_arrive_head(p, s)? {
+        RedHead::Done(enq) => Ok(enq),
+        RedHead::Else(mns) => match red_arrive_else(p, s, mns)? {
+            RedElse::Done(enq) => Ok(enq),
+            RedElse::Rng { cpa, pdr, a } => red_arrive_rng(p, s, cpa, pdr, a),
+        },
+    }
+}
+
+/// An arrive head's verdict: decided, or falling to `:else` with
+/// the already-evaluated `(* mn SCALE)` (threading it through is
+/// pure — the branch test evaluated it before any `else`).
+enum RedHead {
+    Done(bool),
+    Else(i64),
+}
+
+/// The arrive head: the averaged `avg` plus the `cap`/`mn`/`mx`
+/// guards.
+fn red_arrive_head(p: &RedParams, s: &mut RedState) -> Result<RedHead, NativeError> {
+    let d = p.wqd.checked_sub(p.wqn).ok_or_else(red_over)?;
+    let left = s.avg.checked_mul(d).ok_or_else(red_over)?;
+    let wq = p.wqn.checked_mul(s.q).ok_or_else(red_over)?;
+    let wqs = wq.checked_mul(p.scale).ok_or_else(red_over)?;
+    let num = left.checked_add(wqs).ok_or_else(red_over)?;
+    if p.wqd == 0 {
+        return Err(red_div0());
+    }
+    s.avg = num.wrapping_div(p.wqd);
+    if s.q == p.cap {
+        s.count = 0;
+        return Ok(RedHead::Done(false));
+    }
+    let mns = p.mn.checked_mul(p.scale).ok_or_else(red_over)?;
+    if s.avg < mns {
+        s.q = s.q.checked_add(1).ok_or_else(red_over)?;
+        s.count = 0;
+        return Ok(RedHead::Done(true));
+    }
+    let mxs = p.mx.checked_mul(p.scale).ok_or_else(red_over)?;
+    if s.avg >= mxs {
+        s.count = 0;
+        return Ok(RedHead::Done(false));
+    }
+    Ok(RedHead::Else(mns))
+}
+
+/// An arrive `:else` verdict: decided, or falling to the rng draw
+/// with the already-evaluated products (pure, like [`RedHead`]).
+enum RedElse {
+    Done(bool),
+    Rng { cpa: i64, pdr: i64, a: i64 },
+}
+
+/// The arrive `:else`: the count/a/r let plus the
+/// `(>= (* count pn a) (* pd r))` guard.
+fn red_arrive_else(p: &RedParams, s: &mut RedState, mns: i64) -> Result<RedElse, NativeError> {
+    s.count = s.count.checked_add(1).ok_or_else(red_over)?;
+    let a = s.avg.checked_sub(mns).ok_or_else(red_over)?;
+    let mm = p.mx.checked_sub(p.mn).ok_or_else(red_over)?;
+    let r = mm.checked_mul(p.scale).ok_or_else(red_over)?;
+    let cp = s.count.checked_mul(p.pn).ok_or_else(red_over)?;
+    let cpa = cp.checked_mul(a).ok_or_else(red_over)?;
+    let pdr = p.pd.checked_mul(r).ok_or_else(red_over)?;
+    if cpa >= pdr {
+        s.count = 0;
+        return Ok(RedElse::Done(false));
+    }
+    Ok(RedElse::Rng { cpa, pdr, a })
+}
+
+/// The arrive rng draw: the LCG `mod` (its own `Divide by zero`
+/// text) plus the final probabilistic guard.
+fn red_arrive_rng(
+    p: &RedParams,
+    s: &mut RedState,
+    cpa: i64,
+    pdr: i64,
+    a: i64,
+) -> Result<bool, NativeError> {
+    let g = 1103515245i64
+        .checked_mul(s.rng)
+        .ok_or_else(red_over)?
+        .checked_add(12345)
+        .ok_or_else(red_over)?;
+    if p.m == 0 {
+        return Err(red_divz());
+    }
+    s.rng = red_mod(g, p.m);
+    let diff = pdr.checked_sub(cpa).ok_or_else(red_over)?;
+    let l = s.rng.checked_mul(diff).ok_or_else(red_over)?;
+    let mp = p.m.checked_mul(p.pn).ok_or_else(red_over)?;
+    let mpa = mp.checked_mul(a).ok_or_else(red_over)?;
+    if l < mpa {
+        s.count = 0;
+        Ok(false)
+    } else {
+        s.q = s.q.checked_add(1).ok_or_else(red_over)?;
+        Ok(true)
+    }
+}
+
+/// A RED-gateway accumulator's validated parts: the state map plus
+/// the output vector's items (extra map keys ride along opaquely;
+/// a sorted map stays ordinary — `insert_mut` keeps no order).
+struct RedInit {
+    st: Map,
+    st_meta: Option<Map>,
+    params: RedParams,
+    state: RedState,
+    o_base: Vec<Value>,
+    o_meta: Option<Map>,
+}
+
+fn redgw_init(acc: &Value, keys: &[Value], scale: i64, m: i64) -> Option<RedInit> {
+    let Value::Vector(acc_v) = acc else {
+        return None;
+    };
+    if acc_v.len() != 2 {
+        return None;
+    }
+    let (Some(st_v), Some(o_v)) = (acc_v.get(0), acc_v.get(1)) else {
+        return None;
+    };
+    let (Value::Map(st), Value::Vector(o)) = (&st_v, &o_v) else {
+        return None;
+    };
+    if st.is_sorted() {
+        return None;
+    }
+    let mut ints = [0i64; 12];
+    for (slot, key) in keys.iter().enumerate() {
+        let Value::Int(n) = st.get(key)? else {
+            return None;
+        };
+        ints[slot] = *n;
+    }
+    let [wqn, wqd, mn, mx, pn, pd, cap, q, avg, count, rng, now] = ints;
+    Some(RedInit {
+        st: st.clone(),
+        st_meta: st.meta().cloned(),
+        params: RedParams {
+            wqn,
+            wqd,
+            mn,
+            mx,
+            pn,
+            pd,
+            cap,
+            scale,
+            m,
+        },
+        state: RedState {
+            q,
+            avg,
+            now,
+            count,
+            rng,
+        },
+        o_base: o.iter().collect(),
+        o_meta: o.meta().cloned(),
+    })
+}
+
+/// Rebuild the accumulator a native walk leaves behind: the five
+/// threaded fields assoc'd back over the original state map (extra
+/// keys and both metas preserved, like the assoc/`conj` chain).
+fn red_materialize(
+    st: Map,
+    st_meta: Option<Map>,
+    state: &RedState,
+    keys: &[Value],
+    mut o_base: Vec<Value>,
+    o_meta: Option<Map>,
+    lines: Vec<Value>,
+) -> Value {
+    let mut st = st;
+    let vals = [state.q, state.avg, state.now, state.count, state.rng];
+    for (key, val) in [7usize, 8, 11, 9, 10].iter().zip(vals) {
+        st.insert_mut(keys[*key].clone(), Value::Int(val));
+    }
+    o_base.extend(lines);
+    Value::Vector(clj_value::Vector::from_vec(vec![
+        Value::Map(st.with_meta(st_meta)),
+        Value::Vector(clj_value::Vector::from_vec(o_base).with_meta(o_meta)),
+    ]))
+}
+
+/// One ordinary driver step over the suffix (see [`redgw_walk`]):
+/// `reduced` short-circuits like the source walk.
+fn redgw_step_vals(
+    ev: &mut Evaluator,
+    f: &Value,
+    prepared: Option<&Prepared<'_>>,
+    cur: &mut Value,
+    head: &Value,
+) -> Result<crate::seqs::Walk, NativeError> {
+    use crate::core::as_reduced;
+    use crate::seqs::{Walk, reduce_step};
+    let acc_taken = std::mem::replace(cur, Value::Nil);
+    let out = reduce_step(ev, f, prepared, acc_taken, head)?;
+    if let Some(inner) = as_reduced(&out) {
+        *cur = inner.clone();
+        return Ok(Walk::Stop);
+    }
+    *cur = out;
+    Ok(Walk::Continue)
+}
+
+/// Run a validated RED-gateway reduce (see [`try_redgw_reduce`]):
+/// a closure driver over a non-eduction walks natively with
+/// integer scales; anything else runs the ordinary reduce over
+/// the evaluated values.
+#[allow(clippy::too_many_arguments)]
+fn redgw_run(
+    ev: &mut Evaluator,
+    span: clj_reader::Span,
+    keys: &[Value],
+    drop_s: &Value,
+    enq_s: &Value,
+    match_: RedMatch,
+    fv: Value,
+    acc: Value,
+    coll: Value,
+) -> Result<Value, Signal> {
+    let ordinary = |ev: &mut Evaluator, fv: Value, acc: Value, coll: Value| {
+        ev.with_native_span(span, |ev| {
+            let args: SmallVec<[Value; 4]> = [fv, acc, coll].into_iter().collect();
+            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+        })
+    };
+    if crate::ext::as_closure(&fv).is_none() {
+        return ordinary(ev, fv, acc, coll);
+    }
+    if crate::xform::Eduction::parts(&coll).is_some() {
+        return ordinary(ev, fv, acc, coll);
+    }
+    let Value::Int(scale) = ev.deref_var_cached(match_.scale.id, &match_.scale.sym) else {
+        return ordinary(ev, fv, acc, coll);
+    };
+    let Value::Int(m) = ev.deref_var_cached(match_.m.id, &match_.m.sym) else {
+        return ordinary(ev, fv, acc, coll);
+    };
+    let Some(init) = redgw_init(&acc, keys, scale, m) else {
+        return ordinary(ev, fv, acc, coll);
+    };
+    #[cfg(test)]
+    REDGW_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ev.with_native_span(span, |ev| {
+        redgw_walk(ev, &fv, acc, coll, init, keys, drop_s, enq_s).map_err(|e| ev.throw(e))
+    })
+}
+
+/// Fold a RED-gateway reduce (see [`try_redgw_reduce`]): integer
+/// arrivals step the native advance/arrive machine; the first
+/// anything-else materializes the accumulator and steps the
+/// driver ordinarily over the rest — each item forces exactly
+/// once, in order, like the source walk.
+#[allow(clippy::too_many_arguments)]
+fn redgw_walk(
+    ev: &mut Evaluator,
+    f: &Value,
+    acc: Value,
+    coll: Value,
+    init: RedInit,
+    keys: &[Value],
+    drop_s: &Value,
+    enq_s: &Value,
+) -> Result<Value, NativeError> {
+    use crate::seqs::{Walk, walk_seq};
+    let prepared = Prepared::of(f, 2);
+    let mut state = RedWalk::Native {
+        acc,
+        st: init.st,
+        st_meta: init.st_meta,
+        params: init.params,
+        state: init.state,
+        o_base: init.o_base,
+        o_meta: init.o_meta,
+        lines: Vec::new(),
+        touched: false,
+    };
+    walk_seq(ev, coll, |ev, head| {
+        if let RedWalk::Native {
+            params,
+            state: st,
+            lines,
+            touched,
+            ..
+        } = &mut state
+        {
+            if let Value::Int(t) = head {
+                *touched = true;
+                red_advance(params, st, *t)?;
+                lines.push(if red_arrive(params, st)? {
+                    enq_s.clone()
+                } else {
+                    drop_s.clone()
+                });
+                return Ok(Walk::Continue);
+            }
+        }
+        // A non-int under `Native`, or any item under `Vals`.
+        match std::mem::replace(&mut state, RedWalk::Vals(Value::Nil)) {
+            RedWalk::Native {
+                st,
+                st_meta,
+                state: stt,
+                o_base,
+                o_meta,
+                lines,
+                ..
+            } => {
+                state = RedWalk::Vals(red_materialize(
+                    st, st_meta, &stt, keys, o_base, o_meta, lines,
+                ));
+            }
+            other => state = other,
+        }
+        if let RedWalk::Vals(cur) = &mut state {
+            return redgw_step_vals(ev, f, prepared.as_ref(), cur, head);
+        }
+        Ok(Walk::Continue)
+    })?;
+    match state {
+        RedWalk::Native {
+            acc,
+            touched: false,
+            ..
+        } => Ok(acc),
+        RedWalk::Native {
+            st,
+            st_meta,
+            state: stt,
+            o_base,
+            o_meta,
+            lines,
+            ..
+        } => Ok(red_materialize(
+            st, st_meta, &stt, keys, o_base, o_meta, lines,
+        )),
+        RedWalk::Vals(v) => Ok(v),
+    }
+}
+
 /// Compile one analyzed top-level form.
 pub(crate) fn compile_top(expr: &Expr) -> TopCode {
     let mut c = Compiler {
@@ -2170,6 +8222,136 @@ pub(crate) fn run_top(eval: &mut Evaluator, code: &TopCode) -> Result<Value, Sig
         rec: &[],
     };
     (code.exec)(eval, &mut frame)
+}
+
+/// The native preorder depth cap (see [`ts_build_run`]): past
+/// it the ordinary recursion answers (whatever it does, including
+/// running fine — the abort only costs speed, never exactness).
+const TS_DEPTH_MAX: usize = 1000;
+
+/// One `[v left right]` node value.
+fn ts_vec3(v: i64, l: Value, r: Value) -> Value {
+    Value::Vector(clj_value::Vector::from_vec(vec![Value::Int(v), l, r]))
+}
+
+/// Build `[node next-pos]` natively over the token vector
+/// (preorder, iterative): `None` (out of bounds, a non-string or
+/// unparsable token, past the depth cap) runs the ordinary body
+/// over the same args — the scan is pure, so the abort answers
+/// exactly like the source call, errors included.
+fn ts_build_run(toks: &Vector, mut idx: usize) -> Option<Value> {
+    let mut stack: Vec<(i64, Option<Value>)> = Vec::new();
+    let mut node: Option<Value> = None;
+    loop {
+        while let Some(n) = node.take() {
+            match stack.pop() {
+                None => {
+                    let end = i64::try_from(idx).ok()?;
+                    return Some(Value::Vector(clj_value::Vector::from_vec(vec![
+                        n,
+                        Value::Int(end),
+                    ])));
+                }
+                Some((v, None)) => {
+                    stack.push((v, Some(n)));
+                    break;
+                }
+                Some((v, Some(l))) => {
+                    node = Some(ts_vec3(v, l, n));
+                }
+            }
+        }
+        let tok = toks.get(idx)?;
+        let Value::Str(s) = &tok else {
+            return None;
+        };
+        if s.as_ref() == "#" {
+            node = Some(Value::Nil);
+        } else {
+            let v = crate::core::parse_long_str(s)?;
+            if stack.len() >= TS_DEPTH_MAX {
+                return None;
+            }
+            stack.push((v, None));
+        }
+        idx += 1;
+    }
+}
+
+/// Drain a level-order queue loop (see [`try_ts_level`]): nils
+/// push the tombstone, `[v left right]` int-nodes push their
+/// children plus `(str v)`; the first anything-else seeds the
+/// ordinary loop with the queue and accumulator as they stand —
+/// exactly the state the source walk holds there.
+fn ts_walk(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    q0: Value,
+    acc0: Value,
+    fallback: &LoopCode,
+    tomb: &Value,
+) -> Result<Value, Signal> {
+    use crate::coll::as_queue;
+    let (Some(q), Value::Vector(acc_v)) = (as_queue(&q0), &acc0) else {
+        return run_loop_seeded2(ev, f, fallback, q0, acc0);
+    };
+    #[cfg(test)]
+    TSLEVEL_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut queue = q.clone();
+    // The accumulator grows through the owned `push_back` (never a
+    // side buffer plus `from_vec`, whose transient doubles a long
+    // level order): the same peak the `conj` chain holds.
+    let mut acc = acc_v.clone();
+    let mut touched = false;
+    while !queue.is_empty() {
+        let u = queue.peek();
+        if matches!(u, Value::Nil) {
+            queue.pop_mut();
+            acc = acc.push_back(tomb.clone());
+        } else {
+            let Value::Vector(uv) = &u else {
+                return ts_seed(ev, f, fallback, queue, acc);
+            };
+            if uv.len() != 3 {
+                return ts_seed(ev, f, fallback, queue, acc);
+            }
+            // `len` is 3: every `get` lands.
+            let v = uv.get(0).expect("len checked");
+            let l = uv.get(1).expect("len checked");
+            let r = uv.get(2).expect("len checked");
+            let Value::Int(n) = v else {
+                return ts_seed(ev, f, fallback, queue, acc);
+            };
+            queue.pop_mut();
+            queue.push_mut(l);
+            queue.push_mut(r);
+            acc = acc.push_back(Value::Str(format!("{n}").into()));
+        }
+        touched = true;
+    }
+    if touched {
+        Ok(Value::Vector(acc))
+    } else {
+        Ok(acc0)
+    }
+}
+
+/// Seed the ordinary loop with a half-drained queue plus the
+/// accumulator so far (see [`ts_walk`]).
+fn ts_seed(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    fallback: &LoopCode,
+    queue: clj_value::QueueValue,
+    acc: clj_value::Vector,
+) -> Result<Value, Signal> {
+    run_loop_seeded2(
+        ev,
+        f,
+        fallback,
+        Value::Extension(Arc::new(queue)),
+        Value::Vector(acc),
+    )
 }
 
 /// The arity a call with `argc` args runs (an exact fixed arity
@@ -3083,6 +9265,127 @@ fn inline_callee(root: &Value, argc: usize) -> Option<crate::vm_scalar::Callee> 
     crate::vm_scalar::callee_for_arities(fun.base, &fun.source, argc, Some(Arc::clone(expect)))
 }
 
+/// A memoized recursion's probe verdict: a cached hit, a miss
+/// with its key, or a fallback to the ordinary body.
+enum MemoProbe {
+    Hit(Value),
+    Miss(Box<SmallVec<[Value; 8]>>),
+    Ordinary,
+}
+
+/// A memoized recursion's ordinary body (see [`try_memo_rec`]).
+fn memo_ordinary(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    bind: &Option<Exec>,
+    body: &Exec,
+) -> Result<Value, Signal> {
+    if let Some(b) = bind {
+        b(ev, f)?;
+    }
+    body(ev, f)
+}
+
+/// Probe a memoized recursion (see [`try_memo_rec`]): disabled,
+/// rebound, transient, or contended calls stay ordinary; a stable
+/// root over this closure's own code hits or misses by params.
+#[allow(clippy::too_many_arguments)]
+fn memo_rec_probe(
+    ev: &mut Evaluator,
+    f: &Frame<'_>,
+    sites: &[crate::vm_ops::Site],
+    var: &Var,
+    source: &Arc<[Arity]>,
+    memo: &Mutex<MemoRecTable>,
+    disabled: &AtomicBool,
+    nargs: usize,
+) -> MemoProbe {
+    if disabled.load(Ordering::Relaxed) {
+        return MemoProbe::Ordinary;
+    }
+    if !sites_ok(sites, ev) {
+        let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+        m.map.clear();
+        m.code = None;
+        return MemoProbe::Ordinary;
+    }
+    let root = ev.deref_var_cached(var.id, &var.sym);
+    // The shape pins one repeated global; only memoize when it
+    // holds this closure (true self-recursion). A helper (two
+    // calls, never self) must stay ordinary: memoizing would
+    // cache another fn's answers — and wrong ones when it reads
+    // mutable state.
+    let is_self = crate::ext::as_closure(&root)
+        .map(|c| Arc::ptr_eq(&c.arities, source))
+        .unwrap_or(false);
+    if !is_self {
+        return MemoProbe::Ordinary;
+    }
+    let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
+    let mut key: SmallVec<[Value; 8]> = SmallVec::new();
+    for v in f.regs.iter().take(nargs) {
+        let v = v.clone();
+        if matches!(v, Value::Transient(_)) {
+            return MemoProbe::Ordinary;
+        }
+        key.push(v);
+    }
+    let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+    // `code` is Some (non-closures returned above), so only the
+    // all-Some arm can compare.
+    let same = match (&m.code, &code) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    };
+    if !same {
+        m.map.clear();
+        m.code = code;
+    }
+    if let Some(hit) = m.map.get(key.as_slice()) {
+        MemoProbe::Hit(hit.clone())
+    } else {
+        MemoProbe::Miss(Box::new(key))
+    }
+}
+
+/// Run a memoized recursion's miss (see [`try_memo_rec`]): the
+/// ordinary body answers; the outermost miss exit evicts memoized
+/// lazy seqs (their forced chunks would otherwise pin a second
+/// copy of every realized item past the caller's streaming walk,
+/// which frees as it advances only when it solely owns the head)
+/// while strict values stay cached across calls.
+#[allow(clippy::too_many_arguments)]
+fn memo_rec_miss(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    memo: &Mutex<MemoRecTable>,
+    depth: &AtomicU64,
+    disabled: &AtomicBool,
+    bind: &Option<Exec>,
+    body: &Exec,
+    key: SmallVec<[Value; 8]>,
+) -> Result<Value, Signal> {
+    depth.fetch_add(1, Ordering::Relaxed);
+    let out = memo_ordinary(ev, f, bind, body);
+    if depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+        // Evicting is always sound (later calls just miss and
+        // recompute), including under concurrent interleavings.
+        memo.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .retain(|_, v| crate::lazy::as_pending(v).is_none());
+        return out;
+    }
+    let out = out?;
+    let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+    if m.map.len() >= 4096 {
+        disabled.store(true, Ordering::Relaxed);
+    } else {
+        m.map.insert(key.into_vec(), out.clone());
+    }
+    Ok(out)
+}
+
 /// A foldable reduce-map (see `try_reduce_fold_map`):
 /// `(reduce f [init] (map g coll))` with a global/local `f`
 /// and an inlineable one-arg anonymous `g`. Returns `f`, the
@@ -3693,6 +9996,146 @@ impl Compiler {
     }
 
     fn compile_let(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Exec {
+        if let Some(code) = self.try_table_probes(bindings, body) {
+            return code;
+        }
+        self.compile_let_plain(bindings, body)
+    }
+
+    /// Fuse a let that builds a geometric-progression table only to
+    /// probe it a bounded number of times (Pohlig-Hellman
+    /// `subgroup-log`): instead of associating all `q` entries and
+    /// looking each probe up, every probe scans the progression
+    /// directly for the last matching index (a `q`-entry table for
+    /// one lookup becomes one linear pass). The let's other
+    /// inits, the digit test, the probe key, and the tail exprs
+    /// run their ordinary compiled code in order, so effects and
+    /// errors land exactly where the stepping program puts them;
+    /// the unread table register stays nil. Anything else runs
+    /// the ordinary let — directly when a core op is rebound,
+    /// resumed past the evaluated inits when a guard value
+    /// misses (a non-`Int` bound, a zero or negating modulus, a
+    /// possibly overflowing product, or more than eight digits).
+    /// A table-probe hoisted read: locals bound before the digit
+    /// loop, never the table itself (its register stays empty).
+    fn probe_hoist(
+        &mut self,
+        e: &Expr,
+        table_idx: usize,
+        d: usize,
+    ) -> Option<crate::vm_ops::InPlace> {
+        match e {
+            Expr::Local(i) if *i == table_idx || *i >= d => None,
+            _ => self.in_place(e),
+        }
+    }
+
+    /// Table-probe hoisted reads: `[e, q, g, p, c0, j0, k0]`.
+    fn probe_hoists(
+        &mut self,
+        shape: &ProbeTable,
+        table_idx: usize,
+        d: usize,
+    ) -> Option<[crate::vm_ops::InPlace; 7]> {
+        Some([
+            self.probe_hoist(shape.e, table_idx, d)?,
+            self.probe_hoist(shape.q, table_idx, d)?,
+            self.probe_hoist(shape.g, table_idx, d)?,
+            self.probe_hoist(shape.p, table_idx, d)?,
+            self.probe_hoist(shape.c0, table_idx, d)?,
+            self.probe_hoist(shape.j0, table_idx, d)?,
+            self.probe_hoist(shape.k0, table_idx, d)?,
+        ])
+    }
+
+    /// Compile table-probe loop inits: registers plus the present
+    /// ones' execs.
+    fn probe_linits(&mut self, linits: &[Option<&Expr>]) -> (Vec<usize>, Vec<(usize, Exec)>) {
+        let mut lregs: Vec<usize> = Vec::with_capacity(linits.len());
+        let mut lexecs: Vec<(usize, Exec)> = Vec::with_capacity(linits.len());
+        for (li, init) in linits.iter().enumerate() {
+            match init {
+                None => {
+                    lregs.push(self.push_local());
+                }
+                Some(e) => {
+                    lexecs.push((li, self.compile(e)));
+                    lregs.push(self.push_local());
+                }
+            }
+        }
+        (lregs, lexecs)
+    }
+
+    fn try_table_probes(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Option<Exec> {
+        let base = self.visible();
+        let shape = probe_table_shape(bindings, body, base)?;
+        let table_idx = base + shape.table_pos;
+        let d = base + bindings.len();
+        let mark = self.mark();
+        let full = self.compile_let_plain(bindings, body);
+        let mut regs: Vec<usize> = Vec::with_capacity(bindings.len());
+        let mut inits: Vec<Exec> = Vec::with_capacity(bindings.len());
+        for (_, init) in bindings.iter() {
+            inits.push(self.compile(init));
+            regs.push(self.push_local());
+        }
+        let [e_ip, q_ip, g_ip, p_ip, c0_ip, j0_ip, k0_ip] =
+            self.probe_hoists(&shape, table_idx, d)?;
+        let digit = self.compile(shape.digit);
+        let mut dregs: Vec<usize> = Vec::with_capacity(4);
+        let mut dxinits: Vec<Exec> = Vec::with_capacity(3);
+        // Digit inits after the counter's (its pure read skips
+        // evaluation); the counter register takes the value.
+        dregs.push(self.push_local());
+        for dinit in shape.dxinits {
+            dxinits.push(self.compile(dinit));
+            dregs.push(self.push_local());
+        }
+        let saved = std::mem::replace(&mut self.scope().recur, dregs.clone().into());
+        let test = self.compile(shape.digit_test);
+        let key = self.compile(shape.key);
+        let (lregs, lexecs) = self.probe_linits(&shape.linits);
+        let dk_reg = lregs[shape.dk_pos];
+        let mut steps: Vec<Exec> = Vec::with_capacity(4);
+        for s in &shape.steps {
+            steps.push(self.compile(s));
+        }
+        self.scope().recur = saved;
+        let sites = shape_sites_ref(&shape.sites);
+        let ops = TableProbeOps {
+            full,
+            inits,
+            regs,
+            table_pos: shape.table_pos,
+            e_ip,
+            q_ip,
+            g_ip,
+            p_ip,
+            c0_ip,
+            j0_ip,
+            k0_ip,
+            digit,
+            dregs,
+            dxinits,
+            test,
+            key,
+            dk_reg,
+            lexecs,
+            lregs,
+            steps,
+            digit_twt: shape.digit_twt,
+        };
+        self.reset(mark);
+        #[cfg(test)]
+        TABLE_PROBES_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| table_probe_run(&ops, &sites, ev, f)))
+    }
+
+    /// A `let`'s ordinary code (split from [`compile_let`](Self::compile_let)
+    /// so [`try_table_probes`](Self::try_table_probes) reuses it as its
+    /// fallback).
+    fn compile_let_plain(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Exec {
         let mark = self.mark();
         let mut steps: Vec<LetStep> = Vec::with_capacity(bindings.len());
         for (pat, init) in bindings {
@@ -3770,12 +10213,213 @@ impl Compiler {
     /// is its own); destructured bindings unpack after every write,
     /// initial and `recur`, in order.
     fn compile_loop(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Exec {
+        if let Some(code) = self.try_fill_row(bindings, body) {
+            return code;
+        }
+        if let Some(code) = self.try_argmin_loop(bindings, body) {
+            return code;
+        }
+        if let Some(code) = self.try_bfs_loop(bindings, body) {
+            return code;
+        }
+        if let Some(code) = self.try_ts_level(bindings, body) {
+            return code;
+        }
+        if let Some(code) = self.try_matrix_row(bindings, body) {
+            return code;
+        }
         let code = self.compile_loop_code(bindings, body);
         Box::new(move |ev, f| run_loop(ev, f, &code))
     }
 
+    /// A best-index loop (see [`argmin_shape`]): the counter scans
+    /// for the smallest key without stepping, allocating keys, or
+    /// calling `compare`. All reads are pure, so any guard miss —
+    /// rebound core ops, a non-`Int` bound, or a row the kernel
+    /// declines — runs the ordinary loop.
+    fn try_argmin_loop(
+        &mut self,
+        bindings: &[(Pattern, Expr)],
+        body: &Arc<[Expr]>,
+    ) -> Option<Exec> {
+        let shape = argmin_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let m_op = self.operand(shape.m, true);
+        let done = self.in_place(shape.done)?;
+        let arrs = self.in_place(shape.arrs)?;
+        let now = self.in_place(shape.now)?;
+        let mut vecs = Vec::with_capacity(2 + shape.elem_vecs.len());
+        vecs.push(done);
+        vecs.push(arrs);
+        for e in &shape.elem_vecs {
+            vecs.push(self.in_place(e)?);
+        }
+        let sites = shape_sites(&shape.sites);
+        let group = next_site();
+        let (i0, b0, k, b_elems) = (shape.i0, shape.b0, shape.k, shape.b_elems);
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
+                return run_loop(ev, f, &fallback);
+            }
+            let Value::Int(m) = m_op.eval(ev, f)? else {
+                return run_loop(ev, f, &fallback);
+            };
+            let row: Vec<Value> = vecs.iter().map(|ip| ip.get(f).clone()).collect();
+            match crate::vm_ops::argmin_select(&row, now.get(f), m, i0 as usize, b0, &k, &b_elems) {
+                Some(best) => Ok(Value::Int(best)),
+                None => run_loop(ev, f, &fallback),
+            }
+        }))
+    }
+
+    /// Compile `try_fill_row`'s `t` operand: a local char or a
+    /// text read.
+    fn fill_row_t_op(&mut self, text: Option<(&Expr, &Expr)>, t: &Expr) -> Option<FillT> {
+        match text {
+            None => Some(FillT::Local(self.in_place(t)?)),
+            Some((text, i)) => Some(FillT::Text {
+                text: self.in_place(text)?,
+                i: self.in_place(i)?,
+            }),
+        }
+    }
+
+    /// A DP fill-row loop (see [`fill_row_shape`]): a one-based
+    /// counter filling a vector cell by cell with a `cond` over the
+    /// pattern character runs [`crate::vm_ops::dp_fill_row`] over
+    /// flat buffers instead of stepping the loop. The seed evaluates
+    /// once, as the loop's own init would; any guard miss — rebound
+    /// core ops, a non-`Int` bound, a non-char `t`, or a row the
+    /// kernel declines — runs the ordinary loop, with the seed
+    /// already in its register when evaluated.
+    fn try_fill_row(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = fill_row_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let seed_op = self.operand(shape.seed, true);
+        let m_op = self.operand(shape.m, true);
+        let pat = self.in_place(shape.pat)?;
+        let dp = self.in_place(shape.dp)?;
+        let t = self.fill_row_t_op(shape.text, shape.t)?;
+        let sites = shape_sites(&shape.sites);
+        let group = next_site();
+        let star = shape.star;
+        let q = shape.q;
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
+                return run_loop(ev, f, &fallback);
+            }
+            let seed = seed_op.eval(ev, f)?;
+            let Value::Int(m) = m_op.eval(ev, f)? else {
+                return run_loop_seeded(ev, f, &fallback, seed);
+            };
+            let Some(t) = fill_row_t(f, &t) else {
+                return run_loop_seeded(ev, f, &fallback, seed);
+            };
+            match crate::vm_ops::dp_fill_row(pat.get(f), dp.get(f), &seed, m, star, q, t) {
+                Some(v) => Ok(v),
+                None => run_loop_seeded(ev, f, &fallback, seed),
+            }
+        }))
+    }
+
+    /// A BFS loop (see [`bfs_shape`]): distances over flat buffers
+    /// instead of stepping queue/dist reduces. The inits evaluate
+    /// once, as the loop's own would; any guard miss runs the
+    /// ordinary loop with both already in their registers.
+    fn try_bfs_loop(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = bfs_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let q_op = self.operand(shape.q_init, true);
+        let d_op = self.operand(shape.d_init, true);
+        let adj = self.in_place(shape.adj)?;
+        let sites = shape_sites(&shape.sites);
+        let group = next_site();
+        self.reset(mark);
+        #[cfg(test)]
+        BFS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
+                return run_loop(ev, f, &fallback);
+            }
+            let q0 = q_op.eval(ev, f)?;
+            let d0 = d_op.eval(ev, f)?;
+            match crate::vm_ops::bfs_distances(&q0, &d0, adj.get(f)) {
+                Some(v) => Ok(v),
+                None => run_loop_seeded2(ev, f, &fallback, q0, d0),
+            }
+        }))
+    }
+
+    /// A level-order queue loop (see [`ts_shape`]): a FIFO of
+    /// nils and `[v left right]` int-nodes drains natively into
+    /// the accumulator; anything else seeds the ordinary loop.
+    /// The inits evaluate once, in order, as the loop's own
+    /// would.
+    fn try_ts_level(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = ts_shape(bindings, body, self.visible())?;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let q_op = self.operand(shape.q_init, true);
+        let acc_op = self.operand(shape.acc_init, true);
+        let sites = shape_sites(&shape.sites);
+        let tomb = shape.tomb.clone();
+        let group = next_site();
+        self.reset(mark);
+        #[cfg(test)]
+        TSLEVEL_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
+                return run_loop(ev, f, &fallback);
+            }
+            let q0 = q_op.eval(ev, f)?;
+            let acc0 = acc_op.eval(ev, f)?;
+            ts_walk(ev, f, q0, acc0, &fallback, &tomb)
+        }))
+    }
+
+    /// A matrix-row loop (see [`mat_row_shape`]): one row
+    /// recomputed over flat `Double` buffers instead of stepping
+    /// `assoc-in` cells. The inits evaluate once, as the loop's own
+    /// would; any guard miss runs the ordinary loop with both
+    /// already in their registers.
+    fn try_matrix_row(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        let shape = mat_row_shape(bindings, body, self.visible())?;
+        let r = self.visible() + 1;
+        let mark = self.mark();
+        let fallback = self.compile_loop_code(bindings, body);
+        let ops = MatRowOps {
+            j0: self.operand(shape.j_init, true),
+            seed: self.operand(shape.seed, true),
+            m: self.operand(shape.m, true),
+            i: self.operand(shape.i, false),
+            k: self.operand(shape.k, false),
+            f: self.operand(shape.f, false),
+            r1: (fill_local(shape.r1) != Some(r)).then(|| self.operand(shape.r1, false)),
+            r2: (fill_local(shape.r2) != Some(r)).then(|| self.operand(shape.r2, false)),
+        };
+        let sites = shape_sites(&shape.sites);
+        let group = next_site();
+        let (op, op2, a_first, f_first) = (shape.op, shape.op2, shape.a_first, shape.f_first);
+        self.reset(mark);
+        #[cfg(test)]
+        MAT_ROW_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !ev.group_valid(group, |ev| sites_ok(&sites, ev)) {
+                return run_loop(ev, f, &fallback);
+            }
+            mat_row_run(&ops, op, op2, a_first, f_first, ev, f, &fallback)
+        }))
+    }
+
     /// A loop's runnable code: binding steps plus the fused, flat,
-    /// or plain body.
+    /// or plain body (split from [`compile_loop`](Self::compile_loop)
+    /// so [`try_fill_row`](Self::try_fill_row) reuses it as its
+    /// fallback).
     fn compile_loop_code(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> LoopCode {
         let mark = self.mark();
         let mut steps: Vec<LoopStep> = Vec::with_capacity(bindings.len());
@@ -4147,7 +10791,7 @@ impl Compiler {
             .arities
             .iter()
             .enumerate()
-            .map(|(i, a)| self.compile_arity(i, a))
+            .map(|(i, a)| self.compile_arity(i, a, &fun.arities))
             .collect();
         let scope = self.scopes.pop().expect("the fn scope");
         let scalar_scope = arities.iter().any(|a| a.scalar.is_some()).then(|| {
@@ -4166,7 +10810,469 @@ impl Compiler {
         (Arc::new(compiled), scope.captures)
     }
 
-    fn compile_arity(&mut self, index: usize, arity: &Arity) -> CompiledArity {
+    /// Memoize a pure branching recursion (see [`memo_rec_shape`]):
+    /// results key by params while the self var holds this code and
+    /// every core op stays put, like `clojure.core/memoize`
+    /// (effects, if any escape the allowlist's reasoning, run once
+    /// per distinct args). Anything else runs the ordinary body —
+    /// directly past capacity, and without storing on a site miss,
+    /// a transient param, or an error.
+    /// Fuse a preorder tree build (see [`ts_build_shape`]): the
+    /// self and static globals resolve per call, so redefs stay
+    /// ordinary; token vectors with integer positions build
+    /// natively, and anything else runs the ordinary body over
+    /// the same args.
+    fn try_ts_build_exec(
+        shape: TsBuild,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites = shape_sites(&shape.sites);
+        let self_var = shape.self_var;
+        let static_var = shape.static_var;
+        let source = Arc::clone(source);
+        let body = Arc::new(body);
+        #[cfg(test)]
+        TSBUILD_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites_ok(&sites, ev) {
+                return ordinary(ev, f);
+            }
+            if !is_native_static(ev, &static_var) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(self_var.id, &self_var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            let Value::Vector(toks) = &f.regs[0] else {
+                return ordinary(ev, f);
+            };
+            let Value::Int(pos) = &f.regs[1] else {
+                return ordinary(ev, f);
+            };
+            let Ok(idx) = usize::try_from(*pos) else {
+                return ordinary(ev, f);
+            };
+            #[cfg(test)]
+            TSBUILD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match ts_build_run(toks, idx) {
+                Some(v) => Ok(v),
+                None => ordinary(ev, f),
+            }
+        })
+    }
+
+    fn try_memo_rec(
+        shape: MemoRec,
+        nargs: usize,
+        bind: Option<Exec>,
+        body: Exec,
+        source: &Arc<[Arity]>,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let source = Arc::clone(source);
+        let memo = Mutex::new(MemoRecTable::new());
+        let depth = AtomicU64::new(0);
+        let disabled = AtomicBool::new(false);
+        #[cfg(test)]
+        MEMO_REC_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            match memo_rec_probe(ev, f, &sites, &var, &source, &memo, &disabled, nargs) {
+                MemoProbe::Hit(v) => Ok(v),
+                MemoProbe::Ordinary => memo_ordinary(ev, f, &bind, &body),
+                MemoProbe::Miss(key) => {
+                    memo_rec_miss(ev, f, &memo, &depth, &disabled, &bind, &body, *key)
+                }
+            }
+        })
+    }
+
+    /// Fuse a backtracking search (see [`nq_backtrack_shape`]):
+    /// while the self var holds this code and every core op stays
+    /// put, int seeds run the native DFS (guards check membership
+    /// counts, solutions run the compiled base); anything else —
+    /// a site miss, a redefined var, a non-int row, a non-vector
+    /// board, a non-set guard, or a row past `n` — runs ordinary.
+    /// Compile an n-queens base under the fn's own scope (its
+    /// reads see the params, like the body's); only `cur` is live
+    /// in the synthesized frame, which is all the base may read.
+    fn nq_base_exec(&mut self, base_expr: &Expr, base: usize) -> Arc<NqBase> {
+        let saved = std::mem::take(&mut self.scope().last);
+        self.scope().last =
+            crate::vm_live::last_uses(std::slice::from_ref(base_expr), base, base + 6);
+        let base_exec = self.compile(base_expr);
+        self.scope().last = saved;
+        let Loc::Reg(cur) = self.resolve(base + 2) else {
+            unreachable!("nq cur param");
+        };
+        Arc::new(NqBase {
+            exec: base_exec,
+            nregs: self.scope().nregs,
+            cur,
+        })
+    }
+
+    fn try_nq_exec(
+        &mut self,
+        shape: NqShape,
+        base: usize,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let source = Arc::clone(source);
+        let nq_base = self.nq_base_exec(shape.base, base);
+        let guards: SmallVec<[(usize, QueenKey); 4]> = shape.guards.into_iter().collect();
+        let conj = shape.conj;
+        let hit_prunes = shape.hit_prunes;
+        #[cfg(test)]
+        NQ_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                body(ev, f)
+            };
+            if !sites_ok(&sites, ev) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(var.id, &var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            let Some((n, r0, cur0, s1, s2, s3)) = nq_exec_regs(f.regs) else {
+                return ordinary(ev, f);
+            };
+            // A row of `n` is the base value, eagerly; past `n` the
+            // ordinary search never meets its test, so it stays.
+            if r0 == n {
+                return nq_run_base(ev, &nq_base, Value::Vector(cur0));
+            }
+            if r0 > n {
+                return ordinary(ev, f);
+            }
+            #[cfg(test)]
+            NQ_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut search = QueenGen {
+                n,
+                guards: guards.clone(),
+                conj: conj.clone(),
+                hit_prunes,
+                stack: vec![QueenFrame {
+                    row: r0,
+                    next_col: 0,
+                    placed: None,
+                }],
+                counts: [[0u32; 96]; 3],
+                overflow: Vec::new(),
+                path: cur0.iter().collect(),
+                base: Arc::clone(&nq_base),
+            };
+            nq_seed_counts(&mut search, [&s1, &s2, &s3]);
+            Ok(crate::lazy::generate_thunk(search))
+        })
+    }
+
+    /// Fuse a kd-visit range search (see [`kd_visit_shape`]):
+    /// while the self var holds this code, the helpers match, and
+    /// every bypassed op stays put, int query bounds run the
+    /// native traversal (predicates inline, points buffer
+    /// directly); anything else runs the ordinary body, as does
+    /// each exotic node within a fused run.
+    fn try_kd_exec(
+        &mut self,
+        shape: KdVisit,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let source = Arc::clone(source);
+        let disj_var = shape.disj_var;
+        let ins_var = shape.ins_var;
+        let rep_var = shape.rep_var;
+        let leaf = Value::Keyword(shape.leaf_kw);
+        let pt = Value::Keyword(shape.pt_kw);
+        let split = Value::Keyword(shape.split_kw);
+        let axis = Value::Keyword(shape.axis_kw);
+        let arms = shape.arms.map(|pair| {
+            pair.map(|arm| KdArmRt {
+                kid: Value::Keyword(arm.kid_kw),
+                updates: arm.updates,
+            })
+        });
+        let helpers = Mutex::new(KdHelpers {
+            disj: None,
+            ins: None,
+            rep: None,
+            rep_kws: None,
+            sites: Vec::new(),
+        });
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        KD_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites_ok(&sites, ev) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(var.id, &var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            let Some((rep_root, rep_kws)) = kd_helpers(ev, &helpers, &disj_var, &ins_var, &rep_var)
+            else {
+                return ordinary(ev, f);
+            };
+            let Some((node, q, b)) = kd_exec_regs(f.regs) else {
+                return ordinary(ev, f);
+            };
+            let ctx = KdCtx {
+                q,
+                leaf: leaf.clone(),
+                pt: pt.clone(),
+                split: split.clone(),
+                axis: axis.clone(),
+                arms: arms.clone(),
+                rep: KdRepRt {
+                    leaf: Value::Keyword(rep_kws.leaf),
+                    pt: Value::Keyword(rep_kws.pt),
+                    left: Value::Keyword(rep_kws.left),
+                    right: Value::Keyword(rep_kws.right),
+                    root: rep_root,
+                },
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let mut out: Vec<Value> = Vec::new();
+            #[cfg(test)]
+            KD_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            kd_visit(ev, &ctx, &node, b, &mut out)?;
+            Ok(Value::Vector(Vector::from_vec(out)))
+        })
+    }
+
+    /// Fuse a partition build (see [`pt_build_shape`]): while
+    /// the self var holds this code, the helpers match, and every
+    /// bypassed op stays put, the native build bisects, bounds,
+    /// and maps directly; anything else runs the ordinary body,
+    /// as does each exotic node within a fused run.
+    fn try_pt_exec(
+        &mut self,
+        shape: PtBuild,
+        source: &Arc<[Arity]>,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let var = shape.self_var;
+        let source = Arc::clone(source);
+        let bisect_var = shape.bisect_var;
+        let tri_var = shape.tri_var;
+        let leaf_keys = shape.leaf_keys;
+        let leaf_flag = shape.leaf_flag;
+        let leaf_count = shape.leaf_count;
+        let node_keys = shape.node_keys;
+        let node_flag = shape.node_flag;
+        let wleaf = shape.wleaf_kw;
+        let helpers = Mutex::new(PtHelpers {
+            bisect: None,
+            tri: None,
+            minmax: None,
+            sites: Vec::new(),
+        });
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        PT_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites_ok(&sites, ev) {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(var.id, &var.sym);
+            let same = crate::ext::as_closure(&root)
+                .map(|c| Arc::ptr_eq(&c.arities, &source))
+                .unwrap_or(false);
+            if !same {
+                return ordinary(ev, f);
+            }
+            if pt_helpers(ev, &helpers, &bisect_var, &tri_var).is_none() {
+                return ordinary(ev, f);
+            }
+            let ctx = PtCtx {
+                pts: f.regs[0].clone(),
+                leaf_keys: leaf_keys.clone(),
+                leaf_flag: leaf_flag.clone(),
+                leaf_count: leaf_count.clone(),
+                node_keys: node_keys.clone(),
+                node_flag: node_flag.clone(),
+                wleaf: wleaf.clone(),
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let idx = f.regs[1].clone();
+            #[cfg(test)]
+            PT_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pt_build(ev, &ctx, &idx)
+        })
+    }
+
+    /// Fuse an accumulate loop (see [`bw_accumulate_shape`]):
+    /// while every bypassed op stays put and the `+` vars hold
+    /// core addition, validated doubles run the native triple
+    /// loop; anything else runs the ordinary body.
+    fn try_bw_acc_exec(&mut self, shape: BwAccumulate, bind: Option<Exec>, body: Exec) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let keys = shape.keys;
+        let plus_vars = shape.plus_vars;
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        BWACC_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites_ok(&sites, ev) {
+                return ordinary(ev, f);
+            }
+            for v in &plus_vars {
+                let root = ev.deref_var_cached(v.id, &v.sym);
+                if !pt_is_core(&root, "clojure.core/+") {
+                    return ordinary(ev, f);
+                }
+            }
+            let ctx = BwAccCtx {
+                keys: keys.clone(),
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let ac = f.regs[0].clone();
+            let s = f.regs[1].clone();
+            let obs = f.regs[2].clone();
+            let gam = f.regs[3].clone();
+            let xi = f.regs[4].clone();
+            #[cfg(test)]
+            BWACC_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bw_accumulate_run(ev, &ctx, &ac, &s, &obs, &gam, &xi)
+        })
+    }
+
+    /// Fuse an xis loop (see [`bw_xis_shape`]): while the
+    /// xi-prod helper matches and every bypassed op stays put,
+    /// validated doubles run the native double loops; anything
+    /// else runs the ordinary body.
+    fn try_bw_xis_exec(&mut self, shape: BwXis, bind: Option<Exec>, body: Exec) -> Exec {
+        let sites: Vec<crate::vm_ops::Site> = shape
+            .sites
+            .iter()
+            .map(|c| crate::vm_ops::Site::new(site_of(c)))
+            .collect();
+        let xiprod_var = shape.xiprod_var;
+        let plus_var = shape.plus_var;
+        let helpers = Mutex::new(BwXisHelpers {
+            code: None,
+            sites: Vec::new(),
+        });
+        let body = Arc::new(body);
+        let nregs = self.scope().nregs;
+        #[cfg(test)]
+        BWXIS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::new(move |ev, f| {
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
+                if let Some(b) = &bind {
+                    b(ev, f)?;
+                }
+                (*body)(ev, f)
+            };
+            if !sites_ok(&sites, ev) {
+                return ordinary(ev, f);
+            }
+            if bw_xis_helper(ev, &helpers, &xiprod_var).is_none() {
+                return ordinary(ev, f);
+            }
+            let root = ev.deref_var_cached(plus_var.id, &plus_var.sym);
+            if !pt_is_core(&root, "clojure.core/+") {
+                return ordinary(ev, f);
+            }
+            let ctx = BwXisCtx {
+                body: Arc::clone(&body),
+                nregs,
+            };
+            let al = f.regs[0].clone();
+            let be = f.regs[1].clone();
+            let a = f.regs[2].clone();
+            let b = f.regs[3].clone();
+            let obs = f.regs[4].clone();
+            #[cfg(test)]
+            BWXIS_RAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            bw_xis_run(ev, &ctx, &al, &be, &a, &b, &obs)
+        })
+    }
+
+    fn compile_arity(
+        &mut self,
+        index: usize,
+        arity: &Arity,
+        source: &Arc<[Arity]>,
+    ) -> CompiledArity {
         let pats: Vec<&Pattern> = arity.fixed.iter().chain(arity.rest.iter()).collect();
         let s = self.scope();
         s.locals.clear();
@@ -4188,6 +11294,97 @@ impl Compiler {
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, visible);
         let body = self.compile_body(&arity.body);
         let bind = arity_bind(binds);
+        // The backtracker is more specific than the memo (which
+        // would only memoize the ordinary search), so it goes first.
+        if let Some(shape) = nq_backtrack_shape(arity, base).filter(|s| s.guards.len() <= 4) {
+            let wrapped = self.try_nq_exec(shape, base, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The kd-visit fusion beats memoization (which would
+        // still run the ordinary search first), so it goes first.
+        if let Some(shape) = kd_visit_shape(arity, base) {
+            let wrapped = self.try_kd_exec(shape, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The partition build beats memoization (which would
+        // still run the ordinary build first), so it goes first.
+        if let Some(shape) = pt_build_shape(arity, base) {
+            let wrapped = self.try_pt_exec(shape, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The xis beats memoization (which would still run the
+        // ordinary loops first), so it goes first.
+        if let Some(shape) = bw_xis_shape(arity, base) {
+            let wrapped = self.try_bw_xis_exec(shape, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The accumulator beats memoization (which would still
+        // run the ordinary loops first), so it goes first.
+        if let Some(shape) = bw_accumulate_shape(arity, base) {
+            let wrapped = self.try_bw_acc_exec(shape, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        // The preorder build beats memoization (which would
+        // still run the ordinary build first), so it goes first.
+        if let Some(shape) = ts_build_shape(arity, base) {
+            let wrapped = Self::try_ts_build_exec(shape, source, bind, body);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
+        if let Some(shape) = memo_rec_match(arity, base) {
+            // The memo absorbs binding (keys read raw args first);
+            // tier-up would bypass it, so it stays off.
+            let wrapped = Self::try_memo_rec(shape, pats.len(), bind, body, source);
+            return CompiledArity {
+                fixed: arity.fixed.len(),
+                variadic: arity.rest.is_some(),
+                nregs: self.scope().nregs,
+                bind: None,
+                body: wrapped,
+                scalar: None,
+            };
+        }
         let scalar = (bind.is_none() && arity.rest.is_none() && (1..=8).contains(&pats.len()))
             .then(|| {
                 Box::new(ScalarArity {
@@ -4541,6 +11738,9 @@ impl Compiler {
         if let Some(code) = self.try_doseq_print(call) {
             return Some(code);
         }
+        if let Some(code) = self.try_face_bounds(call) {
+            return Some(code);
+        }
         if let Some(code) = self.try_mapv_map_str(call) {
             return Some(code);
         }
@@ -4556,10 +11756,19 @@ impl Compiler {
         if let Some(code) = self.try_mapv_multi(call) {
             return Some(code);
         }
+        if let Some(code) = self.try_redgw_reduce(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_update_reduce(call) {
+            return Some(code);
+        }
         if let Some(code) = self.try_reduce_inline(call) {
             return Some(code);
         }
         if let Some(code) = self.try_reduce_fold_map(call) {
+            return Some(code);
+        }
+        if let Some(code) = self.try_some_prefix(call) {
             return Some(code);
         }
         if let Some(code) = self.try_some_compare(call) {
@@ -5179,6 +12388,62 @@ impl Compiler {
         }))
     }
 
+    /// Search `(some (fn [[a ...]] (= (subvec a-part 0 n)
+    /// (subvec v2 0 n))) coll)` without allocating subvectors: the
+    /// destructure reads inline per entry and prefixes compare
+    /// directly, stopping at the first hit. Lengths differing (or
+    /// anything the kernel declines) misses or runs the ordinary
+    /// call.
+    fn try_some_prefix(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let (body, parts) = anon_vec_body(pred)?;
+        if parts == 0 {
+            return None;
+        }
+        let [eq] = body else {
+            return None;
+        };
+        let base = self.visible();
+        let (part, v2, n1, n2, eq_call, sub1, sub2) = some_prefix_eq(eq, base, parts)?;
+        let sites = [call, eq_call, sub1, sub2].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let input = self.operand(coll, true);
+        self.reset(om);
+        let om = self.mark();
+        let v2_op = self.operand(v2, false);
+        self.reset(om);
+        let om = self.mark();
+        let n1_op = self.operand(n1, false);
+        self.reset(om);
+        let om = self.mark();
+        let n2_op = self.operand(n2, false);
+        self.reset(om);
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !sites_ok(&sites, ev) {
+                return fallback(ev, f);
+            }
+            let cur = input.eval(ev, f)?;
+            let v2 = v2_op.eval(ev, f)?;
+            let (Value::Int(n1), Value::Int(n2)) = (n1_op.eval(ev, f)?, n2_op.eval(ev, f)?) else {
+                return fallback(ev, f);
+            };
+            if n1 != n2 {
+                return Ok(Value::Nil);
+            }
+            if n1 < 0 {
+                return fallback(ev, f);
+            }
+            some_prefix_run(ev, f, span, &fallback, cur, parts, part, &v2, n1)
+        }))
+    }
+
     /// Search `(some (fn [[k v]] (when (= (:kw v) x) k))
     /// coll)` over a map without allocating entries: the walk
     /// borrows keys and values in map order, looks the keyword up
@@ -5505,6 +12770,127 @@ impl Compiler {
         }))
     }
 
+    /// Fold `(reduce (fn [[a b] r] (if test [(assoc a r va)
+    /// (assoc b r vb)] [a b])) [a0 b0] idxs)` over flat value
+    /// buffers instead of stepping: the test compares directly and
+    /// takes write cells in place. Whole rows that decline run the
+    /// ordinary call; single bad indices run the compiled body over
+    /// the current rows, exactly like the source step.
+    fn try_update_reduce(&mut self, call: &DirectCall) -> Option<Exec> {
+        let base = self.visible();
+        let shape = updred_shape(call, base)?;
+        let sites = shape_sites(&shape.sites);
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let om = self.mark();
+        let a0_op = self.operand(shape.a0, true);
+        self.reset(om);
+        let om = self.mark();
+        let b0_op = self.operand(shape.b0, true);
+        self.reset(om);
+        let om = self.mark();
+        let idxs_op = self.operand(shape.idxs, true);
+        self.reset(om);
+        let om = self.mark();
+        let nt_op = self.operand(shape.nt, false);
+        self.reset(om);
+        let om = self.mark();
+        let va_op = self.operand(shape.va, false);
+        self.reset(om);
+        let om = self.mark();
+        let vb_op = self.operand(shape.vb, false);
+        self.reset(om);
+        let arity = shape.arity;
+        let acc_pat = &arity.fixed[0];
+        let r_pat = &arity.fixed[1];
+        let frozen = self.frozen_enclosing(&arity.body, &[acc_pat, r_pat], 3, base);
+        let saved = std::mem::take(&mut self.scope().last);
+        self.freeze_enclosing(&frozen);
+        let elem = self.bind_inline_param(acc_pat);
+        let r_elem = self.bind_inline_param(r_pat);
+        let nlocals = self.visible() - base;
+        self.scope().last = crate::vm_live::last_uses(&arity.body, base, base + nlocals);
+        let body = self.compile_all(&arity.body);
+        self.unfreeze_enclosing(&frozen);
+        self.scope().last = saved;
+        self.reset(mark);
+        // The acc pattern is always a vector destructure (see the
+        // shape), so the bind step always exists.
+        let bind = elem.bind.unwrap();
+        let raw = elem.raw;
+        let r_raw = r_elem.raw;
+        let swap = shape.swap;
+        Some(Box::new(move |ev, f| {
+            if !sites_ok(&sites, ev) {
+                return fallback(ev, f);
+            }
+            freeze_regs(f, &frozen);
+            let a0v = a0_op.eval(ev, f)?;
+            let b0v = b0_op.eval(ev, f)?;
+            let idxs = idxs_op.eval(ev, f)?;
+            let nt = nt_op.eval(ev, f)?;
+            let va = va_op.eval(ev, f)?;
+            let vb = vb_op.eval(ev, f)?;
+            ev.with_native_span(span, |ev| {
+                match update_reduce_walk(
+                    ev, f, a0v, b0v, idxs, nt, va, vb, raw, &bind, r_raw, &body, swap,
+                )
+                .map_err(|e| ev.throw(e))?
+                {
+                    Some(v) => Ok(v),
+                    None => fallback(ev, f),
+                }
+            })
+        }))
+    }
+
+    /// Fuse a RED-gateway reduce (see [`redgw_shape`]): the
+    /// driver's callee globals resolve at run time and shape-check
+    /// against the current roots, so redefs and `with-redefs` stay
+    /// ordinary; validated integers walk the native advance/arrive
+    /// machine, and anything else runs the ordinary reduce over the
+    /// evaluated values.
+    fn try_redgw_reduce(&mut self, call: &DirectCall) -> Option<Exec> {
+        let shape = redgw_shape(call)?;
+        let red_site = crate::vm_ops::Site::new(site_of(call));
+        let conj_site = crate::vm_ops::Site::new(shape.conj);
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let f_op = self.operand(&call.args[0], true);
+        let acc_op = self.operand(&call.args[1], true);
+        let coll_op = self.operand(&call.args[2], true);
+        self.reset(mark);
+        let advance_var = shape.advance_var;
+        let arrive_var = shape.arrive_var;
+        let keys: Vec<Value> = [
+            "wqn", "wqd", "mn", "mx", "pn", "pd", "cap", "q", "avg", "count", "rng", "now",
+        ]
+        .iter()
+        .map(|n| Value::Keyword(clj_value::Keyword::new(None, n)))
+        .collect();
+        let drop_s = Value::Str("DROP".into());
+        let enq_s = Value::Str("ENQUEUE".into());
+        #[cfg(test)]
+        REDGW_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            if !red_site.valid(ev) || !conj_site.valid(ev) {
+                return fallback(ev, f);
+            }
+            let Some(match_) = redgw_match_callees(ev, &advance_var, &arrive_var) else {
+                return fallback(ev, f);
+            };
+            if !sites_ok(&match_.sites, ev) {
+                return fallback(ev, f);
+            }
+            let fv = f_op.eval(ev, f)?;
+            let acc = acc_op.eval(ev, f)?;
+            let coll = coll_op.eval(ev, f)?;
+            redgw_run(ev, span, &keys, &drop_s, &enq_s, match_, fv, acc, coll)
+        }))
+    }
+
     /// Fuse `(update coll k f x)` over unboxed arithmetic: take
     /// the old value once, apply a native arithmetic `f` inline,
     /// and assoc back — no general call per update. A missing key,
@@ -5807,6 +13193,84 @@ impl Compiler {
             let coll = input.eval(ev, f)?;
             let hov = doseq_hov(f, &parts);
             doseq_print_walk(ev, span, coll, &parts, &hov)
+        }))
+    }
+
+    /// Fuse a per-face bounding-box reduce over a grid
+    /// comprehension (motion_planning `bounds`): `(reduce (fn
+    /// [acc f] (let [cells (for [i (range nx) j (range ny)
+    /// :when (= (get-in face [i j]) f)] [i j])] (assoc acc f
+    /// [(apply min (map first cells)) (apply max (map first
+    /// cells)) (apply min (map second cells)) (apply max (map
+    /// second cells))]))) {} (range nfaces))` scans the grid once
+    /// per face; the fused walk passes once, accumulating each
+    /// face's emit-coordinate ranges, then assocs each face's box
+    /// in ascending order. Min/max over first/second match in any
+    /// order or positions; the emit pair and the get-in path may
+    /// name the loop vars in either order. Anything else runs the
+    /// ordinary call (missing rows/cells still read nil like
+    /// `get-in`, but non-vector rows, a non-vector grid,
+    /// non-`Int` bounds, an empty face, or a rebound
+    /// min/max/first/second/`__for-keep*`).
+    fn try_face_bounds(&mut self, call: &DirectCall) -> Option<Exec> {
+        let (rfn, range_nf, nf_expr) = face_bounds_head(call)?;
+        let base = self.visible();
+        let (for_form, specs, assoc_call) = face_bounds_step(rfn, base)?;
+        let (kinds, cells_i, apply_calls, map_calls, fn_exprs) = face_bounds_specs(specs)?;
+        let (nest, range_nx, range_ny, nx_expr, ny_expr, e1, e2, test, els) =
+            face_bounds_nest(for_form)?;
+        let skip = nest.skip?;
+        let (eq, getin) = face_bounds_guard(test, els, skip, base)?;
+        let (face_expr, path_outer, first_is_outer) =
+            face_bounds_roles(getin, e1, e2, base, cells_i)?;
+        // Effect-free grid inputs (locals/literals evaluate once).
+        let nf_ip = self.in_place(nf_expr)?;
+        let nx_ip = self.in_place(nx_expr)?;
+        let ny_ip = self.in_place(ny_expr)?;
+        let face_ip = self.in_place(face_expr)?;
+        let sites = face_bounds_sites(
+            [
+                call,
+                range_nf,
+                range_nx,
+                range_ny,
+                nest.mapcat,
+                nest.inner,
+                eq,
+                getin,
+                assoc_call,
+            ],
+            &apply_calls,
+            &map_calls,
+        );
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let mut fn_ops: Vec<Operand> = Vec::with_capacity(8);
+        let mut fn_names: Vec<&'static str> = Vec::with_capacity(8);
+        for (e, name) in fn_exprs {
+            let om = self.mark();
+            fn_ops.push(self.operand(e, false));
+            self.reset(om);
+            fn_names.push(name);
+        }
+        self.reset(mark);
+        let ops = FaceBoundsOps {
+            fallback,
+            nf_ip,
+            nx_ip,
+            ny_ip,
+            face_ip,
+            fn_ops,
+            fn_names,
+            kinds,
+            path_outer,
+            first_is_outer,
+        };
+        #[cfg(test)]
+        FACE_BOUNDS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Box::new(move |ev, f| {
+            face_bounds_run(&ops, &sites, span, ev, f)
         }))
     }
 
@@ -6474,6 +13938,12 @@ fn run_loop(ev: &mut Evaluator, f: &mut Frame<'_>, code: &LoopCode) -> Result<Va
             unpack(ev, f)?;
         }
     }
+    run_loop_body(ev, f, code)
+}
+
+/// A loop's body after its binding steps ran (split from [`run_loop`]
+/// so a fill-row fallback re-enters with its seed already placed).
+fn run_loop_body(ev: &mut Evaluator, f: &mut Frame<'_>, code: &LoopCode) -> Result<Value, Signal> {
     if let Some(lazy) = &code.scalar {
         let prog = match lazy.prog.get() {
             Some(prog) => prog.as_deref(),
@@ -6487,6 +13957,33 @@ fn run_loop(ev: &mut Evaluator, f: &mut Frame<'_>, code: &LoopCode) -> Result<Va
     // Unused by the roads that do not tick.
     let mut fuel = u32::MAX;
     run_boxed::<false>(ev, f, code, &mut fuel)
+}
+
+/// A fill-row fallback whose seed already evaluated: place the
+/// counter (`1`, the shape's init) and the seed, then run the body.
+fn run_loop_seeded(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    code: &LoopCode,
+    seed: Value,
+) -> Result<Value, Signal> {
+    set_reg(&mut f.regs[code.targets[0]], Value::Int(1));
+    set_reg(&mut f.regs[code.targets[1]], seed);
+    run_loop_body(ev, f, code)
+}
+
+/// A two-init fallback (see `try_bfs_loop`) whose inits already
+/// evaluated: place both, then run the body.
+fn run_loop_seeded2(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    code: &LoopCode,
+    first: Value,
+    second: Value,
+) -> Result<Value, Signal> {
+    set_reg(&mut f.regs[code.targets[0]], first);
+    set_reg(&mut f.regs[code.targets[1]], second);
+    run_loop_body(ev, f, code)
 }
 
 /// Run a loop whose scalar program is not compiled yet: boxed,
@@ -6703,10 +14200,101 @@ fn terminal_recur(e: &Expr, arity: usize) -> Option<&Vec<Expr>> {
     }
 }
 
+/// A DP fill-row loop's matched parts (see `try_fill_row`):
+/// `(loop [j 1 v seed] (if (> j m) v (let [c (nth pat (dec j))] ...)))`
+/// filling cells `1..=m` with a `cond` over the pattern char. The
+/// hoisted reads (`m`, `t`) are locals or literals outside the
+/// loop's own locals, so they stay fixed for the row.
+struct FillRow<'e> {
+    seed: &'e Expr,
+    m: &'e Expr,
+    pat: &'e Expr,
+    dp: &'e Expr,
+    t: &'e Expr,
+    text: Option<(&'e Expr, &'e Expr)>,
+    star: char,
+    q: char,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A fill-row loop's head: the seed, the bound, the step branch,
+/// and the accumulator's index.
+struct FillHead<'e> {
+    seed: &'e Expr,
+    m: &'e Expr,
+    step: &'e Expr,
+    v: usize,
+}
+
+/// A fill-row loop's step: the pattern form and the recur's value.
+struct FillStep<'e> {
+    pat: &'e Expr,
+    val: &'e Expr,
+}
+
+/// A fill-row value's `*` arm: the star char, the previous-row form,
+/// the `or` temp's index, and the remaining `cond`.
+struct FillStar<'e> {
+    star: char,
+    dp: &'e Expr,
+    dp_idx: usize,
+    g1: usize,
+    rest: &'e Expr,
+}
+
+/// A fill-row value's tail: the `?` char, the `t` form, and the
+/// second `or` temp's index.
+struct FillTail<'e> {
+    q: char,
+    t: &'e Expr,
+    g2: usize,
+}
+
+/// A fill-row `t`: a local read in place, or `(nth text (dec i))`
+/// resolved from in-place reads (see `try_fill_row`).
+enum FillT {
+    Local(crate::vm_ops::InPlace),
+    Text {
+        text: crate::vm_ops::InPlace,
+        i: crate::vm_ops::InPlace,
+    },
+}
+
+/// Resolve `try_fill_row`'s `t` char: a local char or a text byte.
+fn fill_row_t(f: &Frame<'_>, t: &FillT) -> Option<char> {
+    match t {
+        FillT::Local(ip) => match ip.get(f) {
+            Value::Char(t) => Some(*t),
+            _ => None,
+        },
+        FillT::Text { text, i } => {
+            let (Value::Str(text), Value::Int(i)) = (text.get(f), i.get(f)) else {
+                return None;
+            };
+            if !text.is_ascii() {
+                return None;
+            }
+            let k = i.checked_sub(1).and_then(|k| usize::try_from(k).ok())?;
+            let b = text.as_bytes().get(k)?;
+            Some(*b as char)
+        }
+    }
+}
+
 fn fill_local(e: &Expr) -> Option<usize> {
     match e {
         Expr::Local(i) => Some(*i),
         _ => None,
+    }
+}
+
+/// `(inc j)` / `(dec j)` over the loop counter.
+fn fill_step_call<'e>(e: &'e Expr, name: &str, j: usize) -> Option<&'e DirectCall> {
+    let c = core_call(e, name, 1)?;
+    if fill_local(&c.args[0]) == Some(j) {
+        Some(c)
+    } else {
+        None
     }
 }
 
@@ -6717,6 +14305,32 @@ fn fill_nth_call(e: &Expr) -> Option<(&Expr, &Expr, &DirectCall)> {
         Some((&c.args[0], &c.args[1], c))
     } else {
         None
+    }
+}
+
+/// `(= c LIT)` or `(= LIT c)`: the char and the call.
+fn fill_eq_char(e: &Expr, c: usize) -> Option<(char, &DirectCall)> {
+    let call = core_call(e, "=", 2)?;
+    let [a, b] = call.args.as_slice() else {
+        return None;
+    };
+    match (a, b) {
+        (Expr::Local(i), Expr::Literal(Value::Char(ch))) if *i == c => Some((*ch, call)),
+        (Expr::Literal(Value::Char(ch)), Expr::Local(i)) if *i == c => Some((*ch, call)),
+        _ => None,
+    }
+}
+
+/// `(= c T)` or `(= T c)`: the other side and the call.
+fn fill_eq_side(e: &Expr, c: usize) -> Option<(&Expr, &DirectCall)> {
+    let call = core_call(e, "=", 2)?;
+    let [a, b] = call.args.as_slice() else {
+        return None;
+    };
+    match (a, b) {
+        (Expr::Local(i), other) if *i == c => Some((other, call)),
+        (other, Expr::Local(i)) if *i == c => Some((other, call)),
+        _ => None,
     }
 }
 
@@ -6742,6 +14356,776 @@ fn fill_or_shape(e: &Expr) -> Option<(&Expr, &Expr, usize)> {
     Some((a, els, g))
 }
 
+/// Whether `e` (a hoisted fill-row read: a local, a literal, or an
+/// `nth` over locals) mentions a loop-owned local.
+fn fill_refs_inner(e: &Expr, inner: &[usize]) -> bool {
+    match e {
+        Expr::Local(i) => inner.contains(i),
+        Expr::Literal(_) => false,
+        _ => {
+            let Some((coll, key, _)) = fill_nth_call(e) else {
+                return true;
+            };
+            if !matches!(coll, Expr::Local(_)) {
+                return true;
+            }
+            let Expr::DirectNative(dec) = key else {
+                return fill_refs_inner(key, inner);
+            };
+            if crate::vm_ops::core_name(dec) != Some("dec") || dec.args.len() != 1 {
+                return true;
+            }
+            fill_refs_inner(coll, inner) || fill_refs_inner(&dec.args[0], inner)
+        }
+    }
+}
+
+/// A fill-row loop's head: `(loop [j 1 v seed] (if (> j m) v step))`.
+fn fill_row_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    j: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillHead<'e>> {
+    let v = j + 1;
+    let [(jpat, j_init), (vpat, seed)] = bindings else {
+        return None;
+    };
+    if !matches!(jpat, Pattern::Symbol(_))
+        || !matches!(vpat, Pattern::Symbol(_))
+        || !matches!(j_init, Expr::Literal(Value::Int(1)))
+    {
+        return None;
+    }
+    let [only] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let gt = core_call(test, ">", 2)?;
+    sites.push(site_of(gt));
+    let [jj, m] = gt.args.as_slice() else {
+        return None;
+    };
+    if fill_local(jj)? != j || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(then)? != v {
+        return None;
+    }
+    Some(FillHead {
+        seed,
+        m,
+        step: els,
+        v,
+    })
+}
+
+/// A fill-row loop's step: `(let [c (nth pat (dec j))] (recur (inc j)
+/// (assoc v j val)))` with `c` at `j + 2`.
+fn fill_row_step<'e>(
+    step: &'e Expr,
+    j: usize,
+    v: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillStep<'e>> {
+    let Expr::Let {
+        bindings: lets,
+        body: lbody,
+    } = step
+    else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), c_init)] = lets.as_slice() else {
+        return None;
+    };
+    let [rec] = lbody.as_slice() else {
+        return None;
+    };
+    let (pat, c_key, nth_pat) = fill_nth_call(c_init)?;
+    sites.push(site_of(nth_pat));
+    let dec_pat = fill_step_call(c_key, "dec", j)?;
+    sites.push(site_of(dec_pat));
+    let Expr::Recur(args) = rec else {
+        return None;
+    };
+    let [inc_j, assoc] = args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc_j, "inc", j)?;
+    sites.push(site_of(inc));
+    let assoc_call = core_call(assoc, "assoc", 3)?;
+    sites.push(site_of(assoc_call));
+    let [vv, jjj, val] = assoc_call.args.as_slice() else {
+        return None;
+    };
+    if fill_local(vv)? != v || fill_local(jjj)? != j {
+        return None;
+    }
+    Some(FillStep { pat, val })
+}
+
+/// A fill-row value's `*` arm: `(if (= c star) (or (nth v (dec j))
+/// (nth dp j)) rest)`.
+fn fill_row_star<'e>(
+    val: &'e Expr,
+    j: usize,
+    v: usize,
+    c: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillStar<'e>> {
+    let Expr::If {
+        test: t1,
+        then: a1,
+        els: e1,
+    } = val
+    else {
+        return None;
+    };
+    let (star, eq_star) = fill_eq_char(t1, c)?;
+    sites.push(site_of(eq_star));
+    let (or_a, or_b, g1) = fill_or_shape(a1)?;
+    let (vvv, vk, nth_v) = fill_nth_call(or_a)?;
+    sites.push(site_of(nth_v));
+    let dec_v = fill_step_call(vk, "dec", j)?;
+    sites.push(site_of(dec_v));
+    if fill_local(vvv)? != v {
+        return None;
+    }
+    let (dp, dj, nth_dp) = fill_nth_call(or_b)?;
+    sites.push(site_of(nth_dp));
+    let dp_idx = fill_local(dp)?;
+    if fill_local(dj)? != j {
+        return None;
+    }
+    Some(FillStar {
+        star,
+        dp,
+        dp_idx,
+        g1,
+        rest: e1,
+    })
+}
+
+/// A fill-row value's tail: `(if (or (= c q) (= c t)) (nth dp (dec j))
+/// else)` with a false-yielding `:else`.
+fn fill_row_tail<'e>(
+    rest: &'e Expr,
+    j: usize,
+    dp_idx: usize,
+    c: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<FillTail<'e>> {
+    let Expr::If {
+        test: t2,
+        then: b2,
+        els: e2,
+    } = rest
+    else {
+        return None;
+    };
+    let (q_test, t_test, g2) = fill_or_shape(t2)?;
+    let (q, eq_q) = fill_eq_char(q_test, c)?;
+    sites.push(site_of(eq_q));
+    let (t, eq_t) = fill_eq_side(t_test, c)?;
+    sites.push(site_of(eq_t));
+    let (dp2, djk, nth_dp2) = fill_nth_call(b2)?;
+    sites.push(site_of(nth_dp2));
+    let dec_dp2 = fill_step_call(djk, "dec", j)?;
+    sites.push(site_of(dec_dp2));
+    if fill_local(dp2)? != dp_idx {
+        return None;
+    }
+    match e2.as_ref() {
+        Expr::Literal(Value::Bool(false)) => {}
+        Expr::If { test, then, els: _ } => {
+            let Expr::Literal(tv) = test.as_ref() else {
+                return None;
+            };
+            if !tv.is_truthy() || !matches!(then.as_ref(), Expr::Literal(Value::Bool(false))) {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(FillTail { q, t, g2 })
+}
+
+/// A fill-row `t` over `(nth text (dec i))`: the text and `i` forms.
+fn fill_row_text<'e>(
+    t: &'e Expr,
+    inner: &[usize],
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr)> {
+    let (coll, key, nth_t) = fill_nth_call(t)?;
+    let dec = core_call(key, "dec", 1)?;
+    let [ii] = dec.args.as_slice() else {
+        return None;
+    };
+    if !matches!(ii, Expr::Local(_)) {
+        return None;
+    }
+    sites.push(site_of(nth_t));
+    sites.push(site_of(dec));
+    if fill_refs_inner(t, inner) {
+        return None;
+    }
+    Some((coll, ii))
+}
+
+/// A best-index loop's matched parts (see `try_argmin_loop`):
+/// `(loop [i i0 b b0] (if (>= i m) b ...))` keeping the index with
+/// the smallest key. Positions index `[done, arrs, ...elem_vecs]`.
+struct Argmin<'e> {
+    i0: i64,
+    b0: i64,
+    m: &'e Expr,
+    done: &'e Expr,
+    arrs: &'e Expr,
+    now: &'e Expr,
+    elem_vecs: Vec<&'e Expr>,
+    k: Vec<crate::vm_ops::ArgminElem>,
+    b_elems: Vec<crate::vm_ops::ArgminElem>,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A best-index loop's head: the inits, the bound, the skip test,
+/// and the select branch.
+struct ArgminHead<'e> {
+    i0: i64,
+    b0: i64,
+    m: &'e Expr,
+    skip: &'e Expr,
+    select: &'e Expr,
+    b: usize,
+}
+
+/// A best-index key element before positions resolve.
+enum ArgminRaw<'e> {
+    NthI(&'e Expr),
+    NthB(&'e Expr),
+    I,
+    B,
+    Lit(i64),
+}
+
+/// A best-index loop's head: `(loop [i i0 b b0] (if (>= i m) b
+/// (if skip (recur (inc i) b) select)))`.
+fn argmin_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    i: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<ArgminHead<'e>> {
+    let b = i + 1;
+    let [(ipat, i_init), (bpat, b_init)] = bindings else {
+        return None;
+    };
+    if !matches!(ipat, Pattern::Symbol(_)) || !matches!(bpat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let (Expr::Literal(Value::Int(i0)), Expr::Literal(Value::Int(b0))) = (i_init, b_init) else {
+        return None;
+    };
+    if *i0 < 0 {
+        return None;
+    }
+    let [only] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let gt = core_call(test, ">=", 2)?;
+    sites.push(site_of(gt));
+    let [ii, m] = gt.args.as_slice() else {
+        return None;
+    };
+    if fill_local(ii)? != i || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(then)? != b {
+        return None;
+    }
+    let Expr::If {
+        test: skip,
+        then: kept,
+        els: select,
+    } = els.as_ref()
+    else {
+        return None;
+    };
+    let Expr::Recur(args) = kept.as_ref() else {
+        return None;
+    };
+    let [inc_i, bb] = args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc_i, "inc", i)?;
+    sites.push(site_of(inc));
+    if fill_local(bb)? != b {
+        return None;
+    }
+    Some(ArgminHead {
+        i0: *i0,
+        b0: *b0,
+        m,
+        skip,
+        select,
+        b,
+    })
+}
+
+/// A best-index skip: `(or (nth done i) (> (nth arrs i) now))`.
+/// The `or` temp reads from the AST (sibling lets reuse dead
+/// indices, so temps are never predicted).
+fn argmin_skip<'e>(
+    skip: &'e Expr,
+    i: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr, &'e Expr, usize)> {
+    let (a, b, gg) = fill_or_shape(skip)?;
+    if gg == i || gg == i + 1 {
+        return None;
+    }
+    let (done, a_key, nth_done) = fill_nth_call(a)?;
+    sites.push(site_of(nth_done));
+    if fill_local(a_key)? != i || !matches!(done, Expr::Local(_)) {
+        return None;
+    }
+    let gt = core_call(b, ">", 2)?;
+    sites.push(site_of(gt));
+    let [x, now] = gt.args.as_slice() else {
+        return None;
+    };
+    let (arrs, x_key, nth_arrs) = fill_nth_call(x)?;
+    sites.push(site_of(nth_arrs));
+    if fill_local(x_key)? != i || !matches!(arrs, Expr::Local(_)) || !matches!(now, Expr::Local(_))
+    {
+        return None;
+    }
+    Some((done, arrs, now, gg))
+}
+
+/// A best-index key element: `(nth v i|b)`, `i`, `b`, or an `Int`.
+fn argmin_elem<'e>(e: &'e Expr, i: usize, b: usize) -> Option<ArgminRaw<'e>> {
+    if let Some(idx) = fill_local(e) {
+        if idx == i {
+            return Some(ArgminRaw::I);
+        }
+        if idx == b {
+            return Some(ArgminRaw::B);
+        }
+        return None;
+    }
+    if let Expr::Literal(Value::Int(n)) = e {
+        return Some(ArgminRaw::Lit(*n));
+    }
+    let (v, key, _) = fill_nth_call(e)?;
+    if !matches!(v, Expr::Local(_)) {
+        return None;
+    }
+    match fill_local(key)? {
+        kk if kk == i => Some(ArgminRaw::NthI(v)),
+        kk if kk == b => Some(ArgminRaw::NthB(v)),
+        _ => None,
+    }
+}
+
+/// A best-index select's recurs: `(recur (inc i) i)` then
+/// `(recur (inc i) b)`.
+fn argmin_recurs(
+    take_i: &Expr,
+    keep_b: &Expr,
+    i: usize,
+    b: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let Expr::Recur(take_args) = take_i else {
+        return None;
+    };
+    let [inc1, ii] = take_args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc1, "inc", i)?;
+    sites.push(site_of(inc));
+    if fill_local(ii)? != i {
+        return None;
+    }
+    let Expr::Recur(keep_args) = keep_b else {
+        return None;
+    };
+    let [inc2, bb] = keep_args.as_slice() else {
+        return None;
+    };
+    let inc = fill_step_call(inc2, "inc", i)?;
+    sites.push(site_of(inc));
+    if fill_local(bb)? != b {
+        return None;
+    }
+    Some(())
+}
+
+/// A best-index better: `(or (neg? b) (neg? (compare k vecb)))` in
+/// either argument order. Returns the other key's elements with a
+/// swap flag (compare-argument order). The `k` read must be deeper
+/// than the loop vars but not the live `or` temp (a dead temp's
+/// reused slot is `k` by scoping).
+/// A best-index `k` slot: the skip temp's reused slot or a
+/// deeper let slot — never a loop var, the live `or` temp, or an
+/// outer local.
+fn argmin_is_k(kk: usize, i: usize, b: usize, gg: usize, g_skip: usize) -> bool {
+    kk == g_skip || (kk != i && kk != b && kk != gg && kk > i + 1)
+}
+
+fn argmin_better<'e>(
+    better: &'e Expr,
+    i: usize,
+    b: usize,
+    g_skip: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, bool)> {
+    let (neg_b, neg_cmp, gg) = fill_or_shape(better)?;
+    if gg == i || gg == b {
+        return None;
+    }
+    let neg1 = core_call(neg_b, "neg?", 1)?;
+    sites.push(site_of(neg1));
+    if fill_local(&neg1.args[0])? != b {
+        return None;
+    }
+    let neg2 = core_call(neg_cmp, "neg?", 1)?;
+    sites.push(site_of(neg2));
+    let cmp = core_call(&neg2.args[0], "compare", 2)?;
+    sites.push(site_of(cmp));
+    let [x, y] = cmp.args.as_slice() else {
+        return None;
+    };
+    // The `k` read is the let's (see `argmin_is_k`).
+    let kx = fill_local(x).filter(|kk| argmin_is_k(*kk, i, b, gg, g_skip));
+    let ky = fill_local(y).filter(|kk| argmin_is_k(*kk, i, b, gg, g_skip));
+    if kx.is_some() == ky.is_some() {
+        return None;
+    }
+    if kx.is_some() {
+        Some((y, false))
+    } else {
+        Some((x, true))
+    }
+}
+
+/// Best-index raw keys in compare-argument order: `k`'s elements
+/// never read `b` (the key evaluates before the short-circuit).
+fn argmin_keys<'e>(
+    k_elems: &'e [Expr],
+    b_elems: &'e [Expr],
+    i: usize,
+    b: usize,
+    swapped: bool,
+) -> Option<(Vec<ArgminRaw<'e>>, Vec<ArgminRaw<'e>>)> {
+    if k_elems.len() != b_elems.len() {
+        return None;
+    }
+    let mut k_raw = Vec::with_capacity(k_elems.len());
+    for e in k_elems {
+        match argmin_elem(e, i, b)? {
+            raw @ (ArgminRaw::NthI(_) | ArgminRaw::I | ArgminRaw::Lit(_)) => k_raw.push(raw),
+            _ => return None,
+        }
+    }
+    let mut b_raw = Vec::with_capacity(b_elems.len());
+    for e in b_elems {
+        b_raw.push(argmin_elem(e, i, b)?);
+    }
+    if swapped {
+        Some((b_raw, k_raw))
+    } else {
+        Some((k_raw, b_raw))
+    }
+}
+
+/// A best-index select: `(let [k veck] (if better ...))`. Returns
+/// the raw keys in compare-argument order.
+fn argmin_select_shape<'e>(
+    select: &'e Expr,
+    i: usize,
+    b: usize,
+    g_skip: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(Vec<ArgminRaw<'e>>, Vec<ArgminRaw<'e>>)> {
+    let Expr::Let {
+        bindings: lets,
+        body: lbody,
+    } = select
+    else {
+        return None;
+    };
+    let [(Pattern::Symbol(_), veck)] = lets.as_slice() else {
+        return None;
+    };
+    let [branch] = lbody.as_slice() else {
+        return None;
+    };
+    let Expr::If {
+        test: better,
+        then: take_i,
+        els: keep_b,
+    } = branch
+    else {
+        return None;
+    };
+    argmin_recurs(take_i, keep_b, i, b, sites)?;
+    let (vecb, swapped) = argmin_better(better, i, b, g_skip, sites)?;
+    let Expr::VecLit(k_elems, None) = veck else {
+        return None;
+    };
+    let Expr::VecLit(b_elems, None) = vecb else {
+        return None;
+    };
+    argmin_keys(k_elems, b_elems, i, b, swapped)
+}
+
+/// Resolve best-index raw keys to positions over `[done, arrs,
+/// ...elem_vecs]`: `arrs` reuses position 1, anything else takes a
+/// fresh one (position 0 stays the unscanned skip flags).
+fn argmin_resolve(
+    raw: &[ArgminRaw<'_>],
+    elem_vecs: &mut Vec<usize>,
+    arrs_idx: usize,
+) -> Vec<crate::vm_ops::ArgminElem> {
+    use crate::vm_ops::ArgminElem;
+    raw.iter()
+        .map(|e| match e {
+            ArgminRaw::NthI(v) => {
+                let idx = fill_local(v).expect("an argmin key vector is a local");
+                ArgminElem::NthI(argmin_pos(elem_vecs, arrs_idx, idx))
+            }
+            ArgminRaw::NthB(v) => {
+                let idx = fill_local(v).expect("an argmin key vector is a local");
+                ArgminElem::NthB(argmin_pos(elem_vecs, arrs_idx, idx))
+            }
+            ArgminRaw::I => ArgminElem::I,
+            ArgminRaw::B => ArgminElem::B,
+            ArgminRaw::Lit(n) => ArgminElem::Lit(*n),
+        })
+        .collect()
+}
+
+/// A key vector's position: `arrs` reuses position 1, anything else
+/// takes a fresh one past `[done, arrs]`.
+fn argmin_pos(elem_vecs: &mut Vec<usize>, arrs_idx: usize, idx: usize) -> usize {
+    if idx == arrs_idx {
+        return 1;
+    }
+    if let Some(p) = elem_vecs.iter().position(|v| *v == idx) {
+        return p + 2;
+    }
+    elem_vecs.push(idx);
+    elem_vecs.len() + 1
+}
+
+/// One `(subvec v 0 n)` side: the vector, the bound, and the call.
+fn some_prefix_side(e: &Expr) -> Option<(&Expr, &Expr, &DirectCall)> {
+    let sub = core_call(e, "subvec", 3)?;
+    let [v, start, n] = sub.args.as_slice() else {
+        return None;
+    };
+    if !matches!(start, Expr::Literal(Value::Int(0))) {
+        return None;
+    }
+    if !matches!(v, Expr::Local(_)) || !matches!(n, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    Some((v, n, sub))
+}
+
+/// A some-prefix local inside the param parts.
+fn some_prefix_in_params(e: &Expr, base: usize, parts: usize) -> bool {
+    matches!(e, Expr::Local(idx) if *idx >= base && *idx < base + parts)
+}
+
+/// Run one `try_some_prefix` search: a hit is `true`, a miss is
+/// `nil`, and a decline runs the ordinary call.
+#[allow(clippy::too_many_arguments)]
+fn some_prefix_run(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    fallback: &Exec,
+    cur: Value,
+    parts: usize,
+    part: usize,
+    v2: &Value,
+    n1: i64,
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        match crate::coll::some_prefix_search(ev, cur, parts, part, v2, n1 as usize)
+            .map_err(|e| ev.throw(e))?
+        {
+            crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
+            crate::coll::PrefixOut::Miss => Ok(Value::Nil),
+            crate::coll::PrefixOut::Decline => fallback(ev, f),
+        }
+    })
+}
+
+/// A some-prefix part position: a param part local, else `None`.
+fn some_prefix_part(e: &Expr, base: usize, parts: usize) -> Option<usize> {
+    match e {
+        Expr::Local(idx) if *idx >= base && *idx < base + parts => Some(idx - base),
+        _ => None,
+    }
+}
+
+/// A some-prefix `=`: two `(subvec v 0 n)` sides, one over a param
+/// part and one over an outer local, with bounds outside the
+/// params. Returns the part position, the outer form, the bounds
+/// (compared side first), and the calls.
+fn some_prefix_eq(
+    eq: &Expr,
+    base: usize,
+    parts: usize,
+) -> Option<(
+    usize,
+    &Expr,
+    &Expr,
+    &Expr,
+    &DirectCall,
+    &DirectCall,
+    &DirectCall,
+)> {
+    let eq_call = core_call(eq, "=", 2)?;
+    let [x, y] = eq_call.args.as_slice() else {
+        return None;
+    };
+    let (vx, nx, subx) = some_prefix_side(x)?;
+    let (vy, ny, suby) = some_prefix_side(y)?;
+    if some_prefix_in_params(nx, base, parts) || some_prefix_in_params(ny, base, parts) {
+        return None;
+    }
+    match (
+        some_prefix_part(vx, base, parts),
+        some_prefix_part(vy, base, parts),
+    ) {
+        (Some(p), None) => Some((p, vy, nx, ny, eq_call, subx, suby)),
+        (None, Some(p)) => Some((p, vx, ny, nx, eq_call, subx, suby)),
+        _ => None,
+    }
+}
+
+/// Best-index hoisted reads: outer locals (below the loop
+/// counter), so they stay fixed for the scan. Returns the
+/// done/arrs/now slots.
+fn argmin_hoisted(
+    done: &Expr,
+    arrs: &Expr,
+    now: &Expr,
+    m: &Expr,
+    i: usize,
+) -> Option<(usize, usize, usize)> {
+    let done_idx = fill_local(done)?;
+    let arrs_idx = fill_local(arrs)?;
+    let now_idx = fill_local(now)?;
+    if done_idx >= i || arrs_idx >= i || now_idx >= i {
+        return None;
+    }
+    if let Expr::Local(m_idx) = m {
+        if *m_idx >= i {
+            return None;
+        }
+    }
+    Some((done_idx, arrs_idx, now_idx))
+}
+
+/// Best-index element vectors over outer locals (below the loop
+/// counter), so they stay fixed for the scan.
+fn argmin_vecs_outer(k_raw: &[ArgminRaw], b_raw: &[ArgminRaw], i: usize) -> Option<()> {
+    for e in k_raw.iter().chain(b_raw.iter()) {
+        match e {
+            ArgminRaw::NthI(v) | ArgminRaw::NthB(v) => {
+                let idx = fill_local(v)?;
+                if idx >= i {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(())
+}
+
+/// A best-index loop (see `try_argmin_loop`), with the loop counter
+/// at lexical index `i`. Every direct call in the shape joins
+/// `sites`, so a rebound core op falls back.
+fn argmin_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    i: usize,
+) -> Option<Argmin<'e>> {
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = argmin_head(bindings, body, i, &mut sites)?;
+    let (done, arrs, now, g_skip) = argmin_skip(head.skip, i, &mut sites)?;
+    let (k_raw, b_raw) = argmin_select_shape(head.select, i, head.b, g_skip, &mut sites)?;
+    let (_done_idx, arrs_idx, _now_idx) = argmin_hoisted(done, arrs, now, head.m, i)?;
+    argmin_vecs_outer(&k_raw, &b_raw, i)?;
+    let mut vecs: Vec<usize> = Vec::new();
+    let kk = argmin_resolve(&k_raw, &mut vecs, arrs_idx);
+    let bb = argmin_resolve(&b_raw, &mut vecs, arrs_idx);
+    let mut elem_vecs: Vec<&'e Expr> = Vec::with_capacity(vecs.len());
+    for idx in &vecs {
+        elem_vecs.push(argmin_vec_expr(&k_raw, &b_raw, *idx)?);
+    }
+    Some(Argmin {
+        i0: head.i0,
+        b0: head.b0,
+        m: head.m,
+        done,
+        arrs,
+        now,
+        elem_vecs,
+        k: kk,
+        b_elems: bb,
+        sites,
+    })
+}
+
+/// An element vector's form by lexical index (it matched one).
+fn argmin_vec_expr<'e>(
+    k_raw: &[ArgminRaw<'e>],
+    b_raw: &[ArgminRaw<'e>],
+    idx: usize,
+) -> Option<&'e Expr> {
+    for e in k_raw.iter().chain(b_raw.iter()) {
+        match e {
+            ArgminRaw::NthI(v) | ArgminRaw::NthB(v) if fill_local(v) == Some(idx) => {
+                return Some(v);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A BFS loop's matched parts (see `try_bfs_loop`): a queue and
+/// distance vector threaded through neighbor reduces.
+struct Bfs<'e> {
+    q_init: &'e Expr,
+    d_init: &'e Expr,
+    adj: &'e Expr,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A BFS loop's head: the inits and the reduce.
+struct BfsHead<'e> {
+    q_init: &'e Expr,
+    d_init: &'e Expr,
+    red: &'e Expr,
+    q: usize,
+    d: usize,
+    u: usize,
+}
+
 /// A plain vector pattern of `n` symbol elements (no rest, no
 /// as): the destructured loop/reduce params.
 fn pat_vec_syms(vp: &VecPattern, n: usize) -> Option<()> {
@@ -6752,6 +15136,1667 @@ fn pat_vec_syms(vp: &VecPattern, n: usize) -> Option<()> {
         return None;
     }
     Some(())
+}
+
+/// A BFS loop's head: `(loop [q qi d di] (if (empty? q) d
+/// (let [u (peek q)] step)))`.
+fn bfs_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    q: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<BfsHead<'e>> {
+    let d = q + 1;
+    let u = q + 2;
+    let [(qpat, q_init), (dpat, d_init)] = bindings else {
+        return None;
+    };
+    if !matches!(qpat, Pattern::Symbol(_)) || !matches!(dpat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [only] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let empty = core_call(test, "empty?", 1).filter(|c| fill_local(&c.args[0]) == Some(q))?;
+    sites.push(site_of(empty));
+    if fill_local(then)? != d {
+        return None;
+    }
+    let Expr::Let {
+        bindings: lets,
+        body: lbody,
+    } = els.as_ref()
+    else {
+        return None;
+    };
+    // The analyzer merges the nested lets: `[u (peek q)]` and
+    // `[[q2 d2] (reduce ...)]` arrive as one two-binding `let`.
+    let [(Pattern::Symbol(_), u_init), (Pattern::Vec(vp), red)] = lets.as_slice() else {
+        return None;
+    };
+    pat_vec_syms(vp, 2)?;
+    let [rec] = lbody.as_slice() else {
+        return None;
+    };
+    let Expr::Recur(args) = rec else {
+        return None;
+    };
+    // Two args: the analyzer pins `recur` to the loop's two bindings.
+    let (a, b) = (&args[0], &args[1]);
+    let (Expr::Local(a), Expr::Local(b)) = (a, b) else {
+        return None;
+    };
+    if *a == *b || [*a, *b].iter().any(|x| *x < u + 1) {
+        return None;
+    }
+    let peek = core_call(u_init, "peek", 1)?;
+    sites.push(site_of(peek));
+    if fill_local(&peek.args[0])? != q {
+        return None;
+    }
+    Some(BfsHead {
+        q_init,
+        d_init,
+        red,
+        q,
+        d,
+        u,
+    })
+}
+
+/// A BFS reduce's adjacency: `(reduce rfn [(pop q) d] (nth adj u))`
+/// returns `adj`.
+fn step_adj<'e>(
+    red: &'e Expr,
+    q: usize,
+    d: usize,
+    u: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let call = core_call(red, "reduce", 3)?;
+    sites.push(site_of(call));
+    // Three args: `core_call` pinned the arity.
+    let (rfn, init, coll) = (&call.args[0], &call.args[1], &call.args[2]);
+    let Expr::VecLit(inits, None) = init else {
+        return None;
+    };
+    let [pop_q, dd] = inits.as_slice() else {
+        return None;
+    };
+    let pop = core_call(pop_q, "pop", 1)?;
+    sites.push(site_of(pop));
+    if fill_local(&pop.args[0])? != q || fill_local(dd)? != d {
+        return None;
+    }
+    let (adj, adj_key, nth_adj) = fill_nth_call(coll)?;
+    sites.push(site_of(nth_adj));
+    if fill_local(adj_key)? != u || !matches!(adj, Expr::Local(_)) {
+        return None;
+    }
+    bfs_rfn(rfn, u, sites)?;
+    Some(adj)
+}
+
+/// A BFS neighbor test: `(neg? (nth d w))`.
+fn bfs_rfn_test(test: &Expr, rd: usize, rw: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let neg = core_call(test, "neg?", 1)?;
+    sites.push(site_of(neg));
+    let (dd, dw, nth_dw) = fill_nth_call(&neg.args[0])?;
+    sites.push(site_of(nth_dw));
+    if fill_local(dd)? != rd || fill_local(dw)? != rw {
+        return None;
+    }
+    Some(())
+}
+
+/// A BFS neighbor take: `[(conj q w) (assoc d w (inc (nth d u)))]`.
+/// A BFS take-arm queue step: `(conj q w)` over the queue and
+/// neighbor params.
+fn bfs_take_conj(
+    conj_qw: &Expr,
+    rq: usize,
+    rw: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let conj = core_call(conj_qw, "conj", 2)?;
+    sites.push(site_of(conj));
+    // Two args: `core_call` pinned the arity.
+    let (qq, ww) = (&conj.args[0], &conj.args[1]);
+    if fill_local(qq)? != rq || fill_local(ww)? != rw {
+        return None;
+    }
+    Some(())
+}
+
+/// A BFS take-arm distance step: `(assoc d w step)` over the
+/// distance and neighbor params, returning the step.
+fn bfs_take_assoc<'e>(
+    assoc_dw: &'e Expr,
+    rd: usize,
+    rw: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let assoc = core_call(assoc_dw, "assoc", 3)?;
+    sites.push(site_of(assoc));
+    // Three args: `core_call` pinned the arity.
+    let (ddd, www, inc_du) = (&assoc.args[0], &assoc.args[1], &assoc.args[2]);
+    if fill_local(ddd)? != rd || fill_local(www)? != rw {
+        return None;
+    }
+    Some(inc_du)
+}
+
+/// A BFS take-arm step: `(inc (nth d u))` over the distances and
+/// the current node.
+fn bfs_take_inc(
+    inc_du: &Expr,
+    rd: usize,
+    u: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let inc = core_call(inc_du, "inc", 1)?;
+    sites.push(site_of(inc));
+    let (dddd, du, nth_du) = fill_nth_call(&inc.args[0])?;
+    sites.push(site_of(nth_du));
+    if fill_local(dddd)? != rd || fill_local(du)? != u {
+        return None;
+    }
+    Some(())
+}
+
+fn bfs_rfn_take(
+    then: &Expr,
+    rq: usize,
+    rd: usize,
+    rw: usize,
+    u: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let Expr::VecLit(take, None) = then else {
+        return None;
+    };
+    let [conj_qw, assoc_dw] = take.as_slice() else {
+        return None;
+    };
+    bfs_take_conj(conj_qw, rq, rw, sites)?;
+    let inc_du = bfs_take_assoc(assoc_dw, rd, rw, sites)?;
+    bfs_take_inc(inc_du, rd, u, sites)
+}
+
+/// A BFS neighbor fn: `(fn [[q d] w] (if (neg? (nth d w))
+/// [(conj q w) (assoc d w (inc (nth d u)))] [q d]))` with params
+/// right past `u` (no closed lets between, so no reuse).
+fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::Fn(fun) = rfn else {
+        return None;
+    };
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the arity check's line.
+    let anon = fun.display.contains("/fn--");
+    if !anon || fun.arities.len() != 1 {
+        return None;
+    }
+    let arity = &fun.arities[0];
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [acc_pat, w_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = acc_pat else {
+        return None;
+    };
+    pat_vec_syms(vp, 2)?;
+    if !matches!(w_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let rq = u + 1;
+    let rd = u + 2;
+    let rw = u + 3;
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    bfs_rfn_test(test, rd, rw, sites)?;
+    bfs_rfn_take(then, rq, rd, rw, u, sites)?;
+    let Expr::VecLit(keep, None) = els.as_ref() else {
+        return None;
+    };
+    let [kq, kd] = keep.as_slice() else {
+        return None;
+    };
+    if fill_local(kq)? != rq || fill_local(kd)? != rd {
+        return None;
+    }
+    Some(())
+}
+
+/// A matrix-row loop's matched parts (see `try_matrix_row`).
+struct MatRow<'e> {
+    j_init: &'e Expr,
+    seed: &'e Expr,
+    m: &'e Expr,
+    i: &'e Expr,
+    k: &'e Expr,
+    f: &'e Expr,
+    r1: &'e Expr,
+    r2: &'e Expr,
+    op: crate::vm_ops::MatOp,
+    op2: crate::vm_ops::MatOp,
+    a_first: bool,
+    f_first: bool,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// A matrix-row loop's compiled operands (see `try_matrix_row`):
+/// the inits plus the optional source rows (`None` reads the
+/// seed row itself).
+struct MatRowOps {
+    j0: Operand,
+    seed: Operand,
+    m: Operand,
+    i: Operand,
+    k: Operand,
+    f: Operand,
+    r1: Option<Operand>,
+    r2: Option<Operand>,
+}
+
+/// Evaluate `try_matrix_row` operands: `(j0, seed, m, i, k, f,
+/// r1, r2)`.
+#[allow(clippy::type_complexity)]
+fn mat_row_eval(
+    ops: &MatRowOps,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+) -> Result<
+    (
+        Value,
+        Value,
+        Value,
+        Value,
+        Value,
+        Value,
+        Option<Value>,
+        Option<Value>,
+    ),
+    Signal,
+> {
+    let j0 = ops.j0.eval(ev, f)?;
+    let seed = ops.seed.eval(ev, f)?;
+    let m = ops.m.eval(ev, f)?;
+    let i = ops.i.eval(ev, f)?;
+    let k = ops.k.eval(ev, f)?;
+    let fv = ops.f.eval(ev, f)?;
+    let r1v = ops.r1.as_ref().map(|op| op.eval(ev, f)).transpose()?;
+    let r2v = ops.r2.as_ref().map(|op| op.eval(ev, f)).transpose()?;
+    Ok((j0, seed, m, i, k, fv, r1v, r2v))
+}
+
+/// Unpack evaluated `try_matrix_row` bounds: `(j0, seed, m,
+/// row_i, row_k, factor)`. `Err` carries the seeded fallback's
+/// `(j0, seed)`.
+#[allow(clippy::type_complexity)]
+fn mat_row_unpack(
+    j0: Value,
+    seed: Value,
+    m: Value,
+    i: Value,
+    k: Value,
+    fv: Value,
+) -> Result<(i64, Value, i64, i64, i64, f64), (Value, Value)> {
+    // One check: `j0` reads a literal or `inc` (an `Int` or a
+    // throw from the operand itself), so only `m`/`i`/`k` can
+    // decline here — with the same seeded payload either way.
+    let (Value::Int(j0i), Value::Int(m), Value::Int(row_i), Value::Int(row_k)) = (&j0, &m, &i, &k)
+    else {
+        return Err((j0, seed));
+    };
+    let (j0i, m, row_i, row_k) = (*j0i, *m, *row_i, *row_k);
+    let factor = match fv {
+        Value::Double(x) => x,
+        Value::Int(x) => x as f64,
+        _ => return Err((Value::Int(j0i), seed)),
+    };
+    Ok((j0i, seed, m, row_i, row_k, factor))
+}
+
+/// Run one `try_matrix_row` step: the kernel over the unpacked
+/// bounds, else the seeded ordinary loop.
+#[allow(clippy::too_many_arguments)]
+fn mat_row_run(
+    ops: &MatRowOps,
+    op: crate::vm_ops::MatOp,
+    op2: crate::vm_ops::MatOp,
+    a_first: bool,
+    f_first: bool,
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    fallback: &LoopCode,
+) -> Result<Value, Signal> {
+    let (j0, seed, m, i, k, fv, r1v, r2v) = mat_row_eval(ops, ev, f)?;
+    let (j0, seed, m, row_i, row_k, factor) = match mat_row_unpack(j0, seed, m, i, k, fv) {
+        Ok(t) => t,
+        Err((j0, seed)) => return run_loop_seeded2(ev, f, fallback, j0, seed),
+    };
+    let inp = crate::vm_ops::MatRowIn {
+        seed: &seed,
+        r1: r1v.as_ref(),
+        r2: r2v.as_ref(),
+        m,
+        j0,
+        row_i,
+        row_k,
+        f: factor,
+        op,
+        op2,
+        a_first,
+        f_first,
+    };
+    match crate::vm_ops::matrix_row_update(&inp) {
+        Some(v) => Ok(v),
+        None => run_loop_seeded2(ev, f, fallback, Value::Int(j0), seed),
+    }
+}
+
+/// A `(nth (nth r x) y)`: the matrix, the row, the column, and the
+/// calls (inner first).
+fn mat_nth2(e: &Expr) -> Option<(&Expr, &Expr, &Expr, &DirectCall, &DirectCall)> {
+    let outer = core_call(e, "nth", 2)?;
+    // `core_call` pinned two args.
+    let (mid, col) = (&outer.args[0], &outer.args[1]);
+    let (mat, row, inner) = fill_nth_call(mid)?;
+    Some((mat, row, col, inner, outer))
+}
+
+/// A matrix-row value's matched parts.
+struct MatVal<'e> {
+    op: crate::vm_ops::MatOp,
+    op2: crate::vm_ops::MatOp,
+    a_first: bool,
+    f_first: bool,
+    r1: &'e Expr,
+    i_side: &'e Expr,
+    r2: &'e Expr,
+    k_side: &'e Expr,
+    f_side: &'e Expr,
+    calls: [&'e DirectCall; 6],
+}
+
+/// An arithmetic core op by name.
+fn mat_op(name: &str) -> Option<crate::vm_ops::MatOp> {
+    match name {
+        "+" => Some(crate::vm_ops::MatOp::Add),
+        "-" => Some(crate::vm_ops::MatOp::Sub),
+        "*" => Some(crate::vm_ops::MatOp::Mul),
+        "/" => Some(crate::vm_ops::MatOp::Div),
+        _ => None,
+    }
+}
+
+/// A matrix-row value's outer op: `(op a (op2 ...))` in either
+/// order. Returns the op, the `a` side, and the inner call.
+fn mat_val_outer(
+    val: &Expr,
+) -> Option<(crate::vm_ops::MatOp, bool, &Expr, &DirectCall, &DirectCall)> {
+    let Expr::DirectNative(op_call) = val else {
+        return None;
+    };
+    let op = mat_op(crate::vm_ops::core_name(op_call)?)?;
+    let [x, y] = op_call.args.as_slice() else {
+        return None;
+    };
+    let a_first = mat_nth2(x).is_some();
+    let inner = if a_first { y } else { x };
+    let Expr::DirectNative(op2_call) = inner else {
+        return None;
+    };
+    Some((op, a_first, if a_first { x } else { y }, op_call, op2_call))
+}
+
+/// A matrix-row value (see [`mat_val_outer`]): the inner op's
+/// operands resolve to a double-`nth` over the counter and a local
+/// or literal factor.
+/// One `mat_val` index side: the index at `j` over a local row.
+fn mat_val_side(r: &Expr, idx: &Expr, j: usize) -> Option<()> {
+    if fill_local(idx)? != j || !matches!(r, Expr::Local(_)) {
+        return None;
+    }
+    Some(())
+}
+
+fn mat_val(val: &Expr, j: usize) -> Option<MatVal<'_>> {
+    let (op, a_first, a_side, op_call, op2_call) = mat_val_outer(val)?;
+    let op2 = mat_op(crate::vm_ops::core_name(op2_call)?)?;
+    let [p, q] = op2_call.args.as_slice() else {
+        return None;
+    };
+    let (r1, i_side, aj, in1, out1) = mat_nth2(a_side)?;
+    mat_val_side(r1, aj, j)?;
+    let f_first = mat_nth2(q).is_some();
+    let (b_side, f_side) = if f_first { (q, p) } else { (p, q) };
+    let (r2, k_side, bj, in2, out2) = mat_nth2(b_side)?;
+    mat_val_side(r2, bj, j)?;
+    if !matches!(f_side, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(r1) == Some(j) || fill_local(r2) == Some(j) {
+        return None;
+    }
+    Some(MatVal {
+        op,
+        op2,
+        a_first,
+        f_first,
+        r1,
+        i_side,
+        r2,
+        k_side,
+        f_side,
+        calls: [op_call, op2_call, in1, out1, in2, out2],
+    })
+}
+
+/// A matrix-row loop's bindings: `[j j-init v seed]` with a
+/// literal or stepped `j` init. Returns the inits.
+fn mat_row_binds(bindings: &[(Pattern, Expr)]) -> Option<(&Expr, &Expr)> {
+    let [(jpat, j_init), (vpat, seed)] = bindings else {
+        return None;
+    };
+    if !matches!(jpat, Pattern::Symbol(_)) || !matches!(vpat, Pattern::Symbol(_)) {
+        return None;
+    }
+    if !matches!(j_init, Expr::Literal(Value::Int(_))) && core_call(j_init, "inc", 1).is_none() {
+        return None;
+    }
+    Some((j_init, seed))
+}
+
+/// A matrix-row loop's test and step: `(if (>= j m) r
+/// (recur (inc j) ...))`. Returns the step's assoc form and the
+/// bound.
+fn mat_row_test<'e>(
+    only: &'e Expr,
+    j: usize,
+    r: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr)> {
+    let Expr::If { test, then, els } = only else {
+        return None;
+    };
+    let gt = core_call(test, ">=", 2)?;
+    sites.push(site_of(gt));
+    // `core_call` pinned two args.
+    let (jj, m) = (&gt.args[0], &gt.args[1]);
+    if fill_local(jj)? != j || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if fill_local(then)? != r {
+        return None;
+    }
+    let Expr::Recur(args) = els.as_ref() else {
+        return None;
+    };
+    // Two args: the recur targets this loop, and anything else is
+    // an analyze-time arity error, never a shape.
+    let (inc_j, assoc) = (&args[0], &args[1]);
+    let inc = fill_step_call(inc_j, "inc", j)?;
+    sites.push(site_of(inc));
+    Some((assoc, m))
+}
+
+/// A matrix-row step's cross-checks: the value's row is the
+/// path's, and the counter stays out of the row and factor.
+fn mat_row_xcheck(ipe: &Expr, mv: &MatVal, j: usize) -> Option<()> {
+    if fill_local(mv.i_side)? != fill_local(ipe)? {
+        return None;
+    }
+    if fill_local(ipe) == Some(j) || fill_local(mv.k_side) == Some(j) {
+        return None;
+    }
+    if matches!(mv.f_side, Expr::Local(idx) if *idx == j) {
+        return None;
+    }
+    Some(())
+}
+
+/// A matrix-row step's assoc: `(assoc-in r [i j] v)` with a
+/// matched value. Returns the row form and the value.
+fn mat_row_assoc<'e>(
+    assoc: &'e Expr,
+    j: usize,
+    r: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, MatVal<'e>)> {
+    let assoc_call = core_call(assoc, "assoc-in", 3)?;
+    sites.push(site_of(assoc_call));
+    // `core_call` pinned three args.
+    let (rr, path, val) = (
+        &assoc_call.args[0],
+        &assoc_call.args[1],
+        &assoc_call.args[2],
+    );
+    if fill_local(rr)? != r {
+        return None;
+    }
+    let Expr::VecLit(path, None) = path else {
+        return None;
+    };
+    let [ipe, jpe] = path.as_slice() else {
+        return None;
+    };
+    if fill_local(jpe)? != j || !matches!(ipe, Expr::Local(_)) {
+        return None;
+    }
+    let mv = mat_val(val, j)?;
+    for c in mv.calls {
+        sites.push(site_of(c));
+    }
+    mat_row_xcheck(ipe, &mv, j)?;
+    Some((ipe, mv))
+}
+
+/// A matrix-row loop (see `try_matrix_row`), with the counter at
+/// lexical index `j`.
+fn mat_row_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    j: usize,
+) -> Option<MatRow<'e>> {
+    let r = j + 1;
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let (j_init, seed) = mat_row_binds(bindings)?;
+    let [only] = body else {
+        return None;
+    };
+    let (assoc, m) = mat_row_test(only, j, r, &mut sites)?;
+    let (ipe, mv) = mat_row_assoc(assoc, j, r, &mut sites)?;
+    Some(MatRow {
+        j_init,
+        seed,
+        m,
+        i: ipe,
+        k: mv.k_side,
+        f: mv.f_side,
+        r1: mv.r1,
+        r2: mv.r2,
+        op: mv.op,
+        op2: mv.op2,
+        a_first: mv.a_first,
+        f_first: mv.f_first,
+        sites,
+    })
+}
+
+/// An update-reduce's matched parts (see `try_update_reduce`).
+struct UpdRed<'e> {
+    arity: &'e Arity,
+    a0: &'e Expr,
+    b0: &'e Expr,
+    idxs: &'e Expr,
+    nt: &'e Expr,
+    va: &'e Expr,
+    vb: &'e Expr,
+    swap: bool,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// An update-reduce's test: `(pos? (compare nt (nth b-part r)))`,
+/// or the operands swapped (then `swap` flips the walk's verdict).
+fn updred_test<'e>(
+    test: &'e Expr,
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, bool)> {
+    let pos = core_call(test, "pos?", 1)?;
+    sites.push(site_of(pos));
+    let cmp = core_call(&pos.args[0], "compare", 2)?;
+    sites.push(site_of(cmp));
+    // `core_call` pinned two args.
+    let (x, y) = (&cmp.args[0], &cmp.args[1]);
+    let (nt, nth_e, swap) = match (fill_nth_call(x).is_some(), fill_nth_call(y).is_some()) {
+        (false, true) => (x, y, false),
+        (true, false) => (y, x, true),
+        _ => return None,
+    };
+    let (b, r, nth) = fill_nth_call(nth_e)?;
+    sites.push(site_of(nth));
+    let (bi, ri) = (fill_local(b)?, fill_local(r)?);
+    if bi != base + 1 || ri != base + 2 {
+        return None;
+    }
+    if !matches!(nt, Expr::Local(_) | Expr::Literal(_)) {
+        return None;
+    }
+    if matches!(nt, Expr::Local(idx) if *idx >= base && *idx < base + 3) {
+        return None;
+    }
+    Some((nt, swap))
+}
+
+/// An update-reduce's outer value: a literal or a local outside
+/// the three reduce params.
+fn updred_outer(e: &Expr, base: usize) -> bool {
+    matches!(e, Expr::Literal(_))
+        || matches!(e, Expr::Local(idx) if *idx < base || *idx >= base + 3)
+}
+
+/// One update-reduce take-arm assoc: `(assoc acc r v)` with an outer
+/// `v`, returning the value.
+fn updred_assoc<'e>(
+    v: &'e Expr,
+    base: usize,
+    acc: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let assoc = core_call(v, "assoc", 3)?;
+    sites.push(site_of(assoc));
+    // `core_call` pinned three args.
+    let (aa, ar, va) = (&assoc.args[0], &assoc.args[1], &assoc.args[2]);
+    if fill_local(aa)? != acc || fill_local(ar)? != base + 2 || !updred_outer(va, base) {
+        return None;
+    }
+    Some(va)
+}
+
+/// An update-reduce's take arm: `[(assoc a r va) (assoc b r vb)]`
+/// over the params with outer values.
+fn updred_take<'e>(
+    then: &'e Expr,
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr)> {
+    let Expr::VecLit(take, None) = then else {
+        return None;
+    };
+    let [av, bv] = take.as_slice() else {
+        return None;
+    };
+    let va = updred_assoc(av, base, base, sites)?;
+    let vb = updred_assoc(bv, base, base + 1, sites)?;
+    Some((va, vb))
+}
+
+/// An update-reduce (see `try_update_reduce`): `(reduce (fn [[a b]
+/// r] (if test [(assoc a r va) (assoc b r vb)] [a b])) [a0 b0]
+/// idxs)`.
+fn updred_shape<'e>(call: &'e DirectCall, base: usize) -> Option<UpdRed<'e>> {
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let ([f, init, idxs], Some("reduce")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::Fn(fun) = f else {
+        return None;
+    };
+    // Anonymous only: named fns analyze to `LetFn`, so the display
+    // arm never fires alone — it rides the rest check's line.
+    let anon = fun.display.contains("/fn--");
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if !anon || arity.rest.is_some() {
+        return None;
+    }
+    let [acc_pat, r_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Vec(vp) = acc_pat else {
+        return None;
+    };
+    pat_vec_syms(vp, 2)?;
+    if !matches!(r_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let (nt, swap) = updred_test(test, base, &mut sites)?;
+    let (va, vb) = updred_take(then, base, &mut sites)?;
+    let Expr::VecLit(keep, None) = els.as_ref() else {
+        return None;
+    };
+    let [ka, kb] = keep.as_slice() else {
+        return None;
+    };
+    if fill_local(ka)? != base || fill_local(kb)? != base + 1 {
+        return None;
+    }
+    let Expr::VecLit(inits, None) = init else {
+        return None;
+    };
+    let [a0, b0] = inits.as_slice() else {
+        return None;
+    };
+    if !matches!(a0, Expr::Local(_) | Expr::Literal(_))
+        || !matches!(b0, Expr::Local(_) | Expr::Literal(_))
+    {
+        return None;
+    }
+    sites.push(site_of(call));
+    Some(UpdRed {
+        arity,
+        a0,
+        b0,
+        idxs,
+        nt,
+        va,
+        vb,
+        swap,
+        sites,
+    })
+}
+
+/// A RED-gateway reduce's matched parts (see [`try_redgw_reduce`]):
+/// the driver's two callee globals plus the `conj` site (the
+/// callees' bodies match at run time, against the current roots).
+struct RedGw {
+    advance_var: Var,
+    arrive_var: Var,
+    conj: Arc<DirectCall>,
+}
+
+/// A `DirectNative` core call's args (its site pushed): `None`
+/// unless the head still names core `name` at `argc`.
+fn red_dn<'e>(
+    e: &'e Expr,
+    name: &str,
+    argc: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e [Expr]> {
+    let c = core_call(e, name, argc)?;
+    sites.push(site_of(c));
+    Some(&c.args)
+}
+
+/// A local pinned to its slot, keyword, int, or string literal.
+fn red_loc(e: &Expr, want: usize) -> Option<()> {
+    if fill_local(e)? == want {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn red_kw(e: &Expr, want: &str) -> Option<()> {
+    let Expr::Literal(Value::Keyword(k)) = e else {
+        return None;
+    };
+    if k.namespace().is_none() && k.name() == want {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn red_int(e: &Expr, want: i64) -> Option<()> {
+    if matches!(e, Expr::Literal(Value::Int(n)) if *n == want) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+fn red_str(e: &Expr, want: &str) -> Option<()> {
+    if matches!(e, Expr::Literal(Value::Str(s)) if s.as_ref() == want) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// `(:name slot)`: a literal-keyword invoke of one local.
+fn red_kw_call(e: &Expr, want: &str, slot: usize) -> Option<()> {
+    let Expr::Invoke { head, args, .. } = e else {
+        return None;
+    };
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    red_kw(head, want)?;
+    red_loc(arg, slot)
+}
+
+/// A strict `:keys` destructure: exactly `names` in order, no
+/// defaults or extras, the whole map bound (`:as`).
+fn redgw_keys(mp: &crate::expr::MapPattern, names: &[&str]) -> Option<()> {
+    redgw_keys_plain(mp)?;
+    if mp.keys.len() != names.len() {
+        return None;
+    }
+    for (kb, want) in mp.keys.iter().zip(names.iter()) {
+        let Value::Keyword(k) = &kb.key else {
+            return None;
+        };
+        if kb.required || k.namespace().is_some() || k.name() != *want {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// A `:keys` destructure with no defaults, extras, or outlets.
+fn redgw_keys_plain(mp: &crate::expr::MapPattern) -> Option<()> {
+    if !mp.entries.is_empty()
+        || !mp.extra_keys.is_empty()
+        || mp.as_sym.is_none()
+        || !mp.or.is_empty()
+        || mp.select.is_some()
+        || mp.all.is_some()
+        || mp.excess.is_some()
+        || mp.missing.is_some()
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// A strict two-symbol sequential destructure.
+fn redgw_pair(pat: &Pattern) -> Option<()> {
+    let Pattern::Vec(vp) = pat else {
+        return None;
+    };
+    if vp.rest.is_some() || vp.as_sym.is_some() {
+        return None;
+    }
+    if vp.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) && vp.fixed.len() == 2 {
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// The RED driver: `(fn [[st o] t] (let [[st2 line]
+/// (arrive (advance st t))] [st2 (conj o line)]))`. Locals number
+/// per top-level form, so the frame floats with `st` (`o`, `t`,
+/// `st2`, `line` follow consecutively). A call argument always
+/// analyzes natively (no `fn` destructure expansion), so only this
+/// shape reaches the hook.
+fn redgw_driver_shape(fun: &FunExpr) -> Option<(Var, Var, Arc<DirectCall>)> {
+    let inner = redgw_driver_head(fun)?;
+    let ((advance, arrive), st, ret) = redgw_driver_call(inner)?;
+    let conj = redgw_driver_ret(ret, st)?;
+    Some((advance, arrive, conj))
+}
+
+/// The driver's params plus the outer accumulator destructure.
+fn redgw_driver_head(fun: &FunExpr) -> Option<&Expr> {
+    let [arity] = &fun.arities[..] else {
+        return None;
+    };
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [acc_pat, t_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    redgw_pair(acc_pat)?;
+    if !matches!(t_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [inner] = arity.body.as_slice() else {
+        return None;
+    };
+    Some(inner)
+}
+
+/// The driver's `(arrive (advance st t))` call pair.
+fn redgw_driver_call(inner: &Expr) -> Option<((Var, Var), usize, &Expr)> {
+    let Expr::Let { bindings, body } = inner else {
+        return None;
+    };
+    let [(res_bpat, res_init)] = bindings.as_slice() else {
+        return None;
+    };
+    redgw_pair(res_bpat)?;
+    let Expr::Invoke { head, args, .. } = res_init else {
+        return None;
+    };
+    let Expr::Global(arrive) = head.as_ref() else {
+        return None;
+    };
+    let [adv_call] = args.as_slice() else {
+        return None;
+    };
+    let Expr::Invoke { head, args, .. } = adv_call else {
+        return None;
+    };
+    let Expr::Global(advance) = head.as_ref() else {
+        return None;
+    };
+    let [st_e, t_e] = args.as_slice() else {
+        return None;
+    };
+    // Locals number per top-level form, so the frame floats: `st`
+    // anchors it (`o`, `t`, `st2`, `line` follow consecutively).
+    let st = fill_local(st_e)?;
+    red_loc(t_e, st + 2)?;
+    let [ret] = body.as_slice() else {
+        return None;
+    };
+    Some(((advance.clone(), arrive.clone()), st, ret))
+}
+
+/// The driver's `[st2 (conj o line)]` return (the `conj` site).
+fn redgw_driver_ret(ret: &Expr, st: usize) -> Option<Arc<DirectCall>> {
+    let Expr::VecLit(pair, None) = ret else {
+        return None;
+    };
+    let [st2_e, conj_e] = pair.as_slice() else {
+        return None;
+    };
+    red_loc(st2_e, st + 3)?;
+    let conj = core_call(conj_e, "conj", 2)?;
+    let [o_e, line_e] = conj.args.as_slice() else {
+        return None;
+    };
+    red_loc(o_e, st + 1)?;
+    red_loc(line_e, st + 4)?;
+    Some(site_of(conj))
+}
+
+/// The advance tick loop: `(loop [q (:q st) avg (:avg st) now
+/// (:now st)] (if (> now t) (assoc st :q q :avg avg :now now)
+/// (if (pos? q) (recur (dec q) avg (inc now)) (recur q (quot (*
+/// avg (- wqd wqn)) wqd) (inc now)))))`.
+fn redgw_advance_shape(arity: &Arity, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let ife = redgw_advance_head(arity)?;
+    let tick = redgw_advance_exit(ife, sites)?;
+    redgw_advance_tick(tick, sites)
+}
+
+/// Three plain-symbol loop bindings.
+fn redgw_sym3(pq: &Pattern, pa: &Pattern, pn: &Pattern) -> Option<()> {
+    if !matches!(pq, Pattern::Symbol(_))
+        || !matches!(pa, Pattern::Symbol(_))
+        || !matches!(pn, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    Some(())
+}
+
+/// The advance params plus the tick-loop bindings.
+fn redgw_advance_head(arity: &Arity) -> Option<&Expr> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [map_pat, t_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Map(mp) = map_pat else {
+        return None;
+    };
+    if !matches!(t_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    redgw_keys(mp, &["wqn", "wqd"])?;
+    let [loope] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Loop { bindings, body } = loope else {
+        return None;
+    };
+    let [(pq, iq), (pa, ia), (pn, ine)] = bindings.as_slice() else {
+        return None;
+    };
+    redgw_sym3(pq, pa, pn)?;
+    red_kw_call(iq, "q", 2)?;
+    red_kw_call(ia, "avg", 2)?;
+    red_kw_call(ine, "now", 2)?;
+    let [ife] = &body[..] else {
+        return None;
+    };
+    Some(ife)
+}
+
+/// The advance exit: `(> now t)` plus the state `assoc`.
+fn redgw_advance_exit<'e>(ife: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    redgw_advance_gt(test, sites)?;
+    redgw_advance_assoc(then, sites)?;
+    Some(els)
+}
+
+/// The `(> now t)` exit test.
+fn redgw_advance_gt(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let gt = red_dn(test, ">", 2, sites)?;
+    let [now_e, t_e] = gt else {
+        return None;
+    };
+    red_loc(now_e, 6)?;
+    red_loc(t_e, 3)?;
+    Some(())
+}
+
+/// The exit `(assoc st :q q :avg avg :now now)`.
+fn redgw_advance_assoc(then: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let assoc = red_dn(then, "assoc", 7, sites)?;
+    let [st_e, qk, q_e, avgk, avg_e, nowk, now_e] = assoc else {
+        return None;
+    };
+    red_loc(st_e, 2)?;
+    red_kw(qk, "q")?;
+    red_loc(q_e, 4)?;
+    red_kw(avgk, "avg")?;
+    red_loc(avg_e, 5)?;
+    red_kw(nowk, "now")?;
+    red_loc(now_e, 6)?;
+    Some(())
+}
+
+/// The advance tick: the `(pos? q)` split plus both `recur`s.
+fn redgw_advance_tick(tick: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::If { test, then, els } = tick else {
+        return None;
+    };
+    redgw_advance_pos(test, sites)?;
+    let Expr::Recur(r1) = then.as_ref() else {
+        return None;
+    };
+    let [dec_e, avg_e, inc_e] = r1.as_slice() else {
+        return None;
+    };
+    redgw_advance_dec(dec_e, avg_e, inc_e, sites)?;
+    let Expr::Recur(r2) = els.as_ref() else {
+        return None;
+    };
+    let [q_e, quot_e, inc_e] = r2.as_slice() else {
+        return None;
+    };
+    red_loc(q_e, 4)?;
+    redgw_advance_quot(quot_e, sites)?;
+    redgw_advance_inc(inc_e, sites)
+}
+
+/// The `(pos? q)` serving test.
+fn redgw_advance_pos(test: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let pos = red_dn(test, "pos?", 1, sites)?;
+    let [q_e] = pos else {
+        return None;
+    };
+    red_loc(q_e, 4)?;
+    Some(())
+}
+
+/// The decay `(quot (* avg (- wqd wqn)) wqd)`.
+fn redgw_advance_quot(quot_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let quot = red_dn(quot_e, "quot", 2, sites)?;
+    let [mul_e, wqd_e] = quot else {
+        return None;
+    };
+    let mul = red_dn(mul_e, "*", 2, sites)?;
+    let [avg_e, sub_e] = mul else {
+        return None;
+    };
+    red_loc(avg_e, 5)?;
+    redgw_advance_sub(sub_e, sites)?;
+    red_loc(wqd_e, 1)?;
+    Some(())
+}
+
+/// The serving tick's `(recur (dec q) avg (inc now))`.
+fn redgw_advance_dec(
+    dec_e: &Expr,
+    avg_e: &Expr,
+    inc_e: &Expr,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let dec = red_dn(dec_e, "dec", 1, sites)?;
+    let [q_e] = dec else {
+        return None;
+    };
+    red_loc(q_e, 4)?;
+    red_loc(avg_e, 5)?;
+    redgw_advance_inc(inc_e, sites)
+}
+
+/// The shared `(- wqd wqn)` decay factor.
+fn redgw_advance_sub(sub_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let sub = red_dn(sub_e, "-", 2, sites)?;
+    let [wqd_e, wqn_e] = sub else {
+        return None;
+    };
+    red_loc(wqd_e, 1)?;
+    red_loc(wqn_e, 0)?;
+    Some(())
+}
+
+/// The shared `(inc now)` clock step.
+fn redgw_advance_inc(inc_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let inc = red_dn(inc_e, "inc", 1, sites)?;
+    let [now_e] = inc else {
+        return None;
+    };
+    red_loc(now_e, 6)?;
+    Some(())
+}
+
+/// An arrive assoc value: a local, a literal int, or the one
+/// `(inc q)` queue step.
+#[derive(Clone, Copy)]
+enum RedVal {
+    Loc(usize),
+    Int(i64),
+    IncQ,
+}
+
+/// An arrive `[(assoc st ...) line]` return: the assoc's pairs
+/// after the state local (its site pushed), then the line string.
+fn redgw_ret(
+    e: &Expr,
+    pairs: &[(&str, RedVal)],
+    line: &str,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let Expr::VecLit(pair, None) = e else {
+        return None;
+    };
+    let [assoc_e, line_e] = pair.as_slice() else {
+        return None;
+    };
+    red_str(line_e, line)?;
+    let assoc = red_dn(assoc_e, "assoc", 1 + pairs.len() * 2, sites)?;
+    red_loc(&assoc[0], 11)?;
+    for (chunk, (want_kw, want)) in assoc[1..].chunks_exact(2).zip(pairs.iter()) {
+        red_kw(&chunk[0], want_kw)?;
+        match (want, &chunk[1]) {
+            (RedVal::Loc(slot), v) => red_loc(v, *slot)?,
+            (RedVal::Int(n), v) => red_int(v, *n)?,
+            (RedVal::IncQ, v) => redgw_incq(v, sites)?,
+        }
+    }
+    Some(())
+}
+
+/// The queue `(inc q)` assoc value.
+fn redgw_incq(v: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let inc = red_dn(v, "inc", 1, sites)?;
+    let [q_e] = inc else {
+        return None;
+    };
+    red_loc(q_e, 7)?;
+    Some(())
+}
+
+/// The arrive cond: the averaged `avg` let, the `cap`/`mn`/`mx`
+/// guards, and the `:else` count/rng lets (the two scale globals
+/// thread through by identity; `q`/`avg`/`count`/`rng` rebind in
+/// order at slots 12-16).
+fn redgw_arrive_shape(arity: &Arity, sites: &mut Vec<Arc<DirectCall>>) -> Option<(Var, Var)> {
+    let (scale_var, if1) = redgw_arrive_avg(arity, sites)?;
+    let scale_id = scale_var.id;
+    let els = redgw_arrive_cap(if1, sites)?;
+    let els = redgw_arrive_mn(els, scale_id, sites)?;
+    let els = redgw_arrive_mx(els, scale_id, sites)?;
+    let if5 = redgw_arrive_car(els, scale_id, sites)?;
+    let rnglet = redgw_arrive_cpa(if5, sites)?;
+    let (mod_var, if6) = redgw_arrive_rng(rnglet, sites)?;
+    redgw_arrive_draw(if6, mod_var.id, sites)?;
+    Some((scale_var, mod_var))
+}
+
+/// The arrive params plus the averaged-`avg` let (slots: the
+/// eleven keys at 0-10, `st` at 11, the lets below).
+fn redgw_arrive_avg<'e>(
+    arity: &'e Arity,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(Var, &'e Expr)> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    let [map_pat] = arity.fixed.as_slice() else {
+        return None;
+    };
+    let Pattern::Map(mp) = map_pat else {
+        return None;
+    };
+    redgw_keys(
+        mp,
+        &[
+            "wqn", "wqd", "mn", "mx", "pn", "pd", "cap", "q", "avg", "count", "rng",
+        ],
+    )?;
+    let [lete] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::Let { bindings, body } = lete else {
+        return None;
+    };
+    let [(avg_pat, avg_init)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(avg_pat, Pattern::Symbol(_)) {
+        return None;
+    }
+    let scale_var = redgw_arrive_avg_init(avg_init, sites)?;
+    let [if1] = body.as_slice() else {
+        return None;
+    };
+    Some((scale_var, if1))
+}
+
+/// The averaged `avg`: `(quot (+ (* avg (- wqd wqn)) (* wqn q
+/// SCALE)) wqd)` (binds the scale global).
+fn redgw_arrive_avg_init(avg_init: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let quot = red_dn(avg_init, "quot", 2, sites)?;
+    let [add_e, wqd_e] = quot else {
+        return None;
+    };
+    let add = red_dn(add_e, "+", 2, sites)?;
+    let [mul_e, wqs_e] = add else {
+        return None;
+    };
+    redgw_arrive_decayed(mul_e, sites)?;
+    let scale_var = redgw_arrive_queued(wqs_e, sites)?;
+    red_loc(wqd_e, 1)?;
+    Some(scale_var)
+}
+
+/// The decayed `(* avg (- wqd wqn))` half.
+fn redgw_arrive_decayed(mul_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let mul = red_dn(mul_e, "*", 2, sites)?;
+    let [avg_e, sub_e] = mul else {
+        return None;
+    };
+    red_loc(avg_e, 8)?;
+    let sub = red_dn(sub_e, "-", 2, sites)?;
+    let [wqd_e, wqn_e] = sub else {
+        return None;
+    };
+    red_loc(wqd_e, 1)?;
+    red_loc(wqn_e, 0)?;
+    Some(())
+}
+
+/// The queued `(* wqn q SCALE)` half (binds the scale global).
+fn redgw_arrive_queued(wqs_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let wqs = red_dn(wqs_e, "*", 3, sites)?;
+    let [wqn_e, q_e, scale_e] = wqs else {
+        return None;
+    };
+    red_loc(wqn_e, 0)?;
+    red_loc(q_e, 7)?;
+    let Expr::Global(scale_var) = scale_e else {
+        return None;
+    };
+    Some(scale_var.clone())
+}
+
+/// The `(= q cap)` guard plus its DROP return.
+fn redgw_arrive_cap<'e>(ife: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    let eq = red_dn(test, "=", 2, sites)?;
+    let [q_e, cap_e] = eq else {
+        return None;
+    };
+    red_loc(q_e, 7)?;
+    red_loc(cap_e, 6)?;
+    redgw_ret(
+        then,
+        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
+        "DROP",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The `(< avg (* mn SCALE))` guard plus its ENQUEUE return.
+fn redgw_arrive_mn<'e>(
+    els: &'e Expr,
+    scale_id: u64,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = els else {
+        return None;
+    };
+    let lt = red_dn(test, "<", 2, sites)?;
+    let [avg_e, mns_e] = lt else {
+        return None;
+    };
+    red_loc(avg_e, 12)?;
+    let mns = red_dn(mns_e, "*", 2, sites)?;
+    let [mn_e, s_e] = mns else {
+        return None;
+    };
+    red_loc(mn_e, 2)?;
+    redgw_global(s_e, scale_id)?;
+    redgw_ret(
+        then,
+        &[
+            ("avg", RedVal::Loc(12)),
+            ("q", RedVal::IncQ),
+            ("count", RedVal::Int(0)),
+        ],
+        "ENQUEUE",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The `(>= avg (* mx SCALE))` guard plus its DROP return.
+fn redgw_arrive_mx<'e>(
+    els: &'e Expr,
+    scale_id: u64,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = els else {
+        return None;
+    };
+    let ge = red_dn(test, ">=", 2, sites)?;
+    let [avg_e, mxs_e] = ge else {
+        return None;
+    };
+    red_loc(avg_e, 12)?;
+    let mxs = red_dn(mxs_e, "*", 2, sites)?;
+    let [mx_e, s_e] = mxs else {
+        return None;
+    };
+    red_loc(mx_e, 3)?;
+    redgw_global(s_e, scale_id)?;
+    redgw_ret(
+        then,
+        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
+        "DROP",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The `:else` count/a/r let.
+fn redgw_arrive_car<'e>(
+    els: &'e Expr,
+    scale_id: u64,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = els else {
+        return None;
+    };
+    red_kw(test, "else")?;
+    if !matches!(els.as_ref(), Expr::Literal(Value::Nil)) {
+        return None;
+    }
+    let Expr::Let { bindings, body } = then.as_ref() else {
+        return None;
+    };
+    let [(cp, ci), (ap, ai), (rp, ri)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(cp, Pattern::Symbol(_))
+        || !matches!(ap, Pattern::Symbol(_))
+        || !matches!(rp, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    redgw_arrive_count(ci, sites)?;
+    redgw_arrive_a(ai, scale_id, sites)?;
+    redgw_arrive_r(ri, scale_id, sites)?;
+    let [if5] = body.as_slice() else {
+        return None;
+    };
+    Some(if5)
+}
+
+/// The `:else` `(inc count)` and `(- avg (* mn SCALE))` lets.
+fn redgw_arrive_count(ci: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let inc = red_dn(ci, "inc", 1, sites)?;
+    let [count_e] = inc else {
+        return None;
+    };
+    red_loc(count_e, 9)?;
+    Some(())
+}
+
+fn redgw_arrive_a(ai: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let sub = red_dn(ai, "-", 2, sites)?;
+    let [avg_e, mns_e] = sub else {
+        return None;
+    };
+    red_loc(avg_e, 12)?;
+    let mns = red_dn(mns_e, "*", 2, sites)?;
+    let [mn_e, s_e] = mns else {
+        return None;
+    };
+    red_loc(mn_e, 2)?;
+    redgw_global(s_e, scale_id)?;
+    Some(())
+}
+
+/// The `:else` `(* (- mx mn) SCALE)` let.
+fn redgw_arrive_r(ri: &Expr, scale_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let rstar = red_dn(ri, "*", 2, sites)?;
+    let [mm_e, s_e] = rstar else {
+        return None;
+    };
+    let mm = red_dn(mm_e, "-", 2, sites)?;
+    let [mx_e, mn_e] = mm else {
+        return None;
+    };
+    red_loc(mx_e, 3)?;
+    red_loc(mn_e, 2)?;
+    redgw_global(s_e, scale_id)?;
+    Some(())
+}
+
+/// The `(>= (* count pn a) (* pd r))` guard plus its DROP return.
+fn redgw_arrive_cpa<'e>(if5: &'e Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::If { test, then, els } = if5 else {
+        return None;
+    };
+    let ge = red_dn(test, ">=", 2, sites)?;
+    let [cpa_e, pdr_e] = ge else {
+        return None;
+    };
+    redgw_cpa(cpa_e, sites)?;
+    redgw_pdr(pdr_e, sites)?;
+    redgw_ret(
+        then,
+        &[("avg", RedVal::Loc(12)), ("count", RedVal::Int(0))],
+        "DROP",
+        sites,
+    )?;
+    Some(els)
+}
+
+/// The shared `(* count pn a)` and `(* pd r)` products.
+fn redgw_cpa(cpa_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let cpa = red_dn(cpa_e, "*", 3, sites)?;
+    let [count_e, pn_e, a_e] = cpa else {
+        return None;
+    };
+    red_loc(count_e, 13)?;
+    red_loc(pn_e, 4)?;
+    red_loc(a_e, 14)?;
+    Some(())
+}
+
+fn redgw_pdr(pdr_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let pdr = red_dn(pdr_e, "*", 2, sites)?;
+    let [pd_e, r_e] = pdr else {
+        return None;
+    };
+    red_loc(pd_e, 5)?;
+    red_loc(r_e, 15)?;
+    Some(())
+}
+
+/// The rng let: `(mod (+ (* 1103515245 rng) 12345) MOD)` (binds
+/// the mod global).
+fn redgw_arrive_rng<'e>(
+    rnglet: &'e Expr,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(Var, &'e Expr)> {
+    let Expr::Let { bindings, body } = rnglet else {
+        return None;
+    };
+    let [(rp, ri)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(rp, Pattern::Symbol(_)) {
+        return None;
+    }
+    let modu = red_dn(ri, "mod", 2, sites)?;
+    let [add_e, mod_e] = modu else {
+        return None;
+    };
+    redgw_arrive_lcg(add_e, sites)?;
+    let Expr::Global(mod_var) = mod_e else {
+        return None;
+    };
+    let [if6] = body.as_slice() else {
+        return None;
+    };
+    Some((mod_var.clone(), if6))
+}
+
+/// The LCG `(+ (* 1103515245 rng) 12345)` step.
+fn redgw_arrive_lcg(add_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let add = red_dn(add_e, "+", 2, sites)?;
+    let [g_e, c_e] = add else {
+        return None;
+    };
+    let gstar = red_dn(g_e, "*", 2, sites)?;
+    let [lcg_e, rng_e] = gstar else {
+        return None;
+    };
+    red_int(lcg_e, 1103515245)?;
+    red_loc(rng_e, 10)?;
+    red_int(c_e, 12345)?;
+    Some(())
+}
+
+/// The final draw: `(< (* rng (- (* pd r) (* count pn a)))
+/// (* MOD pn a))` plus the DROP/ENQUEUE returns.
+fn redgw_arrive_draw(if6: &Expr, mod_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::If { test, then, els } = if6 else {
+        return None;
+    };
+    let lt = red_dn(test, "<", 2, sites)?;
+    let [l_e, r_e] = lt else {
+        return None;
+    };
+    redgw_draw_left(l_e, sites)?;
+    redgw_draw_right(r_e, mod_id, sites)?;
+    redgw_ret(
+        then,
+        &[
+            ("avg", RedVal::Loc(12)),
+            ("count", RedVal::Int(0)),
+            ("rng", RedVal::Loc(16)),
+        ],
+        "DROP",
+        sites,
+    )?;
+    redgw_ret(
+        els,
+        &[
+            ("avg", RedVal::Loc(12)),
+            ("q", RedVal::IncQ),
+            ("count", RedVal::Loc(13)),
+            ("rng", RedVal::Loc(16)),
+        ],
+        "ENQUEUE",
+        sites,
+    )
+}
+
+/// The draw's `(* rng (- (* pd r) (* count pn a)))` half.
+fn redgw_draw_left(l_e: &Expr, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let lstar = red_dn(l_e, "*", 2, sites)?;
+    let [rng_e, diff_e] = lstar else {
+        return None;
+    };
+    red_loc(rng_e, 16)?;
+    let diff = red_dn(diff_e, "-", 2, sites)?;
+    let [pdr_e, cpa_e] = diff else {
+        return None;
+    };
+    redgw_pdr(pdr_e, sites)?;
+    redgw_cpa(cpa_e, sites)?;
+    Some(())
+}
+
+/// The draw's `(* MOD pn a)` half.
+fn redgw_draw_right(r_e: &Expr, mod_id: u64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let mpa = red_dn(r_e, "*", 3, sites)?;
+    let [m_e, pn_e, a_e] = mpa else {
+        return None;
+    };
+    redgw_global(m_e, mod_id)?;
+    red_loc(pn_e, 4)?;
+    red_loc(a_e, 14)?;
+    Some(())
+}
+
+/// A global pinned to its resolved id.
+fn redgw_global(e: &Expr, want: u64) -> Option<()> {
+    let Expr::Global(v) = e else {
+        return None;
+    };
+    if v.id == want { Some(()) } else { None }
+}
+
+/// A RED-gateway reduce's run-time callee match: the bypassed
+/// sites plus the two scale globals.
+struct RedMatch {
+    sites: Vec<crate::vm_ops::Site>,
+    scale: Var,
+    m: Var,
+}
+
+/// Resolve the driver's callee globals against the current roots
+/// and shape-check their bodies (see [`redgw_advance_shape`],
+/// [`redgw_arrive_shape`]).
+fn redgw_match_callees(ev: &mut Evaluator, advance: &Var, arrive: &Var) -> Option<RedMatch> {
+    let adv_root = ev.deref_var_cached(advance.id, &advance.sym);
+    let adv_c = crate::ext::as_closure(&adv_root)?;
+    if adv_c.conveyed.is_some() || adv_c.arities.len() != 1 {
+        return None;
+    }
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    redgw_advance_shape(&adv_c.arities[0], &mut sites)?;
+    let arr_root = ev.deref_var_cached(arrive.id, &arrive.sym);
+    let arr_c = crate::ext::as_closure(&arr_root)?;
+    if arr_c.conveyed.is_some() || arr_c.arities.len() != 1 {
+        return None;
+    }
+    let (scale, m) = redgw_arrive_shape(&arr_c.arities[0], &mut sites)?;
+    Some(RedMatch {
+        sites: sites.into_iter().map(crate::vm_ops::Site::new).collect(),
+        scale,
+        m,
+    })
+}
+
+/// Match `(reduce DRIVER INIT COLL)` over the RED driver (see
+/// [`redgw_driver_shape`]).
+fn redgw_shape(call: &DirectCall) -> Option<RedGw> {
+    let ([f, _init, _coll], Some("reduce")) =
+        (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let Expr::Fn(fun) = f else {
+        return None;
+    };
+    let (advance_var, arrive_var, conj) = redgw_driver_shape(fun)?;
+    Some(RedGw {
+        advance_var,
+        arrive_var,
+        conj,
+    })
 }
 
 /// A some-compare operand: a destructure part, an outer local, a
@@ -6821,6 +16866,10 @@ static SOME_COMPARE_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 #[cfg(test)]
 static SOME_COMPARE_INT_ITEMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Fused face-bounds sites compiled (test-only firing witness).
+#[cfg(test)]
+static FACE_BOUNDS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Fused map-kv some sites compiled (test-only firing witness).
 #[cfg(test)]
 static SOME_MAP_KV_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -6828,6 +16877,87 @@ static SOME_MAP_KV_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Fused map-str mapv sites compiled (test-only firing witness).
 #[cfg(test)]
 static MAPV_MAP_STR_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused probe-table lets compiled (test-only firing witness).
+#[cfg(test)]
+static TABLE_PROBES_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused matrix-row loops compiled (test-only firing witness).
+#[cfg(test)]
+static MAT_ROW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Memoized recursions compiled (test-only firing witness).
+#[cfg(test)]
+static MEMO_REC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused backtracking searches compiled (test-only firing witness).
+#[cfg(test)]
+static NQ_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native backtracking runs executed (test-only runtime witness).
+#[cfg(test)]
+static NQ_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused kd-visit range searches compiled (test-only witness).
+#[cfg(test)]
+static KD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native kd-visit runs executed (test-only runtime witness).
+#[cfg(test)]
+static KD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused partition builds compiled (test-only witness).
+#[cfg(test)]
+static PT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native partition runs executed (test-only runtime witness:
+/// firing compiles the hook, running proves the driver).
+#[cfg(test)]
+static PT_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused accumulates compiled (test-only witness).
+#[cfg(test)]
+static BWACC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native accumulate runs executed (test-only runtime witness).
+#[cfg(test)]
+static BWACC_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused RED-gateway reduces compiled (test-only witness).
+#[cfg(test)]
+static REDGW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native RED-gateway walks executed (test-only runtime witness).
+#[cfg(test)]
+static REDGW_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Fused BFS loops compiled (test-only witness).
+#[cfg(test)]
+static BFS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Fused level-order queue loops compiled (test-only witness).
+#[cfg(test)]
+static TSLEVEL_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native level-order drains executed (test-only runtime witness).
+#[cfg(test)]
+static TSLEVEL_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Fused preorder tree builds compiled (test-only witness).
+#[cfg(test)]
+static TSBUILD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native preorder builds executed (test-only runtime witness).
+#[cfg(test)]
+static TSBUILD_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fused xis compiled (test-only witness).
+#[cfg(test)]
+static BWXIS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Native xis runs executed (test-only runtime witness).
+#[cfg(test)]
+static BWXIS_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fused doseq-print loops compiled (test-only firing witness).
 #[cfg(test)]
@@ -7690,6 +17820,469 @@ fn cmp_parts(
         )?);
     }
     Ok(())
+}
+
+/// A BFS loop (see `try_bfs_loop`), with the queue at lexical
+/// index `q`. Every direct call in the shape joins `sites`, so a
+/// rebound core op falls back.
+/// A level-order queue loop's matched parts (see [`try_ts_level`]).
+struct TsLevel<'e> {
+    q_init: &'e Expr,
+    acc_init: &'e Expr,
+    tomb: Value,
+    sites: Vec<Arc<DirectCall>>,
+}
+
+/// Match `(loop [q Q acc A] (if (empty? q) acc (let [u (peek q)]
+/// (if (nil? u) (recur (pop q) (conj acc TOMB)) (recur (conj
+/// (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))`
+/// with `q`/`acc`/`u` consecutive at `base` (every direct call
+/// joins `sites`, so a rebound core op falls back).
+fn ts_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    base: usize,
+) -> Option<TsLevel<'e>> {
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = ts_head(bindings, body, base, &mut sites)?;
+    let inner = ts_peek(head.inner, base, &mut sites)?;
+    let (drop, node) = ts_nil(inner, base, &mut sites)?;
+    let tomb = ts_drop(drop, base, &mut sites)?;
+    ts_node(node, base, &mut sites)?;
+    Some(TsLevel {
+        q_init: head.q_init,
+        acc_init: head.acc_init,
+        tomb,
+        sites,
+    })
+}
+
+/// A level-order loop's head: the two plain bindings plus the
+/// `(empty? q)` exit to `acc`.
+struct TsHead<'e> {
+    q_init: &'e Expr,
+    acc_init: &'e Expr,
+    inner: &'e Expr,
+}
+
+fn ts_head<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<TsHead<'e>> {
+    let [(qp, q_init), (ap, acc_init)] = bindings else {
+        return None;
+    };
+    if !matches!(qp, Pattern::Symbol(_)) || !matches!(ap, Pattern::Symbol(_)) {
+        return None;
+    }
+    let [ife] = body else {
+        return None;
+    };
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    let empty = core_call(test, "empty?", 1)?;
+    sites.push(site_of(empty));
+    // `core_call` pinned one arg.
+    let q_e = &empty.args[0];
+    if fill_local(q_e)? != base || fill_local(then)? != base + 1 {
+        return None;
+    }
+    Some(TsHead {
+        q_init,
+        acc_init,
+        inner: els,
+    })
+}
+
+/// The peek let: `(let [u (peek q)] ?)`.
+fn ts_peek<'e>(inner: &'e Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+    let Expr::Let { bindings, body } = inner else {
+        return None;
+    };
+    let [(up, peek_e)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(up, Pattern::Symbol(_)) {
+        return None;
+    }
+    let peek = core_call(peek_e, "peek", 1)?;
+    sites.push(site_of(peek));
+    // `core_call` pinned one arg.
+    let q_e = &peek.args[0];
+    if fill_local(q_e)? != base {
+        return None;
+    }
+    let [ife] = body.as_slice() else {
+        return None;
+    };
+    Some(ife)
+}
+
+/// The `(nil? u)` split into the drop and node recurs.
+fn ts_nil<'e>(
+    ife: &'e Expr,
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<(&'e Expr, &'e Expr)> {
+    let Expr::If { test, then, els } = ife else {
+        return None;
+    };
+    let nilp = core_call(test, "nil?", 1)?;
+    sites.push(site_of(nilp));
+    // `core_call` pinned one arg.
+    let u_e = &nilp.args[0];
+    if fill_local(u_e)? != base + 2 {
+        return None;
+    }
+    Some((then, els))
+}
+
+/// The nil arm: `(recur (pop q) (conj acc TOMB))` (binds the
+/// tombstone literal).
+fn ts_drop(drop: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Value> {
+    let Expr::Recur(args) = drop else {
+        return None;
+    };
+    // Two args: the recur targets this loop, and anything else is
+    // an analyze-time arity error, never a shape.
+    let (pop_e, conj_e) = (&args[0], &args[1]);
+    let pop = core_call(pop_e, "pop", 1)?;
+    sites.push(site_of(pop));
+    // `core_call` pinned one arg.
+    let q_e = &pop.args[0];
+    if fill_local(q_e)? != base {
+        return None;
+    }
+    let conj = core_call(conj_e, "conj", 2)?;
+    sites.push(site_of(conj));
+    // `core_call` pinned two args.
+    let (acc_e, tomb_e) = (&conj.args[0], &conj.args[1]);
+    if fill_local(acc_e)? != base + 1 {
+        return None;
+    }
+    let Expr::Literal(tomb) = tomb_e else {
+        return None;
+    };
+    Some(tomb.clone())
+}
+
+/// The node arm: `(recur (conj (pop q) (nth u 1) (nth u 2))
+/// (conj acc (str (nth u 0))))`.
+fn ts_node(node: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let Expr::Recur(args) = node else {
+        return None;
+    };
+    // Two args: the recur targets this loop, and anything else is
+    // an analyze-time arity error, never a shape.
+    let (q_e, acc_e) = (&args[0], &args[1]);
+    ts_queue_step(q_e, base, sites)?;
+    let conj = core_call(acc_e, "conj", 2)?;
+    sites.push(site_of(conj));
+    // `core_call` pinned two args.
+    let (acc_e, str_e) = (&conj.args[0], &conj.args[1]);
+    if fill_local(acc_e)? != base + 1 {
+        return None;
+    }
+    let str = core_call(str_e, "str", 1)?;
+    sites.push(site_of(str));
+    // `core_call` pinned one arg.
+    let nth_e = &str.args[0];
+    ts_nth(nth_e, base, 0, sites)
+}
+
+/// The node arm's `(conj (pop q) (nth u 1) (nth u 2))` queue step.
+fn ts_queue_step(q_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let conj = core_call(q_e, "conj", 3)?;
+    sites.push(site_of(conj));
+    // `core_call` pinned three args.
+    let (pop_e, l_e, r_e) = (&conj.args[0], &conj.args[1], &conj.args[2]);
+    let pop = core_call(pop_e, "pop", 1)?;
+    sites.push(site_of(pop));
+    // `core_call` pinned one arg.
+    let q_e = &pop.args[0];
+    if fill_local(q_e)? != base {
+        return None;
+    }
+    ts_nth(l_e, base, 1, sites)?;
+    ts_nth(r_e, base, 2, sites)
+}
+
+/// An `(nth u IDX)` child/value read.
+fn ts_nth(nth_e: &Expr, base: usize, idx: i64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let nth = core_call(nth_e, "nth", 2)?;
+    sites.push(site_of(nth));
+    // `core_call` pinned two args.
+    let (u_e, idx_e) = (&nth.args[0], &nth.args[1]);
+    if fill_local(u_e)? != base + 2 {
+        return None;
+    }
+    if matches!(idx_e, Expr::Literal(Value::Int(n)) if *n == idx) {
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// A preorder tree build's matched parts (see [`ts_build_shape`]).
+struct TsBuild {
+    sites: Vec<Arc<DirectCall>>,
+    self_var: Var,
+    static_var: Var,
+}
+
+/// Match `(fn [toks pos] (if (= (nth toks pos) "#") [nil (inc
+/// pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (SELF
+/// toks (inc pos)) [r p2] (SELF toks p1)] [[v l r] p2])))` with
+/// the params at `base` (every direct call joins `sites`, so a
+/// rebound core op falls back; the two self-calls name one var).
+fn ts_build_shape(arity: &Arity, base: usize) -> Option<TsBuild> {
+    if arity.rest.is_some() {
+        return None;
+    }
+    if arity.fixed.len() != 2 || !arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_))) {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Expr::If { test, then, els } = body else {
+        return None;
+    };
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    ts_build_null(test, then, base, &mut sites)?;
+    let (self_var, static_var) = ts_build_node(els, base, &mut sites)?;
+    Some(TsBuild {
+        sites,
+        self_var,
+        static_var,
+    })
+}
+
+/// The null arm: `(= (nth toks pos) "#")` plus `[nil (inc pos)]`.
+fn ts_build_null(
+    test: &Expr,
+    then: &Expr,
+    base: usize,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let eq = core_call(test, "=", 2)?;
+    sites.push(site_of(eq));
+    // `core_call` pinned two args.
+    let (nth_e, hash_e) = (&eq.args[0], &eq.args[1]);
+    ts_build_nth(nth_e, base, sites)?;
+    if !matches!(hash_e, Expr::Literal(Value::Str(s)) if s.as_ref() == "#") {
+        return None;
+    }
+    let Expr::VecLit(pair, None) = then else {
+        return None;
+    };
+    let [nil_e, inc_e] = pair.as_slice() else {
+        return None;
+    };
+    if !matches!(nil_e, Expr::Literal(Value::Nil)) {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    sites.push(site_of(inc));
+    // `core_call` pinned one arg.
+    let pos_e = &inc.args[0];
+    if fill_local(pos_e)? != base + 1 {
+        return None;
+    }
+    Some(())
+}
+
+/// An `(nth toks pos)` token read.
+fn ts_build_nth(nth_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+    let nth = core_call(nth_e, "nth", 2)?;
+    sites.push(site_of(nth));
+    // `core_call` pinned two args.
+    let (toks_e, pos_e) = (&nth.args[0], &nth.args[1]);
+    if fill_local(toks_e)? != base || fill_local(pos_e)? != base + 1 {
+        return None;
+    }
+    Some(())
+}
+
+/// The node arm: the parse plus the two self-calls (binds the
+/// self var and the static head var).
+fn ts_build_node(els: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<(Var, Var)> {
+    let Expr::Let { bindings, body } = els else {
+        return None;
+    };
+    let [(vp, parse_e), (lp, left_e), (rp, right_e)] = bindings.as_slice() else {
+        return None;
+    };
+    if !matches!(vp, Pattern::Symbol(_)) {
+        return None;
+    }
+    redgw_pair(lp)?;
+    redgw_pair(rp)?;
+    let static_var = ts_build_parse(parse_e, base, sites)?;
+    let self_var = ts_build_left(left_e, base, sites)?;
+    ts_build_right(right_e, base, &self_var, sites)?;
+    let [ret] = body.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(pair, None) = ret else {
+        return None;
+    };
+    let [node_e, p2_e] = pair.as_slice() else {
+        return None;
+    };
+    let Expr::VecLit(node, None) = node_e else {
+        return None;
+    };
+    let [v_e, l_e, r_e] = node.as_slice() else {
+        return None;
+    };
+    if fill_local(v_e)? != base + 2
+        || fill_local(l_e)? != base + 3
+        || fill_local(r_e)? != base + 5
+        || fill_local(p2_e)? != base + 6
+    {
+        return None;
+    }
+    Some((self_var, static_var))
+}
+
+/// The `(Long/parseLong (nth toks pos))` value (binds the static
+/// head var).
+fn ts_build_parse(parse_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let Expr::Invoke { head, args, .. } = parse_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    if var.sym.namespace() != Some("clojure.core") || var.sym.name() != "__static*" {
+        return None;
+    }
+    let [class_e, member_e, nth_e] = args.as_slice() else {
+        return None;
+    };
+    // The quotes always hold strings (see `static_call`):
+    // anything else fails the class check like a foreign static.
+    let (class, member) = (str_const(class_e), str_const(member_e));
+    if class.as_deref() != Some("java.lang.Long") || member.as_deref() != Some("parseLong") {
+        return None;
+    }
+    ts_build_nth(nth_e, base, sites)?;
+    Some(var.clone())
+}
+
+/// The left self-call: `(SELF toks (inc pos))` (binds SELF).
+fn ts_build_left(left_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+    let Expr::Invoke { head, args, .. } = left_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    let [toks_e, inc_e] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(toks_e)? != base {
+        return None;
+    }
+    let inc = core_call(inc_e, "inc", 1)?;
+    sites.push(site_of(inc));
+    // `core_call` pinned one arg.
+    let pos_e = &inc.args[0];
+    if fill_local(pos_e)? != base + 1 {
+        return None;
+    }
+    Some(var.clone())
+}
+
+/// The right self-call: `(SELF toks p1)` over the same var.
+fn ts_build_right(
+    right_e: &Expr,
+    base: usize,
+    self_var: &Var,
+    sites: &mut Vec<Arc<DirectCall>>,
+) -> Option<()> {
+    let _ = sites;
+    let Expr::Invoke { head, args, .. } = right_e else {
+        return None;
+    };
+    let Expr::Global(var) = head.as_ref() else {
+        return None;
+    };
+    if var.id != self_var.id {
+        return None;
+    }
+    let [toks_e, p1_e] = args.as_slice() else {
+        return None;
+    };
+    if fill_local(toks_e)? != base || fill_local(p1_e)? != base + 4 {
+        return None;
+    }
+    Some(())
+}
+
+fn bfs_shape<'e>(bindings: &'e [(Pattern, Expr)], body: &'e [Expr], q: usize) -> Option<Bfs<'e>> {
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = bfs_head(bindings, body, q, &mut sites)?;
+    let adj = step_adj(head.red, head.q, head.d, head.u, &mut sites)?;
+    if fill_local(adj)? >= q {
+        return None;
+    }
+    Some(Bfs {
+        q_init: head.q_init,
+        d_init: head.d_init,
+        adj,
+        sites,
+    })
+}
+
+/// A DP fill-row loop (see `try_fill_row`), with the
+/// loop counter at lexical index `j` (`v` and `c` take the next
+/// two): a one-based counter filling a vector cell by cell with a
+/// `cond` over the pattern character. Every direct call in the
+/// shape joins `sites`, so a rebound core op falls back.
+fn fill_row_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    j: usize,
+) -> Option<FillRow<'e>> {
+    let c = j + 2;
+    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let head = fill_row_head(bindings, body, j, &mut sites)?;
+    let step = fill_row_step(head.step, j, head.v, &mut sites)?;
+    let star = fill_row_star(step.val, j, head.v, c, &mut sites)?;
+    let tail = fill_row_tail(star.rest, j, star.dp_idx, c, &mut sites)?;
+    let inner = [j, head.v, c, star.g1, tail.g2];
+    let pat_idx = fill_local(step.pat)?;
+    if inner.contains(&pat_idx) || pat_idx == star.dp_idx || inner.contains(&star.dp_idx) {
+        return None;
+    }
+    if fill_refs_inner(head.m, &inner) {
+        return None;
+    }
+    let text = match tail.t {
+        Expr::Local(_) => {
+            if fill_refs_inner(tail.t, &inner) {
+                return None;
+            }
+            None
+        }
+        _ => Some(fill_row_text(tail.t, &inner, &mut sites)?),
+    };
+    Some(FillRow {
+        seed: head.seed,
+        m: head.m,
+        pat: step.pat,
+        dp: star.dp,
+        t: tail.t,
+        text,
+        star: star.star,
+        q: tail.q,
+        sites,
+    })
 }
 
 /// Evaluate a `recur`'s operands (in order) and write the target
@@ -8982,6 +19575,134 @@ mod tests {
     }
 
     #[test]
+    fn update_reduce_fuses_paired_buffers() {
+        // `(reduce (fn [[a b] r] (if test [(assoc a r va) (assoc b
+        // r vb)] [a b])) [a0 b0] idxs)` folds over flat value
+        // buffers; near-misses and exotic inputs run the ordinary
+        // call with the same values. The seed rows bind outside the
+        // reduce: only locals and literals fuse.
+        let mut eval = crate::boot();
+        for src in [
+            // Match: buffers take then keep.
+            "(= (let [nt [1 1] a0 [0 0] b0 [[0 0] [2 2]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[1 0] [2 [2 2]]])",
+            // Match: compare operands swapped.
+            "(= (let [nt [1 1] a0 [0 0] b0 [[2 2] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare (nth b r) nt)) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[1 0] [2 [0 0]]])",
+            // Match: bound nt of unequal length (slow compare).
+            "(= (let [nt [1 1 1] a0 [0 0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[1 1] [2 2]])",
+            // Match: empty idxs keeps the seed.
+            "(= (let [nt [1 1] a0 [0 0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [])) [[0 0] [[0 0] [0 0]]])",
+            // Match: short a switches to values, then keeps twice.
+            "(= (let [nt [1 1] a0 [0] b0 [[0 0] [2 2] [3 3]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 1 2])) [[9] [8 [2 2] [3 3]]])",
+            // Match: short a switches to values, then extends.
+            "(= (let [nt [1 1] a0 [0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 1])) [[9 9] [8 8]])",
+            // Match: scalar inits decline the walk, run plain.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [0 0] [])) [0 0])",
+            // Match: all keeps leave the buffers alone.
+            "(= (let [nt [0 0] a0 [0 0] b0 [[0 0] [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0 1])) [[0 0] [[0 0] [0 0]]])",
+            // Match: string rows (slow compare, values cloned).
+            "(= (let [nt [\"b\"] a0 [\"a\" \"a\"] b0 [[\"a\"] [\"c\"]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r \"x\") (assoc b r \"y\")] [a b])) [a0 b0] [0 1])) [[\"x\" \"a\"] [\"y\" [\"c\"]]])",
+            // Match: outer-local write values.
+            "(= (let [nt [1 1] x 1 y 2 a0 [0 0] b0 [[0 0] [2 2]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r x) (assoc b r y)] [a b])) [a0 b0] [0 1])) [[1 0] [2 [2 2]]])",
+            // Decline: named fn (analyzes to LetFn, not Fn).
+            "(= (reduce (fn up [[a b] r] (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: rest param.
+            "(= (reduce (fn [[a b] r & _] (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: scalar acc param.
+            "(= (reduce (fn [s r] (if (pos? r) (inc s) s)) 0 [1 0]) 1)",
+            // Decline: destructured r param.
+            "(= (reduce (fn [[a b] [r]] (if true [(assoc a r 9) b] [a b])) [[0 0] [0]] [[0]]) [[9 0] [0]])",
+            // Decline: multi-form body.
+            "(= (reduce (fn [[a b] r] r (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: non-if body.
+            "(= (reduce (fn [[a b] r] [(assoc a r 9) b]) [[0 0] [0]] [0]) [[9 0] [0]])",
+            // Decline: test is not pos?.
+            "(= (reduce (fn [[a b] r] (if (> r 0) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[0 0] [[0 0]]])",
+            // Decline: compare over two nths.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare (nth a r) (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[[1 1]] [[0 0]]] [0]) [[9] [8]])",
+            // Decline: compare over no nth.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare 1 2)) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[0 0] [[0 0]]])",
+            // Decline: nth over the wrong slots.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare [1 1] (nth a r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[[0 0] [0 0]] [[0 0] [0 0]]] [0 1]) [[9 9] [8 8]])",
+            // Decline: nt reads a param (compare is -1, keeps).
+            "(= (reduce (fn [[a b] r] (if (pos? (compare a (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[[1 1]] [[0 0]]] [0]) [[[1 1]] [[0 0]]])",
+            // Decline: nt reads a global.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare + (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] []) [[0 0] [[0 0]]])",
+            // Decline: take arm keeps instead.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [a b] [a b])) [[0 0] [[0 0]]] [0])) [[0 0] [[0 0]]])",
+            // Decline: take arm assocs one row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) b] [a b])) [[0 0] [[0 0]]] [0])) [[9 0] [[0 0]]])",
+            // Decline: take arm assocs the wrong row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc b r 1) (assoc b r 2)] [a b])) [[0 0] [[0 0]]] [0])) [[1] [2]])",
+            // Decline: take value reads a param.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r r) (assoc b r 2)] [a b])) [[0 0] [[0 0]]] [0])) [[0 0] [2]])",
+            // Decline: take index is not r.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a 0 1) (assoc b r 2)] [a b])) [[0 0] [[0 0]]] [0])) [[1 0] [2]])",
+            // Decline: take arm is not a pair.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) a [a b])) [[0 0] [[0 0]]] [0])) [0 0])",
+            // Decline: take arm holds one row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9)] [a b])) [[0 0] [[0 0]]] [0])) [[9 0]])",
+            // Decline: keep arm drops a row.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a a])) [[0 0] [[0 0]]] [0])) [[9 0] [8]])",
+            // Decline: keep arm swaps the rows.
+            "(= (let [nt [0 0]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [b a])) [[0 0] [[0 0]]] [0])) [[[0 0]] [0 0]])",
+            // Decline: keep arm is not a pair.
+            "(= (let [nt [0 0]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] a)) [[0 0] [[0 0]]] [0])) [0 0])",
+            // Decline: keep arm holds three rows.
+            "(= (let [nt [0 0]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b b])) [[0 0] [[0 0]]] [0])) [[0 0] [[0 0]] [[0 0]]])",
+            // Decline: seed is not a pair.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [0 0 0] [])) [0 0 0])",
+            // Decline: seed is not a vector.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) 0 [])) 0)",
+            // Decline: seed rows are inline literals.
+            "(= (let [nt [1 1]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0] [2 2]]] [0 1])) [[9 0] [8 [2 2]]])",
+            // Decline: nt is an inline literal.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare [1 1] (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] [0]) [[9 0] [8]])",
+            // Decline: acc pattern binds a rest.
+            "(= (reduce (fn [[a & xs] r] r) [0 0] [5]) 5)",
+            // Decline: acc takes one param.
+            "(= (reduce (fn [x] 42) 0 []) 0)",
+            // Decline: nth over a literal.
+            "(= (reduce (fn [[a b] r] (if (pos? (compare (nth [5] r) (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [[0 0] [[0 0]]] []) [[0 0] [[0 0]]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Map idxs walk entries: the fused body throws exactly like
+        // the source step over a bad index.
+        assert!(
+            eval.eval_source(
+                "(let [nt [1 1] a0 [0] b0 [[0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] {0 0}))"
+            )
+            .is_err()
+        );
+        // A rebound assoc misses the fused sites: the call compiled
+        // fused runs the ordinary code instead.
+        eval.eval_source(
+            "(defn ur2 [nt a0 b0] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 1) (assoc b r 2)] [a b])) [a0 b0] [0]))",
+        )
+        .unwrap();
+        assert_eq!(
+            eval.eval_source(
+                "(= (with-redefs [assoc (fn [c i v] :x)] (ur2 [1 1] [0 0] [[0 0]])) [:x :x])"
+            )
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+        // A scalar row and a negative index throw exactly like the
+        // source steps.
+        for src in [
+            "(let [nt [1 1] a0 [0 0] b0 [0 [0 0]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 1]))",
+            "(let [nt [1 1] a0 [0] b0 [[0 0] [2 2]]] (reduce (fn [[a b] r] (if (pos? (compare nt (nth b r))) [(assoc a r 9) (assoc b r 8)] [a b])) [a0 b0] [0 -1]))",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
     fn reduce_add_map_fuses_sums_over_maps() {
         // `(reduce f init (map fn coll))` walks the coll directly
         // (no map thunk), folding the inlined body per item; the
@@ -9311,6 +20032,443 @@ mod tests {
     }
 
     #[test]
+    fn face_bounds_fuses_grid_summaries() {
+        // The motion_planning bounds shape, verbatim: one grid
+        // pass replaces the per-face scans.
+        let mut eval = crate::boot();
+        let before = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (let [nx 2 ny 3 face [[0 1 1] [0 0 1]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 1 0 1] 1 [0 1 1 2]})",
+            "(= (let [nx 2 ny 2 face [[0 1] [1 0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [j i]) f)] [j i])] (assoc acc f [(apply max (map second cells)) (apply min (map second cells)) (apply max (map first cells)) (apply min (map first cells))]))) {} (range nf))) {0 [1 0 1 0] 1 [1 0 1 0]})",
+            "(= (let [nx 2 ny 2 face [[0 -1] [1 0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 1 0 1] 1 [1 1 0 0]})",
+            "(= (let [nx 3 ny 2 face [[0 1] [1]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 0 0 0] 1 [0 1 0 1]})",
+            "(= (let [nx 2 ny 2 face [[0 1] [1 0]] nf 0] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {})",
+            "(= (let [nx 2 ny 2 face [[0 1] [1 0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= f (get-in face [i j]))] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 1 0 1] 1 [0 1 0 1]})",
+            "(= (with-redefs [min (fn [& xs] -99)] (let [nx 1 ny 1 face [[0]] nf 1] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf)))) {0 [-99 0 -99 0]})",
+            "(= (let [nx 2 ny 2 face [[0 1] 5] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf))) {0 [0 0 0 0] 1 [0 0 1 1]})",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // An empty face throws like `(apply min [])`.
+        assert!(eval
+            .eval_source("(let [nx 1 ny 1 face [[0]] nf 2] (reduce (fn [acc f] (let [cells (for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])] (assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]))) {} (range nf)))")
+            .is_err());
+        let after = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "face-bounds shape never fused");
+    }
+
+    /// The canonical face-bounds summaries over `cells`.
+    const FACE_CELLS4_277: &str = "[(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells)) (apply max (map second cells))]";
+    /// The canonical face-bounds comprehension.
+    const FACE_FOR_277: &str =
+        "(for [i (range nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])";
+
+    /// A face-bounds reduce skeleton with an empty range (the step
+    /// never runs, so near-miss shapes decline statically and answer
+    /// `{}`).
+    fn face_probe_277(rfn: &str, range: &str) -> String {
+        format!("(= (let [nx 1 ny 1 face [[0]] nf 0] (reduce {rfn} {{}} {range})) {{}})")
+    }
+
+    /// A face-bounds step skeleton over the canonical summaries.
+    fn face_step_277(params: &str, for_form: &str, assoc: &str) -> String {
+        format!("(fn [{params}] (let [cells {for_form}] {assoc}))")
+    }
+
+    /// A face-bounds step with custom specs.
+    fn face_specs_277(s0: &str, s1: &str, s2: &str, s3: &str) -> String {
+        format!("(assoc acc f [{s0} {s1} {s2} {s3}])")
+    }
+
+    /// A hand-written keep nest over the canonical ranges (the `for`
+    /// macro cannot spell guard near-misses).
+    fn face_keep_277(body: &str, skip: &str) -> String {
+        format!("(mapcat (fn [i] (__for-keep* (fn [j] {body}) (range ny) {skip})) (range nx))")
+    }
+
+    #[test]
+    fn face_bounds_head_step_spec_decline_277() {
+        // Near-miss heads, steps, and summaries decline statically
+        // (an empty range answers `{}` without running the step).
+        let mut eval = crate::boot();
+        let canon = face_step_277(
+            "acc f",
+            FACE_FOR_277,
+            &format!("(assoc acc f {c})", c = FACE_CELLS4_277),
+        );
+        let s = |n: usize, spec: &str| {
+            let mut specs = [
+                "(apply min (map first cells))",
+                "(apply max (map first cells))",
+                "(apply min (map second cells))",
+                "(apply max (map second cells))",
+            ];
+            specs[n] = spec;
+            face_step_277(
+                "acc f",
+                FACE_FOR_277,
+                &face_specs_277(specs[0], specs[1], specs[2], specs[3]),
+            )
+        };
+        for src in [
+            // Head: a two-arg range.
+            face_probe_277(&canon, "(range 0 nf)"),
+            // Step: arities, bodies, and bindings.
+            face_probe_277("(fn [acc] acc)", "(range nf)"),
+            face_probe_277("(fn [[a b] f] f)", "(range nf)"),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] 1 (let [cells {FACE_FOR_277}] (assoc acc f {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277} extra 1] (assoc acc f {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277("(fn [acc f] (let [[a b] 1] 2))", "(range nf)"),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277}] (assoc acc f {c}) 2))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] acc))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] (conj acc f)))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] (assoc acc f)))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!("(fn [acc f] (let [cells {FACE_FOR_277}] (assoc acc f 42)))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &face_step_277(
+                    "acc f",
+                    FACE_FOR_277,
+                    "(assoc acc f [(apply min (map first cells)) (apply max (map first cells)) (apply min (map second cells))])",
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277}] (assoc 42 f {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &format!(
+                    "(fn [acc f] (let [cells {FACE_FOR_277}] (assoc f acc {c})))",
+                    c = FACE_CELLS4_277
+                ),
+                "(range nf)",
+            ),
+            // Summaries: shapes and fn names.
+            face_probe_277(&s(0, "42"), "(range nf)"),
+            face_probe_277(&s(0, "(conj [] 1)"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min)"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min 42)"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (filter odd? cells))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (map first))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (map first [1]))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply + (map first cells))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply 42 (map first cells))"), "(range nf)"),
+            face_probe_277(&s(0, "(apply min (map last cells))"), "(range nf)"),
+            // Summaries over two locals.
+            face_probe_277(
+                &face_step_277(
+                    "acc f",
+                    FACE_FOR_277,
+                    &face_specs_277(
+                        "(apply min (map first cells))",
+                        "(apply max (map first f))",
+                        "(apply min (map second cells))",
+                        "(apply max (map second cells))",
+                    ),
+                ),
+                "(range nf)",
+            ),
+        ] {
+            assert_eq!(
+                eval.eval_source(&src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn face_bounds_nest_guard_roles_decline_277() {
+        // Near-miss nests, guards, and roles decline statically.
+        let mut eval = crate::boot();
+        let assoc = format!("(assoc acc f {c})", c = FACE_CELLS4_277);
+        let step = |for_form: &str| face_step_277("acc f", for_form, &assoc);
+        // The guard's two sides share the `min` global, so the
+        // sentinel matches and the inner near-miss decides.
+        let keep = |body: &str| face_keep_277(body, "min");
+        let guarded = |test: &str, then: &str| keep(&format!("(if {test} {then} min)"));
+        for src in [
+            // Nest: patterns, ranges, and bodies.
+            face_probe_277(
+                &step("(mapcat (fn [[[a b]]] (map (fn [j] [a j]) (range ny))) (range nx))"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i [1] j (range ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (take 1 [1]) j (range ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range 0 nx) j (range ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range nx) j [1] :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range nx) j (take 1 [1]) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step("(for [i (range nx) j (range 0 ny) :when (= (get-in face [i j]) f)] [i j])"),
+                "(range nf)",
+            ),
+            face_probe_277(&step(&keep("1 [i j]")), "(range nf)"),
+            face_probe_277(&step(&keep("[i j]")), "(range nf)"),
+            face_probe_277(
+                &step(&keep("(if (= (get-in face [i j]) f) 42 min)")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&keep("(if (= (get-in face [i j]) f) [i] min)")),
+                "(range nf)",
+            ),
+            // Guard: sentinel mismatches (literal and mixed pairs).
+            face_probe_277(
+                &step(&face_keep_277(
+                    "(if (= (get-in face [i j]) f) [i j] nil)",
+                    "min",
+                )),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&face_keep_277(
+                    "(if (= (get-in face [i j]) f) [i j] 42)",
+                    "42",
+                )),
+                "(range nf)",
+            ),
+            // Guard: test shapes.
+            face_probe_277(&step(&guarded("f", "[i j]")), "(range nf)"),
+            face_probe_277(&step(&guarded("(odd? j)", "[i j]")), "(range nf)"),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i j]) 1)", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= (get-in face [i j]) 42)", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(&step(&guarded("(= f 42)", "[i j]")), "(range nf)"),
+            face_probe_277(&step(&guarded("(= f (get face i))", "[i j]")), "(range nf)"),
+            // Roles: paths and emits.
+            face_probe_277(
+                &step(&guarded("(= f (get-in face))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i]))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [0 j]))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i j]))", "[0 j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i i]))", "[i j]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [i j]))", "[i i]")),
+                "(range nf)",
+            ),
+            face_probe_277(
+                &step(&guarded("(= f (get-in face [f acc]))", "[f acc]")),
+                "(range nf)",
+            ),
+            // Roles: summaries over the accumulator.
+            face_probe_277(
+                &face_step_277(
+                    "acc f",
+                    FACE_FOR_277,
+                    &face_specs_277(
+                        "(apply min (map first acc))",
+                        "(apply max (map first acc))",
+                        "(apply min (map second acc))",
+                        "(apply max (map second acc))",
+                    ),
+                ),
+                "(range nf)",
+            ),
+        ] {
+            assert_eq!(
+                eval.eval_source(&src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A namespaced summary fn declines (over a user-var alias).
+        assert_eq!(
+            eval.eval_source(&format!(
+                "(def mymin277 min) {}",
+                face_probe_277(
+                    &face_step_277(
+                        "acc f",
+                        FACE_FOR_277,
+                        &face_specs_277(
+                            "(apply user/mymin277 (map first cells))",
+                            "(apply max (map first cells))",
+                            "(apply min (map second cells))",
+                            "(apply max (map second cells))",
+                        ),
+                    ),
+                    "(range nf)",
+                ),
+            ))
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn face_bounds_runtime_fallbacks_277() {
+        // Fused shapes with hostile dimensions or grids decline at
+        // runtime; the ordinary path then throws (an empty `cells`
+        // hits `(apply min [])`).
+        let mut eval = crate::boot();
+        let before = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let rfn = face_step_277(
+            "acc f",
+            FACE_FOR_277,
+            &format!("(assoc acc f {c})", c = FACE_CELLS4_277),
+        );
+        for src in [
+            // Non-int dimensions.
+            format!("(let [nx 1 ny 1 face [[0]] nf \"x\"] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx \"x\" ny 1 face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 1 ny \"x\" face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            // A negative bound, an absurd face count, no columns.
+            format!("(let [nx -1 ny 1 face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 1 ny 1 face [[0]] nf 1000001] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 0 ny 1 face [[0]] nf 1] (reduce {rfn} {{}} (range nf)))"),
+            // A scalar grid, and a face id past the table.
+            format!("(let [nx 1 ny 1 face 5 nf 1] (reduce {rfn} {{}} (range nf)))"),
+            format!("(let [nx 1 ny 1 face [[7]] nf 2] (reduce {rfn} {{}} (range nf)))"),
+        ] {
+            assert!(eval.eval_source(&src).is_err(), "{src}");
+        }
+        let after = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "hostile shapes never fused");
+    }
+
+    #[test]
+    fn face_bounds_rebound_fallbacks_277() {
+        // A defined shape fuses once; rebound heads fail the sites,
+        // rebound summary fns fail the fn check, and the ordinary
+        // path answers.
+        let mut eval = crate::boot();
+        let pre = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(&format!(
+            "(defn fbd277 [nf nx ny face] (reduce {} {{}} (range nf)))",
+            face_step_277(
+                "acc f",
+                FACE_FOR_277,
+                &format!("(assoc acc f {c})", c = FACE_CELLS4_277),
+            ),
+        ))
+        .unwrap();
+        let post = super::FACE_BOUNDS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(post > pre, "the defined shape never fused");
+        for src in [
+            "(= (with-redefs [= (fn [& _] true)] (fbd277 1 1 1 [[0]])) {0 [0 0 0 0]})",
+            "(= (with-redefs [min (fn [& _] -99)] (fbd277 1 1 1 [[0]])) {0 [-99 0 -99 0]})",
+            "(= (fbd277 1 1 1 [[0]]) {0 [0 0 0 0]})",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn face_bounds_same_sentinel_matches_shared_consts_277() {
+        // The skip sentinel is the same unique const object (or var);
+        // anything else keeps the ordinary keep.
+        let mut eval = crate::boot();
+        let min = eval.eval_source("min").unwrap().pop().unwrap();
+        let max = eval.eval_source("max").unwrap().pop().unwrap();
+        assert!(matches!(min, Value::Extension(_)));
+        assert!(matches!(max, Value::Extension(_)));
+        assert!(super::face_bounds_same_sentinel(
+            &super::Expr::Literal(min.clone()),
+            &super::Expr::Literal(min.clone()),
+        ));
+        assert!(!super::face_bounds_same_sentinel(
+            &super::Expr::Literal(min),
+            &super::Expr::Literal(max),
+        ));
+        assert!(!super::face_bounds_same_sentinel(
+            &super::Expr::Literal(Value::Int(1)),
+            &super::Expr::Literal(Value::Int(1)),
+        ));
+    }
+
+    #[test]
+    fn face_bounds_emit_assoc_reports_host_errors_277() {
+        // Emission targets a fresh map, so only a hostile coll fails.
+        let mut eval = crate::boot();
+        let key = Value::Int(0);
+        assert!(super::face_bounds_emit_assoc(&mut eval, Value::Int(1), &key, Value::Nil).is_err());
+        assert!(
+            super::face_bounds_emit_assoc(
+                &mut eval,
+                Value::Map(clj_value::new_map()),
+                &key,
+                Value::Nil,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn some_map_kv_searches_maps_borrowed() {
         // `(some (fn [[k v]] (when (= (:kw v) x) k)) m)` walks
         // the map in order without allocating entries.
@@ -9427,6 +20585,2110 @@ mod tests {
     }
 
     #[test]
+    fn table_probes_scan_without_building() {
+        // A let building a geometric table only to probe it scans
+        // the progression per probe instead.
+        let mut eval = crate::boot();
+        let before = super::TABLE_PROBES_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) sub 0] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 2 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (if (= k 0) 9 4))] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 8)",
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 0 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 7 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi dk) hcur qk))))) 7)",
+            "(= (let [q 3 gamma 2 p 7 hi 2 e 9 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi dk) hcur qk))))) 9)",
+            "(= (let [q 2 gamma 2 p 100 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table 99)] (recur (inc k) (+ xi 100) hcur qk))))) 100)",
+            "(= (let [q 3 gamma 1 p 100 hi 1 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) dk hcur qk))))) 2)",
+            "(= (with-redefs [assoc (fn [m k v] :v)] (let [q 2 gamma 2 p 100 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))) 5)",
+            "(= (with-redefs [* (fn [& xs] 7)] (let [q 3 gamma 2 p 100 hi 7 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) dk hcur qk)))))) 2)",
+            "(= (let [q 0 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 42) hcur qk))))) 42)",
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j)))) zzz (count table)] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk) zzz) hcur qk))))) 8)",
+            "(= (let [table (loop [j 0 cur 1 t {}] (if (>= j 5) t (recur (inc j) (rem (* cur 4) 11) (assoc t cur j)))) z 5] (loop [k 0 xi 0 hcur 9 qk 1] (if (>= k 1) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk) z) hcur qk))))) 8)",
+            "(= (let [log (atom [])] [(let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (do (swap! log conj k) hcur))] (recur (inc k) dk hcur qk))))) @log]) [3 [0]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::TABLE_PROBES_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "table-probes shape never fused");
+    }
+
+    #[test]
+    fn matrix_row_folds_lup_steps() {
+        // `(loop [j r] (if (>= j m) r (recur (inc j) (assoc-in
+        // r [i j] (op a (op2 b f))))))` recomputes one row over
+        // flat buffers; near-misses and exotic inputs run the
+        // ordinary loop with the same values.
+        let mut eval = crate::boot();
+        let before = super::MAT_ROW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            // Match: self sources read the seed row.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 42.0] [3.0 4.0]])",
+            // Match: outer source rows.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] b1 [[10.0 20.0] [30.0 40.0]] b2 [[1.0 1.0] [1.0 1.0]] i 0 k 1 f 2.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth b1 i) j) (* (nth (nth b2 k) j) f))))))) [[12.0 22.0] [3.0 4.0]])",
+            // Match: integer rows decline the kernel, run plain.
+            "(= (let [a [[1 2] [3 4]] i 0 k 1 f 10] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31 42] [3 4]])",
+            // Match: subtract and divide steps.
+            "(= (let [a [[31.0 42.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (- (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 2.0] [3.0 4.0]])",
+            "(= (let [a [[11.0 21.0] [3.0 4.0]] i 0 k 1 f 4.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (/ (nth (nth r k) j) f))))))) [[11.75 22.0] [3.0 4.0]])",
+            // Match: factor-first divide and nested subtract.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 12.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (/ f (nth (nth r k) j)))))))) [[5.0 5.0] [3.0 4.0]])",
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (- (nth (nth r k) j) f))))))) [[-6.0 -4.0] [3.0 4.0]])",
+            // Decline: destructured counter.
+            "(= (loop [[x] [0] r [[1.0]]] (if (>= x 1) r (recur [(inc x)] r))) [[1.0]])",
+            // Decline: counter seeds from a local.
+            "(= (let [k 0 a [[1.0 2.0] [3.0 4.0]]] (loop [j k r a] (if (>= j 2) r (recur (inc j) (assoc-in r [0 j] 9.0))))) [[9.0 9.0] [3.0 4.0]])",
+            // Decline: test compares the wrong slot.
+            "(= (let [k 5 a [[1.0]]] (loop [j 0 r a] (if (>= k 2) r (recur (inc j) r)))) [[1.0]])",
+            // Decline: exit answers the counter.
+            "(= (let [a [[1.0]]] (loop [j 0 r a] (if (>= j 2) j (recur (inc j) r)))) 2)",
+            // Decline: else keeps instead of recurring.
+            "(= (let [a [[1.0]]] (loop [j 0 r a] (if (>= j 2) r r))) [[1.0]])",
+            // Decline: value reads another row.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r k) j) (* (nth (nth r k) j) f))))))) [[33.0 44.0] [3.0 4.0]])",
+            // Decline: value reads a fixed column.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) k) (* (nth (nth r k) j) f))))))) [[32.0 42.0] [3.0 4.0]])",
+            // Decline: path reads the counter row.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [j j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 2.0] [3.0 42.0]])",
+            // Decline: factor reads the counter.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) j))))))) [[1.0 6.0] [3.0 4.0]])",
+            // Decline: assoc targets another matrix.
+            "(= (let [a [[1.0]] q [[2.0]]] (loop [j 0 r a] (if (>= j 1) r (recur (inc j) (assoc-in q [0 j] 9.0))))) [[9.0]])",
+            // Decline: path holds one index.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i] (+ j 100.0)))))) [101.0 [3.0 4.0]])",
+            // Decline: path writes another column.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i k] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 71.0] [3.0 4.0]])",
+            // Decline: value is a literal.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] 5.0))))) [[5.0 5.0] [3.0 4.0]])",
+            // Decline: value calls with one arg.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j))))))) [[1.0 2.0] [3.0 4.0]])",
+            // Decline: value adds a literal.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) 5)))))) [[6.0 7.0] [3.0 4.0]])",
+            // Decline: inner op takes one arg.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r i) j)))))))) [[2.0 4.0] [3.0 4.0]])",
+            // Decline: factor computes.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) (+ f 1)))))))) [[34.0 46.0] [3.0 4.0]])",
+            // Decline: outer op rems.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (rem (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[1.0 2.0] [3.0 4.0]])",
+            // Decline: path reads the counter row over itself.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [j j] (+ (nth (nth r j) j) (* (nth (nth r k) j) f))))))) [[31.0 2.0] [3.0 44.0]])",
+            // Decline: two-form body.
+            "(= (let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] j (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f))))))) [[31.0 42.0] [3.0 4.0]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic bounds seed the ordinary loop; a scalar path
+        // errors like the source call.
+        for src in [
+            "(let [a [[1.0 2.0] [3.0 4.0]] m \"x\" i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j m) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))",
+            "(let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f 10.0] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth j i) j) (* (nth (nth r k) j) f)))))))",
+            "(let [a [[1.0 2.0] [3.0 4.0]] i 0 k 1 f \"x\"] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))",
+            "(let [a [[1.0]]] (loop [j 0 r a] (if (>= j 1) r (recur (inc j) (assoc-in r 0 9.0)))))",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A rebound `>=` over a fused site runs the ordinary loop.
+        eval.eval_source("(def geop >=)").unwrap();
+        eval.eval_source("(defn mrow [a i k f m] (loop [j 0 r a] (if (>= j m) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))")
+            .unwrap();
+        assert_eq!(
+            eval.eval_source("(= (with-redefs [>= (fn [a b] (geop a b))] (mrow [[1.0 2.0] [3.0 4.0]] 0 1 10.0 2)) [[31.0 42.0] [3.0 4.0]])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        let after = super::MAT_ROW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "matrix-row shape never fused");
+    }
+
+    #[test]
+    fn table_probes_decline_near_misses() {
+        // Near-miss lets decline every matcher arm and run
+        // ordinarily; exotic integers take the seeded road.
+        let mut eval = crate::boot();
+        for src in [
+            // Digit body holds two forms.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] k (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Digit test is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if qk xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 0)",
+            // Digit test is `>`.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (> k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 18)",
+            // Digit test compares a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= 9 e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 0)",
+            // Digit test compares the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= xi e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Digit recur sits in the then branch.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q))) xi))) 0)",
+            // Digit branches hold no let.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi 42))) 42)",
+            // Probe let destructures.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [[x] [1]] (recur (inc k) (+ xi x 4) hcur qk))))) 5)",
+            // Probe let holds two forms.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] dk (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Probe let holds two probes.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) dk2 (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Probe sibling reads with a default.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) x (get table hcur :nf)] (recur (inc k) (+ xi (* dk qk) x) hcur (* qk q)))))) 6)",
+            // Probe reads a scalar binding.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get hi hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table loop binds two vars.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 t {}] (if (>= j q) t (recur (inc j) (assoc t j j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table acc starts scalar.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t 0] (if (>= j q) t (recur (inc j) (inc cur) (inc t))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table acc starts non-empty.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {1 2}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Table loop holds two forms.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] j (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Table test is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if j t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table test is `>`.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (> j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Table test compares a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= 9 q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table test compares the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= cur q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table recur sits in the then branch.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) (recur (inc j) (rem (* cur gamma) p) (assoc t cur j)) t))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table branches hold no recur.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t t))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step is a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur 9 (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step adds.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (+ j 9) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step incs a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc 9) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Counter step incs the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc cur) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) cur (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step quots.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (quot (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step rems a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem cur p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step adds inside rem.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (+ cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step scales a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* 1 gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Cur step scales the wrong slot.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* j gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step is a local.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) t)))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step dissocs.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (dissoc t cur))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step assocs a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur 0))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table step swaps key and value.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t j cur))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table term is a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) {} (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Digit seed reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi (count table) hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 8)",
+            // Probe key reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table (count table))] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 2)",
+            // Probe sibling reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur) sub (count table)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 3)",
+            // Recur arg reads the table.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk (count table))))))) 3)",
+            // Digit term is a literal.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) 42 (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 42)",
+            // Digit term answers the counter.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) k (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))) 1)",
+            // Probe key misses every row.
+            "(= (let [q 2 gamma 2 p 100 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table :k)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Table term answers the counter.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) j (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+            // Probe reads a digit var.
+            "(= (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get k hcur)] (recur (inc k) (+ xi 5) hcur qk))))) 5)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic integers take the seeded road (running the table
+        // init, then the digit loop ordinarily).
+        for src in [
+            // Non-integer bound.
+            "(let [q 5 gamma 4 p 11 hi 9 e nil table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))",
+            // Non-integer counter seed.
+            "(let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k \"x\" xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))",
+            // Zero modulus (the build throws like the source).
+            "(let [q 5 gamma 4 p 0 hi 9 e 1 table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // An overflowing seed throws exactly like the source
+        // (agreeing with forced ordinary proves the seeded road).
+        eval.eval_source("(def remop rem)").unwrap();
+        assert_eq!(
+            eval.eval_source("(= (try (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 4611686018427387904 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk))))) (catch ArithmeticException e :over)) (try (with-redefs [rem (fn [a b] (remop a b))] (let [q 5 gamma 4 p 11 hi 9 e 1 table (loop [j 0 cur 4611686018427387904 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi 5) hcur qk)))))) (catch ArithmeticException e :over)))")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        // A rebound rem misses the fused sites: the call compiled
+        // fused runs the ordinary code instead.
+        eval.eval_source("(defn pb2 [q gamma p hi e] (let [table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))))")
+            .unwrap();
+        assert_eq!(
+            eval.eval_source("(= (with-redefs [rem (fn [a b] (remop a b))] (pb2 5 4 11 9 1)) 3)")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn memo_rec_memoizes_pure_recursion() {
+        // Branching pure recursion memoizes by params; impure
+        // shapes run ordinarily.
+        let mut eval = crate::boot();
+        let before = super::MEMO_REC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (do (defn mfib [n] (if (< n 2) n (+ (mfib (dec n)) (mfib (- n 2))))) (mfib 20)) 6765)",
+            "(= (do (defn mhn [k s d a] (if (zero? k) [] (concat (mhn (dec k) s a d) [(str s d)] (mhn (dec k) a d s)))) (count (mhn 3 \"A\" \"C\" \"B\"))) 7)",
+            "(= (do (defn mlin [n] (if (zero? n) 0 (+ 1 (mlin (dec n))))) (mlin 100)) 100)",
+            "(= (do (def a (atom [])) (defn meff [n] (if (zero? n) 0 (do (swap! a conj n) (+ (meff (dec n)) (meff (dec n)))))) [(meff 3) (sort @a)]) [0 [1 1 1 1 2 2 3]])",
+            "(= (do (defn mhelp2 [x] (* x 2)) (defn mhelp [n] (if (zero? n) 0 (+ (mhelp2 n) (mhelp (dec n))))) (mhelp 5)) 30)",
+            "(= (do (defn mtrans [t n] (if (zero? n) (count t) (+ (mtrans t (dec n)) (mtrans t (dec n))))) (mtrans (transient [1 2]) 3)) 16)",
+            "(= (do (defn mreb [n] (if (zero? n) 0 (+ (mreb (dec n)) (mreb (dec n))))) (with-redefs [mreb (fn [n] 100)] (mreb 5))) 100)",
+            "(= (do (defn mcap [n] (if (zero? n) 0 (+ (mcap (dec n)) (mcap (dec n))))) (def mcap-orig mcap) (with-redefs [mcap (fn [n] 100)] (mcap-orig 3))) 200)",
+            "(= (do (defn mmulti ([n] (mmulti n 0)) ([n m] (if (zero? n) m (+ (mmulti (dec n) m) (mmulti (dec n) m))))) (mmulti 3)) 0)",
+            "(= (do (defn mmapf [n] (if (zero? n) [] (map mmapf [(dec n) (dec n)]))) (mmapf 2)) [[[] []] [[] []]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Division by zero throws without poisoning later calls.
+        assert!(eval
+            .eval_source("(do (defn mdiv [n] (if (zero? n) (quot 1 0) (+ (mdiv (dec n)) (mdiv (dec n))))) (mdiv 0))")
+            .is_err());
+        assert!(eval
+            .eval_source("(do (defn mdiv2 [n] (if (zero? n) (quot 1 0) (+ (mdiv2 (dec n)) (mdiv2 (dec n))))) (mdiv2 1))")
+            .is_err());
+        // A closure over enclosing state runs ordinarily.
+        eval.eval_source(
+            "(let [c 10] (defn mclo [n] (if (zero? n) c (+ (mclo (dec n)) (mclo (dec n))))))",
+        )
+        .unwrap();
+        assert_eq!(
+            eval.eval_source("(mclo 3)").unwrap().last(),
+            Some(&Value::Int(80)),
+        );
+        let after = super::MEMO_REC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "memo-rec shape never fused");
+    }
+
+    #[test]
+    fn nq_backtracker_searches_natively() {
+        // The classic shape counts known solutions; swapped
+        // branches, extra guards, seeds, and edges match ordinary
+        // (forced via `with-redefs`, which misses the fused sites).
+        let mut eval = crate::boot();
+        let before = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::NQ_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        for src in [
+            "(= (do (defn nq8 [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nq8 n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (count (nq8 8 0 [] #{} #{} #{}))) 92)",
+            "(= (do (defn nq4 [n r cur c1 c2 c3] (if (= n r) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nq4 n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) [(count (nq4 4 0 [] #{} #{} #{})) (first (nq4 4 0 [] #{} #{} #{}))]) [2 [1 3 0 2]])",
+            "(= (do (defn nq0 [n r cur c1 c2 c3] (if (= r n) (mapcat (fn [c] (if (or (contains? c1 c)) [] (nq0 n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)) [cur])) [(count (nq0 3 0 [] #{} #{} #{})) (nq0 0 0 [9] #{} #{} #{})]) [1 ()])",
+            "(= (do (defn nqsw [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) (nqsw n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)) [])) (range n)))) (def orig-contains contains?) [(vec (nqsw 3 0 [] #{0} #{} #{})) (vec (with-redefs [contains? (fn [s k] (orig-contains s k))] (nqsw 3 0 [] #{0} #{} #{})))]) [[[0 0 0]] [[0 0 0]]])",
+            "(= (do (defn nqmu [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c1 (+ c 100)) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nqmu n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (def oc contains?) (= (nqmu 6 0 [] #{} #{} #{}) (with-redefs [contains? (fn [s k] (oc s k))] (nqmu 6 0 [] #{} #{} #{})))) true)",
+            "(= (do (defn nq5g [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c1 (+ c 100)) (contains? c2 (+ r c)) (contains? c3 (- r c)) (contains? c3 (- c 100))) [] (nq5g n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (count (nq5g 4 0 [] #{} #{} #{}))) 2)",
+            "(= (do (defn nqse [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nqse n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (def oc2 contains?) (= (nqse 4 1 [1] #{1 \"x\" 1000} #{1} #{-1}) (with-redefs [contains? (fn [s k] (oc2 s k))] (nqse 4 1 [1] #{1 \"x\" 1000} #{1} #{-1})))) true)",
+            "(= (do (defn nqst [n r cur c1 c2 c3] (if (= r n) [(str cur)] (mapcat (fn [c] (if (or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c))) [] (nqst n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c))))) (range n)))) (def oc3 contains?) (= (nqst 5 0 [] #{} #{} #{}) (with-redefs [contains? (fn [s k] (oc3 s k))] (nqst 5 0 [] #{} #{} #{})))) true)",
+            "(= (do (defn nqpa [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqpa n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (seq? (nqpa 4 5 [] #{} #{} #{}))) true)",
+            "(= (do (defn nqnr [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqnr n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) [(seq? (nqnr 4 \"r\" [] #{} #{} #{})) (seq? (nqnr 4 0 '(0) #{} #{} #{})) (seq? (nqnr 4 0 [] [] #{} #{})) (seq? (nqnr 4 0 [] #{} [] #{})) (seq? (nqnr 4 0 [] #{} #{} []))]) [true true true true true])",
+            "(= (do (defn nqid [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqid n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def nqid-orig nqid) (defn nqid [n r cur c1 c2 c3] (if (= r n) [:new] [])) (empty? (nqid-orig 4 0 [] #{} #{} #{}))) true)",
+            "(= (do (defn nqem [n r cur c1 c2 c3] (if (= r n) [] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqem n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def oc4 contains?) [(count (nqem 2 0 [] #{} #{} #{})) (count (with-redefs [contains? (fn [s k] (oc4 s k))] (nqem 2 0 [] #{} #{} #{})))]) [0 0])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A non-int `n` throws from `(range n)` on the ordinary road.
+        assert!(eval
+            .eval_source("(do (defn nqnn [n r cur c1 c2 c3] (if (= r n) [cur] (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqnn n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (nqnn \"x\" 0 [] #{} #{} #{}))")
+            .is_err());
+        // A throwing base fails each force (the cursor never
+        // advances past the failing column).
+        eval.eval_source("(do (defn nqth [n r cur c1 c2 c3] (if (= r n) (quot 1 (first cur)) (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqth n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def nqth-seq (nqth 1 0 [0] #{} #{} #{})))")
+            .unwrap();
+        assert!(eval.eval_source("(doall nqth-seq)").is_err());
+        assert!(eval.eval_source("(doall nqth-seq)").is_err());
+        // A throwing guard key fails each force the same way.
+        eval.eval_source("(do (defn nqky [n r cur c1 c2 c3] (if (= r n) cur (mapcat (fn [c] (if (or (contains? c2 (quot r c)) (contains? c1 c)) [] (nqky n (inc r) (conj cur c) (conj c1 c) (conj c2 (quot r c)) (conj c3 c)))) (range n)))) (def nqky-seq (nqky 4 0 [] #{} #{} #{})))")
+            .unwrap();
+        assert!(eval.eval_source("(doall nqky-seq)").is_err());
+        assert!(eval.eval_source("(doall nqky-seq)").is_err());
+        // A non-seqable base fails the splice on each force.
+        eval.eval_source("(do (defn nqnu [n r cur c1 c2 c3] (if (= r n) 42 (mapcat (fn [c] (if (or (contains? c1 c)) [] (nqnu n (inc r) (conj cur c) (conj c1 c) (conj c2 c) (conj c3 c)))) (range n)))) (def nqnu-seq (nqnu 1 0 [] #{} #{} #{})))")
+            .unwrap();
+        assert!(eval.eval_source("(doall nqnu-seq)").is_err());
+        assert!(eval.eval_source("(doall nqnu-seq)").is_err());
+        let after = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "nq shape never fused");
+        let ran_after = super::NQ_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "nq shape never ran natively");
+    }
+
+    /// The canonical n-queens guard over the three sets.
+    const NQ_GUARD_277: &str =
+        "(or (contains? c1 c) (contains? c2 (+ r c)) (contains? c3 (- r c)))";
+
+    /// The canonical n-queens self-call.
+    fn nq_rec_277(name: &str) -> String {
+        format!("({name} n (inc r) (conj cur c) (conj c1 c) (conj c2 (+ r c)) (conj c3 (- r c)))")
+    }
+
+    /// The canonical n-queens step over a guard and an else branch.
+    fn nq_step_277(test: &str, els: &str) -> String {
+        format!("(mapcat (fn [c] (if {test} [] {els})) (range n))")
+    }
+
+    /// A backtracker skeleton (the `r == n` call runs the base, so
+    /// near-miss steps decline statically and answer `[[7]]`).
+    fn nq_defn_277(name: &str, base: &str, step: &str) -> String {
+        format!("(defn {name} [n r cur c1 c2 c3] (if (= r n) {base} {step}))")
+    }
+
+    #[test]
+    fn nq_backtrack_step_declines_277() {
+        // Near-miss heads and step skeletons decline statically.
+        let mut eval = crate::boot();
+        let step = nq_step_277(NQ_GUARD_277, &nq_rec_277("qstep"));
+        let defn = |name: &str, step: &str| nq_defn_277(name, "[cur]", step);
+        for (defn_src, call) in [
+            // Head: a local test, a non-`=` test, a wrong pair.
+            (
+                "(defn qh1 [a b c d e f] (if a b c))".to_string(),
+                "(= (qh1 1 2 3 4 5 6) 2)".to_string(),
+            ),
+            (
+                "(defn qh2 [a b c d e f] (if (odd? a) b c))".to_string(),
+                "(= (qh2 1 2 3 4 5 6) 2)".to_string(),
+            ),
+            (
+                "(defn qh3 [a b c d e f] (if (= a c) b d))".to_string(),
+                "(= (qh3 1 2 3 4 5 6) 4)".to_string(),
+            ),
+            // A base reading past `cur`.
+            (
+                nq_defn_277("qb1", "[n]", &nq_step_277(NQ_GUARD_277, &nq_rec_277("qb1"))),
+                "(= (qb1 0 0 [7] #{} #{} #{}) [0])".to_string(),
+            ),
+            // Step heads: calls, ranges, and fns.
+            (
+                defn("qs1", "(map (fn [c] (if (contains? c1 c) [] c)) (range n))"),
+                "(= (qs1 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs2", "(mapcat (fn [c] c))"),
+                "(= (qs2 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs3", "(mapcat (fn [c] c) [1 2])"),
+                "(= (qs3 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs4", "(mapcat (fn [c] c) (take n [1]))"),
+                "(= (qs4 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs5", "(mapcat (fn [c] c) (range 0 n))"),
+                "(= (qs5 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs6", "(mapcat (fn [c] c) (range r))"),
+                "(= (qs6 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs7", "(mapcat map (range n))"),
+                "(= (qs7 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs8", "(mapcat (fn ([c] c) ([c d] c)) (range n))"),
+                "(= (qs8 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs9", "(mapcat (fn [c & r] c) (range n))"),
+                "(= (qs9 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs10", "(mapcat (fn [[a b]] a) (range n))"),
+                "(= (qs10 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs11", "(mapcat (fn [c] 1 2) (range n))"),
+                "(= (qs11 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs12", "(mapcat (fn [c] (do 1 2)) (range n))"),
+                "(= (qs12 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                defn("qs15", "(mapcat (fn [c] (do c)) (range n))"),
+                "(= (qs15 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            // A non-`if` body, and no prune branch.
+            (
+                defn("qs13", "(mapcat (fn [c] c) (range n))"),
+                "(= (qs13 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            (
+                nq_defn_277(
+                    "qs14",
+                    "[cur]",
+                    &format!(
+                        "(mapcat (fn [c] (if {g} 42 {r})) (range n))",
+                        g = NQ_GUARD_277,
+                        r = nq_rec_277("qs14"),
+                    ),
+                ),
+                "(= (qs14 0 0 [7] #{} #{} #{}) [[7]])".to_string(),
+            ),
+            // The canonical step declines nowhere (sanity: it fuses
+            // and counts).
+            (
+                nq_defn_277("qstep", "[cur]", &step),
+                "(= (count (qstep 4 0 [] #{} #{} #{})) 2)".to_string(),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call}"
+            );
+        }
+    }
+
+    #[test]
+    fn nq_guards_recur_conjs_decline_277() {
+        // Near-miss guards, self-calls, and set conjs decline.
+        let mut eval = crate::boot();
+        let defn =
+            |name: &str, test: &str, els: &str| nq_defn_277(name, "[cur]", &nq_step_277(test, els));
+        let call = |name: &str| format!("(= ({name} 0 0 [7] #{{}} #{{}} #{{}}) [[7]])");
+        // A self-call skeleton with substitution points.
+        let rec = |name: &str, an: &str, ar: &str, acur: &str, a3: &str, a4: &str, a5: &str| {
+            format!("({name} {an} {ar} {acur} {a3} {a4} {a5})")
+        };
+        let canon = |name: &str| {
+            rec(
+                name,
+                "n",
+                "(inc r)",
+                "(conj cur c)",
+                "(conj c1 c)",
+                "(conj c2 (+ r c))",
+                "(conj c3 (- r c))",
+            )
+        };
+        for (defn_src, call_src) in [
+            // Guards: a local test, a non-`contains?` test, bad args,
+            // a non-set coll.
+            (defn("qg1", "c", &canon("qg1")), call("qg1")),
+            (defn("qg2", "(odd? c)", &canon("qg2")), call("qg2")),
+            (defn("qg3", "(contains? c1)", &canon("qg3")), call("qg3")),
+            (defn("qg4", "(contains? cur c)", &canon("qg4")), call("qg4")),
+            // Self-calls: shapes, heads, arities, and args.
+            (defn("qr1", NQ_GUARD_277, "(inc c)"), call("qr1")),
+            (defn("qr2", NQ_GUARD_277, "((fn [x] x) 1)"), call("qr2")),
+            (
+                defn(
+                    "qr3",
+                    NQ_GUARD_277,
+                    "(qr3 n (inc r) (conj cur c) (conj c1 c) (conj c2 c))",
+                ),
+                call("qr3"),
+            ),
+            (
+                defn(
+                    "qr4",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr4",
+                        "0",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr4"),
+            ),
+            (
+                defn(
+                    "qr5",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr5",
+                        "r",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr5"),
+            ),
+            (
+                defn(
+                    "qr6",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr6",
+                        "n",
+                        "r",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr6"),
+            ),
+            (
+                defn(
+                    "qr7",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr7",
+                        "n",
+                        "(dec r)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr7"),
+            ),
+            (
+                defn(
+                    "qr8",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr8",
+                        "n",
+                        "(inc)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr8"),
+            ),
+            (
+                defn(
+                    "qr9",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr9",
+                        "n",
+                        "(inc c)",
+                        "(conj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr9"),
+            ),
+            (
+                defn(
+                    "qr10",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr10",
+                        "n",
+                        "(inc r)",
+                        "cur",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr10"),
+            ),
+            (
+                defn(
+                    "qr11",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr11",
+                        "n",
+                        "(inc r)",
+                        "(disj cur c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr11"),
+            ),
+            (
+                defn(
+                    "qr12",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr12",
+                        "n",
+                        "(inc r)",
+                        "(conj cur)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr12"),
+            ),
+            (
+                defn(
+                    "qr13",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr13",
+                        "n",
+                        "(inc r)",
+                        "(conj c1 c)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr13"),
+            ),
+            (
+                defn(
+                    "qr14",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qr14",
+                        "n",
+                        "(inc r)",
+                        "(conj cur r)",
+                        "(conj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qr14"),
+            ),
+            // Set conjs: shapes, sets, and unguarded keys.
+            (
+                defn(
+                    "qc1",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc1",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "c1",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc1"),
+            ),
+            (
+                defn(
+                    "qc2",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc2",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(disj c1 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc2"),
+            ),
+            (
+                defn(
+                    "qc3",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc3",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc3"),
+            ),
+            (
+                defn(
+                    "qc4",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc4",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c2 c)",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc4"),
+            ),
+            (
+                defn(
+                    "qc5",
+                    NQ_GUARD_277,
+                    &rec(
+                        "qc5",
+                        "n",
+                        "(inc r)",
+                        "(conj cur c)",
+                        "(conj c1 (+ c 100))",
+                        "(conj c2 (+ r c))",
+                        "(conj c3 (- r c))",
+                    ),
+                ),
+                call("qc5"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn nq_base_forms_walk_277() {
+        // Exotic bases walk every compound form (the `r == n` call
+        // runs the base and pins its value).
+        let mut eval = crate::boot();
+        let step = |name: &str| nq_step_277(NQ_GUARD_277, &nq_rec_277(name));
+        for (defn_src, call) in [
+            (
+                nq_defn_277("qbif", "(if n [cur] [])", &step("qbif")),
+                "(= (qbif 0 0 [7] #{} #{} #{}) [[7]])",
+            ),
+            (
+                nq_defn_277("qbdo", "(do [cur])", &step("qbdo")),
+                "(= (qbdo 0 0 [7] #{} #{} #{}) [[7]])",
+            ),
+            (
+                nq_defn_277("qbset", "#{cur}", &step("qbset")),
+                "(= (qbset 0 0 [7] #{} #{} #{}) #{[7]})",
+            ),
+            (
+                nq_defn_277("qbmap", "{cur 1}", &step("qbmap")),
+                "(= (qbmap 0 0 [7] #{} #{} #{}) {[7] 1})",
+            ),
+            (
+                nq_defn_277("qblit", "[cur 42]", &step("qblit")),
+                "(= (qblit 0 0 [7] #{} #{} #{}) [[7] 42])",
+            ),
+            (
+                nq_defn_277("qbinv", "((fn [x] x) cur)", &step("qbinv")),
+                "(= (qbinv 0 0 [7] #{} #{} #{}) [7])",
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(call).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call}"
+            );
+        }
+        // A throwing base walks the `throw` form, then throws.
+        eval.eval_source(&nq_defn_277("qbth", "(throw (quot 1 0))", &step("qbth")))
+            .unwrap();
+        assert!(eval.eval_source("(qbth 0 0 [7] #{} #{} #{})").is_err());
+    }
+
+    #[test]
+    fn nq_exec_regs_decline_277() {
+        // A fused search with hostile registers runs ordinary (a
+        // non-int `n` throws from `(range n)`; the rest still
+        // answer seqs).
+        let mut eval = crate::boot();
+        let pre = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(&nq_defn_277(
+            "qregs",
+            "[cur]",
+            &nq_step_277(NQ_GUARD_277, &nq_rec_277("qregs")),
+        ))
+        .unwrap();
+        let post = super::NQ_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(post > pre, "the regs shape never fused");
+        assert!(eval.eval_source("(qregs \"x\" 0 [] #{} #{} #{})").is_err());
+        for src in [
+            "(seq? (qregs 4 \"r\" [] #{} #{} #{}))",
+            "(seq? (qregs 4 0 '(0) #{} #{} #{}))",
+            "(seq? (qregs 4 0 [] [] #{} #{}))",
+            "(seq? (qregs 4 0 [] #{} [] #{}))",
+            "(seq? (qregs 4 0 [] #{} #{} []))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn nq_counts_cover_the_window() {
+        // In-window keys count (both halves of the `[-32, 64)`
+        // window); out-of-window keys spill to the overflow list
+        // and remove back out.
+        let mut search = super::QueenGen {
+            n: 40,
+            guards: smallvec::SmallVec::new(),
+            conj: [
+                super::QueenKey::Col,
+                super::QueenKey::Col,
+                super::QueenKey::Col,
+            ],
+            hit_prunes: true,
+            stack: Vec::new(),
+            counts: [[0u32; 96]; 3],
+            overflow: Vec::new(),
+            path: Vec::new(),
+            base: std::sync::Arc::new(super::NqBase {
+                exec: Box::new(|_, _| Ok(Value::Nil)),
+                nregs: 8,
+                cur: 2,
+            }),
+        };
+        assert!(format!("{search:?}").starts_with("QueenGen"));
+        for v in [-32, -1, 0, 31, 32, 63] {
+            super::queen_insert(&mut search, 1, v);
+            assert!(super::queen_present(&search, 1, v));
+            assert!(!super::queen_present(&search, 2, v));
+            super::queen_remove(&mut search, 1, v);
+            assert!(!super::queen_present(&search, 1, v));
+        }
+        for v in [-33, 64, 1000, i64::MIN, i64::MAX] {
+            super::queen_insert(&mut search, 0, v);
+            super::queen_insert(&mut search, 0, v);
+            assert!(super::queen_present(&search, 0, v));
+            super::queen_remove(&mut search, 0, v);
+            assert!(super::queen_present(&search, 0, v));
+            super::queen_remove(&mut search, 0, v);
+            assert!(!super::queen_present(&search, 0, v));
+        }
+        // Removing an absent overflow key is a no-op.
+        super::queen_remove(&mut search, 0, 1000);
+        assert!(!super::queen_present(&search, 0, 1000));
+    }
+
+    #[test]
+    fn pt_build_builds_natively() {
+        // The recipe shape builds, bisects, and bounds exactly;
+        // exotic nodes fall back per node (forced ordinary via
+        // `with-redefs` agrees everywhere).
+        let mut eval = crate::boot();
+        let before = super::PT_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::PT_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn pt-b [pts idx ax] \
+               (if (<= (count idx) 1) [idx] \
+                 (let [srt (vec (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i) (- 1 ax)) i]) idx)) \
+                       mid (quot (+ (count srt) 1) 2)] \
+                   [(subvec srt 0 mid) (subvec srt mid)]))) \
+             (defn pt-t [pts idx] \
+               (let [xs (map (fn [%] (nth (nth pts %) 0)) idx) \
+                     ys (map (fn [%] (nth (nth pts %) 1)) idx) \
+                     xmin (apply min xs) xmax (apply max xs) \
+                     ymin (apply min ys) ymax (apply max ys) \
+                     w (- xmax xmin) h (- ymax ymin)] \
+                 [xmin ymin (+ xmax h 1) ymin xmin (+ ymax w 1)])) \
+             (defn pt-u [pts idx] \
+               (if (= (count idx) 1) \
+                 {:leaf true :pt (nth pts (first idx)) :count 1} \
+                 (let [classes (vec (mapcat (fn [c] (pt-b pts c 1)) (pt-b pts idx 0))) \
+                       kids (mapv (fn [c] (let [u (pt-u pts c)] [(when-not (:leaf u) (pt-t pts c)) u])) classes)] \
+                   {:leaf false :kids kids :count (count idx)}))) \
+             (def pt-pts [[0 0] [10 0] [0 10] [10 10] [5 5] [3 7]]) \
+             (def pt-sb sort-by))",
+        )
+        .unwrap();
+        for src in [
+            "(= (pt-u pt-pts [0 1 2 3]) {:leaf false :kids [[nil {:leaf true :pt [0 0] :count 1}] [nil {:leaf true :pt [0 10] :count 1}] [nil {:leaf true :pt [10 0] :count 1}] [nil {:leaf true :pt [10 10] :count 1}]] :count 4})",
+            "(= (pt-u pt-pts [0 1 2 3 4 5]) (with-redefs [sort-by (fn [f c] (pt-sb f c))] (pt-u pt-pts [0 1 2 3 4 5])))",
+            "(= (pt-u pt-pts [2]) {:leaf true :pt [0 10] :count 1})",
+            "(= (pt-u pt-pts (quote (0 1))) (with-redefs [sort-by (fn [f c] (pt-sb f c))] (pt-u pt-pts (quote (0 1)))))",
+            "(= (try (pt-u [[0 0] [\"a\" 1]] [0 1]) (catch Exception e (ex-message e))) (try (with-redefs [sort-by (fn [f c] (pt-sb f c))] (pt-u [[0 0] [\"a\" 1]] [0 1])) (catch Exception e (ex-message e))))",
+            "(= (do (defn pt-b2 [p i a] :other) \
+                 (defn pt-u2 [pts idx] \
+                   (if (= (count idx) 1) \
+                     {:leaf true :pt (nth pts (first idx)) :count 1} \
+                     (let [classes (vec (mapcat (fn [c] (pt-b2 pts c 1)) (pt-b2 pts idx 0))) \
+                           kids (mapv (fn [c] (let [u (pt-u2 pts c)] [(when-not (:leaf u) (pt-t pts c)) u])) classes)] \
+                       {:leaf false :kids kids :count (count idx)}))) \
+                 (try (pt-u2 pt-pts [0 1]) (catch Exception e :thrown))) :thrown)",
+            "(= (do (defn pt-u3 [pts idx extra] \
+                   (if (= (count idx) 1) \
+                     {:leaf true :pt (nth pts (first idx)) :count 1} \
+                     {:leaf false :kids [] :count 0})) \
+                 (pt-u3 pt-pts [0] 0)) {:leaf true :pt [0 0] :count 1})",
+            "(= (do (defn- pt-b7 [pts idx ax] \
+                   (if (<= (count idx) 1) [idx] \
+                     (let [srt (vec (sort-by (fn [i] [(nth (nth pts i) ax) (nth (nth pts i) (- 1 ax)) i]) idx)) \
+                           mid (quot (+ (count srt) 1) 2)] \
+                       [(subvec srt 0 mid) (subvec srt mid)]))) \
+                 (defn- pt-t7 [pts idx] \
+                   (let [xs (map #(nth (nth pts %) 0) idx) \
+                         ys (map #(nth (nth pts %) 1) idx) \
+                         xmin (apply min xs) xmax (apply max xs) \
+                         ymin (apply min ys) ymax (apply max ys) \
+                         w (- xmax xmin) h (- ymax ymin)] \
+                     [xmin ymin (+ xmax h 1) ymin xmin (+ ymax w 1)])) \
+                 (defn- pt-u7 [pts idx] \
+                   (if (= (count idx) 1) \
+                     {:leaf true :pt (nth pts (first idx)) :count 1} \
+                     (let [classes (vec (mapcat #(pt-b7 pts % 1) (pt-b7 pts idx 0))) \
+                           kids (mapv (fn [c] (let [u (pt-u7 pts c)] [(when-not (:leaf u) (pt-t7 pts c)) u])) classes)] \
+                       {:leaf false :kids kids :count (count idx)}))) \
+                 (pt-u7 pt-pts [0 1])) (pt-u pt-pts [0 1]))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic shapes throw exactly where ordinary throws (the
+        // fallback runs the ordinary body).
+        for src in [
+            "(pt-u 42 [0])",
+            "(pt-u pt-pts [0 99])",
+            "(pt-u pt-pts [0 \"x\"])",
+            "(pt-u [[4611686018427387903 -4611686018427387903] [0 1] [1 2] [2 3] [3 4] [4 5]] [0 1 2 3 4 5])",
+            "(pt-u pt-pts [])",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A redefined self var runs the stale body ordinarily.
+        assert_eq!(
+            eval.eval_source("(do (def pt-u-orig pt-u) (defn pt-u [p i] :new) (= (pt-u-orig pt-pts [0]) {:leaf true :pt [0 0] :count 1}))")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        let after = super::PT_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "pt shape never fused");
+        let ran_after = super::PT_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "pt shape never ran natively");
+    }
+
+    #[test]
+    fn bw_accumulate_runs_natively() {
+        // The recipe shape accumulates exactly (hand-computed
+        // small case plus oracle agrees); exotic inputs fall back
+        // per call (forced ordinary via `with-redefs` agrees).
+        let mut eval = crate::boot();
+        let before = super::BWACC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::BWACC_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn bwac [ac s obs gam xi] \
+               (let [t (count obs) \
+                     ac (update ac :pi (fn [v] (mapv + v (nth gam 0)))) \
+                     ac (reduce (fn [ac tt] \
+                                  (reduce (fn [ac2 i] \
+                                            (let [m (update-in ac2 [:ad i] + (nth (nth gam tt) i))] \
+                                              (reduce (fn [mm j] \
+                                                        (update-in mm [:an i j] + (nth (nth (nth xi tt) i) j))) \
+                                                      m (range s)))) \
+                                          ac (range s))) \
+                                ac (range (dec t)))] \
+                 (reduce (fn [ac tt] \
+                           (reduce (fn [ac2 j] \
+                                     (-> ac2 \
+                                         (update-in [:bd j] + (nth (nth gam tt) j)) \
+                                         (update-in [:bn j (nth obs tt)] + (nth (nth gam tt) j)))) \
+                                   ac (range s))) \
+                         ac (range t)))) \
+             (def bwac0 {:pi [0.0 0.0] :ad [0.0 0.0] :an [[0.0 0.0] [0.0 0.0]] \
+                         :bd [0.0 0.0] :bn [[0.0 0.0 0.0] [0.0 0.0 0.0]]}) \
+             (def bwop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) {:pi [0.5 0.5] :ad [0.5 0.5] :an [[0.1 0.2] [0.3 0.4]] :bd [0.75 1.25] :bn [[0.5 0.25 0.0] [0.5 0.75 0.0]]})",
+            "(= (bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) (with-redefs [+ (fn [a b] (bwop a b))] (bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])))",
+            "(= (bwac {:pi [1.0] :ad [2.0] :an [[3.0]] :bd [4.0] :bn [[5.0 6.0]] :extra :kept} 1 [1 0] [[0.5] [1.5]] [[[2.5]]]) {:pi [1.5] :ad [2.5] :an [[5.5]] :bd [6.0] :bn [[6.5 6.5]] :extra :kept})",
+            "(= (do (defn bwac4 [ac s obs gam] \
+                   (let [t (count obs)] \
+                     (reduce (fn [ac tt] ac) ac (range t)))) \
+                 (bwac4 bwac0 2 [0 1] [[0.5 0.5]])) bwac0)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic inputs run the ordinary body (same values or same
+        // errors as forced ordinary).
+        for src in [
+            "(= (try (bwac [1 2] 2 [0 1] [[0.5 0.5]] [[[0.1]]]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac [1 2] 2 [0 1] [[0.5 0.5]] [[[0.1]]])) (catch Exception e :thrown)))",
+            "(= (try (bwac bwac0 2 [0 5] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac bwac0 2 [0 5] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])) (catch Exception e :thrown)))",
+            "(= (try (bwac (dissoc bwac0 :ad) 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac (dissoc bwac0 :ad) 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])) (catch Exception e :thrown)))",
+            "(= (try (bwac bwac0 2 [] [] []) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwac bwac0 2 [] [] [])) (catch Exception e :thrown)))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::BWACC_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "bwacc shape never fused");
+        let ran_after = super::BWACC_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "bwacc shape never ran natively");
+    }
+
+    #[test]
+    fn bw_xis_runs_natively() {
+        // The recipe shape totals and normalizes exactly;
+        // exotic inputs fall back per call (forced ordinary via
+        // `with-redefs` agrees everywhere).
+        let mut eval = crate::boot();
+        let before = super::BWXIS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::BWXIS_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn bwxp [al be a b obs tt i j] \
+               (* (* (* (nth (nth al tt) i) (nth (nth a i) j)) \
+                     (nth (nth b j) (nth obs (inc tt)))) \
+                  (nth (nth be (inc tt)) j))) \
+             (defn bwxs [al be a b obs] \
+               (let [s (count a) \
+                     t (count obs)] \
+                 (mapv (fn [tt] \
+                         (let [tot (reduce + (for [i (range s) j (range s)] \
+                                                      (bwxp al be a b obs tt i j)))] \
+                           (mapv (fn [i] \
+                                   (mapv (fn [j] \
+                                           (/ (bwxp al be a b obs tt i j) tot)) \
+                                         (range s))) \
+                                 (range s)))) \
+                       (range (dec t))))) \
+             (def bwop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (bwxs [[0.5 0.5] [0.5 0.5]] [[1.0 1.0] [1.0 1.0]] [[0.5 0.5] [0.5 0.5]] [[0.5 0.5] [0.5 0.5]] [0 1]) [[[0.25 0.25] [0.25 0.25]]])",
+            "(= (bwxs [[0.5 0.25] [1.0 2.0]] [[1.0 1.5] [2.0 2.5]] [[0.5 1.5] [2.5 3.5]] [[1.5 2.5 3.5] [4.5 5.5 6.5]] [2 0]) (with-redefs [+ (fn [a b] (bwop a b))] (bwxs [[0.5 0.25] [1.0 2.0]] [[1.0 1.5] [2.0 2.5]] [[0.5 1.5] [2.5 3.5]] [[1.5 2.5 3.5] [4.5 5.5 6.5]] [2 0])))",
+            "(= (bwxs [] [] [] [] []) [])",
+            "(= (do (defn bwxs4 [al be a b] \
+                   (let [s (count a)] \
+                     (mapv (fn [tt] tt) (range s)))) \
+                 (bwxs4 [] [] [[1]] [])) [0])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic inputs run the ordinary body (same values or same
+        // errors as forced ordinary).
+        for src in [
+            "(= (try (bwxs [[\"a\"]] [[1.0]] [[1.0]] [[1.0]] [0 1]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwxs [[\"a\"]] [[1.0]] [[1.0]] [[1.0]] [0 1])) (catch Exception e :thrown)))",
+            "(= (try (bwxs [[0.5]] [[1.0]] [[0.5]] [[0.5]] [0 9]) (catch Exception e :thrown)) (try (with-redefs [+ (fn [a b] (bwop a b))] (bwxs [[0.5]] [[1.0]] [[0.5]] [[0.5]] [0 9])) (catch Exception e :thrown)))",
+            "(= (do (defn bwxp2 [al be a b obs tt i j] :other) \
+                 (defn bwxs2 [al be a b obs] \
+                   (let [s (count a) \
+                         t (count obs)] \
+                     (mapv (fn [tt] \
+                             (let [tot (reduce + (for [i (range s) j (range s)] \
+                                                          (bwxp2 al be a b obs tt i j)))] \
+                               (mapv (fn [i] \
+                                       (mapv (fn [j] \
+                                               (/ (bwxp2 al be a b obs tt i j) tot)) \
+                                             (range s))) \
+                                     (range s)))) \
+                           (range (dec t))))) \
+                 (try (bwxs2 [[0.5]] [[1.0]] [[0.5]] [[0.5]] [0 1]) (catch Exception e :thrown))) :thrown)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::BWXIS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "bwxis shape never fused");
+        let ran_after = super::BWXIS_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "bwxis shape never ran natively");
+    }
+
+    #[test]
+    fn redgw_folds_natively() {
+        // The recipe shape folds exactly; forced ordinary (a `+`
+        // wrapper breaks every bypassed site) agrees everywhere.
+        let mut eval = crate::boot();
+        let before = super::REDGW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (def SCALE 1000)                (def MOD 2147483648)                (defn red-advance [{:keys [wqn wqd] :as st} t]                  (loop [q (:q st) avg (:avg st) now (:now st)]                    (if (> now t)                      (assoc st :q q :avg avg :now now)                      (if (pos? q)                        (recur (dec q) avg (inc now))                        (recur q (quot (* avg (- wqd wqn)) wqd) (inc now))))))                (defn red-arrive [{:keys [wqn wqd mn mx pn pd cap q avg count rng] :as st}]                  (let [avg (quot (+ (* avg (- wqd wqn)) (* wqn q SCALE)) wqd)]                    (cond                      (= q cap) [(assoc st :avg avg :count 0) \"DROP\"]                      (< avg (* mn SCALE)) [(assoc st :avg avg :q (inc q) :count 0) \"ENQUEUE\"]                      (>= avg (* mx SCALE)) [(assoc st :avg avg :count 0) \"DROP\"]                      :else (let [count (inc count)                                  a (- avg (* mn SCALE))                                  r (* (- mx mn) SCALE)]                              (if (>= (* count pn a) (* pd r))                                [(assoc st :avg avg :count 0) \"DROP\"]                                (let [rng (mod (+ (* 1103515245 rng) 12345) MOD)]                                  (if (< (* rng (- (* pd r) (* count pn a))) (* MOD pn a))                                    [(assoc st :avg avg :count 0 :rng rng) \"DROP\"]                                    [(assoc st :avg avg :q (inc q) :count count :rng rng) \"ENQUEUE\"])))))))                (def redst {:wqn 1 :wqd 64 :mn 10 :mx 40 :pn 1 :pd 20 :cap 100                            :q 0 :avg 0 :count 0 :rng 4242 :now 0})                (defn redrun [st arrivals]                  (reduce (fn [[st o] t]                            (let [[st2 line] (red-arrive (red-advance st t))]                              [st2 (conj o line)]))                          [st []] arrivals))                (def redop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (redrun redst [0 1 1 1 2 5 8]) (with-redefs [+ (fn [a b] (redop a b))] (redrun redst [0 1 1 1 2 5 8])))",
+            "(= (redrun redst []) [redst []])",
+            "(= (redrun (assoc redst :cap 0) [0 0 0]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (assoc redst :cap 0) [0 0 0])))",
+            "(= (redrun (assoc redst :q 30 :avg 90000 :mx 1000 :cap 1000) [0 1 2 3]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (assoc redst :q 30 :avg 90000 :mx 1000 :cap 1000) [0 1 2 3])))",
+            "(= (redrun (assoc redst :zzz 9) [0 1]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (assoc redst :zzz 9) [0 1])))",
+            "(= (:zzz (first (redrun (assoc redst :zzz 9) [0 1]))) 9)",
+            "(= (redrun redst (take 4 (drop 1 [0 1 1 1 2 5 8]))) (with-redefs [+ (fn [a b] (redop a b))] (redrun redst (take 4 (drop 1 [0 1 1 1 2 5 8])))))",
+            "(= (with-redefs [MOD -100] (redrun redst [0 1 2])) (with-redefs [MOD -100 + (fn [a b] (redop a b))] (redrun redst [0 1 2])))",
+            "(= (with-redefs [MOD 0] (try (redrun (assoc redst :q 3 :avg 50000 :mx 1000000 :cap 1000) [0]) (catch ArithmeticException e :divz))) (with-redefs [MOD 0 + (fn [a b] (redop a b))] (try (redrun (assoc redst :q 3 :avg 50000 :mx 1000000 :cap 1000) [0]) (catch ArithmeticException e :divz))))",
+            "(= (try (redrun (assoc redst :wqd 0) [0]) (catch ArithmeticException e :div0)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun (assoc redst :wqd 0) [0]) (catch ArithmeticException e :div0))))",
+            "(= (try (redrun (assoc redst :wqn 9223372036854775807 :q 5) [0]) (catch ArithmeticException e :over)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun (assoc redst :wqn 9223372036854775807 :q 5) [0]) (catch ArithmeticException e :over))))",
+            "(= (try (redrun redst [0 \"x\" 1]) (catch Exception e :thrown)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun redst [0 \"x\" 1]) (catch Exception e :thrown))))",
+            "(= (do (def redlog (atom [])) [(try (redrun redst (map (fn [t] (do (swap! redlog conj t) t)) [0 1 \"x\" 2])) (catch Exception e :thrown)) @redlog]) (with-redefs [+ (fn [a b] (redop a b))] (do (reset! redlog []) [(try (redrun redst (map (fn [t] (do (swap! redlog conj t) t)) [0 1 \"x\" 2])) (catch Exception e :thrown)) @redlog])))",
+            "(= (let [[fin out] (redrun (with-meta redst {:a 1}) [0 1])] [(meta fin) out]) [{:a 1} (second (with-redefs [+ (fn [a b] (redop a b))] (redrun (with-meta redst {:a 1}) [0 1])))])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::REDGW_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "redgw shape never fused");
+        let ran_after = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "redgw shape never ran natively");
+        // Redefined callees, scales, eductions, and sorted maps
+        // stay ordinary (agreeing with forced ordinary proves the
+        // fallback: native would answer otherwise).
+        for src in [
+            "(= (with-redefs [red-advance (fn [st t] st)] (redrun redst [0 1])) (with-redefs [red-advance (fn [st t] st) + (fn [a b] (redop a b))] (redrun redst [0 1])))",
+            "(= (with-redefs [red-arrive (fn [st] [st \"D\"])] (redrun redst [0 1])) (with-redefs [red-arrive (fn [st] [st \"D\"]) + (fn [a b] (redop a b))] (redrun redst [0 1])))",
+            "(= (try (with-redefs [SCALE \"x\"] (redrun redst [0])) (catch Exception e :thrown)) :thrown)",
+            "(= (redrun redst (eduction (map inc) [0 1])) (with-redefs [+ (fn [a b] (redop a b))] (redrun redst (eduction (map inc) [0 1]))))",
+            "(= (redrun (into (sorted-map) redst) [0 1]) (with-redefs [+ (fn [a b] (redop a b))] (redrun (into (sorted-map) redst) [0 1])))",
+            "(= (try (redrun {:q 0} [0 1]) (catch Exception e :thrown)) (with-redefs [+ (fn [a b] (redop a b))] (try (redrun {:q 0} [0 1]) (catch Exception e :thrown))))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn redgw_folds_recipe_shape() {
+        // The recipe's exact structure (`defn-`, `^:const`,
+        // computed `MOD`, top-level lets, lazy take/drop
+        // arrivals): the frame floats, and native still agrees
+        // with forced ordinary.
+        let mut eval = crate::boot();
+        let ran_before = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (def ^:const SCALE 1000) \
+               (def ^:const MOD (bit-shift-left 1 31)) \
+               (defn- red-advance [{:keys [wqn wqd] :as st} t] \
+                 (loop [q (:q st) avg (:avg st) now (:now st)] \
+                   (if (> now t) \
+                     (assoc st :q q :avg avg :now now) \
+                     (if (pos? q) \
+                       (recur (dec q) avg (inc now)) \
+                       (recur q (quot (* avg (- wqd wqn)) wqd) (inc now)))))) \
+               (defn- red-arrive [{:keys [wqn wqd mn mx pn pd cap q avg count rng] :as st}] \
+                 (let [avg (quot (+ (* avg (- wqd wqn)) (* wqn q SCALE)) wqd)] \
+                   (cond                      (= q cap) [(assoc st :avg avg :count 0) \"DROP\"]                      (< avg (* mn SCALE)) [(assoc st :avg avg :q (inc q) :count 0) \"ENQUEUE\"]                      (>= avg (* mx SCALE)) [(assoc st :avg avg :count 0) \"DROP\"]                      :else (let [count (inc count)                                  a (- avg (* mn SCALE))                                  r (* (- mx mn) SCALE)]                              (if (>= (* count pn a) (* pd r))                                [(assoc st :avg avg :count 0) \"DROP\"]                                (let [rng (mod (+ (* 1103515245 rng) 12345) MOD)]                                  (if (< (* rng (- (* pd r) (* count pn a))) (* MOD pn a))                                    [(assoc st :avg avg :count 0 :rng rng) \"DROP\"]                                    [(assoc st :avg avg :q (inc q) :count count :rng rng) \"ENQUEUE\"]))))))) \
+               (def nums [1 64 10 40 1 20 100 4242 7 0 1 1 1 2 5 8]) (def redop +))",
+        )
+        .unwrap();
+        for src in [
+            "(= (let [[wqn wqd mn mx pn pd cap seed] (take 8 nums) m (nth nums 8) arrivals (take m (drop 9 nums)) st {:wqn wqn :wqd wqd :mn mn :mx mx :pn pn :pd pd :cap cap :q 0 :avg 0 :count 0 :rng seed :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] arrivals)] [fin out]) (with-redefs [+ (fn [a b] (redop a b))] (let [[wqn wqd mn mx pn pd cap seed] (take 8 nums) m (nth nums 8) arrivals (take m (drop 9 nums)) st {:wqn wqn :wqd wqd :mn mn :mx mx :pn pn :pd pd :cap cap :q 0 :avg 0 :count 0 :rng seed :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] arrivals)] [fin out])))",
+            "(= (let [st {:wqn 2 :wqd 16 :mn 5 :mx 50 :pn 3 :pd 7 :cap 4 :q 1 :avg 100 :count 0 :rng 7 :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] (range 0 20 3))] [fin out]) (with-redefs [+ (fn [a b] (redop a b))] (let [st {:wqn 2 :wqd 16 :mn 5 :mx 50 :pn 3 :pd 7 :cap 4 :q 1 :avg 100 :count 0 :rng 7 :now 0} [fin out] (reduce (fn [[st o] t] (let [[st2 line] (red-arrive (red-advance st t))] [st2 (conj o line)])) [st []] (range 0 20 3))] [fin out])))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let ran_after = super::REDGW_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "recipe shape never ran natively");
+    }
+
+    #[test]
+    fn bfs_loop_fuses_distances_277() {
+        // The adjacency-BFS fuses and answers distances.
+        let mut eval = crate::boot();
+        let before = super::BFS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(defn bfs277 [adj q0 d0] (loop [q q0 d d0] (if (empty? q) d (let [u (peek q) [q2 d2] (reduce (fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (inc (nth rd u)))] [rq rd])) [(pop q) d] (nth adj u))] (recur q2 d2)))))",
+        )
+        .unwrap();
+        for src in [
+            "(= (bfs277 [[1] [0 2] [1]] (conj clojure.lang.PersistentQueue/EMPTY 0) [0 -1 -1]) [0 1 2])",
+            "(= (bfs277 [[1] [0 2] [1]] clojure.lang.PersistentQueue/EMPTY [7 7 7]) [7 7 7])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::BFS_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "bfs shape never fused");
+    }
+
+    /// The canonical BFS neighbor step.
+    const BFS_RFN_277: &str = "(fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (inc (nth rd u)))] [rq rd]))";
+
+    /// A BFS reduce over a step fn, inits, and neighbor coll.
+    fn bfs_red_277(rfn: &str, init: &str, coll: &str) -> String {
+        format!("(reduce {rfn} {init} {coll})")
+    }
+
+    /// The canonical BFS reduce.
+    fn bfs_red_canon_277() -> String {
+        bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth adj u)")
+    }
+
+    /// A BFS loop body over a custom else branch.
+    fn bfs_loop_277(els: &str) -> String {
+        format!("(loop [q q0 d d0] (if (empty? q) d {els}))")
+    }
+
+    /// A BFS step `let` (an empty queue answers the seeds, so
+    /// near-misses decline statically without running the step).
+    fn bfs_let_277(u_init: &str, pat: &str, red: &str, lbody: &str) -> String {
+        format!("(let [u {u_init} [{pat}] {red}] {lbody})")
+    }
+
+    /// A BFS backtracker skeleton.
+    fn bfs_defn_277(name: &str, loop_src: &str) -> String {
+        format!("(defn {name} [adj q0 d0] {loop_src})")
+    }
+
+    #[test]
+    fn bfs_head_adj_declines_277() {
+        // Near-miss heads and adjacency reduces decline statically.
+        let mut eval = crate::boot();
+        let red = bfs_red_canon_277();
+        let defn = |name: &str, els: &str| bfs_defn_277(name, &bfs_loop_277(els));
+        let call = |name: &str| {
+            format!(
+                "(= ({name} [[1] [0 2] [1]] clojure.lang.PersistentQueue/EMPTY [0 -1 -1]) [0 -1 -1])"
+            )
+        };
+        for (defn_src, call_src) in [
+            // Head: bindings, bodies, and branches.
+            (
+                "(defn bh1 [a b] (loop [q a] (if (empty? q) 1 2)))".to_string(),
+                "(= (bh1 clojure.lang.PersistentQueue/EMPTY 0) 1)".to_string(),
+            ),
+            (
+                "(defn bh2 [a b c] (loop [[x y] a d b] (if (empty? d) 1 2)))".to_string(),
+                "(= (bh2 [1 2] clojure.lang.PersistentQueue/EMPTY 0) 1)".to_string(),
+            ),
+            (
+                "(defn bh3 [a b] (loop [q a d b] 1 2))".to_string(),
+                "(= (bh3 0 0) 2)".to_string(),
+            ),
+            (
+                "(defn bh4 [a b] (loop [q a d b] 42))".to_string(),
+                "(= (bh4 0 0) 42)".to_string(),
+            ),
+            (
+                bfs_defn_277("bh5", "(loop [q q0 d d0] (if (empty? q) q (let [u 1] u)))"),
+                "(empty? (bh5 0 clojure.lang.PersistentQueue/EMPTY 0))".to_string(),
+            ),
+            (
+                bfs_defn_277("bh6", "(loop [q q0 d d0] (if (empty? q) d 42))"),
+                "(= (bh6 0 clojure.lang.PersistentQueue/EMPTY [0 -1 -1]) [0 -1 -1])".to_string(),
+            ),
+            // Step lets: shapes, bodies, and recurs.
+            (defn("bl1", "(let [u (peek q)] (recur q d))"), call("bl1")),
+            (
+                defn(
+                    "bl2",
+                    &bfs_let_277("(peek q)", "q2 d2 e3", &red, "(recur q2 d2)"),
+                ),
+                call("bl2"),
+            ),
+            (
+                defn("bl3", &bfs_let_277("(peek q)", "q2 d2", &red, "1 2")),
+                call("bl3"),
+            ),
+            (
+                defn("bl4", &bfs_let_277("(peek q)", "q2 d2", &red, "42")),
+                call("bl4"),
+            ),
+            (
+                defn(
+                    "bl5",
+                    &bfs_let_277("(peek q)", "q2 d2", &red, "(recur (pop q) d2)"),
+                ),
+                call("bl5"),
+            ),
+            (
+                defn(
+                    "bl6",
+                    &bfs_let_277("(peek q)", "q2 d2", &red, "(recur q2 q2)"),
+                ),
+                call("bl6"),
+            ),
+            (
+                defn(
+                    "bl7",
+                    &bfs_let_277("(peek q)", "q2 d2", &red, "(recur q q2)"),
+                ),
+                call("bl7"),
+            ),
+            (
+                defn("bl8", &bfs_let_277("q", "q2 d2", &red, "(recur q2 d2)")),
+                call("bl8"),
+            ),
+            (
+                defn(
+                    "bl9",
+                    &bfs_let_277("(peek d)", "q2 d2", &red, "(recur q2 d2)"),
+                ),
+                call("bl9"),
+            ),
+            // Adjacency: inits and neighbor colls.
+            (
+                defn(
+                    "ba1",
+                    &bfs_let_277("(peek q)", "q2 d2", "42", "(recur q2 d2)"),
+                ),
+                call("ba1"),
+            ),
+            (
+                defn(
+                    "ba2",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "42", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba2"),
+            ),
+            (
+                defn(
+                    "ba3",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q)]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba3"),
+            ),
+            (
+                defn(
+                    "ba4",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[42 d]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba4"),
+            ),
+            (
+                defn(
+                    "ba5",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop d) d]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba5"),
+            ),
+            (
+                defn(
+                    "ba6",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) q]", "(nth adj u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba6"),
+            ),
+            (
+                defn(
+                    "ba7",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "42"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba7"),
+            ),
+            (
+                defn(
+                    "ba8",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth adj q)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba8"),
+            ),
+            (
+                defn(
+                    "ba9",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth [1] u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba9"),
+            ),
+            // An enclosed adjacency declines the shape.
+            (
+                defn(
+                    "ba10",
+                    &bfs_let_277(
+                        "(peek q)",
+                        "q2 d2",
+                        &bfs_red_277(BFS_RFN_277, "[(pop q) d]", "(nth d u)"),
+                        "(recur q2 d2)",
+                    ),
+                ),
+                call("ba10"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn bfs_rfn_take_declines_277() {
+        // Near-miss step fns and take branches decline statically.
+        let mut eval = crate::boot();
+        let defn = |name: &str, rfn: &str| {
+            bfs_defn_277(
+                name,
+                &bfs_loop_277(&bfs_let_277(
+                    "(peek q)",
+                    "q2 d2",
+                    &bfs_red_277(rfn, "[(pop q) d]", "(nth adj u)"),
+                    "(recur q2 d2)",
+                )),
+            )
+        };
+        let call = |name: &str| {
+            format!(
+                "(= ({name} [[1] [0 2] [1]] clojure.lang.PersistentQueue/EMPTY [0 -1 -1]) [0 -1 -1])"
+            )
+        };
+        // A step fn over params, test, take, and keep branches.
+        let rfn = |params: &str, test: &str, then: &str, els: &str| {
+            format!("(fn [{params}] (if {test} {then} {els}))")
+        };
+        let test = "(neg? (nth rd w))";
+        let take = "[(conj rq w) (assoc rd w (inc (nth rd u)))]";
+        let keep = "[rq rd]";
+        for (defn_src, call_src) in [
+            // Step fns: shapes and arities.
+            (defn("br1", "conj"), call("br1")),
+            (defn("br2", "(fn ([[rq rd] w] 1) ([x] 2))"), call("br2")),
+            (defn("br3", "(fn [[rq rd] & w] 1)"), call("br3")),
+            (defn("br4", "(fn [[rq rd]] 1)"), call("br4")),
+            (
+                defn(
+                    "br5",
+                    &rfn("rq w", "(neg? (nth rq w))", "[(conj rq w) rq]", "[rq rq]"),
+                ),
+                call("br5"),
+            ),
+            (
+                defn(
+                    "br6",
+                    &rfn(
+                        "[rq rd] [x]",
+                        "(neg? (nth rd x))",
+                        "[(conj rq x) (assoc rd x (inc (nth rd u)))]",
+                        "[rq rd]",
+                    ),
+                ),
+                call("br6"),
+            ),
+            (defn("br7", "(fn [[rq rd] w] 1 2)"), call("br7")),
+            (defn("br8", "(fn [[rq rd] w] 42)"), call("br8")),
+            (
+                defn("br9", &rfn("[rq rd] w", test, take, "42")),
+                call("br9"),
+            ),
+            (
+                defn("br10", &rfn("[rq rd] w", test, take, "[rq]")),
+                call("br10"),
+            ),
+            (
+                defn("br11", &rfn("[rq rd] w", test, take, "[rd rd]")),
+                call("br11"),
+            ),
+            (
+                defn("br12", &rfn("[rq rd] w", test, take, "[rq rq]")),
+                call("br12"),
+            ),
+            // Tests: `neg?` over the distance row.
+            (
+                defn("bt1", &rfn("[rq rd] w", "(odd? (nth rd w))", take, keep)),
+                call("bt1"),
+            ),
+            (
+                defn("bt2", &rfn("[rq rd] w", "(neg? 42)", take, keep)),
+                call("bt2"),
+            ),
+            (
+                defn("bt3", &rfn("[rq rd] w", "(neg? (nth rq w))", take, keep)),
+                call("bt3"),
+            ),
+            (
+                defn("bt4", &rfn("[rq rd] w", "(neg? (nth rd rq))", take, keep)),
+                call("bt4"),
+            ),
+            // Takes: shapes and queue conjs.
+            (
+                defn("bk1", &rfn("[rq rd] w", test, "42", keep)),
+                call("bk1"),
+            ),
+            (
+                defn("bk2", &rfn("[rq rd] w", test, "[(conj rq w)]", keep)),
+                call("bk2"),
+            ),
+            (
+                defn(
+                    "bk3",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[42 (assoc rd w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bk3"),
+            ),
+            (
+                defn(
+                    "bk4",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rd w) (assoc rd w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bk4"),
+            ),
+            (
+                defn(
+                    "bk5",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq rq) (assoc rd w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bk5"),
+            ),
+            // Takes: distance assocs and increments.
+            (
+                defn("bs1", &rfn("[rq rd] w", test, "[(conj rq w) 42]", keep)),
+                call("bs1"),
+            ),
+            (
+                defn(
+                    "bs2",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rq w (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bs2"),
+            ),
+            (
+                defn(
+                    "bs3",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd rd (inc (nth rd u)))]",
+                        keep,
+                    ),
+                ),
+                call("bs3"),
+            ),
+            (
+                defn(
+                    "bs4",
+                    &rfn("[rq rd] w", test, "[(conj rq w) (assoc rd w 42)]", keep),
+                ),
+                call("bs4"),
+            ),
+            (
+                defn(
+                    "bs5",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd w (inc 42))]",
+                        keep,
+                    ),
+                ),
+                call("bs5"),
+            ),
+            (
+                defn(
+                    "bs6",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd w (inc (nth rq u)))]",
+                        keep,
+                    ),
+                ),
+                call("bs6"),
+            ),
+            (
+                defn(
+                    "bs7",
+                    &rfn(
+                        "[rq rd] w",
+                        test,
+                        "[(conj rq w) (assoc rd w (inc (nth rd w)))]",
+                        keep,
+                    ),
+                ),
+                call("bs7"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn bfs_kernel_guards_decline_277() {
+        // A fused search with hostile buffers runs the ordinary
+        // loop (which throws past the same bad value).
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn bfs277k [adj q0 d0] (loop [q q0 d d0] (if (empty? q) d (let [u (peek q) [q2 d2] (reduce (fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (inc (nth rd u)))] [rq rd])) [(pop q) d] (nth adj u))] (recur q2 d2))))) (def EK clojure.lang.PersistentQueue/EMPTY)",
+        )
+        .unwrap();
+        // A vector queue runs ordinary and still answers.
+        assert_eq!(
+            eval.eval_source("(= (bfs277k [[1] [0 2] [1]] [0] [0 -1 -1]) [0 1 2])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        // Distances keep their metadata.
+        assert_eq!(
+            eval.eval_source("(= (meta (bfs277k [[1] [0 2] [1]] (conj EK 0) (with-meta [0 -1 -1] {:a 1}))) {:a 1})")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        for src in [
+            // Hostile seeds and buffers.
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0) 5)",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0 \"x\") [0 -1 -1])",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0 -1) [0 -1 -1])",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 0) [0 \"x\" -1])",
+            "(bfs277k 5 (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[1]] (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[1] [0 2] [1]] (conj EK 5) [0 -1 -1])",
+            "(bfs277k [[1] 5 [1]] (conj EK 0) [0 -1 -1])",
+            // Hostile neighbors.
+            "(bfs277k [[\"x\"] [0 2] [1]] (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[-1] [0 2] [1]] (conj EK 0) [0 -1 -1])",
+            "(bfs277k [[9] [0 2] [1]] (conj EK 0) [0 -1 -1])",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A rebound step fn misses the sites; the ordinary loop
+        // answers with distances unvisited.
+        assert_eq!(
+            eval.eval_source("(= (with-redefs [neg? (fn [_] false)] (bfs277k [[1] [0 2] [1]] (conj EK 0) [0 -1 -1])) [0 -1 -1])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn ts_level_drains_natively() {
+        // The recipe BFS drains exactly; forced ordinary (a
+        // `conj` wrapper breaks every bypassed site) agrees
+        // everywhere, including exotic items mid-drain.
+        let mut eval = crate::boot();
+        let before = super::TSLEVEL_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::TSLEVEL_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn tsbfs [root]                  (loop [q (conj clojure.lang.PersistentQueue/EMPTY root) acc []]                    (if (empty? q) acc                      (let [u (peek q)]                        (if (nil? u)                          (recur (pop q) (conj acc \"#\"))                          (recur (conj (pop q) (nth u 1) (nth u 2))                                 (conj acc (str (nth u 0)))))))))                (defn tsbfs2 [q0 a0]                  (loop [q q0 acc a0]                    (if (empty? q) acc                      (let [u (peek q)]                        (if (nil? u)                          (recur (pop q) (conj acc \"#\"))                          (recur (conj (pop q) (nth u 1) (nth u 2))                                 (conj acc (str (nth u 0)))))))))                (def tsop conj))",
+        )
+        .unwrap();
+        for src in [
+            "(= (tsbfs [1 [2 nil nil] [3 nil nil]]) [\"1\" \"2\" \"3\" \"#\" \"#\" \"#\" \"#\"])",
+            "(= (tsbfs nil) [\"#\"])",
+            "(= (tsbfs [1 [2 [4 nil nil] nil] [3 nil [5 nil nil]]]) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (tsbfs [1 [2 [4 nil nil] nil] [3 nil [5 nil nil]]])))",
+            "(= (try (tsbfs [[1 2] 3 4]) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs [[1 2] 3 4]) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (tsbfs [\"s\" nil nil]) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (tsbfs [\"s\" nil nil])))",
+            "(= (try (tsbfs [1 2]) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs [1 2]) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil] :kw) []) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil] :kw) []) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (let [r (tsbfs2 clojure.lang.PersistentQueue/EMPTY (with-meta [] {:a 1}))] [(meta r) r]) [{:a 1} []])",
+            "(= (meta (tsbfs2 (with-meta (conj clojure.lang.PersistentQueue/EMPTY nil) {:q 1}) [])) nil)",
+            "(= (meta (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil]) (with-meta [] {:a 1}))) {:a 1})",
+            "(= (meta (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY [\"s\" nil nil]) (with-meta [] {:a 1}))) {:a 1})",
+            "(= (try (tsbfs2 [1 2 3] []) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs2 [1 2 3] []) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY 1) '(9)) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [conj (fn [c & xs] (apply tsop c xs))] (try (tsbfs2 (conj clojure.lang.PersistentQueue/EMPTY 1) '(9)) (catch Exception e [(str (type e)) (ex-message e)]))))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        let after = super::TSLEVEL_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "tslevel shape never fused");
+        let ran_after = super::TSLEVEL_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "tslevel shape never ran natively");
+        // Non-queue/non-vector inits stay ordinary.
+        for src in [
+            "(= (try (tsbfs2 [1 2 3] []) (catch Exception e :thrown)) :thrown)",
+            "(= (tsbfs2 nil []) [])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Near-miss loops decline every matcher arm.
+        for src in [
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? acc) acc (recur (pop q) (conj acc 1))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc 42))) 42)",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q) v 1] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [\"1\" \"#\" \"#\"])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [[x] (peek q)] (if (nil? x) (recur (pop q) (conj acc \"#\")) (recur (pop q) (conj acc (str x)))))))) [\"1\"])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] u (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [\"1\" \"#\" \"#\"])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] u)))) [1 nil nil])",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? q) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY nil)] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) 42 (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) 42)",
+            "(= (try (let [q0 (conj clojure.lang.PersistentQueue/EMPTY nil)] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop acc) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) (catch IllegalStateException _ :err)) :err)",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj q \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY nil)] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc u)) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [nil])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) 42))))) 42)",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj q (str (nth u 0)))))))) [])",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop acc) (nth u 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (loop [q clojure.lang.PersistentQueue/EMPTY acc []] (if (empty? q) acc (let [u (peek q)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth acc 1) (nth u 2)) (conj acc (str (nth u 0)))))))) [])",
+            "(= (let [q0 (conj clojure.lang.PersistentQueue/EMPTY [1 nil nil])] (loop [q q0 acc []] (if (empty? q) acc (let [u (peek acc)] (if (nil? u) (recur (pop q) (conj acc \"#\")) (recur (conj (pop q) (nth u 1) (nth u 2)) (conj acc (str (nth u 0))))))))) [\"#\"])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn ts_build_builds_natively() {
+        // The recipe preorder build answers exactly; forced
+        // ordinary (an `nth` wrapper breaks every bypassed site)
+        // agrees everywhere, errors included.
+        let mut eval = crate::boot();
+        let before = super::TSBUILD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn ts-build [toks pos] \
+                 (if (= (nth toks pos) \"#\") \
+                   [nil (inc pos)] \
+                   (let [v (Long/parseLong (nth toks pos)) \
+                         [l p1] (ts-build toks (inc pos)) \
+                         [r p2] (ts-build toks p1)] \
+                     [[v l r] p2]))) \
+               (def tsop nth))",
+        )
+        .unwrap();
+        for src in [
+            "(= (ts-build [\"1\" \"2\" \"#\" \"#\" \"3\" \"#\" \"#\"] 0) [[1 [2 nil nil] [3 nil nil]] 7])",
+            "(= (ts-build [\"#\"] 0) [nil 1])",
+            "(= (ts-build [\"1\" \"2\" \"4\" \"#\" \"#\" \"#\" \"3\" \"#\" \"5\" \"#\" \"#\"] 0) (with-redefs [nth (fn [c i] (tsop c i))] (ts-build [\"1\" \"2\" \"4\" \"#\" \"#\" \"#\" \"3\" \"#\" \"5\" \"#\" \"#\"] 0)))",
+            "(= (ts-build [\"-7\" \"+8\" \"#\" \"#\" \"#\"] 0) (with-redefs [nth (fn [c i] (tsop c i))] (ts-build [\"-7\" \"+8\" \"#\" \"#\" \"#\"] 0)))",
+            "(= (try (ts-build [\"1\" \"x\" \"#\" \"#\" \"#\"] 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\" \"x\" \"#\" \"#\" \"#\"] 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [[1 2]] 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [[1 2]] 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [] 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [] 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [\"1\"] 5) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\"] 5) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [\"1\"] -1) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\"] -1) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build [\"1\"] \"0\") (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build [\"1\"] \"0\") (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (try (ts-build \"abc\" 0) (catch Exception e [(str (type e)) (ex-message e)])) (with-redefs [nth (fn [c i] (tsop c i))] (try (ts-build \"abc\" 0) (catch Exception e [(str (type e)) (ex-message e)]))))",
+            "(= (with-redefs [ts-build (fn [t p] :other)] (ts-build [\"1\"] 0)) :other)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A 500-deep left chain builds natively and exactly (the
+        // ordinary leg would recurse just as deep).
+        let mut toks: Vec<String> = (1..=500).map(|n| format!("\"{n}\"")).collect();
+        toks.extend(vec!["\"#\"".to_owned(); 501]);
+        let chain = format!("(ts-build [{}] 0)", toks.join(" "));
+        let native = eval.eval_source(&chain).unwrap();
+        let ordinary = eval
+            .eval_source(&format!(
+                "(with-redefs [nth (fn [c i] (tsop c i))] {chain})"
+            ))
+            .unwrap();
+        assert_eq!(native.last(), ordinary.last());
+        // Past the depth cap the native run declines to the
+        // ordinary recursion with the same value.
+        let mut deep: Vec<String> = (1..=1001).map(|n| format!("\"{n}\"")).collect();
+        deep.extend(vec!["\"#\"".to_owned(); 1002]);
+        let chain = format!("(ts-build [{}] 0)", deep.join(" "));
+        let native = eval.eval_source(&chain).unwrap();
+        let ordinary = eval
+            .eval_source(&format!(
+                "(with-redefs [nth (fn [c i] (tsop c i))] {chain})"
+            ))
+            .unwrap();
+        assert_eq!(native.last(), ordinary.last());
+        let after = super::TSBUILD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "tsbuild shape never fused");
+        let ran_after = super::TSBUILD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "tsbuild shape never ran natively");
+        // Near-miss builders decline every matcher arm.
+        eval.eval_source(
+            "(do (defn tsb-at [toks pos] (if (= (nth toks pos) \"@\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-at toks (inc pos)) [r p2] (tsb-at toks p1)] [[v l r] p2]))) \
+             (defn tsb-nil [toks pos] (if (= (nth toks pos) \"#\") nil (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-nil toks (inc pos)) [r p2] (tsb-nil toks p1)] [[v l r] p2]))) \
+             (defn tsb-3 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos) 0] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-3 toks (inc pos)) [r p2] (tsb-3 toks p1)] [[v l r] p2]))) \
+             (defn tsb-0 [toks pos] (if (= (nth toks pos) \"#\") [0 (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-0 toks (inc pos)) [r p2] (tsb-0 toks p1)] [[v l r] p2]))) \
+             (defn tsb-1pos [toks pos] (if (= (nth toks pos) \"#\") [nil (inc toks)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-1pos toks (inc pos)) [r p2] (tsb-1pos toks p1)] [[v l r] p2]))) \
+             (defn tsb-nt [toks pos] (if (= (nth toks toks) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-nt toks (inc pos)) [r p2] (tsb-nt toks p1)] [[v l r] p2]))) \
+             (defn tsb-e42 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] 42)) \
+             (defn tsb-2b [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-2b toks (inc pos))] [v l]))) \
+             (defn tsb-dv [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [[[x] v] [(Long/parseLong (nth toks pos))] [l p1] (tsb-dv toks (inc pos)) [r p2] (tsb-dv toks p1)] [[v l r] p2]))) \
+             (defn tsb-2f [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-2f toks (inc pos)) [r p2] (tsb-2f toks p1)] pos [[v l r] p2]))) \
+             (defn tsb-v [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-v toks (inc pos)) [r p2] (tsb-v toks p1)] v))) \
+             (defn tsb-3r [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-3r toks (inc pos)) [r p2] (tsb-3r toks p1)] [[v l r] p2 0]))) \
+             (defn tsb-nv [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-nv toks (inc pos)) [r p2] (tsb-nv toks p1)] [v p2]))) \
+             (defn tsb-n2 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-n2 toks (inc pos)) [r p2] (tsb-n2 toks p1)] [[v l] p2]))) \
+             (defn tsb-sl [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-sl toks (inc pos)) [r p2] (tsb-sl toks p1)] [[l l r] p2]))) \
+             (defn tsb-p1 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v 1 [l p1] (tsb-p1 toks (inc pos)) [r p2] (tsb-p1 toks p1)] [[v l r] p2]))) \
+             (defn tsb-12 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (1 2) [l p1] (tsb-12 toks (inc pos)) [r p2] (tsb-12 toks p1)] [[v l r] p2]))) \
+             (defn id2 ([x] x) ([x y] [x y])) \
+             (defn tsb-id [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (id2 (nth toks pos)) [l p1] (tsb-id toks (inc pos)) [r p2] (tsb-id toks p1)] [[v l r] p2]))) \
+             (defn tsb-rad [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos) 16) [l p1] (tsb-rad toks (inc pos)) [r p2] (tsb-rad toks p1)] [[v l r] p2]))) \
+             (defn tsb-int [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Integer/parseInt (nth toks pos)) [l p1] (tsb-int toks (inc pos)) [r p2] (tsb-int toks p1)] [[v l r] p2]))) \
+             (defn tsb-L1 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] [nil 1] [r p2] (tsb-L1 toks p1)] [[v l r] p2]))) \
+             (defn tsb-L42 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (42 toks (inc pos)) [r p2] (tsb-L42 toks p1)] [[v l r] p2]))) \
+             (defn tsb-L1a [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-L1a toks) [r p2] (tsb-L1a toks p1)] [[v l r] p2]))) \
+             (defn tsb-Ltp [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-Ltp pos (inc pos)) [r p2] (tsb-Ltp toks p1)] [[v l r] p2]))) \
+             (defn tsb-Lpt [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-Lpt toks (inc toks)) [r p2] (tsb-Lpt toks p1)] [[v l r] p2]))) \
+             (defn tsb-R1 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-R1 toks (inc pos)) [r p2] [nil 2]] [[v l r] p2]))) \
+             (defn tsb-R42 [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-R42 toks (inc pos)) [r p2] (42 toks p1)] [[v l r] p2]))) \
+             (defn other ([t p] [nil 9]) ([t] [nil 0])) \
+             (defn tsb-other [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-other toks (inc pos)) [r p2] (other toks p1)] [[v l r] p2]))) \
+             (defn tsb-R1a [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-R1a toks (inc pos)) [r p2] (tsb-R1a toks)] [[v l r] p2]))) \
+             (defn tsb-Rpt [toks pos] (if (= (nth toks pos) \"#\") [nil (inc pos)] (let [v (Long/parseLong (nth toks pos)) [l p1] (tsb-Rpt toks (inc pos)) [r p2] (tsb-Rpt toks toks)] [[v l r] p2]))) \
+            )",
+        )
+        .unwrap();
+        for src in [
+            "(= (tsb-at [\"1\" \"@\" \"@\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-nil [\"#\"] 0) nil)",
+            "(= (tsb-3 [\"#\"] 0) [nil 1 0])",
+            "(= (tsb-0 [\"#\"] 0) [0 1])",
+            "(= (tsb-e42 [\"1\"] 0) 42)",
+            "(= (tsb-2b [\"1\" \"#\"] 0) [1 nil])",
+            "(= (tsb-2f [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-v [\"1\" \"#\" \"#\"] 0) 1)",
+            "(= (tsb-3r [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3 0])",
+            "(= (tsb-nv [\"1\" \"#\" \"#\"] 0) [1 3])",
+            "(= (tsb-n2 [\"1\" \"#\" \"#\"] 0) [[1 nil] 3])",
+            "(= (tsb-sl [\"1\" \"#\" \"#\"] 0) [[nil nil nil] 3])",
+            "(= (tsb-p1 [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-id [\"1\" \"#\" \"#\"] 0) [[\"1\" nil nil] 3])",
+            "(= (tsb-rad [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-int [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 3])",
+            "(= (tsb-L1 [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 2])",
+            "(= (tsb-R1 [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 2])",
+            "(= (tsb-other [\"1\" \"#\" \"#\"] 0) [[1 nil nil] 9])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        for src in [
+            "(tsb-1pos [\"#\"] 0)",
+            "(tsb-dv [\"1\" \"#\"] 0)",
+            "(tsb-nt [\"#\"] 0)",
+            "(tsb-12 [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-L42 [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-L1a [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-Ltp [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-Lpt [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-R42 [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-R1a [\"1\" \"#\" \"#\"] 0)",
+            "(tsb-Rpt [\"1\" \"#\" \"#\"] 0)",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+    }
+
+    #[test]
+    fn memo_pure_op_allowlists_pure_core() {
+        // Every allowlisted op matches its own pattern line;
+        // anything else declines.
+        for op in [
+            "+", "-", "*", "/", "inc", "dec", "quot", "rem", "mod", "=", "not=", "<", ">", "<=",
+            ">=", "==", "not", "nil?", "count", "get", "nth", "str", "conj", "assoc",
+        ] {
+            assert!(super::memo_pure_op(op), "{op}");
+        }
+        for op in ["swap!", "reset!", "println", "rand", "assoc!", "deref"] {
+            assert!(!super::memo_pure_op(op), "{op}");
+        }
+    }
+
+    #[test]
+    fn memo_rec_covers_probe_edges() {
+        // Defaults decline the shape; a past-capacity table, a
+        // rebound op, and a foreign native stay ordinary.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (do (defn mfibd [n & {:keys [k] :or {k 0}}] (if (< n 2) (+ n k) (+ (mfibd (- n 1)) (mfibd (- n 2))))) (mfibd 10)) 55)",
+            "(= (do (defn mf [n] (if (< n 2) n (+ (mf (- n 1)) (mf (- n 2))))) (def redop +) (with-redefs [+ (fn [a b] (redop a b))] (mf 10))) 55)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // A direct call outside clojure.core is not a pure op.
+        let func: std::sync::Arc<crate::ext::NativeImpl> =
+            std::sync::Arc::new(|_, _| Ok(Value::Nil));
+        let call = crate::expr::DirectCall {
+            var: clj_value::Var {
+                id: 7,
+                sym: clj_value::Symbol::new(Some("user"), "foo"),
+            },
+            expect: std::sync::Arc::new(crate::ext::NativeFn {
+                id: 7,
+                display: crate::ext::DisplayName::shared("user/foo"),
+                func: crate::ext::NativeTarget::Dyn(std::sync::Arc::clone(&func)),
+                owned: None,
+                meta: None,
+                fast: crate::ext::FastArith::None,
+                compiled: None,
+            }),
+            func: crate::ext::NativeTarget::Dyn(func),
+            owned: None,
+            fast: crate::ext::FastArith::None,
+            args: Vec::new(),
+            span: clj_reader::Span::new(1, 1),
+        };
+        let mut w = super::MemoWalk {
+            sites: Vec::new(),
+            var: None,
+            calls: 0,
+        };
+        assert!(!super::memo_walk_native(&call, &mut w));
+        // Destructured params unpack through the bind step.
+        assert_eq!(
+            eval.eval_source("(do (defn mfp [[a b]] (if (zero? a) b (+ (mfp [(dec a) b]) (mfp [(dec a) b])))) (mfp [3 5]))")
+                .unwrap()
+                .last(),
+            Some(&Value::Int(40)),
+        );
+        // Past 4096 entries the table disables: later calls run
+        // the ordinary body with the same answers.
+        eval.eval_source("(defn mid [n] (if (< n 2) n (+ (mid (quot n 2)) (mid (quot n 2)))))")
+            .unwrap();
+        // Outermost misses never insert (only shared inner calls
+        // do), so the fill ranges past twice the capacity.
+        eval.eval_source("(doall (map mid (range 10000)))").unwrap();
+        assert_eq!(
+            eval.eval_source("(mid 100)").unwrap().last(),
+            Some(&Value::Int(64)),
+        );
+    }
+
+    #[test]
+    fn memo_rec_skips_helpers() {
+        // Only true self-recursion memoizes: a fn calling one
+        // helper twice (never itself) stays ordinary, even when
+        // the helper reads mutable state.
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(do (def ^:const MOD (bit-shift-left 1 31))                (defn- gen-draw [rng upper]                  (let [nr (mod (+ (* 1103515245 @rng) 12345) MOD)]                    (reset! rng nr)                    (mod nr upper)))                (defn- gen-select [pop fit total rng]                  (if (zero? total)                    (vec (nth pop (gen-draw rng (count pop))))                    (let [w (gen-draw rng total)]                      (loop [i 0 acc 0]                        (let [na (+ acc (nth fit i))]                          (if (< w na)                            (vec (nth pop i))                            (recur (inc i) na))))))))",
+        )
+        .unwrap();
+        let v = eval
+            .eval_source(
+                "(let [rng (atom 42) pop [[1 2] [3 4] [5 6]] fit [10 20 30]]                    [(gen-select pop fit 60 rng) (gen-select pop fit 60 rng)])",
+            )
+            .unwrap();
+        let w = eval.eval_source("[[3 4] [5 6]]").unwrap();
+        assert_eq!(v.last(), w.last());
+    }
+
+    #[test]
     fn mapv_inline_nests_fns() {
         // mapv/mapv-multi inline bodies with nested fns (dot
         // products, matrix nests, two-collection walks); effects
@@ -9449,6 +22711,1473 @@ mod tests {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn kd_visit_searches_natively() {
+        // The recipe shape visits, prunes, and reports exactly;
+        // exotic nodes fall back per node (forced ordinary via
+        // `with-redefs` agrees everywhere).
+        let mut eval = crate::boot();
+        let before = super::KD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        let ran_before = super::KD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        eval.eval_source(
+            "(do (defn kd-d [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh)))) \
+             (defn kd-i [lo hi rl rh] (and (some? lo) (some? hi) (>= lo rl) (<= hi rh))) \
+             (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node)))))) \
+             (defn kd-v [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+               (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                     (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                     (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                     :else (let [s2 (* 2 (:split node))] \
+                             (if (zero? (:axis node)) \
+                               (vec (concat (kd-v (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                            (kd-v (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                               (vec (concat (kd-v (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                            (kd-v (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+             (def kd-tree {:leaf false :axis 0 :split 5 \
+                           :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}) \
+             (def kd-oc <))",
+        )
+        .unwrap();
+        for src in [
+            "(= (kd-v kd-tree 0 20 0 20 nil nil nil nil) [[3 7] [8 1]])",
+            "(= (kd-v kd-tree 0 10 0 20 nil nil nil nil) [[3 7]])",
+            "(= (kd-v kd-tree 100 200 100 200 nil nil nil nil) [])",
+            "(= (kd-v kd-tree 0 20 0 20 0 20 0 20) [[3 7] [8 1]])",
+            "(= (kd-v nil 0 20 0 20 100 200 100 200) [])",
+            "(= (kd-v {:leaf 1 :pt [3 7]} 0 20 0 20 nil nil nil nil) [[3 7]])",
+            "(= (kd-v {:leaf true :pt (quote (3 7))} 0 20 0 20 nil nil nil nil) [[3 7]])",
+            "(= (kd-v (sorted-map :leaf true :pt [3 7]) 0 20 0 20 nil nil nil nil) [[3 7]])",
+            "(= (with-redefs [< (fn [a b] (kd-oc a b))] (kd-v kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-d2 ([x] :one) ([lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh))))) \
+                 (defn kd-v2 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d2 xlo xhi qxl qxr) (kd-d2 ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v2 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v2 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v2 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v2 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-v2 kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-d3 [lo hi rl rh] false) \
+                 (defn kd-v3 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d3 xlo xhi qxl qxr) (kd-d3 ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v3 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v3 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v3 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v3 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-v3 kd-tree 0 10 0 20 nil nil nil nil)) [[3 7]])",
+            "(= (kd-v kd-tree 0 20 0 20 nil nil nil nil) (with-redefs [kd-d (fn [lo hi rl rh] false)] (kd-v kd-tree 0 20 0 20 nil nil nil nil)))",
+            "(= (do (defn kd-vm [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-vm (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-vm (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-vm (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-vm (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-vm kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-vq [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-vq (:left node) qxr qxl qyl qyh xlo s2 ylo yhi) \
+                                                (kd-vq (:right node) qxr qxl qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-vq (:left node) qxr qxl qyl qyh xlo xhi ylo s2) \
+                                                (kd-vq (:right node) qxr qxl qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-vq kd-tree 0 20 0 20 nil nil nil nil)) [])",
+            "(= (do (defn kd-vl [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y z] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-vl (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-vl (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-vl (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-vl (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-vl kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+            "(= (do (defn kd-d5 [a b c] :three) \
+                 (defn kd-v5 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d5 xlo xhi qxl qxr) (kd-d5 ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v5 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v5 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v5 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v5 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (try (kd-v5 kd-tree 0 20 0 20 nil nil nil nil) (catch Exception e :thrown))) :thrown)",
+            "(= (do (defn kd-v6 [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh)) [] \
+                         (and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh) true) (kd-r node) \
+                         (:leaf node) (let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] [])) \
+                         :else (let [s2 (* 2 (:split node))] \
+                                 (if (zero? (:axis node)) \
+                                   (vec (concat (kd-v6 (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                                                (kd-v6 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+                                   (vec (concat (kd-v6 (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                                                (kd-v6 (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi))))))) \
+                 (kd-v6 kd-tree 0 20 0 20 nil nil nil nil)) [[3 7] [8 1]])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+        // Exotic shapes throw exactly where ordinary throws (the
+        // fallback runs the ordinary body).
+        for src in [
+            "(kd-v 42 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis 0 :split \"s\" :left nil :right nil} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis nil :split 5 :left nil :right nil} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf true :pt [3]} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis 0 :split 5 :left nil :right {:leaf true :pt [8 1]}} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf false :axis 0 :split 4611686018427387904 :left nil :right nil} 0 20 0 20 nil nil nil nil)",
+            "(kd-v {:leaf true :pt [4611686018427387904 1]} 0 200 0 200 nil nil nil nil)",
+            "(kd-v kd-tree \"x\" 20 0 20 nil nil nil nil)",
+            "(kd-v kd-tree 0 20 0 20 \"x\" nil nil nil)",
+            "(kd-v 42 0 20 0 20 0 20 0 20)",
+        ] {
+            assert!(eval.eval_source(src).is_err(), "{src}");
+        }
+        // A redefined self var runs the stale body ordinarily (the
+        // recursion follows the var to the marker).
+        assert_eq!(
+            eval.eval_source("(do (def kd-v-orig kd-v) (defn kd-v [a b c d e f g h i] [:marker]) (= (kd-v-orig kd-tree 0 20 0 20 nil nil nil nil) [:marker :marker]))")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        let after = super::KD_FIRED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(after > before, "kd shape never fused");
+        let ran_after = super::KD_RAN.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(ran_after > ran_before, "kd shape never ran natively");
+    }
+
+    /// The canonical kd helpers (disjoint, inside, report).
+    const KD_HELPERS_277: &str = "(defn kd-d [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh)))) (defn kd-i [lo hi rl rh] (and (some? lo) (some? hi) (>= lo rl) (<= hi rh))) (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node))))))";
+    /// The canonical kd prune/inside tests.
+    const KD_T1_277: &str = "(or (kd-d xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh))";
+    const KD_T2_277: &str = "(and (kd-i xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh))";
+    /// The canonical kd point leaf.
+    const KD_LEAF_277: &str =
+        "(let [[x y] (:pt node)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))";
+
+    /// The canonical kd split visit over self-call name.
+    fn kd_else_277(name: &str) -> String {
+        format!(
+            "(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) \
+             (vec (concat ({name} (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) \
+                              ({name} (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi))) \
+             (vec (concat ({name} (:left node) qxl qxr qyl qyh xlo xhi ylo s2) \
+                              ({name} (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi)))))"
+        )
+    }
+
+    /// A kd-visit skeleton over tests, report, leaf, and else.
+    fn kd_defn_277(
+        name: &str,
+        t1: &str,
+        t2: &str,
+        rep: &str,
+        t3: &str,
+        leaf: &str,
+        els: &str,
+    ) -> String {
+        format!(
+            "(defn {name} [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+             (cond {t1} [] {t2} {rep} {t3} {leaf} :else {els}))"
+        )
+    }
+
+    /// The canonical kd-visit skeleton with one part replaced.
+    fn kd_canon_277(name: &str) -> String {
+        kd_defn_277(
+            name,
+            KD_T1_277,
+            KD_T2_277,
+            "(kd-r node)",
+            "(:leaf node)",
+            KD_LEAF_277,
+            &kd_else_277(name),
+        )
+    }
+
+    #[test]
+    fn kd_field_axis_declines_277() {
+        // Near-miss fields and axis tests decline (a disjoint query
+        // answers `[]` without visiting).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        // A disjoint query: `[100 200]` never meets `[0 10]`.
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        // A covering query for tests that fall through (prune hits
+        // answer `[]`, the rest report both points).
+        let prune = |name: &str| format!("(= ({name} {tree} 0 10 0 10 0 10 0 10) [])");
+        let report = |name: &str| format!("(= ({name} {tree} 0 10 0 10 0 10 0 10) [[3 7] [8 1]])");
+        for (defn_src, call_src) in [
+            // Fields: shapes, heads, arities, and slots.
+            (
+                kd_defn_277(
+                    "kf1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] 42] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf1"),
+                ),
+                disj("kf1"),
+            ),
+            (
+                kd_defn_277(
+                    "kf2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (node :pt)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf2"),
+                ),
+                disj("kf2"),
+            ),
+            (
+                kd_defn_277(
+                    "kf3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt node :dflt)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf3"),
+                ),
+                disj("kf3"),
+            ),
+            (
+                kd_defn_277(
+                    "kf4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt qxl)] (if (and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh)) [[x y]] []))",
+                    &kd_else_277("kf4"),
+                ),
+                disj("kf4"),
+            ),
+            // Axis calls: shapes, vars, arities, and slots.
+            (
+                kd_defn_277(
+                    "kx1",
+                    "(or 42 (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx1"),
+                ),
+                prune("kx1"),
+            ),
+            (
+                kd_defn_277(
+                    "kx2",
+                    "(or ((fn [a b c d] true) xlo xhi qxl qxr) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx2"),
+                ),
+                prune("kx2"),
+            ),
+            (
+                kd_defn_277(
+                    "kx3",
+                    "(or (kd-d xlo xhi qxl qxr) (kd-i ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx3"),
+                ),
+                prune("kx3"),
+            ),
+            (
+                kd_defn_277(
+                    "kx4",
+                    "(or (kd-d xlo xhi qxl) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx4"),
+                ),
+                "ERR".to_string(),
+            ),
+            (
+                kd_defn_277(
+                    "kx5",
+                    "(or (kd-d 0 xhi qxl qxr) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx5"),
+                ),
+                report("kx5"),
+            ),
+            (
+                kd_defn_277(
+                    "kx6",
+                    "(or (kd-d ylo yhi qxl qxr) (kd-d ylo yhi qyl qyh))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kx6"),
+                ),
+                report("kx6"),
+            ),
+            // Axis tests: terminals and arities.
+            (
+                kd_defn_277(
+                    "kt1",
+                    "(let [g (kd-d xlo xhi qxl qxr)] (if g g g))",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kt1"),
+                ),
+                report("kt1"),
+            ),
+            (
+                kd_defn_277(
+                    "kt2",
+                    "(kd-d xlo xhi qxl qxr)",
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &kd_else_277("kt2"),
+                ),
+                report("kt2"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            if call_src == "ERR" {
+                assert!(
+                    eval.eval_source(&format!("(kx4 {tree} 0 10 0 10 0 10 0 10)"))
+                        .is_err(),
+                    "{defn_src}"
+                );
+            } else {
+                assert_eq!(
+                    eval.eval_source(&call_src).unwrap().last(),
+                    Some(&Value::Bool(true)),
+                    "{defn_src} / {call_src}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kd_leaf_declines_277() {
+        // Near-miss point leaves decline (a disjoint query answers
+        // `[]` without visiting).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        let leaf = |init: &str, test: &str, then: &str, els: &str| {
+            format!("(let [[x y] {init}] (if {test} {then} {els}))")
+        };
+        let axes = "(and (<= qxl (* 2 x) qxr) (<= qyl (* 2 y) qyh))";
+        for (defn_src, call_src) in [
+            // Axis checks: slots, multipliers, and locals.
+            (
+                kd_defn_277(
+                    "kl1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxr (* 2 x) qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl1"),
+                ),
+                disj("kl1"),
+            ),
+            (
+                kd_defn_277(
+                    "kl2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl (* 3 x) qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl2"),
+                ),
+                disj("kl2"),
+            ),
+            (
+                kd_defn_277(
+                    "kl3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl (* 2 qxl) qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl3"),
+                ),
+                disj("kl3"),
+            ),
+            (
+                kd_defn_277(
+                    "kl4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl 42 qxr) (<= qyl (* 2 y) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("kl4"),
+                ),
+                disj("kl4"),
+            ),
+            // Emits: hits and misses.
+            (
+                kd_defn_277(
+                    "ke1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "42", "[]"),
+                    &kd_else_277("ke1"),
+                ),
+                disj("ke1"),
+            ),
+            (
+                kd_defn_277(
+                    "ke2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[]", "[]"),
+                    &kd_else_277("ke2"),
+                ),
+                disj("ke2"),
+            ),
+            (
+                kd_defn_277(
+                    "ke3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[42 y]]", "[]"),
+                    &kd_else_277("ke3"),
+                ),
+                disj("ke3"),
+            ),
+            (
+                kd_defn_277(
+                    "ke4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[y x]]", "[]"),
+                    &kd_else_277("ke4"),
+                ),
+                disj("ke4"),
+            ),
+            (
+                kd_defn_277(
+                    "ke5",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[x y]]", "42"),
+                    &kd_else_277("ke5"),
+                ),
+                disj("ke5"),
+            ),
+            (
+                kd_defn_277(
+                    "ke6",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", axes, "[[x y]]", "[42]"),
+                    &kd_else_277("ke6"),
+                ),
+                disj("ke6"),
+            ),
+            // Leaf shapes: lets, bodies, and tests.
+            (
+                kd_defn_277(
+                    "ks1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "42",
+                    &kd_else_277("ks1"),
+                ),
+                disj("ks1"),
+            ),
+            (
+                kd_defn_277(
+                    "ks2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [x 1] x)",
+                    &kd_else_277("ks2"),
+                ),
+                disj("ks2"),
+            ),
+            (
+                kd_defn_277(
+                    "ks3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x] (:pt node)] x)",
+                    &kd_else_277("ks3"),
+                ),
+                disj("ks3"),
+            ),
+            (
+                kd_defn_277(
+                    "ks4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y & r] (:pt node)] x)",
+                    &kd_else_277("ks4"),
+                ),
+                disj("ks4"),
+            ),
+            (
+                kd_defn_277(
+                    "ks5",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt node)] 1 2)",
+                    &kd_else_277("ks5"),
+                ),
+                disj("ks5"),
+            ),
+            (
+                kd_defn_277(
+                    "ks6",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    "(let [[x y] (:pt node)] 42)",
+                    &kd_else_277("ks6"),
+                ),
+                disj("ks6"),
+            ),
+            (
+                kd_defn_277(
+                    "ks7",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf("(:pt node)", "42", "[[x y]]", "[]"),
+                    &kd_else_277("ks7"),
+                ),
+                disj("ks7"),
+            ),
+            // Both axes over one slot.
+            (
+                kd_defn_277(
+                    "ks8",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    &leaf(
+                        "(:pt node)",
+                        "(and (<= qxl (* 2 x) qxr) (<= qyl (* 2 x) qyh))",
+                        "[[x y]]",
+                        "[]",
+                    ),
+                    &kd_else_277("ks8"),
+                ),
+                disj("ks8"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+        // The canonical skeleton fuses and visits.
+        eval.eval_source(&kd_canon_277("kcanon")).unwrap();
+        assert_eq!(
+            eval.eval_source(&format!(
+                "(= (kcanon {tree} 0 10 0 10 0 10 0 10) [[3 7] [8 1]])"
+            ))
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn kd_arm_else_declines_277() {
+        // Near-miss arms and split visits decline.
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        // A split visit over arm bodies.
+        let els = |arm0: &str, arm1: &str| {
+            format!("(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) {arm0} {arm1}))")
+        };
+        let canon0 = "(vec (concat (KC (:left node) qxl qxr qyl qyh xlo s2 ylo yhi) (KC (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))";
+        let canon1 = "(vec (concat (KC (:left node) qxl qxr qyl qyh xlo xhi ylo s2) (KC (:right node) qxl qxr qyl qyh xlo xhi (inc s2) yhi)))";
+        let arm = |name: &str, template: &str| template.replace("KC", name);
+        // A child call over kid and bounds.
+        let child = |name: &str, kid: &str, b: &str| format!("({name} {kid} qxl qxr qyl qyh {b})");
+        for (defn_src, call_src) in [
+            // Arm children: shapes, vars, arities, and queries.
+            (
+                kd_defn_277(
+                    "ka1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &arm("ka1", canon0).replacen("(:left node)", "42", 1),
+                        &arm("ka1", canon1),
+                    ),
+                ),
+                disj("ka1"),
+            ),
+            (
+                kd_defn_277(
+                    "ka2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} ((fn [a b c d e f g h i] a) (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))",
+                            child("ka2", "(:left node)", "xlo s2 ylo yhi")
+                        ),
+                        &arm("ka2", canon1),
+                    ),
+                ),
+                disj("ka2"),
+            ),
+            (
+                kd_defn_277(
+                    "ka3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} (kd-r (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))",
+                            child("ka3", "(:left node)", "xlo s2 ylo yhi")
+                        ),
+                        &arm("ka3", canon1),
+                    ),
+                ),
+                disj("ka3"),
+            ),
+            (
+                kd_defn_277(
+                    "ka4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        "(vec (concat (ka4 (:left node)) (ka4 (:right node) qxl qxr qyl qyh (inc s2) xhi ylo yhi)))",
+                        &arm("ka4", canon1),
+                    ),
+                ),
+                disj("ka4"),
+            ),
+            (
+                kd_defn_277(
+                    "ka5",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ka5", "(:left node)", "xlo s2 ylo yhi").replacen(
+                                "qxl qxr qyl qyh",
+                                "xlo qxr qyl qyh",
+                                1
+                            ),
+                            child("ka5", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("ka5", canon1),
+                    ),
+                ),
+                disj("ka5"),
+            ),
+            // Arm bounds: slots and increments.
+            (
+                kd_defn_277(
+                    "kb1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("kb1", "(:left node)", "qxl s2 ylo yhi"),
+                            child("kb1", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("kb1", canon1),
+                    ),
+                ),
+                disj("kb1"),
+            ),
+            (
+                kd_defn_277(
+                    "kb2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("kb2", "(:left node)", "42 s2 ylo yhi"),
+                            child("kb2", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("kb2", canon1),
+                    ),
+                ),
+                disj("kb2"),
+            ),
+            (
+                kd_defn_277(
+                    "kc4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} 42))",
+                            child("kc4", "(:left node)", "xlo s2 ylo yhi")
+                        ),
+                        &arm("kc4", canon1),
+                    ),
+                ),
+                disj("kc4"),
+            ),
+            // Arm shapes: `vec` over `concat` pairs.
+            // (Non-`vec`/`concat` arm0 declines in `kd_self_var` first;
+            // not repeated.)
+            (
+                kd_defn_277(
+                    "kc3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat 42 {}))",
+                            child("kc3", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("kc3", canon1),
+                    ),
+                ),
+                disj("kc3"),
+            ),
+            // Bound slots: increments and fresh locals.
+            (
+                kd_defn_277(
+                    "ko1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ko1", "(:left node)", "(inc 42) s2 ylo yhi"),
+                            child("ko1", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("ko1", canon1),
+                    ),
+                ),
+                disj("ko1"),
+            ),
+            (
+                kd_defn_277(
+                    "ko2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &arm("ko2", canon0),
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ko2", "(:left node)", "xlo xhi ylo s2"),
+                            child("ko2", "(:right node)", "xlo xhi (inc xlo) yhi")
+                        ),
+                    ),
+                ),
+                disj("ko2"),
+            ),
+            (
+                kd_defn_277(
+                    "ko3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &els(
+                        &format!(
+                            "(vec (concat {} {}))",
+                            child("ko3", "(:left node)", "(inc xlo) s2 ylo yhi"),
+                            child("ko3", "(:right node)", "(inc s2) xhi ylo yhi")
+                        ),
+                        &arm("ko3", canon1),
+                    ),
+                ),
+                disj("ko3"),
+            ),
+            // Split visits: lets, inits, bodies, and tests.
+            (
+                kd_defn_277(
+                    "kv2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &format!(
+                        "(let [s2 (* 2 (:split node)) t 1] {})",
+                        "(if (zero? (:axis node)) ARM0 ARM1)"
+                    )
+                    .replace("ARM0", &arm("kv2", canon0))
+                    .replace("ARM1", &arm("kv2", canon1)),
+                ),
+                disj("kv2"),
+            ),
+            (
+                kd_defn_277(
+                    "kv3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    &format!(
+                        "(let [s2 (* 3 (:split node))] {})",
+                        "(if (zero? (:axis node)) ARM0 ARM1)"
+                    )
+                    .replace("ARM0", &arm("kv3", canon0))
+                    .replace("ARM1", &arm("kv3", canon1)),
+                ),
+                disj("kv3"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn kd_visit_self_declines_277() {
+        // Near-miss visit nests and self vars decline.
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let disj = |name: &str| format!("(= ({name} {tree} 100 200 100 200 0 10 0 10) [])");
+        // A hand-written visit nest (cond cannot spell these).
+        let nest = |e1: &str, r1: &str| format!("(if {t1} {e1} {r1})", t1 = KD_T1_277);
+        let nest2 = |e2: &str, r2: &str| format!("(if {t2} {e2} {r2})", t2 = KD_T2_277);
+        let nest3 = |leaf: &str, els: &str| format!("(if (:leaf node) {leaf} {els})");
+        for (defn_src, call_src) in [
+            // Visit nests: arities, bodies, and branches.
+            (
+                "(defn kvn1 [n a b c d e f g h] (if 1 2 3) 4)".to_string(),
+                "(= (kvn1 0 0 0 0 0 0 0 0 0) 4)".to_string(),
+            ),
+            (
+                format!(
+                    "(defn kvn2 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "42",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, &kd_else_277("kvn2")))
+                    )
+                ),
+                format!("(= (kvn2 {tree} 100 200 100 200 0 10 0 10) 42)"),
+            ),
+            (
+                format!(
+                    "(defn kvn3 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[42]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, &kd_else_277("kvn3")))
+                    )
+                ),
+                format!("(= (kvn3 {tree} 100 200 100 200 0 10 0 10) [42])"),
+            ),
+            (
+                format!(
+                    "(defn kvn4 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest("[]", "42")
+                ),
+                disj("kvn4"),
+            ),
+            (
+                format!(
+                    "(defn kvn5 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest("[]", &nest2("(kd-r node)", "42"))
+                ),
+                disj("kvn5"),
+            ),
+            (
+                format!(
+                    "(defn kvn6 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest("[]", &nest2("(kd-r node)", &nest3(KD_LEAF_277, "42")))
+                ),
+                disj("kvn6"),
+            ),
+            (
+                format!(
+                    "(defn kvn7 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, "(if node 1 nil)"))
+                    )
+                ),
+                disj("kvn7"),
+            ),
+            (
+                format!(
+                    "(defn kvn8 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, "(if nil 1 nil)"))
+                    )
+                ),
+                disj("kvn8"),
+            ),
+            (
+                format!(
+                    "(defn kvn9 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2("(kd-r node)", &nest3(KD_LEAF_277, "(if :else 1 42)"))
+                    )
+                ),
+                disj("kvn9"),
+            ),
+            // Reports: shapes, heads, arities, and slots.
+            (
+                format!(
+                    "(defn kvr1 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "42",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr1"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr1"),
+            ),
+            (
+                format!(
+                    "(defn kvr2 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "(node)",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr2"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr2"),
+            ),
+            (
+                format!(
+                    "(defn kvr3 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "(kd-r node 1)",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr3"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr3"),
+            ),
+            (
+                format!(
+                    "(defn kvr4 [node qxl qxr qyl qyh xlo xhi ylo yhi] {})",
+                    nest(
+                        "[]",
+                        &nest2(
+                            "(kd-r qxl)",
+                            &nest3(
+                                KD_LEAF_277,
+                                &format!("(if :else {} nil)", kd_else_277("kvr4"))
+                            )
+                        )
+                    )
+                ),
+                disj("kvr4"),
+            ),
+            // (kvr5 leaf-miss declines like ks1; not repeated.)
+            // Self vars: lets, bodies, and first calls.
+            (
+                kd_defn_277(
+                    "kw1",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "42",
+                ),
+                disj("kw1"),
+            ),
+            (
+                kd_defn_277(
+                    "kw2",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] 1 2)",
+                ),
+                disj("kw2"),
+            ),
+            (
+                kd_defn_277(
+                    "kw3",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] 42)",
+                ),
+                disj("kw3"),
+            ),
+            (
+                kd_defn_277(
+                    "kw4",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) 42 43))",
+                ),
+                disj("kw4"),
+            ),
+            (
+                kd_defn_277(
+                    "kw6",
+                    KD_T1_277,
+                    KD_T2_277,
+                    "(kd-r node)",
+                    "(:leaf node)",
+                    KD_LEAF_277,
+                    "(let [s2 (* 2 (:split node))] (if (zero? (:axis node)) (vec (concat (node) 43)) 44))",
+                ),
+                disj("kw6"),
+            ),
+        ] {
+            eval.eval_source(&defn_src).unwrap();
+            assert_eq!(
+                eval.eval_source(&call_src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{defn_src} / {call_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn kd_helpers_decline_277() {
+        // Near-miss disjoint/inside helpers decline at runtime
+        // resolution (each mutant gets a fresh evaluator).
+        let tree = "{:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}";
+        let setup = |eval: &mut crate::Evaluator, disj: &str, ins: &str| {
+            eval.eval_source(&format!(
+                "(defn kd-dh [lo hi rl rh] {disj}) \
+                 (defn kd-ih [lo hi rl rh] {ins}) \
+                 (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node)))))) \
+                 (defn kd-vh [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-dh xlo xhi qxl qxr) (kd-dh ylo yhi qyl qyh)) [] \
+                         (and (kd-ih xlo xhi qxl qxr) (kd-ih ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) {leaf} \
+                         :else {els}))",
+                leaf = KD_LEAF_277,
+                els = kd_else_277("kd-vh"),
+            ))
+            .unwrap();
+        };
+        let ins = "(and (some? lo) (some? hi) (>= lo rl) (<= hi rh))";
+        for (d, i, want) in [
+            // A three-arm inside (padded past the call-inline
+            // threshold so the visit still fuses).
+            (
+                "(or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh)))",
+                "(and (some? lo) (>= lo rl) (<= (max (min hi 100) 0) rh))",
+                "[[3 7] [8 1]]",
+            ),
+            // A single-arm disjoint terminal (padded past the
+            // call-inline threshold so the visit still fuses).
+            (
+                "(let [t (and (some? hi) (< hi rl) (> lo -999) (< hi 999) (>= lo lo) (<= hi hi) (= lo lo) (not= hi 999))] (if t t t))",
+                ins,
+                "[[3 7] [8 1]]",
+            ),
+            // Wrong slots (prunes or reports per ordinary truth).
+            (
+                "(or (and (some? lo) (< hi rl)) (and (some? lo) (> lo rh)))",
+                ins,
+                "[[3 7] [8 1]]",
+            ),
+            (
+                "(or (and (some? hi) (< rl hi)) (and (some? lo) (> lo rh)))",
+                ins,
+                "[]",
+            ),
+        ] {
+            let mut eval = crate::boot();
+            setup(&mut eval, d, i);
+            assert_eq!(
+                eval.eval_source(&format!("(= (kd-vh {tree} 0 10 0 10 0 10 0 10) {want})"))
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+                "{d} / {i}"
+            );
+        }
+        // A two-body helper declines resolution too (arities and
+        // patterns filter in `kd_find_arity` first; the first body
+        // is too big to inline away the call shape).
+        {
+            let helper = "(defn kd-dh [lo hi rl rh] (or (and (some? hi) (< hi rl)) (and (some? lo) (> lo rh))) 2)";
+            let mut eval = crate::boot();
+            eval.eval_source(&format!(
+                "{helper} \
+                 (defn kd-ih [lo hi rl rh] {ins}) \
+                 (defn kd-r [node] (if (:leaf node) [(:pt node)] (vec (concat (kd-r (:left node)) (kd-r (:right node)))))) \
+                 (defn kd-vh [node qxl qxr qyl qyh xlo xhi ylo yhi] \
+                   (cond (or (kd-dh xlo xhi qxl qxr) (kd-dh ylo yhi qyl qyh)) [] \
+                         (and (kd-ih xlo xhi qxl qxr) (kd-ih ylo yhi qyl qyh)) (kd-r node) \
+                         (:leaf node) {leaf} \
+                         :else {els}))",
+                leaf = KD_LEAF_277,
+                els = kd_else_277("kd-vh"),
+            ))
+            .unwrap();
+            assert_eq!(
+                eval.eval_source(&format!("(= (kd-vh {tree} 0 10 0 10 0 10 0 10) [])"))
+                    .unwrap()
+                    .last(),
+                Some(&Value::Bool(true)),
+                "{helper}"
+            );
+        }
+    }
+
+    #[test]
+    fn kd_exotic_fallbacks_277() {
+        // Exotic nodes fall back per node (a narrow query forces
+        // the split descent; the ordinary replay throws past the
+        // missing field).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        eval.eval_source(&kd_canon_277("kdx")).unwrap();
+        for tree in [
+            // A pt-less leaf under a split.
+            "{:leaf false :axis 0 :split 5 :left {:leaf true} :right {:leaf true :pt [8 1]}}",
+            // A split without `:split`, without `:axis`, without a child.
+            "{:leaf false :axis 0 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}",
+            "{:leaf false :split 5 :left {:leaf true :pt [3 7]} :right {:leaf true :pt [8 1]}}",
+            "{:leaf false :axis 0 :split 5 :right {:leaf true :pt [8 1]}}",
+        ] {
+            assert!(
+                eval.eval_source(&format!("(kdx {tree} 0 4 0 10 0 10 0 10)"))
+                    .is_err(),
+                "{tree}"
+            );
+        }
+        // An inside report over a `:leaf`-less branch splices the
+        // ordinary report; a pt-less leaf reports nil.
+        assert_eq!(
+            eval.eval_source("(= (kdx {:leaf false :axis 0 :split 5 :left {:leaf true :pt [3 7]} :right {:left {:leaf true :pt [1 2]} :right {:leaf true :pt [3 4]}}} 0 10 0 10 0 10 0 10) [[3 7] [1 2] [3 4]])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        assert_eq!(
+            eval.eval_source("(= (kdx {:leaf true} 0 10 0 10 0 10 0 10) [nil])")
+                .unwrap()
+                .last(),
+            Some(&Value::Bool(true)),
+        );
+        // A sorted-map node reports through the ordinary root.
+        assert_eq!(
+            eval.eval_source(
+                "(= (kdx (sorted-map :leaf true :pt [3 7]) 0 10 0 10 0 10 0 10) [[3 7]])"
+            )
+            .unwrap()
+            .last(),
+            Some(&Value::Bool(true)),
+        );
+    }
+
+    #[test]
+    fn kd_report_childless_exhausts_depth_277() {
+        // A report branch without a child replays an ordinary
+        // report that never bottoms out (depth-capped, like the
+        // interpreter's own stack guard).
+        let mut eval = crate::boot();
+        eval.eval_source(KD_HELPERS_277).unwrap();
+        eval.eval_source(&kd_canon_277("kdx")).unwrap();
+        assert!(
+            eval.eval_source(
+                "(kdx {:leaf false :right {:leaf true :pt [8 1]}} 0 10 0 10 0 10 0 10)"
+            )
+            .is_err()
+        );
+    }
+
+    fn kd_panic_ctx_277(body: super::Exec, root: Value) -> super::KdCtx {
+        let kw = |n: &str| Value::Keyword(clj_value::Keyword::new(None, n));
+        let arm = |n: &str| super::KdArmRt {
+            kid: kw(n),
+            updates: Vec::new(),
+        };
+        super::KdCtx {
+            q: [0, 10, 0, 10],
+            leaf: kw("leaf"),
+            pt: kw("pt"),
+            split: kw("split"),
+            axis: kw("axis"),
+            arms: [[arm("left"), arm("right")], [arm("left"), arm("right")]],
+            rep: super::KdRepRt {
+                leaf: kw("leaf"),
+                pt: kw("pt"),
+                left: kw("left"),
+                right: kw("right"),
+                root,
+            },
+            body: std::sync::Arc::new(body),
+            nregs: 9,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "kd body vector")]
+    fn kd_body_fallback_rejects_non_vectors_277() {
+        // The ordinary body always answers a vector (pristine
+        // sites); a hostile one trips the invariant.
+        let mut eval = crate::boot();
+        let ctx = kd_panic_ctx_277(Box::new(|_, _| Ok(Value::Int(1))), Value::Nil);
+        let mut out = Vec::new();
+        let _ = super::kd_body_fallback(
+            &mut eval,
+            &ctx,
+            &Value::Nil,
+            [None, None, None, None],
+            &mut out,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "kd report vector")]
+    fn kd_report_exotic_rejects_non_vectors_277() {
+        // The ordinary report always answers a vector; a hostile
+        // root trips the invariant.
+        let mut eval = crate::boot();
+        let root = eval.eval_source("(fn [_] 42)").unwrap().pop().unwrap();
+        let ctx = kd_panic_ctx_277(Box::new(|_, _| Ok(Value::Nil)), root);
+        let mut out = Vec::new();
+        let _ = super::kd_report_exotic(&mut eval, &ctx, &Value::Nil, &mut out);
+    }
+
+    #[test]
+    fn nq_key_eval_matches_checked_arith() {
+        // Every key op evaluates with the ordinary checked
+        // errors (`long overflow`, `/ by zero`).
+        use super::{QueenKey, QueenOp};
+        let col = QueenKey::Col;
+        let row = QueenKey::Row;
+        assert_eq!(super::queen_key_eval(&col, 7, 3).unwrap(), 3);
+        assert_eq!(super::queen_key_eval(&row, 7, 3).unwrap(), 7);
+        assert_eq!(super::queen_key_eval(&QueenKey::Lit(-5), 7, 3).unwrap(), -5);
+        let arith = |op, a, b| QueenKey::Arith(op, Box::new(a), Box::new(b));
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Add, col.clone(), row.clone()), 7, 3).unwrap(),
+            10
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Sub, col.clone(), row.clone()), 7, 3).unwrap(),
+            -4
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Mul, col.clone(), row.clone()), 7, 3).unwrap(),
+            21
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Quot, row.clone(), col.clone()), 7, 3).unwrap(),
+            2
+        );
+        assert_eq!(
+            super::queen_key_eval(&arith(QueenOp::Rem, row.clone(), col.clone()), 7, 3).unwrap(),
+            1
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Add, QueenKey::Lit(i64::MAX), QueenKey::Lit(1)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Sub, QueenKey::Lit(i64::MIN), QueenKey::Lit(1)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Mul, QueenKey::Lit(i64::MAX), QueenKey::Lit(2)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Quot, QueenKey::Lit(1), QueenKey::Lit(0)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Rem, QueenKey::Lit(1), QueenKey::Lit(0)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Quot, QueenKey::Lit(i64::MIN), QueenKey::Lit(-1)),
+                0,
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            super::queen_key_eval(
+                &arith(QueenOp::Rem, QueenKey::Lit(i64::MIN), QueenKey::Lit(-1)),
+                0,
+                0
+            )
+            .is_err()
+        );
     }
 
     #[test]
