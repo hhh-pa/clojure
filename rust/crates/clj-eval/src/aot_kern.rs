@@ -47,11 +47,11 @@ use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
     KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames,
-    TsDrain, argmin_shape, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit,
-    mat_row_native, mat_row_shape, memo_rec_match, memo_store, nq_backtrack_shape, nq_start,
-    probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape, pt_triangle_shape, redgw_exec,
-    redgw_static_match, table_probe_exact, table_probe_scan, ts_build_run, ts_build_shape,
-    ts_drain, ts_shape,
+    TsDrain, anon_vec_body, argmin_shape, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match,
+    kd_visit, mat_row_native, mat_row_shape, memo_rec_match, memo_store, nq_backtrack_shape,
+    nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape, pt_triangle_shape,
+    redgw_exec, redgw_static_match, some_prefix_eq, table_probe_exact, table_probe_scan,
+    ts_build_run, ts_build_shape, ts_drain, ts_shape,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -73,6 +73,7 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-tsb", native_tsb),
     ("__k-mrow", native_mrow),
     ("__k-argmin?", native_argmin_ok),
+    ("__k-prefix", native_prefix),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -1335,7 +1336,7 @@ fn native_kd(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
 /// kernel call (see [`bfs_rewrite`]).
 fn loop_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     let Expr::Loop { bindings, body } = e else {
-        return None;
+        return prefix_rewrite(eval, e, vis);
     };
     bfs_rewrite(eval, e, bindings, body, vis)
         .or_else(|| ts_rewrite(eval, e, bindings, body, vis))
@@ -1781,6 +1782,87 @@ fn native_argmin_ok(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeEr
         }
         None => Ok(Value::Bool(false)),
     }
+}
+
+// ---- prefix search --------------------------------------------------
+
+/// `(__k-prefix COLL V2 N1 N2 PART PARTS (fn* [c] (some PRED' c)))`
+/// for a `(some (fn [[a …]] (= (subvec a 0 n) (subvec v2 0 n)))
+/// coll)` search (see `vm::some_prefix_eq`) whose row and bounds
+/// read only locals outside the predicate.
+fn prefix_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
+    let Expr::DirectNative(call) = e else {
+        return None;
+    };
+    let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let (body, parts) = anon_vec_body(pred)?;
+    let ([eq], true) = (body, parts > 0) else {
+        return None;
+    };
+    let (part, v2, n1, n2, ..) = some_prefix_eq(eq, vis, parts)?;
+    if ![v2, n1, n2].iter().all(|x| reads_below(x, vis)) {
+        return None;
+    }
+    let mut again = (**call).clone();
+    again.args = vec![shifted_from(pred, vis, 1)?, Expr::Local(vis)];
+    let again = Expr::DirectNative(Box::new(again));
+    let template = analyze(
+        eval,
+        "(fn* [] (clojure.core/__k-prefix :coll :v2 :n1 :n2 :part :parts (fn* [c] :again)))",
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    let int = |n: usize| Some(Expr::Literal(Value::Int(n as i64)));
+    splice(&mut out, &mut |k| match k {
+        "coll" => Some(coll.clone()),
+        "v2" => Some(v2.clone()),
+        "n1" => Some(n1.clone()),
+        "n2" => Some(n2.clone()),
+        "part" => int(part),
+        "parts" => int(parts),
+        "again" => Some(again.clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-prefix coll v2 n1 n2 part parts callback)`: the native
+/// prefix search (`coll::some_prefix_search`) for equal
+/// non-negative int bounds, else the ordinary `some` over the
+/// evaluated `coll`.
+fn native_prefix(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [
+        coll,
+        v2,
+        n1,
+        n2,
+        Value::Int(part),
+        Value::Int(parts),
+        callback,
+    ] = args
+    else {
+        return Err(NativeError::arity("clojure.core/__k-prefix", args.len()));
+    };
+    let n = match (n1, n2) {
+        (Value::Int(a), Value::Int(b)) if a == b => usize::try_from(*a).ok(),
+        _ => None,
+    };
+    let shape = (usize::try_from(*part), usize::try_from(*parts));
+    if let (Some(n), (Ok(part), Ok(parts))) = (n, shape) {
+        use crate::coll::PrefixOut;
+        match crate::coll::some_prefix_search(ev, coll.clone(), parts, part, v2, n)? {
+            PrefixOut::Hit => return Ok(Value::Bool(true)),
+            PrefixOut::Miss => return Ok(Value::Nil),
+            PrefixOut::Decline => {}
+        }
+    }
+    ev.call(callback, std::slice::from_ref(coll))
+        .map_err(crate::ns::signal_to_native)
 }
 
 #[cfg(test)]
@@ -2707,5 +2789,48 @@ mod tests {
             "true"
         );
         assert_eq!(src_str(&mut eval, "(clojure.core/__k-memo-hit)"), "0");
+    }
+
+    const PREFIX: &str = "(defn hit [tlb idx lv]
+       (some (fn [[vpns _]] (= (subvec vpns 0 lv) (subvec idx 0 lv))) tlb))
+     (defn hit2 [tlb idx a b]
+       (some (fn [[_ vpns]] (= (subvec idx 0 b) (subvec vpns 0 a))) tlb))";
+
+    #[test]
+    fn prefix_rewrite_searches_with_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(PREFIX);
+        assert_eq!(sites, ["__k-prefix", "__k-prefix"]);
+        let mut plain = boot();
+        plain.eval_source(PREFIX).expect("plain");
+        for call in [
+            "(hit {[1 2 3] :a [4 5 6] :b} [4 5 9] 2)",
+            "(hit {[1 2 3] :a} [4 5 9] 2)",
+            "(hit [[[1 2] 0] [[3 4] 1]] [3 4] 2)",
+            "(try (hit [[[1 2] 0]] (list 1 2) 1) (catch Exception e (ex-message e)))",
+            "(hit [] [1] 1)",
+            "(try (hit [[[1] 0]] [1 2] 2) (catch Exception e (ex-message e)))",
+            "(try (hit [[[1 2] 0]] [1 2] -1) (catch Exception e (ex-message e)))",
+            "(try (hit [[[1 2] 0]] [1 2] 1.0) (catch Exception e (ex-message e)))",
+            "(hit2 [[0 [1 2]]] [1 2] 2 2)",
+            "(hit2 [[0 [1 2]]] [1 2] 1 2)",
+        ] {
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, call),
+                "{call}"
+            );
+        }
+        // A bound reading the predicate's own part stays ordinary.
+        let own =
+            "(defn hit3 [tlb idx] (some (fn [[v n]] (= (subvec v 0 n) (subvec idx 0 n))) tlb))";
+        assert!(rewritten_eval(own).1.is_empty());
+        assert!(eval.eval_source("(clojure.core/__k-prefix 1)").is_err());
+        assert_eq!(
+            src_str(
+                &mut eval,
+                "(clojure.core/__k-prefix [] [] 1 1 -1 1 (fn [c] :fell))"
+            ),
+            ":fell"
+        );
     }
 }
