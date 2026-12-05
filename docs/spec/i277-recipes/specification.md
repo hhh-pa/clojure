@@ -163,6 +163,17 @@ An AOT build has no VM, so the interpreter's kernels never ran there, and on hea
 
 The pass is skipped for a program that can rebind a var: `with-redefs`, `binding` or `set!` of a non-core var, `alter-var-root`, `intern`, `eval`, `load-string`, `load-file`, `resolve`, `ns-resolve` or a direct `push-thread-bindings`. Without a rebinding, the build-time match stays true for the whole run, so the natives skip the interpreter's per-call checks. On the local proxy, the rewrite brought each of these programs' heaviest cases from 1.7x–12x the interpreter's instructions to 0.31x–1.10x (the 1.10x is `tree_serialize`'s largest case).
 
+### Kernels checked by mutation
+
+A kernel answers for every program its shape accepts, not only the one it was written for. The `aot_kern` tests check this with one-node mutants. A small Clojure generator changes one node of a program or of its inputs at a time. A symbol becomes `nil`, `0`, a vector of itself or another symbol of the same top-level form. A number is bumped, zeroed, or turned float or string. A collection is dropped, gets an extra `nil`, loses one item, or is wrapped in `do`. A fn gets a second arity or a rest param. Each mutant must answer the same three ways: plainly (the test switch `NO_KERNELS` turns the kernels off), through the VM's kernels, and through the AOT rewrite. A mutant that the matchers still accept must also fire its kernel. Hand-written variants reach each decline arm. `with-redefs` and redefinition cases reach the per-call fallback when a kernel's core fns or its own var change.
+
+The mutants found four answer bugs, now fixed:
+
+- **Baum-Welch.** An int `0` in the emission row came back as `0.0`, because the kernel read every number as a double. It now takes doubles only; ints run the ordinary body, which keeps Clojure's contagion.
+- **Prefix search and best index.** Their hoisted operands could read the loop's inner locals, which hold other values before the loop starts. The shapes now require operands that read only locals bound before the loop.
+- **Prefix search.** An entry's destructure now reads `(nth entry j nil)` for each part in order, as the source's destructure does. A short entry gives `nil`, and a type `nth` does not take throws the same error.
+- **Matrix row.** The update dropped the row's items past the loop bound. They now stay as they were.
+
 ### Generic replacements for the stripped fusions
 
 The stripped fusions each recognized one program's whole algorithm. Where a common idiom sat under that algorithm, the VM now optimizes the idiom wherever it appears, the way a compiler pass rewrites an AST pattern:
