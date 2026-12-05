@@ -47,7 +47,7 @@ use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
     KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames,
-    kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, memo_rec_match, memo_store,
+    bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, memo_rec_match, memo_store,
     nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape,
     pt_triangle_shape, redgw_exec, redgw_static_match, table_probe_exact, table_probe_scan,
 };
@@ -66,6 +66,7 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-pt", native_pt),
     ("__k-kd?", native_kd_ok),
     ("__k-kd", native_kd),
+    ("__k-bfs", native_bfs),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -130,6 +131,14 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
         _ => None,
     };
     for u in &mut front.units[front.lib_units..] {
+        walk_scoped(&mut u.expr, 0, &mut |e, vis| {
+            let Some(new) = loop_rewrite(eval, e, vis) else {
+                return false;
+            };
+            *e = new;
+            n += 1;
+            true
+        });
         walk_mut(&mut u.expr, &mut |e| match e {
             Expr::DirectNative(call) => {
                 let Some(new) = redgw_rewrite(eval, call, &arity_of) else {
@@ -268,25 +277,113 @@ fn walk_fun(fun: &mut FunExpr, f: &mut dyn FnMut(&mut Expr) -> bool) {
 /// params sit past the enclosing arity's), checked against the
 /// complete read-only walk (`None` if any local stayed put).
 fn shifted(body: &Expr, by: usize) -> Option<Expr> {
-    fn locals(e: &Expr, out: &mut Vec<usize>) {
+    shifted_from(body, 0, by)
+}
+
+/// `body` with every local slot at or past `from` moved up `by`
+/// (enclosing locals below `from` stay), checked against the
+/// complete read-only walk; an inlined call (never in AOT units)
+/// declines.
+fn shifted_from(body: &Expr, from: usize, by: usize) -> Option<Expr> {
+    fn locals(e: &Expr, out: &mut Vec<usize>) -> bool {
         if let Expr::Local(i) = e {
             out.push(*i);
         }
-        for_each_child(e, &mut |c| locals(c, out));
+        let mut ok = !matches!(e, Expr::InlineCall(_));
+        for_each_child(e, &mut |c| ok &= locals(c, out));
+        ok
     }
     let mut out = body.clone();
     walk_mut(&mut out, &mut |x| {
         let Expr::Local(i) = x else {
             return false;
         };
-        *i += by;
+        if *i >= from {
+            *i += by;
+        }
         true
     });
     let (mut before, mut after) = (Vec::new(), Vec::new());
-    locals(body, &mut before);
-    locals(&out, &mut after);
-    let moved = before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| a + by == *b);
-    moved.then_some(out)
+    let ok = locals(body, &mut before) & locals(&out, &mut after);
+    let moved = |a: &usize, b: &usize| if *a >= from { a + by == *b } else { a == b };
+    let same = before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| moved(a, b));
+    (ok && same).then_some(out)
+}
+
+/// Visit `e` with its visible-local count (the interpreter's
+/// numbering: `let`/`loop` bindings take `pattern_count` slots
+/// each, inits seeing the earlier ones; a `fn` arity's params sit
+/// past the enclosing visibles), outermost first, through the
+/// forms whose scoping it models; `f` returning `true` stops the
+/// descent below that node.
+fn walk_scoped(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usize) -> bool) {
+    if f(e, vis) {
+        return;
+    }
+    let all = |xs: &mut [Expr], f: &mut dyn FnMut(&mut Expr, usize) -> bool| {
+        xs.iter_mut().for_each(|x| walk_scoped(x, vis, f));
+    };
+    match e {
+        Expr::Def { init: Some(x), .. } | Expr::Throw(x) => walk_scoped(x, vis, f),
+        Expr::Do(xs) | Expr::VecLit(xs, _) | Expr::SetLit(xs, _) => all(xs, f),
+        Expr::If { test, then, els } => {
+            walk_scoped(test, vis, f);
+            walk_scoped(then, vis, f);
+            walk_scoped(els, vis, f);
+        }
+        Expr::Invoke { head, args, .. } => {
+            walk_scoped(head, vis, f);
+            all(args, f);
+        }
+        Expr::DirectNative(call) => all(&mut call.args, f),
+        Expr::Let { bindings, body } => {
+            let v = scoped_bindings(bindings, vis, f);
+            body.iter_mut().for_each(|x| walk_scoped(x, v, f));
+        }
+        Expr::Loop { bindings, body } => {
+            let v = scoped_bindings(bindings, vis, f);
+            let mut b = body.to_vec();
+            b.iter_mut().for_each(|x| walk_scoped(x, v, f));
+            *body = b.into();
+        }
+        Expr::Fn(fun) => {
+            let mut arities = fun.arities.to_vec();
+            for a in &mut arities {
+                let params: usize = a
+                    .fixed
+                    .iter()
+                    .chain(a.rest.iter())
+                    .map(crate::expr::pattern_count)
+                    .sum();
+                a.body
+                    .iter_mut()
+                    .for_each(|x| walk_scoped(x, vis + params, f));
+            }
+            fun.arities = arities.into();
+        }
+        Expr::Try {
+            body, finally_body, ..
+        } => {
+            all(body, f);
+            all(finally_body, f);
+        }
+        _ => {}
+    }
+}
+
+/// Walk a binding vector's inits (each seeing the earlier
+/// bindings' slots); returns the body's visible count.
+fn scoped_bindings(
+    bindings: &mut [(Pattern, Expr)],
+    vis: usize,
+    f: &mut dyn FnMut(&mut Expr, usize) -> bool,
+) -> usize {
+    let mut v = vis;
+    for (p, x) in bindings.iter_mut() {
+        walk_scoped(x, v, f);
+        v += crate::expr::pattern_count(p);
+    }
+    v
 }
 
 /// Whether any unit can rebind a var at run time (the rewrites bake
@@ -1219,6 +1316,93 @@ fn native_kd(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     Ok(Value::Vector(Vector::from_vec(out)))
 }
 
+// ---- loop kernels --------------------------------------------------
+
+/// A kernel-shaped `loop` at visible count `vis`, rewritten to its
+/// kernel call (see [`bfs_rewrite`]).
+fn loop_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
+    let Expr::Loop { bindings, body } = e else {
+        return None;
+    };
+    bfs_rewrite(eval, e, bindings, body, vis)
+}
+
+/// A two-binding loop's ordinary road as a callback: `(fn* [a b]
+/// (loop [x a y b] BODY'))`, the loop's own slots moved past the
+/// callback's params (enclosing locals stay).
+fn loop_callback(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
+    let Expr::Loop { bindings, body } = e else {
+        return None;
+    };
+    let [(p0, _), (p1, _)] = bindings.as_slice() else {
+        return None;
+    };
+    let mut inner = Vec::with_capacity(body.len());
+    for x in body.iter() {
+        inner.push(shifted_from(x, vis, 2)?);
+    }
+    let lp = Expr::Loop {
+        bindings: vec![
+            (p0.clone(), Expr::Local(vis)),
+            (p1.clone(), Expr::Local(vis + 1)),
+        ],
+        body: inner.into(),
+    };
+    let template = analyze(eval, "(fn* [] (fn* [a b] :loop))")?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| (k == "loop").then(|| lp.clone()));
+    Some(out)
+}
+
+/// `(__k-bfs Q0 D0 ADJ CALLBACK)` for a BFS distance loop (see
+/// `vm::bfs_shape`).
+fn bfs_rewrite(
+    eval: &mut Evaluator,
+    e: &Expr,
+    bindings: &[(Pattern, Expr)],
+    body: &[Expr],
+    vis: usize,
+) -> Option<Expr> {
+    let shape = bfs_shape(bindings, body, vis)?;
+    let (q0, d0, adj) = (
+        shape.q_init.clone(),
+        shape.d_init.clone(),
+        shape.adj.clone(),
+    );
+    let callback = loop_callback(eval, e, vis)?;
+    let template = analyze(eval, "(fn* [] (clojure.core/__k-bfs :q0 :d0 :adj :cb))")?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "q0" => Some(q0.clone()),
+        "d0" => Some(d0.clone()),
+        "adj" => Some(adj.clone()),
+        "cb" => Some(callback.clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-bfs q0 d0 adj callback)`: the native distances
+/// (`vm_ops::bfs_distances`), else the ordinary loop seeded with
+/// the evaluated inits.
+fn native_bfs(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [q0, d0, adj, callback] = args else {
+        return Err(NativeError::arity("clojure.core/__k-bfs", args.len()));
+    };
+    match crate::vm_ops::bfs_distances(q0, d0, adj) {
+        Some(v) => Ok(v),
+        None => ev
+            .call(callback, &[q0.clone(), d0.clone()])
+            .map_err(crate::ns::signal_to_native),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1884,5 +2068,87 @@ mod tests {
         ] {
             assert!(eval.eval_source(&bad).is_err(), "{bad}");
         }
+    }
+
+    const BFS: &str = "(defn bfs [adj q0 d0] (let [k 1] (loop [q q0 d d0] (if (empty? q) d (let [u (peek q) [q2 d2] (reduce (fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (+ k (nth rd u)))] [rq rd])) [(pop q) d] (nth adj u))] (recur q2 d2))))))";
+
+    #[test]
+    fn bfs_rewrite_keeps_the_ordinary_answers() {
+        // `k` is an enclosing local the callback keeps reading.
+        let src = BFS.replace("(+ k (nth rd u))", "(inc (nth rd u))");
+        let (mut eval, sites) = rewritten_eval(&src);
+        assert_eq!(sites, ["__k-bfs"]);
+        let mut plain = boot();
+        plain.eval_source(&src).expect("plain");
+        let (mut evalk, _) = rewritten_eval(BFS);
+        let mut plaink = boot();
+        plaink.eval_source(BFS).expect("plain");
+        let q = "(conj clojure.lang.PersistentQueue/EMPTY 0)";
+        for call in [
+            format!("(bfs [[1] [0 2] [1]] {q} [0 -1 -1])"),
+            "(bfs [[1] [0 2] [1]] clojure.lang.PersistentQueue/EMPTY [7 7 7])".to_owned(),
+            // Non-int distances decline the native walk.
+            format!("(bfs [[1] [0 2] [1]] {q} [0.5 -1 -1])"),
+        ] {
+            assert_eq!(
+                src_str(&mut eval, &call),
+                src_str(&mut plain, &call),
+                "{call}"
+            );
+            assert_eq!(
+                src_str(&mut evalk, &call),
+                src_str(&mut plaink, &call),
+                "{call}"
+            );
+        }
+        assert!(eval.eval_source("(clojure.core/__k-bfs 1)").is_err());
+    }
+
+    #[test]
+    fn walk_scoped_counts_slots_like_the_compiler() {
+        let mut eval = boot();
+        let mut e = analyze(
+            &mut eval,
+            "(fn* [a b] (let [d :x [e f] :y] (loop [g :z] (do [(throw :t)] (try (if :u (:v #{:w}) :q) (finally :r)) (def wz :s)))))",
+        )
+        .expect("analyzed");
+        let mut seen = Vec::new();
+        walk_scoped(&mut e, 0, &mut |x, vis| {
+            if let Expr::Literal(Value::Keyword(k)) = x {
+                seen.push(format!("{}{vis}", k.name()));
+            }
+            false
+        });
+        seen.sort();
+        let want = ["q", "r", "s", "t", "u", "v", "w"].map(|k| format!("{k}"));
+        assert!(seen.iter().any(|s| s.starts_with('x')), "{seen:?}");
+        for k in want {
+            assert!(seen.iter().any(|s| s.starts_with(&k)), "{k} {seen:?}");
+        }
+        // `x` sees the params; `z` also `d` and the `[e f]` slots.
+        let x = seen.iter().find(|s| s.starts_with('x')).unwrap();
+        let z = seen.iter().find(|s| s.starts_with('z')).unwrap();
+        assert!(
+            x[1..].parse::<usize>().unwrap() < z[1..].parse::<usize>().unwrap(),
+            "{seen:?}"
+        );
+    }
+
+    #[test]
+    fn shifted_from_keeps_enclosing_locals() {
+        let mut eval = boot();
+        let e = analyze(&mut eval, "(fn* [a b] (let [c (+ a b)] [a c]))").expect("analyzed");
+        let Expr::Fn(fun) = e else { panic!("fn") };
+        let body = &fun.arities[0].body[0];
+        let out = shifted_from(body, 1, 5).expect("shifted");
+        let mut reads = Vec::new();
+        fn locals(e: &Expr, out: &mut Vec<usize>) {
+            if let Expr::Local(i) = e {
+                out.push(*i);
+            }
+            for_each_child(e, &mut |c| locals(c, out));
+        }
+        locals(&out, &mut reads);
+        assert_eq!(reads, [0, 6, 0, 7]);
     }
 }

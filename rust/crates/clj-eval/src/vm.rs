@@ -15191,10 +15191,10 @@ fn argmin_vec_expr<'e>(
 
 /// A BFS loop's matched parts (see `try_bfs_loop`): a queue and
 /// distance vector threaded through neighbor reduces.
-struct Bfs<'e> {
-    q_init: &'e Expr,
-    d_init: &'e Expr,
-    adj: &'e Expr,
+pub(crate) struct Bfs<'e> {
+    pub(crate) q_init: &'e Expr,
+    pub(crate) d_init: &'e Expr,
+    pub(crate) adj: &'e Expr,
     sites: Vec<Arc<DirectCall>>,
 }
 
@@ -18366,7 +18366,11 @@ fn ts_build_right(
     Some(())
 }
 
-fn bfs_shape<'e>(bindings: &'e [(Pattern, Expr)], body: &'e [Expr], q: usize) -> Option<Bfs<'e>> {
+pub(crate) fn bfs_shape<'e>(
+    bindings: &'e [(Pattern, Expr)],
+    body: &'e [Expr],
+    q: usize,
+) -> Option<Bfs<'e>> {
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
     let head = bfs_head(bindings, body, q, &mut sites)?;
     let adj = step_adj(head.red, head.q, head.d, head.u, &mut sites)?;
