@@ -810,20 +810,7 @@ fn logged(tv: &mut TransientVector, e: &EffI, s: &[Sv], boxed: &mut Vec<Value>) 
         EffI::Conj(_, v) => push(tv, s[usize::from(*v)]).then_some(UndoOp::Pops(1)),
         EffI::Assoc(_, k, v) => {
             let i = s[usize::from(*k)].int_of().and_then(index)?;
-            let v = s[usize::from(*v)];
-            // A packed-int buffer swaps in place.
-            let swapped = match v {
-                Sv { k: K::Int, v: n } => tv.swap_int(i, n),
-                _ => None,
-            };
-            if let Some(old) = swapped {
-                return Some(old.map_or(UndoOp::Pops(1), |o| UndoOp::Put(i, Old::Int(o))));
-            }
-            // `None` exactly when the index is the count (an append);
-            // past it the store fails and nothing changes.
-            let old = tv.nth_opt(i);
-            store(tv, i, v)
-                .then(|| old.map_or(UndoOp::Pops(1), |old| UndoOp::Put(i, Old::of(old, boxed))))
+            logged_assoc(tv, i, s[usize::from(*v)], boxed)
         }
         EffI::AssocIn(_, i, k, v) => {
             let (i, k) = cell(s, *i, *k)?;
@@ -835,6 +822,28 @@ fn logged(tv: &mut TransientVector, e: &EffI, s: &[Sv], boxed: &mut Vec<Value>) 
             tv.pop().is_ok().then(|| UndoOp::Push(Old::of(old, boxed)))
         }
     }
+}
+
+/// [`logged`]'s `assoc!` at index `i`: its undo, or `None` when the
+/// store fails (nothing changed).
+fn logged_assoc(
+    tv: &mut TransientVector,
+    i: usize,
+    v: Sv,
+    boxed: &mut Vec<Value>,
+) -> Option<UndoOp> {
+    // A packed-int buffer swaps in place.
+    let swapped = match v {
+        Sv { k: K::Int, v: n } => tv.swap_int(i, n),
+        _ => None,
+    };
+    if let Some(old) = swapped {
+        return Some(old.map_or(UndoOp::Pops(1), |o| UndoOp::Put(i, Old::Int(o))));
+    }
+    // `None` exactly when the index is the count (an append); past it
+    // the store fails and nothing changes.
+    let old = tv.nth_opt(i);
+    store(tv, i, v).then(|| old.map_or(UndoOp::Pops(1), |old| UndoOp::Put(i, Old::of(old, boxed))))
 }
 
 /// Log an undo, folding an append into the run of appends to the
