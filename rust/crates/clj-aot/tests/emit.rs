@@ -1508,6 +1508,43 @@ fn native_emit_ir_fuses_filter_some_and_in2_moves_271() {
 }
 
 #[test]
+fn native_emit_ir_binds_kv_items_strictly() {
+    // `[k v]` items read a map entry's key and value directly; vector
+    // and range items unpack through `nth` in the same loop. The report
+    // pins native lowering (a failure would embed the source instead).
+    let ir = tmp("kv-items.ll");
+    let source = "\
+(defn kv-some [m x] (some (fn [[k v]] (when (= v x) k)) m))
+(defn kv-sum [m] (reduce (fn [n [k v]] (+ n k v)) 0 m))
+(defn kv-firsts [xs] (mapv (fn [[a b]] a) xs))
+(println (kv-some {:a 1} 1) (kv-sum {1 2}) (kv-firsts [[1 2]]))
+";
+    let report = clj_aot::build_str(
+        source,
+        "f.clj",
+        &tmp("nope-kv-items"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    assert!(!report.contains("(native:"), "{report}");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    for name in ["user_kv_some(", "user_kv_sum(", "user_kv_firsts("] {
+        let body = text
+            .split("\ndefine ")
+            .find(|d| d.contains(name))
+            .expect(name);
+        assert_eq!(general_paths(body), 1, "{body}");
+        assert!(body.contains("@rt_n_vec_item_kv("), "{body}");
+    }
+}
+
+#[test]
 fn native_emit_ir_inlines_destructured_accumulator_patterns() {
     let ir = tmp("fold-pattern.ll");
     let source = "\

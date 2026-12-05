@@ -5554,6 +5554,7 @@ impl<'ctx> Lowerer<'ctx> {
                 &[k.into(), v.into(), item.into(), st.coll.into(), i.into()],
             )
             .expect("kv");
+        let from_vec = self.builder.get_insert_block().expect("block");
         self.builder.build_unconditional_branch(got).expect("br");
         self.builder.position_at_end(range_b);
         let cur = self
@@ -5567,10 +5568,13 @@ impl<'ctx> Lowerer<'ctx> {
             .build_int_add(cur, st.step, "cur_next")
             .expect("add");
         self.builder.build_store(cur_ptr, after).expect("store");
+        // `write_int` may end in a block of its own: the phi names the
+        // blocks that actually branch here.
+        let from_range = self.builder.get_insert_block().expect("block");
         self.builder.build_unconditional_branch(got).expect("br");
         self.builder.position_at_end(got);
         let phi = self.builder.build_phi(self.i8t, "kv_direct").expect("phi");
-        phi.add_incoming(&[(&direct, vec_b), (&self.i8t.const_zero(), range_b)]);
+        phi.add_incoming(&[(&direct, from_vec), (&self.i8t.const_zero(), from_range)]);
         let unpacked = self
             .builder
             .build_int_compare(
