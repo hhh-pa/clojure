@@ -5630,6 +5630,9 @@ impl Compiler {
         if let Some(code) = self.try_get_in_literal(call) {
             return code;
         }
+        if let Some(code) = self.try_nth_nth(call) {
+            return code;
+        }
         if let Some(code) = self.try_assoc_in_literal(call) {
             return code;
         }
@@ -5644,6 +5647,27 @@ impl Compiler {
         }
         let ops: Vec<Operand> = call.args.iter().map(|a| self.operand(a, true)).collect();
         direct_general(site, ops)
+    }
+
+    /// `(nth (nth coll i) j)` with both `nth`s core (#277, see
+    /// [`crate::vm_ops::nth_nth`]).
+    fn try_nth_nth(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([Expr::DirectNative(inner), col], Some("nth")) =
+            (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        let ([coll, row], Some("nth")) = (inner.args.as_slice(), crate::vm_ops::core_name(inner))
+        else {
+            return None;
+        };
+        Some(crate::vm_ops::nth_nth(
+            site_of(call),
+            site_of(inner),
+            self.operand(coll, false),
+            self.operand(row, false),
+            self.operand(col, false),
+        ))
     }
 
     /// A core `get-in` over a short vector-literal path (#277, see
@@ -9151,6 +9175,42 @@ mod tests {
             "(= (let [n (atom 0)] (update [(do (swap! n inc) 1)] 0 + (do (swap! n inc) 10)) @n) 2)",
             "(= (loop [j 0 cp [1 2 3 4 5 6]] (if (>= j 5) cp (recur (inc j) (update cp (inc j) + (nth cp j))))) [1 3 6 10 15 21])",
             "(= (let [n (atom [])] (update (do (swap! n conj :m) [1]) (do (swap! n conj :k) 0) + (do (swap! n conj :x) 10)) @n) [:m :k :x])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_nth_reads_rows_in_place() {
+        // `(nth (nth m i) j)` borrows the row when it is a plain in-range
+        // index into a vector; every other shape (lists, strings, typed
+        // rows, errors, a redefined `nth`) runs both calls in order, so a
+        // failing row read never evaluates the column.
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn cell [m i j] (nth (nth m i) j))
+             (defn cell-c [m i j] (nth (nth (identity m) (dec i)) (inc j)))
+             (defn cell-fx [m i a] (nth (nth m i) (do (swap! a inc) 0)))",
+        )
+        .unwrap();
+        for src in [
+            "(= (cell [[1 2] [3 4]] 1 0) 3)",
+            "(= (cell-c [[1 2] [3 4]] 2 0) 4)",
+            "(= (cell [[1.5 2.5]] 0 1) 2.5)",
+            "(= (cell '((1 2) (3 4)) 1 1) 4)",
+            "(= (cell [\"ab\" \"cd\"] 1 0) \\c)",
+            "(= (cell [[1] \"xy\"] 1 1) \\y)",
+            "(let [a (atom 0)]
+               (= [(try (cell-fx [[1]] 5 a) (catch IndexOutOfBoundsException _ :oob)) @a]
+                  [:oob 0]))",
+            "(let [a (atom 0)] (= [(cell-fx [[7]] 0 a) @a] [7 1]))",
+            "(= (try (cell [[1]] 0 3) (catch IndexOutOfBoundsException _ :oob)) :oob)",
+            "(= (try (cell [1 2] 0 0) (catch UnsupportedOperationException _ :uoe)) :uoe)",
+            "(= (with-redefs [nth (fn [c i] [:n i])] (cell [[1]] 0 0)) [:n 0])",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
