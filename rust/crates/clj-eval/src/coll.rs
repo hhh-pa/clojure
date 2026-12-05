@@ -3035,21 +3035,30 @@ pub(crate) enum PrefixOut {
     Decline,
 }
 
-/// One entry's destructure reads: `nth` over `0..parts`,
-/// throwing like the native, returning the compared part.
-fn prefix_entry(entry: &Value, parts: usize, part: usize) -> Result<Value, NativeError> {
-    if let Value::Vector(v) = entry {
-        for j in 0..parts {
-            if v.get(j).is_none() {
-                return Err(ioobe());
-            }
-        }
-        return v.get(part).ok_or_else(ioobe);
+/// One entry's destructure reads, exactly as the destructure
+/// does them: `(nth entry j nil)` for `j` in `0..parts`, in order
+/// (a missing part is nil, a type `nth` does not take throws like
+/// it), returning the compared part.
+fn prefix_entry(
+    ev: &mut Evaluator,
+    entry: &Value,
+    parts: usize,
+    part: usize,
+) -> Result<Value, NativeError> {
+    if matches!(entry, Value::Vector(_) | Value::MapEntry { .. }) {
+        // Indexed reads never throw with a default: only the
+        // compared part matters.
+        return nth_indexed(
+            entry,
+            i32::try_from(part).unwrap_or(i32::MAX),
+            Some(&Value::Nil),
+        );
     }
     let mut out = Value::Nil;
     for j in 0..parts {
-        let idx = i32::try_from(j).map_err(|_| ioobe())?;
-        let got = nth_indexed(entry, idx, None)?;
+        let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+        args.extend([entry.clone(), Value::Int(j as i64), Value::Nil]);
+        let got = native_nth_owned(ev, args)?;
         if j == part {
             out = got;
         }
@@ -3151,7 +3160,7 @@ pub(crate) fn some_prefix_search(
     if let Value::Map(m) = &coll {
         for (key, value) in m.iter() {
             let entry = clj_value::map_entry(key.clone(), value.clone());
-            let e0 = prefix_entry(&entry, parts, part)?;
+            let e0 = prefix_entry(ev, &entry, parts, part)?;
             if prefix_hit(ev, &e0, &row, n)? {
                 return Ok(PrefixOut::Hit);
             }
@@ -3160,7 +3169,7 @@ pub(crate) fn some_prefix_search(
     }
     let mut hit = false;
     crate::seqs::walk_seq(ev, coll, |ev, head| {
-        let e0 = prefix_entry(head, parts, part)?;
+        let e0 = prefix_entry(ev, head, parts, part)?;
         if prefix_hit(ev, &e0, &row, n)? {
             hit = true;
             return Ok(crate::seqs::Walk::Stop);

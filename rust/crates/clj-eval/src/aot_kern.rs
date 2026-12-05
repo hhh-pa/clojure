@@ -588,15 +588,14 @@ fn nq_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr>
     )?;
     let mut base = shape.base.clone();
     nq_base_relocal(&mut base);
-    splice(&mut out, &mut |k| match k {
-        "shape" => Some(Expr::Literal(shape_v.clone())),
-        "base" => Some(base.clone()),
-        "body" => Some(match arity.body.as_slice() {
-            [one] => one.clone(),
-            many => Expr::Do(many.to_vec()),
-        }),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("shape", Expr::Literal(shape_v.clone())),
+            ("base", base.clone()),
+            ("body", arity_body(arity)),
+        ],
+    );
     Some(out)
 }
 
@@ -628,6 +627,22 @@ fn nq_base_relocal(e: &mut Expr) {
         }
         Expr::Throw(inner) => nq_base_relocal(inner),
         _ => {}
+    }
+}
+
+/// [`splice`] from a table of placeholder names and their
+/// expressions.
+fn splice_with(e: &mut Expr, parts: &[(&str, Expr)]) {
+    splice(e, &mut |k| {
+        parts.iter().find(|(n, _)| *n == k).map(|(_, x)| x.clone())
+    });
+}
+
+/// A fn arity's body as one expression.
+fn arity_body(arity: &Arity) -> Expr {
+    match arity.body.as_slice() {
+        [one] => one.clone(),
+        many => Expr::Do(many.to_vec()),
     }
 }
 
@@ -800,12 +815,7 @@ fn memo_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Exp
                  (clojure.core/__k-memo-put {id} {ps} :body)))"
         ),
     )?;
-    splice(&mut out, &mut |k| {
-        (k == "body").then(|| match arity.body.as_slice() {
-            [one] => one.clone(),
-            many => Expr::Do(many.to_vec()),
-        })
-    });
+    splice_with(&mut out, &[("body", arity_body(arity))]);
     Some(out)
 }
 
@@ -869,13 +879,9 @@ fn native_memo_has(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
     };
     let site = memo_site(id);
     if !site.disabled.load(Ordering::Relaxed) {
-        let hit = site
-            .table
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map
-            .get(key.as_slice())
-            .cloned();
+        let table = site.table.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = table.map.get(key.as_slice()).cloned();
+        drop(table);
         if let Some(v) = hit {
             LAST_HIT.with(|h| *h.borrow_mut() = Some(v));
             return Ok(Value::Bool(true));
@@ -937,15 +943,17 @@ fn redgw_rewrite(
         Value::Int(names.lcg.1),
     ]);
     let names = Value::Vector(Vector::from_vec(items));
-    splice(&mut out, &mut |k| match k {
-        "f" => Some(call.args[0].clone()),
-        "init" => Some(call.args[1].clone()),
-        "coll" => Some(call.args[2].clone()),
-        "scale" => Some(Expr::Global(scale.clone())),
-        "m" => Some(Expr::Global(m.clone())),
-        "names" => Some(Expr::Literal(names.clone())),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("f", call.args[0].clone()),
+            ("init", call.args[1].clone()),
+            ("coll", call.args[2].clone()),
+            ("scale", Expr::Global(scale.clone())),
+            ("m", Expr::Global(m.clone())),
+            ("names", Expr::Literal(names.clone())),
+        ],
+    );
     Some(out)
 }
 
@@ -1168,11 +1176,13 @@ fn pt_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64, fns: &ProgramFn
         eval,
         "(fn* [a0 a1] (clojure.core/__k-pt a0 a1 :shape (fn* [b0 b1] :body)))",
     )?;
-    splice(&mut out, &mut |k| match k {
-        "shape" => Some(Expr::Literal(lit.clone())),
-        "body" => Some(body.clone()),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("shape", Expr::Literal(lit.clone())),
+            ("body", body.clone()),
+        ],
+    );
     Some(out)
 }
 
@@ -1274,13 +1284,15 @@ fn kd_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64, fns: &ProgramFn
                :orig))"
         ),
     )?;
-    splice(&mut out, &mut |k| match k {
-        "shape" => Some(Expr::Literal(lit.clone())),
-        "rep" => Some(Expr::Global(shape.rep_var.clone())),
-        "body" => Some(body.clone()),
-        "orig" => Some(arity.body[0].clone()),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("shape", Expr::Literal(lit.clone())),
+            ("rep", Expr::Global(shape.rep_var.clone())),
+            ("body", body.clone()),
+            ("orig", arity.body[0].clone()),
+        ],
+    );
     Some(out)
 }
 
@@ -1381,22 +1393,27 @@ fn loop_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     let Expr::Loop { bindings, body } = e else {
         return prefix_rewrite(eval, e, vis);
     };
-    bfs_rewrite(eval, e, bindings, body, vis)
-        .or_else(|| ts_rewrite(eval, e, bindings, body, vis))
-        .or_else(|| mrow_rewrite(eval, e, bindings, body, vis))
-        .or_else(|| argmin_rewrite(eval, e, bindings, body, vis))
+    if let Ok(two) = <&[(Pattern, Expr); 2]>::try_from(bindings.as_slice()) {
+        let out = bfs_rewrite(eval, two, body, vis)
+            .or_else(|| ts_rewrite(eval, two, body, vis))
+            .or_else(|| mrow_rewrite(eval, two, body, vis));
+        if out.is_some() {
+            return out;
+        }
+    }
+    argmin_rewrite(eval, e, bindings, body, vis)
 }
 
 /// A two-binding loop's ordinary road as a callback: `(fn* [a b]
 /// (loop [x a y b] BODY'))`, the loop's own slots moved past the
 /// callback's params (enclosing locals stay).
-fn loop_callback(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
-    let Expr::Loop { bindings, body } = e else {
-        return None;
-    };
-    let [(p0, _), (p1, _)] = bindings.as_slice() else {
-        return None;
-    };
+fn loop_callback(
+    eval: &mut Evaluator,
+    bindings: &[(Pattern, Expr); 2],
+    body: &[Expr],
+    vis: usize,
+) -> Option<Expr> {
+    let [(p0, _), (p1, _)] = bindings;
     let mut inner = Vec::with_capacity(body.len());
     for x in body.iter() {
         inner.push(shifted_from(x, vis, 2)?);
@@ -1409,7 +1426,7 @@ fn loop_callback(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
         body: inner.into(),
     };
     let mut out = template_body(eval, "(fn* [] (fn* [a b] :loop))")?;
-    splice(&mut out, &mut |k| (k == "loop").then(|| lp.clone()));
+    splice_with(&mut out, &[("loop", lp)]);
     Some(out)
 }
 
@@ -1417,8 +1434,7 @@ fn loop_callback(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
 /// `vm::bfs_shape`).
 fn bfs_rewrite(
     eval: &mut Evaluator,
-    e: &Expr,
-    bindings: &[(Pattern, Expr)],
+    bindings: &[(Pattern, Expr); 2],
     body: &[Expr],
     vis: usize,
 ) -> Option<Expr> {
@@ -1428,15 +1444,17 @@ fn bfs_rewrite(
         shape.d_init.clone(),
         shape.adj.clone(),
     );
-    let callback = loop_callback(eval, e, vis)?;
+    let callback = loop_callback(eval, bindings, body, vis)?;
     let mut out = template_body(eval, "(fn* [] (clojure.core/__k-bfs :q0 :d0 :adj :cb))")?;
-    splice(&mut out, &mut |k| match k {
-        "q0" => Some(q0.clone()),
-        "d0" => Some(d0.clone()),
-        "adj" => Some(adj.clone()),
-        "cb" => Some(callback.clone()),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("q0", q0.clone()),
+            ("d0", d0.clone()),
+            ("adj", adj.clone()),
+            ("cb", callback.clone()),
+        ],
+    );
     Some(out)
 }
 
@@ -1459,8 +1477,7 @@ fn native_bfs(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> 
 /// (see `vm::ts_shape`).
 fn ts_rewrite(
     eval: &mut Evaluator,
-    e: &Expr,
-    bindings: &[(Pattern, Expr)],
+    bindings: &[(Pattern, Expr); 2],
     body: &[Expr],
     vis: usize,
 ) -> Option<Expr> {
@@ -1470,15 +1487,17 @@ fn ts_rewrite(
         shape.acc_init.clone(),
         shape.tomb.clone(),
     );
-    let callback = loop_callback(eval, e, vis)?;
+    let callback = loop_callback(eval, bindings, body, vis)?;
     let mut out = template_body(eval, "(fn* [] (clojure.core/__k-ts :q0 :acc0 :tomb :cb))")?;
-    splice(&mut out, &mut |k| match k {
-        "q0" => Some(q0.clone()),
-        "acc0" => Some(acc0.clone()),
-        "tomb" => Some(Expr::Literal(tomb.clone())),
-        "cb" => Some(callback.clone()),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("q0", q0.clone()),
+            ("acc0", acc0.clone()),
+            ("tomb", Expr::Literal(tomb.clone())),
+            ("cb", callback.clone()),
+        ],
+    );
     Some(out)
 }
 
@@ -1512,11 +1531,13 @@ fn tsb_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr
         eval,
         "(fn* [a0 a1] (clojure.core/__k-tsb a0 a1 :null (fn* [b0 b1] :body)))",
     )?;
-    splice(&mut out, &mut |k| match k {
-        "null" => Some(Expr::Literal(null.clone())),
-        "body" => Some(body.clone()),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("null", Expr::Literal(null.clone())),
+            ("body", body.clone()),
+        ],
+    );
     Some(out)
 }
 
@@ -1534,15 +1555,6 @@ fn native_tsb(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> 
     }
     ev.call(callback, &[toks.clone(), pos.clone()])
         .map_err(crate::ns::signal_to_native)
-}
-
-/// Whether `e` reads only locals below `vis` (hoistable to a
-/// loop's entry).
-fn reads_below(e: &Expr, vis: usize) -> bool {
-    let ok = !matches!(e, Expr::Local(i) if *i >= vis);
-    let mut all = ok;
-    for_each_child(e, &mut |c| all &= reads_below(c, vis));
-    all
 }
 
 /// A matrix-row op as an int code (`+ - * /` = 0..3) and back.
@@ -1574,8 +1586,7 @@ fn mat_op_of(v: &Value) -> Option<crate::vm_ops::MatOp> {
 /// locals bound before the loop.
 fn mrow_rewrite(
     eval: &mut Evaluator,
-    e: &Expr,
-    bindings: &[(Pattern, Expr)],
+    bindings: &[(Pattern, Expr); 2],
     body: &[Expr],
     vis: usize,
 ) -> Option<Expr> {
@@ -1583,18 +1594,6 @@ fn mrow_rewrite(
     let r = vis + 1;
     let self_row = |x: &Expr| matches!(x, Expr::Local(i) if *i == r);
     let (r1_self, r2_self) = (self_row(shape.r1), self_row(shape.r2));
-    let mut hoisted = vec![shape.m, shape.i, shape.k, shape.f];
-    hoisted.extend(
-        [
-            (!r1_self).then_some(shape.r1),
-            (!r2_self).then_some(shape.r2),
-        ]
-        .into_iter()
-        .flatten(),
-    );
-    if !hoisted.iter().all(|x| reads_below(x, vis)) {
-        return None;
-    }
     let ops = Value::Vector(Vector::from_vec(vec![
         Value::Int(mat_op_code(shape.op)),
         Value::Int(mat_op_code(shape.op2)),
@@ -1610,7 +1609,9 @@ fn mrow_rewrite(
             x.clone()
         }
     };
+    let callback = loop_callback(eval, bindings, body, vis)?;
     let parts = [
+        ("cb", callback),
         ("j0", shape.j_init.clone()),
         ("seed", shape.seed.clone()),
         ("m", shape.m.clone()),
@@ -1621,17 +1622,11 @@ fn mrow_rewrite(
         ("r2", row(shape.r2, r2_self)),
         ("ops", Expr::Literal(ops)),
     ];
-    let callback = loop_callback(eval, e, vis)?;
     let mut out = template_body(
         eval,
         "(fn* [] (clojure.core/__k-mrow :j0 :seed :m :i :k :f :r1 :r2 :ops :cb))",
     )?;
-    splice(&mut out, &mut |k| {
-        if k == "cb" {
-            return Some(callback.clone());
-        }
-        parts.iter().find(|(n, _)| *n == k).map(|(_, x)| x.clone())
-    });
+    splice_with(&mut out, &parts);
     Some(out)
 }
 
@@ -1726,13 +1721,6 @@ fn argmin_rewrite(
     let shape = argmin_shape(bindings, body, vis)?;
     let mut row = vec![shape.done.clone(), shape.arrs.clone()];
     row.extend(shape.elem_vecs.iter().map(|x| (*x).clone()));
-    if !row
-        .iter()
-        .chain([shape.m, shape.now])
-        .all(|x| reads_below(x, vis))
-    {
-        return None;
-    }
     let elems = |xs: &[crate::vm_ops::ArgminElem]| {
         Value::Vector(Vector::from_vec(xs.iter().map(argmin_elem_value).collect()))
     };
@@ -1748,14 +1736,16 @@ fn argmin_rewrite(
         eval,
         "(fn* [] (if (clojure.core/__k-argmin? :m :row :now :shape) (clojure.core/__k-memo-hit) :loop))",
     )?;
-    splice(&mut out, &mut |k| match k {
-        "m" => Some(m.clone()),
-        "row" => Some(row.clone()),
-        "now" => Some(now.clone()),
-        "shape" => Some(Expr::Literal(lit.clone())),
-        "loop" => Some(e.clone()),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("m", m.clone()),
+            ("row", row.clone()),
+            ("now", now.clone()),
+            ("shape", Expr::Literal(lit.clone())),
+            ("loop", e.clone()),
+        ],
+    );
     Some(out)
 }
 
@@ -1814,12 +1804,6 @@ fn prefix_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
         return None;
     };
     let shape = some_prefix_shape(call, vis)?;
-    if ![shape.v2, shape.n1, shape.n2]
-        .iter()
-        .all(|x| reads_below(x, vis))
-    {
-        return None;
-    }
     let mut again = (**call).clone();
     again.args = vec![shifted_from(shape.pred, vis, 1)?, Expr::Local(vis)];
     let again = Expr::DirectNative(Box::new(again));
@@ -1827,17 +1811,18 @@ fn prefix_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
         eval,
         "(fn* [] (clojure.core/__k-prefix :coll :v2 :n1 :n2 :part :parts (fn* [c] :again)))",
     )?;
-    let int = |n: usize| Some(Expr::Literal(Value::Int(n as i64)));
-    splice(&mut out, &mut |k| match k {
-        "coll" => Some(shape.coll.clone()),
-        "v2" => Some(shape.v2.clone()),
-        "n1" => Some(shape.n1.clone()),
-        "n2" => Some(shape.n2.clone()),
-        "part" => int(shape.part),
-        "parts" => int(shape.parts),
-        "again" => Some(again.clone()),
-        _ => None,
-    });
+    splice_with(
+        &mut out,
+        &[
+            ("coll", shape.coll.clone()),
+            ("v2", shape.v2.clone()),
+            ("n1", shape.n1.clone()),
+            ("n2", shape.n2.clone()),
+            ("part", Expr::Literal(Value::Int(shape.part as i64))),
+            ("parts", Expr::Literal(Value::Int(shape.parts as i64))),
+            ("again", again.clone()),
+        ],
+    );
     Some(out)
 }
 
@@ -1899,11 +1884,9 @@ fn bw_rewrite(eval: &mut Evaluator, arity: &Arity, fns: &ProgramFns) -> Option<E
             "(fn* [a0 a1 a2 a3 a4] (clojure.core/{name} a0 a1 a2 a3 a4{keys_arg} (fn* [b0 b1 b2 b3 b4] :body)))"
         ),
     )?;
-    splice(&mut out, &mut |k| match k {
-        "keys" => keys.clone().map(Expr::Literal),
-        "body" => Some(body.clone()),
-        _ => None,
-    });
+    let mut parts = vec![("body", body)];
+    parts.extend(keys.map(|k| ("keys", Expr::Literal(k))));
+    splice_with(&mut out, &parts);
     Some(out)
 }
 
@@ -1956,46 +1939,34 @@ mod tests {
                     (place n (inc r) (conj path c) (conj cols c) (conj up (+ r c)) (conj down (- r c)))))
                 (range n))))";
 
-    fn kernel_test(fun: &FunExpr) -> Option<String> {
-        let [arity] = &fun.arities[..] else {
-            return None;
-        };
-        let [Expr::If { test, .. }] = arity.body.as_slice() else {
-            return None;
-        };
-        match test.as_ref() {
-            Expr::DirectNative(call) => crate::vm_ops::core_name(call)
-                .filter(|n| n.starts_with("__k-"))
-                .map(str::to_owned),
-            _ => None,
+    /// The `__k-*` natives `e` calls, outermost and leftmost first.
+    fn kernel_names(e: &Expr, out: &mut Vec<String>) {
+        if let Expr::DirectNative(c) = e {
+            if let Some(n) = crate::vm_ops::core_name(c).filter(|n| n.starts_with("__k-")) {
+                out.push(n.to_owned());
+            }
         }
+        for_each_child(e, &mut |c| kernel_names(c, out));
     }
 
-    /// The rewritten `defn`'s kernel test name, if any unit has one.
+    /// Each rewritten unit's first kernel call (its kernel test).
     fn rewritten(src: &str) -> Vec<String> {
         let mut eval = boot();
         let front = front_end(&mut eval, src, "t.clj").expect("front");
         front
             .units
             .iter()
-            .filter_map(|u| match &u.expr {
-                Expr::Def {
-                    init: Some(init), ..
-                } => match init.as_ref() {
-                    Expr::Fn(f) => kernel_test(f),
-                    _ => None,
-                },
-                _ => None,
+            .filter_map(|u| {
+                let mut names = Vec::new();
+                kernel_names(&u.expr, &mut names);
+                names.into_iter().next()
             })
             .collect()
     }
 
     fn src_str(eval: &mut Evaluator, src: &str) -> String {
         let out = eval.eval_source(&format!("(pr-str {src})")).expect("eval");
-        match out.last() {
-            Some(Value::Str(s)) => s.to_string(),
-            other => panic!("{other:?}"),
-        }
+        crate::ns::str_of(out.last().expect("a string"))
     }
 
     #[test]
@@ -2086,6 +2057,7 @@ mod tests {
         for bad in [
             "(clojure.core/__k-nq 1)",
             "(clojure.core/__k-nq 1 0 [] #{} #{} #{} :x identity)",
+            "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0 0]] identity)",
             "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0] []] identity)",
             "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0 9] []] identity)",
             "(clojure.core/__k-nq 1 0 [] #{} #{} #{} [true [0 0 0] [5 0]] identity)",
@@ -2258,16 +2230,8 @@ mod tests {
         let mut eval = boot();
         let front = front_end(&mut eval, src, "t.clj").expect("front");
         let mut sites = Vec::new();
-        fn kernels(e: &Expr, out: &mut Vec<String>) {
-            if let Expr::DirectNative(c) = e {
-                if let Some(n) = crate::vm_ops::core_name(c).filter(|n| n.starts_with("__k-")) {
-                    out.push(n.to_owned());
-                }
-            }
-            for_each_child(e, &mut |c| kernels(c, out));
-        }
         for u in &front.units {
-            kernels(&u.expr, &mut sites);
+            kernel_names(&u.expr, &mut sites);
             eval.eval(&u.expr, &Env::new()).expect("unit");
         }
         (eval, sites)
@@ -2337,6 +2301,12 @@ mod tests {
             src_str(&mut eval, &call("1000", names))
         );
         assert_eq!(src_str(&mut eval, &call(":x", names)), want);
+        // Past a non-int arrival the driver steps; `reduced` stops.
+        let stop = "(clojure.core/__k-redgw (fn [a t] (reduced [:stopped t])) [redst []] [0 \"x\" 1] SCALE MOD NAMES)";
+        assert_eq!(
+            src_str(&mut eval, &stop.replace("NAMES", names)),
+            "[:stopped \"x\"]"
+        );
         for bad in [
             "(clojure.core/__k-redgw 1)".to_owned(),
             call("SCALE", "nil"),
@@ -2364,6 +2334,25 @@ mod tests {
         });
         seen.sort();
         assert_eq!(seen, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        let mut e = analyze(
+            &mut eval,
+            "(fn* [x] (do (def ^{:m (str x :k)} wq2 :l) (lazy-seq [:n]) (binding [*out* :o] :p) (locking :q :r) (assert :s :t) (assert :u) (time :v) (throw :w)))",
+        )
+        .expect("analyzed");
+        let mut seen = Vec::new();
+        walk_mut(&mut e, &mut |x| {
+            if let Expr::Literal(Value::Keyword(k)) = x {
+                seen.push(k.name().to_owned());
+            }
+            false
+        });
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w"
+            ]
+        );
     }
 
     #[test]
@@ -2736,6 +2725,18 @@ mod tests {
            [[v l r] p2])))";
 
     #[test]
+    fn copies_recursing_into_the_original_stay_ordinary() {
+        let start = KD.find("(defn kd-v").expect("kd-v");
+        let end = KD.find("(def kd-tree").expect("tree");
+        let copy = KD[start..end].replacen("(defn kd-v", "(defn kd-w", 1);
+        let (_, sites) = rewritten_eval(&format!("{KD} {copy}"));
+        assert_eq!(sites, ["__k-kd?", "__k-kd"]);
+        let copy = TSB.replacen("(defn ts-build", "(defn ts-copy", 1);
+        let (_, sites) = rewritten_eval(&format!("{TSB} {copy}"));
+        assert_eq!(sites, ["__k-tsb"]);
+    }
+
+    #[test]
     fn tsb_rewrite_builds_with_the_ordinary_answers() {
         let (mut eval, sites) = rewritten_eval(TSB);
         assert_eq!(sites, ["__k-tsb"]);
@@ -2994,6 +2995,697 @@ mod tests {
         assert_eq!(
             probe_fill("zz", &std::array::from_fn(|_| Expr::Literal(Value::Nil)), 0).map(|_| ()),
             None
+        );
+    }
+
+    /// One-node mutants of a program: each symbol becomes `nil`,
+    /// `0`, a one-item vector of itself (a destructure, in a binding)
+    /// or any other symbol of its top-level form; each number grows,
+    /// becomes `0`, changes type or becomes a string; keywords and
+    /// strings change; each list, vector or map becomes `nil`; each
+    /// list or vector gains a `nil`, loses one item or swaps kind,
+    /// and a list also sits in a `do`; each `fn` or `defn` gains a
+    /// second arity or a rest param.
+    const MUTATE: &str = "(defn mut-kids [x] (if (map? x) (vec (mapcat identity x)) (vec x)))
+(defn mut-at [x p] (reduce (fn [y i] (nth (mut-kids y) i)) x p))
+(defn mut-put [x p v]
+  (if (empty? p)
+    v
+    (let [items (mut-kids x) items (assoc items (first p) (mut-put (nth items (first p)) (rest p) v))]
+      (cond (vector? x) items (map? x) (apply array-map items) :else (apply list items)))))
+(defn mut-paths [x p]
+  (cons p (when (or (seq? x) (vector? x) (map? x))
+            (mapcat (fn [y i] (mut-paths y (conj p i))) (mut-kids x) (range)))))
+(defn mut-syms [form]
+  (vec (distinct (filter symbol? (tree-seq #(or (seq? %) (vector? %) (map? %)) mut-kids form)))))
+(defn mut-fn [x]
+  (let [[head params & body] x
+        [_ nm params2 & body2] x]
+    (cond
+      (and (#{'fn 'fn*} head) (vector? params))
+      [(list head (cons params body) (cons (conj params 'zz9) body))
+       (apply list head (conj params '& 'zz9) body)]
+      (and (= 'defn head) (vector? params2))
+      [(list head nm (cons params2 body2) (cons (conj params2 'zz9) body2))
+       (apply list head nm (conj params2 '& 'zz9) body2)])))
+(defn mut-alts [x syms]
+  (cond (symbol? x) (into [nil 0 [x]] (remove #{x} syms))
+        (integer? x) [(inc x) 0 (+ x 0.5) (str x)]
+        (float? x) [(+ x 1.0) 0 (long x)]
+        (keyword? x) [:zz]
+        (string? x) [\"zz\" 0]
+        (map? x) [nil]
+        (vector? x) (into [nil (conj x nil) (apply list x)]
+                          (map (fn [i] (into (subvec x 0 i) (subvec x (inc i)))) (range (count x))))
+        (seq? x) (-> [nil (concat x [nil]) (list 'do x)]
+                     (into (mut-fn x))
+                     (into (map (fn [i] (concat (take i x) (drop (inc i) x))) (range (count x)))))
+        :else [nil]))
+(defn mutants [src]
+  (let [forms (read-string (str \"[\" src \"]\"))
+        syms (mapv mut-syms forms)]
+    (distinct
+     (for [p (rest (mut-paths forms [])) alt (mut-alts (mut-at forms p) (syms (first p)))]
+       (apply str (interpose \" \" (map pr-str (mut-put forms p alt))))))))";
+
+    fn mutants(src: &str) -> Vec<String> {
+        let mut eval = boot();
+        eval.eval_source(MUTATE).expect("mutator");
+        let quoted = format!("\"{}\"", src.replace('\\', "\\\\").replace('"', "\\\""));
+        let out = eval
+            .eval_source(&format!(
+                "(apply str (interpose (char 1) (mutants {quoted})))"
+            ))
+            .expect("mutants");
+        let all = crate::ns::str_of(out.last().expect("a string"));
+        all.split('\u{1}').map(str::to_owned).collect()
+    }
+
+    /// The `__k-*` natives a front end's rewrite of `src` calls
+    /// (`None`: `src` does not analyze). Each program analyzes in a
+    /// namespace of its own, so a mutant's `def` cannot shadow a
+    /// name for the next one.
+    fn kernels_of(eval: &mut Evaluator, src: &str) -> Option<Vec<String>> {
+        static NS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let ns = NS.fetch_add(1, Ordering::Relaxed);
+        let front = front_end(eval, &format!("(ns kmut{ns}) {src}"), "t.clj").ok()?;
+        let mut out = Vec::new();
+        for u in &front.units {
+            kernel_names(&u.expr, &mut out);
+        }
+        Some(out)
+    }
+
+    /// How a mutant runs: plainly, through the VM's kernels, or
+    /// through the build-time rewrite.
+    #[derive(Clone, Copy, Debug)]
+    enum Road {
+        Plain,
+        Kernels,
+        Rewritten,
+    }
+
+    /// `s` with each printed identity (`0x` and hex digits) blanked.
+    fn without_addresses(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(at) = rest.find("0x") {
+            out.push_str(&rest[..at + 2]);
+            rest = rest[at + 2..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// `src` then `calls` on a fresh evaluator, printed (a throw
+    /// prints its class). `None`: no answer within a minute.
+    fn answer(src: &str, calls: &str, road: Road) -> Option<String> {
+        let (src, calls) = (src.to_owned(), calls.to_owned());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn(move || {
+                crate::vm::NO_KERNELS.with(|k| k.set(!matches!(road, Road::Kernels)));
+                let mut eval = boot();
+                let defined = match road {
+                    Road::Rewritten => front_end(&mut eval, &src, "t.clj").is_ok_and(|front| {
+                        front
+                            .units
+                            .iter()
+                            .all(|u| eval.eval(&u.expr, &Env::new()).is_ok())
+                    }),
+                    _ => eval.eval_source(&src).is_ok(),
+                };
+                let call = format!(
+                    "(try (pr-str {calls}) (catch Throwable e (str \"ERR \" (.getName (class e)))))"
+                );
+                let out = match eval.eval_source(&call).map(|mut v| v.pop()) {
+                    Ok(Some(Value::Str(s))) => s.to_string(),
+                    other => format!("{other:?}"),
+                };
+                let _ = tx.send(format!("{defined} {}", without_addresses(&out)));
+            })
+            .expect("thread");
+        rx.recv_timeout(std::time::Duration::from_secs(60)).ok()
+    }
+
+    /// Every one-node mutant of a kernel's inputs answers the same
+    /// plainly, through the VM's kernels and through the rewrite.
+    /// Every one-node mutant of its program runs through the
+    /// build-time matchers, and where the rewrite still fires, the
+    /// mutant answers the same all three ways too.
+    fn mutants_keep_the_answers(src: &str, calls: &str, kernel: &str) {
+        let mut eval = boot();
+        let own = kernels_of(&mut eval, src).expect("the program analyzes");
+        assert!(own.iter().any(|k| k == kernel), "{own:?}");
+        // The kernel's inputs vary too: odd ones take its declines.
+        for c in mutants(calls) {
+            let want = answer(src, &c, Road::Plain).unwrap_or_else(|| panic!("no answer: {c}"));
+            for road in [Road::Kernels, Road::Rewritten] {
+                let got = answer(src, &c, road);
+                assert_eq!(got.as_deref(), Some(want.as_str()), "{road:?} {c}");
+            }
+        }
+        let (mut fewer, mut kept) = (0, 0);
+        for m in mutants(src) {
+            let Some(names) = kernels_of(&mut eval, &m) else {
+                continue;
+            };
+            fewer += usize::from(names.len() < own.len());
+            if names.is_empty() {
+                continue;
+            }
+            kept += 1;
+            let want = answer(&m, calls, Road::Plain).unwrap_or_else(|| panic!("no answer: {m}"));
+            for road in [Road::Kernels, Road::Rewritten] {
+                let got = answer(&m, calls, road);
+                assert_eq!(got.as_deref(), Some(want.as_str()), "{road:?} {m}");
+            }
+        }
+        assert!(fewer > 0 && kept > 0, "{fewer} {kept}");
+    }
+
+    /// Plain, kernel and rewritten runs of `src` print the same
+    /// answers for `calls` (a throw prints its class).
+    fn same_answers(src: &str, calls: &[&str]) {
+        same_answers_on(src, calls, &[Road::Kernels, Road::Rewritten]);
+    }
+
+    /// [`same_answers`] for the interpreter's kernels only: calls
+    /// that redefine a program's own fn (a build-time rewrite holds
+    /// for programs that never redefine theirs).
+    fn same_vm_answers(src: &str, calls: &[&str]) {
+        same_answers_on(src, calls, &[Road::Kernels]);
+    }
+
+    fn same_answers_on(src: &str, calls: &[&str], roads: &[Road]) {
+        let calls: Vec<String> = calls
+            .iter()
+            .map(|c| format!("(try {c} (catch Throwable e (.getName (class e))))"))
+            .collect();
+        let calls = format!("[{}]", calls.join(" "));
+        let want = answer(src, &calls, Road::Plain).expect("plain");
+        for road in roads {
+            let got = answer(src, &calls, *road);
+            assert_eq!(got.as_deref(), Some(want.as_str()), "{road:?} {calls}");
+        }
+    }
+
+    /// The end (exclusive) of the form starting at `start`.
+    fn form_end(s: &str, start: usize) -> usize {
+        let mut depth = 0;
+        let close = s[start..].char_indices().find_map(|(i, c)| {
+            depth += match c {
+                '(' | '[' | '{' => 1,
+                ')' | ']' | '}' => -1,
+                _ => 0,
+            };
+            (depth == 0).then_some(start + i + 1)
+        });
+        close.expect("a whole form")
+    }
+
+    /// Each kernel re-checks, per call, the core fns its shape
+    /// relies on and the program's own fns: a wrapper (same
+    /// answers) or a redefinition runs the ordinary code.
+    #[test]
+    fn kernels_fall_back_when_their_fns_change() {
+        let wrap1 = |f: &str, call: &str| {
+            format!("(let [o {f}] (with-redefs [{f} (fn [& a] (apply o a))] {call}))")
+        };
+        same_vm_answers(
+            PLACE,
+            &[
+                "(do (def old-place place) (defn place [& _] [:r]) (vec (old-place 4 0 [] #{} #{} #{})))",
+            ],
+        );
+        same_answers(
+            KD,
+            &[&wrap1("concat", "(kd-v kd-tree 0 20 0 20 nil nil nil nil)")],
+        );
+        same_answers(PT, &[&wrap1("count", "(pt-u pt-pts [0 1 2 3])")]);
+        same_vm_answers(
+            TSB,
+            &[
+                "(with-redefs [clojure.core/__static* (fn [& a] 7)] (ts-build [\"1\" \"#\" \"#\"] 0))",
+                "(do (def old-tsb ts-build) (defn ts-build [t p] [:r p]) (old-tsb [\"1\" \"#\" \"#\"] 0))",
+            ],
+        );
+        let bwac = "(bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])";
+        same_answers(BWAC, &[&wrap1("update-in", bwac)]);
+        let bwxs = "(bwxs [[0.5 0.25] [1.0 2.0]] [[1.0 1.5] [2.0 2.5]] [[0.5 1.5] [2.5 3.5]] [[1.5 2.5 3.5] [4.5 5.5 6.5]] [2 0])";
+        same_answers(BWXS, &[&wrap1("mapv", bwxs), &wrap1("nth", bwxs)]);
+        let pick = "(pick 3 [false false false] [0 0 0] [5 3 3] [0 1 0] 0)";
+        same_answers(ARGMIN, &[&wrap1("nth", pick)]);
+        same_answers(PREFIX, &[&wrap1("subvec", "(hit [[[4 5] 0]] [4 5 9] 2)")]);
+        let red = "(redrun redst [0 1 2])";
+        same_answers(
+            RED,
+            &[
+                &wrap1("conj", red),
+                &format!(
+                    "(let [a red-advance] (with-redefs [red-advance (fn ([st t] (a st t)) ([st] st))] {red}))"
+                ),
+                &format!(
+                    "(let [a red-arrive] (with-redefs [red-arrive (fn ([st] (a st)) ([st x] st))] {red}))"
+                ),
+            ],
+        );
+    }
+
+    /// Inputs each kernel declines at run time, and program
+    /// variants its shape declines (or still matches).
+    #[test]
+    fn kernel_declines_keep_the_answers() {
+        // Baum-Welch.
+        let tail = "[[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])";
+        same_answers(
+            BWAC,
+            &[
+                &format!("(bwac bwac0 -1 [0 1] {tail}"),
+                &format!("(bwac bwac0 2 [0 -1] {tail}"),
+            ],
+        );
+        let calls = [format!("(bwac bwac0 2 [0 1] {tail}").as_str().to_owned()];
+        let minus = BWAC.replace("(range (dec t))", "(range (- t 1))");
+        assert!(fires(&minus, "__k-bwacc"));
+        same_answers(&minus, &[calls[0].as_str()]);
+        for (from, to) in [
+            ("(range (dec t))", "(range (- t 2))"),
+            ("(update ac :pi", "(update ac (keyword \"pi\")"),
+            ("(update-in ac2 [:ad i]", "(update-in ac2 []"),
+        ] {
+            assert_eq!(BWAC.matches(from).count(), 1, "{from}");
+            assert!(!fires(&BWAC.replace(from, to), "__k-bwacc"), "{to}");
+        }
+        let total = "(for [i (range s) j (range s)] (bwxp al be a b obs tt i j))";
+        let by_hand =
+            "(mapcat (fn [i] (map (fn [j] (bwxp al be a b obs tt i j)) (range s))) (range s))";
+        assert_eq!(BWXS.matches(total).count(), 1);
+        let hand = BWXS.replace(total, by_hand);
+        assert!(fires(&hand, "__k-bwxis"));
+        for (from, to) in [
+            ("(fn [i] (map (fn", "(fn [[i]] (map (fn"),
+            ("(fn [i] (map (fn", "(fn [i] nil (map (fn"),
+            ("(fn [j] (bwxp", "(fn [[j]] (bwxp"),
+            ("(fn [j] (bwxp", "(fn [j] nil (bwxp"),
+        ] {
+            assert_eq!(hand.matches(from).count(), 1, "{from}");
+            assert!(!fires(&hand.replace(from, to), "__k-bwxis"), "{to}");
+        }
+        for (from, to) in [
+            ("(fn [i] (mapv", "(fn [[i]] (mapv"),
+            ("(fn [i] (mapv", "(fn [i] nil (mapv"),
+            ("(fn [j] (/", "(fn [[j]] (/"),
+            ("(fn [j] (/", "(fn [j] nil (/"),
+        ] {
+            assert_eq!(BWXS.matches(from).count(), 1, "{from}");
+            assert!(!fires(&BWXS.replace(from, to), "__k-bwxis"), "{to}");
+        }
+        // kd: a report fn recursing into another fn.
+        let kd = format!(
+            "(defn kd-r2 [node] [(:pt node)]) {}",
+            KD.replace(
+                "(concat (kd-r (:left node))",
+                "(concat (kd-r2 (:left node))"
+            )
+        );
+        assert!(!fires(&kd, "__k-kd"));
+        // Matrix row: a negative row, and the accumulator after the
+        // product.
+        let mr = "(defn mr [a i k f] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))";
+        let swapped = mr.replace(
+            "(+ (nth (nth r i) j) (* (nth (nth r k) j) f))",
+            "(+ (* (nth (nth r k) j) f) (nth (nth r i) j))",
+        );
+        for src in [mr, swapped.as_str()] {
+            assert!(fires(src, "__k-mrow"), "{src}");
+            same_answers(
+                src,
+                &[
+                    "(mr [[1.0 2.0] [3.0 4.0]] 0 1 10.0)",
+                    "(mr [[1.0 2.0] [3.0 4.0]] -1 1 10.0)",
+                ],
+            );
+        }
+        // Best index.
+        let pick = "(pick 3 [false false false] [0 0 0] [5 3 3] [0 1 0] 0)";
+        same_answers(
+            ARGMIN,
+            &["(pick 3 [false false false] [0 0 0] [5 3 3] [0 1 0] 1.5)"],
+        );
+        for (from, to, fire) in [
+            ("(loop [i 0 b -1]", "(loop [i -1 b -1]", false),
+            (
+                "(nth tags i) (nth arrs i)",
+                "(nth (vec tags) i) (nth arrs i)",
+                false,
+            ),
+            ("(loop [i 0 b -1]", "(loop [i 0 b 5]", true),
+            (
+                "(compare k [(nth tags b) (nth arrs b) (nth flows b) b])",
+                "(compare [(nth tags b) (nth arrs b) (nth flows b) b] k)",
+                true,
+            ),
+            (
+                "[(nth tags i) (nth arrs i) (nth flows i) i]]",
+                "[(nth tags i) 7 (nth flows i) i]]",
+                true,
+            ),
+        ] {
+            assert_eq!(ARGMIN.matches(from).count(), 1, "{from}");
+            let v = ARGMIN.replace(from, to);
+            assert_eq!(fires(&v, "__k-argmin?"), fire, "{v}");
+            same_answers(&v, &[pick]);
+        }
+        let lit = ARGMIN
+            .replace(
+                "[(nth tags i) (nth arrs i) (nth flows i) i]]",
+                "[(nth tags i) 7 (nth flows i) i]]",
+            )
+            .replace(
+                "[(nth tags b) (nth arrs b) (nth flows b) b]",
+                "[(nth tags b) 7 (nth flows b) b]",
+            );
+        assert!(fires(&lit, "__k-argmin?"));
+        same_answers(&lit, &[pick]);
+        let mut eval = boot();
+        for call in [
+            "(clojure.core/__k-argmin? 1 [[false]] 0 [0 -1 [2] [3]])",
+            "(clojure.core/__k-argmin? 1 [[false] [0]] 0 [0 -1 [2] []])",
+            "(clojure.core/__k-argmin? 1 [[false] [0]] 0 [0 -1 [[0 0]] [[1 0]]])",
+            "(clojure.core/__k-argmin? 1 [[false] [0]] 1.5 [0 -1 [2] [3]])",
+            "(clojure.core/__k-argmin? 1 [[false] [0]] 0 [0 5 [2] [3]])",
+            "(clojure.core/__k-argmin? 1 [false [0]] 0 [0 -1 [2] [3]])",
+        ] {
+            assert_eq!(src_str(&mut eval, call), "false", "{call}");
+        }
+        // RED gateway: arithmetic edges, the shape's declines.
+        same_answers(
+            RED,
+            &[
+                "(redrun (assoc redst :mn 0 :mx 1000 :pd 1000000 :rng -5) [0 0 0 0])",
+                "(redrun (assoc redst :avg 9223372036854775807) [5])",
+                "(redrun (assoc redst :wqd 0) [0])",
+                "(redrun (assoc redst :wqd 0 :now 5) [0])",
+                "(redrun (assoc redst :mn 0 :mx 1000 :pd 0) [0 0])",
+                "(redrun (assoc redst :mn 0 :mx 1000 :pd 1) (vec (repeat 60 0)))",
+            ],
+        );
+        same_answers(
+            &RED.replace("[st []] arrivals", "[st] arrivals"),
+            &["(redrun redst [0 1 2])"],
+        );
+        let else_at = RED.find(":else (let [count").expect(":else");
+        let else_end = form_end(RED, else_at + ":else ".len());
+        let no_else = format!("{}{}", &RED[..else_at], &RED[else_end..]);
+        let after_else = format!("{} :zz nil{}", &RED[..else_end], &RED[else_end..]);
+        let mut variants = vec![no_else, after_else];
+        for (from, to) in [
+            (
+                "{:keys [wqn wqd] :as st}",
+                "{:keys [wqn wqd] :or {wqn 1} :as st}",
+            ),
+            ("{:keys [wqn wqd] :as st}", "{:strs [wqn wqd] :as st}"),
+            ("wqd)] (cond", "wqd) zz 1] (cond"),
+            ("(red-advance st t))]", "(red-advance st t)) zz 1]"),
+            ("r (* (- mx mn) SCALE)]", "r (* (- mx mn) SCALE) zz 1]"),
+            ("12345) MOD)]", "12345) MOD) zz 1]"),
+            (
+                ":avg avg :count 0 :rng rng)",
+                "\"avg\" avg :count 0 :rng rng)",
+            ),
+            (":else (let [count", "true (let [count"),
+        ] {
+            assert_eq!(RED.matches(from).count(), 1, "{from}");
+            variants.push(RED.replace(from, to));
+        }
+        variants.push(
+            RED.replace(
+                "(loop [q (:q st) avg (:avg st) now (:now st)]",
+                "(loop [q (:q st) avg (:avg st) now (:now st) zz 0]",
+            )
+            .replace(
+                "(recur (dec q) avg (inc now))",
+                "(recur (dec q) avg (inc now) zz)",
+            )
+            .replace(
+                "(recur q (quot (* avg (- wqd wqn)) wqd) (inc now))",
+                "(recur q (quot (* avg (- wqd wqn)) wqd) (inc now) zz)",
+            ),
+        );
+        for v in &variants {
+            assert!(!fires(v, "__k-redgw"), "{v}");
+        }
+    }
+
+    /// Whether the build-time rewrite of `src` calls `kernel`.
+    fn fires(src: &str, kernel: &str) -> bool {
+        let mut eval = boot();
+        let names = kernels_of(&mut eval, src).expect("analyzes");
+        names.iter().any(|k| k == kernel)
+    }
+
+    #[test]
+    fn prefix_kernel_reads_every_vector_kind() {
+        same_answers(
+            PREFIX,
+            &[
+                "(hit [[(subvec [4 5 9] 0 2) 0]] [4 5 9] 2)",
+                "(hit [[(subvec [4 5 9] 0 1) 0]] [4 5] 2)",
+                "(hit [[\"ab\" 0]] [4 5] 1)",
+                "(hit [[(vector-of :long 4 5) 0]] [4 5] 2)",
+                "(hit [[(first {4 5}) 0]] [4 5] 2)",
+                "(hit [[[4 5] 0]] (subvec [4 5 9] 0 2) 2)",
+                "(hit [[[4 5] 0]] (subvec [4 5 9] 0 1) 2)",
+            ],
+        );
+    }
+
+    #[test]
+    fn nq_keys_take_any_checked_arithmetic() {
+        let src = PLACE
+            .replace("(+ r c)", "(rem (inc (+ r c)) 97)")
+            .replace("(- r c)", "(* (dec (- r c)) 3)");
+        assert!(fires(&src, "__k-nq"));
+        same_answers(
+            &src,
+            &[
+                "(count (place 6 0 [] #{} #{} #{}))",
+                "(vec (place 4 0 [] #{} #{} #{}))",
+            ],
+        );
+        // A solution that throws unplaces its queens first.
+        let src = PLACE.replace(
+            "[(apply str (interpose \",\" path))]",
+            "[(quot 10 (- (count path) 4))]",
+        );
+        assert!(fires(&src, "__k-nq"));
+        same_answers(
+            &src,
+            &[
+                "(vec (place 4 0 [] #{} #{} #{}))",
+                "(vec (place 5 0 [] #{} #{} #{}))",
+            ],
+        );
+        // A solution that is no seq.
+        let src = PLACE.replace("[(apply str (interpose \",\" path))]", "(count path)");
+        assert!(fires(&src, "__k-nq"));
+        same_answers(&src, &["(vec (place 4 0 [] #{} #{} #{}))"]);
+    }
+
+    #[test]
+    fn pt_kernel_declines_keep_the_answers() {
+        same_answers(
+            PT,
+            &[
+                "(pt-u pt-pts [0 -1])",
+                "(pt-u pt-pts [-1])",
+                "(pt-u pt-pts [0 1.0])",
+                "(pt-u [[0 0] (list 1 1)] [0 1])",
+                "(pt-u [[0 0] [1.5 1]] [0 1])",
+                "(pt-u [[0 9] [1 5] [2 1] [3 0] [4 8] [5 2]] [0 1 2 3 4 5])",
+                "(with-redefs [min max] (pt-u pt-pts [0 1 2 3]))",
+            ],
+        );
+        let plain_if = PT.replace(
+            "(when-not (:leaf u) (pt-t pts c))",
+            "(if (:leaf u) nil (pt-t pts c))",
+        );
+        assert!(fires(&plain_if, "__k-pt"));
+        same_answers(&plain_if, &["(pt-u pt-pts [0 1 2 3 4 5])"]);
+        let leaf = "{:leaf true :pt (nth pts (first idx)) :count 1}";
+        let node = "{:leaf false :kids kids :count (count idx)}";
+        for (from, to) in [
+            (leaf, "{:leaf true :pt (nth pts (first idx))}"),
+            (
+                leaf,
+                "{(keyword \"leaf\") true :pt (nth pts (first idx)) :count 1}",
+            ),
+            (
+                leaf,
+                "{:leaf (not false) :pt (nth pts (first idx)) :count 1}",
+            ),
+            (
+                leaf,
+                "{:leaf true :pt (nth pts (first idx)) :count (inc 0)}",
+            ),
+            (node, "{:leaf false :kids kids}"),
+            (
+                node,
+                "{(keyword \"leaf\") false :kids kids :count (count idx)}",
+            ),
+            (node, "{:leaf (not true) :kids kids :count (count idx)}"),
+            (
+                "(when-not (:leaf u) (pt-t pts c))",
+                "(when-not (:leaf u) nil (pt-t pts c))",
+            ),
+        ] {
+            assert_eq!(PT.matches(from).count(), 1, "{from}");
+            let v = PT.replace(from, to);
+            assert!(!fires(&v, "__k-pt"), "{v}");
+        }
+    }
+
+    /// Operands a kernel evaluates once, outside its fn or loop,
+    /// that read the fn's params or the loop's locals: no kernel,
+    /// the ordinary answers.
+    #[test]
+    fn hoisted_operands_reading_inner_locals_stay_ordinary() {
+        let src = format!(
+            "{} {} (defn hit3 [tlb idx] (some (fn [[vpns _]] (= (subvec vpns 0 (count vpns)) (subvec idx 0 2))) tlb))
+             (defn hit4 [tlb lv] (some (fn [[vpns _]] (= (subvec vpns 0 lv) (subvec (vec vpns) 0 lv))) tlb))",
+            ARGMIN.replace("(>= i m)", "(>= i (- m i))"),
+            ARGMIN.replace("(defn pick ", "(defn pick0 "),
+        );
+        let mut eval = boot();
+        let own = kernels_of(&mut eval, &src).expect("analyzes");
+        assert_eq!(own, ["__k-argmin?", "__k-memo-hit"], "only pick0 fires");
+        let calls = "[(pick 4 [false false false false] [0 0 0 0] [5 3 3 1] [0 1 0 0] 0)
+                      (hit3 [[[4 5] 0]] [4 5 9]) (hit3 [[[4 5 6] 0]] [4 5 9])
+                      (hit4 [[[4 5] 0] [[1 2] 1]] 2) (hit4 [[[4] 0]] 1)]";
+        let want = answer(&src, calls, Road::Plain).expect("plain");
+        assert!(want.ends_with(" [1 true nil true true]"), "{want}");
+        for road in [Road::Kernels, Road::Rewritten] {
+            assert_eq!(
+                answer(&src, calls, road).as_deref(),
+                Some(want.as_str()),
+                "{road:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nq_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            PLACE,
+            "[(count (place 5 0 [] #{} #{} #{})) (vec (place 4 0 [] #{} #{} #{}))]",
+            "__k-nq",
+        );
+    }
+
+    #[test]
+    fn memo_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            MOVES,
+            "[(count (moves 6 :a :c :b)) (vec (moves 2 1 2 3))]",
+            "__k-memo-has?",
+        );
+    }
+
+    #[test]
+    fn redgw_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            RED,
+            "[(redrun redst [0 1 1 1 2 5 8]) (redrun (assoc redst :cap 0) [0 0 0])]",
+            "__k-redgw",
+        );
+    }
+
+    #[test]
+    fn pt_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            PT,
+            "[(pt-u pt-pts [0 1 2 3 4 5]) (pt-u pt-pts [2])]",
+            "__k-pt",
+        );
+    }
+
+    #[test]
+    fn kd_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            KD,
+            "[(kd-v kd-tree 0 20 0 20 nil nil nil nil) (kd-v kd-tree 0 10 0 20 0 20 0 20)]",
+            "__k-kd",
+        );
+    }
+
+    #[test]
+    fn bfs_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            &BFS.replace("(+ k (nth rd u))", "(inc (nth rd u))"),
+            "[(bfs [[1] [0 2] [1]] (conj clojure.lang.PersistentQueue/EMPTY 0) [0 -1 -1])]",
+            "__k-bfs",
+        );
+    }
+
+    #[test]
+    fn ts_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            TS,
+            "[(tsbfs [1 [2 nil nil] [3 nil [4 nil nil]]]) (tsbfs nil)]",
+            "__k-ts",
+        );
+        mutants_keep_the_answers(
+            TSB,
+            "[(ts-build [\"1\" \"2\" \"#\" \"#\" \"3\" \"#\" \"#\"] 0) (ts-build [\"#\"] 0)]",
+            "__k-tsb",
+        );
+    }
+
+    #[test]
+    fn argmin_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            ARGMIN,
+            "[(pick 3 [false false false] [0 0 0] [5 3 3] [0 1 0] 0) (pick 3 [false true false] [0 0 9] [5 3 3] [0 1 0] 0)]",
+            "__k-argmin?",
+        );
+    }
+
+    #[test]
+    fn prefix_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            PREFIX,
+            "[(hit {[1 2 3] :a [4 5 6] :b} [4 5 9] 2) (hit [[[1 2] 0] [[3 4] 1]] [3 4] 2)]",
+            "__k-prefix",
+        );
+    }
+
+    #[test]
+    fn bw_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            BWAC,
+            "[(bwac bwac0 2 [0 1] [[0.5 0.5] [0.25 0.75]] [[[0.1 0.2] [0.3 0.4]]])]",
+            "__k-bwacc",
+        );
+        mutants_keep_the_answers(
+            BWXS,
+            "[(bwxs [[0.5 0.25] [1.0 2.0]] [[1.0 1.5] [2.0 2.5]] [[0.5 1.5] [2.5 3.5]] [[1.5 2.5 3.5] [4.5 5.5 6.5]] [2 0])]",
+            "__k-bwxis",
+        );
+    }
+
+    #[test]
+    fn site_mutants_keep_the_answers() {
+        mutants_keep_the_answers(
+            "(defn go [q gamma p hi e] (let [table (loop [j 0 cur 1 t {}] (if (>= j q) t (recur (inc j) (rem (* cur gamma) p) (assoc t cur j))))] (loop [k 0 xi 0 hcur hi qk 1] (if (>= k e) xi (let [dk (get table hcur)] (recur (inc k) (+ xi (* dk qk)) hcur (* qk q)))))))",
+            "[(go 5 4 11 9 1) (go 5 4 11 9 2) (go 3 2 7 2 9)]",
+            "__k-probe-ok?",
+        );
+        mutants_keep_the_answers(
+            "(defn go [a i k f] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))",
+            "[(go [[1.0 2.0] [3.0 4.0]] 0 1 10.0) (go [[1 2] [3 4]] 1 0 2)]",
+            "__k-mrow",
         );
     }
 }

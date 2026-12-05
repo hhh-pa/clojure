@@ -621,6 +621,16 @@ fn fn_arity_shape(f: &Expr) -> Option<&Arity> {
     anon_fn_arity(f).map(|(_, arity)| arity)
 }
 
+/// The one body form of a one-param anonymous fn literal
+/// `(fn [x] body)`.
+fn fn1_body(f: &Expr) -> Option<&Expr> {
+    let arity = fn_arity_shape(f)?;
+    let ([Pattern::Symbol(_)], [body]) = (arity.fixed.as_slice(), arity.body.as_slice()) else {
+        return None;
+    };
+    Some(body)
+}
+
 /// An anonymous fn literal with one fixed arity (no rest): the fn
 /// and that arity.
 fn anon_fn_arity(f: &Expr) -> Option<(&FunExpr, &Arity)> {
@@ -2568,7 +2578,6 @@ fn kd_ins_shape(arity: &Arity) -> Option<Vec<&DirectCall>> {
     Some(sites)
 }
 
-/// Match `(nth (nth pts i) k)` with exact slots (either `k`
 /// A projected index key: the axis param, one-minus it, or a
 /// literal index.
 fn pt_nth2_key(key: &Expr, k: PtKey) -> Option<()> {
@@ -2580,9 +2589,7 @@ fn pt_nth2_key(key: &Expr, k: PtKey) -> Option<()> {
         }
         PtKey::Other(a) => {
             let sub = core_call(key, "-", 2)?;
-            let [one, av] = sub.args.as_slice() else {
-                return None;
-            };
+            let [one, av] = call_args::<2>(sub)?;
             if !matches!(one, Expr::Literal(Value::Int(1))) || fill_local(av)? != a {
                 return None;
             }
@@ -2596,16 +2603,13 @@ fn pt_nth2_key(key: &Expr, k: PtKey) -> Option<()> {
     Some(())
 }
 
-/// shape: a local or `(- 1 local)`).
+/// Match `(nth (nth pts i) k)` with exact slots (`k` is a
+/// [`PtKey`]: a local, `(- 1 local)` or a literal).
 fn pt_nth2(e: &Expr, pts: usize, i: usize, k: PtKey) -> Option<()> {
     let nth = core_call(e, "nth", 2)?;
-    let [coll, key] = nth.args.as_slice() else {
-        return None;
-    };
+    let [coll, key] = call_args::<2>(nth)?;
     let inner = core_call(coll, "nth", 2)?;
-    let [pts_e, i_e] = inner.args.as_slice() else {
-        return None;
-    };
+    let [pts_e, i_e] = call_args::<2>(inner)?;
     if fill_local(pts_e)? != pts || fill_local(i_e)? != i {
         return None;
     }
@@ -2639,9 +2643,7 @@ fn pt_bisect_test<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<()> {
     let le = core_call(test, "<=", 2)?;
-    let [cnt, one] = le.args.as_slice() else {
-        return None;
-    };
+    let [cnt, one] = call_args::<2>(le)?;
     let count = core_call(cnt, "count", 1)?;
     if fill_local(&count.args[0])? != 1 {
         return None;
@@ -2667,34 +2669,21 @@ fn pt_bisect_test<'e>(
 /// projected-coordinate keyfn.
 fn pt_bisect_sort<'e>(srt_init: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let srt_vec = core_call(srt_init, "vec", 1)?;
-    let [srt_arg] = srt_vec.args.as_slice() else {
-        return None;
-    };
+    let [srt_arg] = call_args::<1>(srt_vec)?;
     let sort = core_call(srt_arg, "sort-by", 2)?;
-    let [keyfn_e, coll_e] = sort.args.as_slice() else {
-        return None;
-    };
+    let [keyfn_e, coll_e] = call_args::<2>(sort)?;
     if fill_local(coll_e)? != 1 {
         return None;
     }
     sites.push(srt_vec);
     sites.push(sort);
-    let Expr::Fn(keyfn) = keyfn_e else {
-        return None;
-    };
-    let [karity] = &keyfn.arities[..] else {
-        return None;
-    };
-    if karity.rest.is_some() {
-        return None;
-    }
-    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
-        return None;
-    };
-    let [kbody] = karity.body.as_slice() else {
-        return None;
-    };
     // The keyfn nests in `srt`'s init (visible 3): `i` at 3.
+    pt_sort_keys(fn1_body(keyfn_e)?, sites)
+}
+
+/// The `pt_bisect_sort` keyfn's body: `[(nth (nth pts i) ax)
+/// (nth (nth pts i) (- 1 ax)) i]` with `i` at slot 3.
+fn pt_sort_keys<'e>(kbody: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let Expr::VecLit(keys, None) = kbody else {
         return None;
     };
@@ -2721,13 +2710,9 @@ fn pt_bisect_sort<'e>(srt_init: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Op
 /// A `pt_bisect_shape` midpoint: `(quot (+ (count srt) 1) 2)`.
 fn pt_bisect_mid<'e>(mid_init: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let quot = core_call(mid_init, "quot", 2)?;
-    let [plus, two] = quot.args.as_slice() else {
-        return None;
-    };
+    let [plus, two] = call_args::<2>(quot)?;
     let plus = core_call(plus, "+", 2)?;
-    let [cnt, one] = plus.args.as_slice() else {
-        return None;
-    };
+    let [cnt, one] = call_args::<2>(plus)?;
     let count = core_call(cnt, "count", 1)?;
     if fill_local(&count.args[0])? != 3 {
         return None;
@@ -2754,17 +2739,13 @@ fn pt_bisect_splits<'e>(b: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<
         return None;
     };
     let sub = core_call(l, "subvec", 3)?;
-    let [s, z, m] = sub.args.as_slice() else {
-        return None;
-    };
+    let [s, z, m] = call_args::<3>(sub)?;
     if fill_local(s)? != 3 || !matches!(z, Expr::Literal(Value::Int(0))) || fill_local(m)? != 4 {
         return None;
     }
     sites.push(sub);
     let sub = core_call(r, "subvec", 2)?;
-    let [s, m] = sub.args.as_slice() else {
-        return None;
-    };
+    let [s, m] = call_args::<2>(sub)?;
     if fill_local(s)? != 3 || fill_local(m)? != 4 {
         return None;
     }
@@ -2815,28 +2796,12 @@ fn pt_map_of<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<()> {
     let map = core_call(map_init, "map", 2)?;
-    let [keyfn_e, coll_e] = map.args.as_slice() else {
-        return None;
-    };
+    let [keyfn_e, coll_e] = call_args::<2>(map)?;
     if fill_local(coll_e)? != 1 {
         return None;
     }
     sites.push(map);
-    let Expr::Fn(keyfn) = keyfn_e else {
-        return None;
-    };
-    let [karity] = &keyfn.arities[..] else {
-        return None;
-    };
-    if karity.rest.is_some() {
-        return None;
-    }
-    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
-        return None;
-    };
-    let [kbody] = karity.body.as_slice() else {
-        return None;
-    };
+    let kbody = fn1_body(keyfn_e)?;
     // The keyfn nests in its map's init: `%` at `pct`.
     pt_nth2(kbody, 0, pct, PtKey::Lit(coord))?;
     let nth = core_call(kbody, "nth", 2)?;
@@ -2888,9 +2853,7 @@ fn pt_tri_sub<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<()> {
     let sub = core_call(e, "-", 2)?;
-    let [a, b] = sub.args.as_slice() else {
-        return None;
-    };
+    let [a, b] = call_args::<2>(sub)?;
     if fill_local(a)? != s0 || fill_local(b)? != s1 {
         return None;
     }
@@ -2906,9 +2869,7 @@ fn pt_tri_plus<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<()> {
     let plus = core_call(e, "+", 3)?;
-    let [a, x, one] = plus.args.as_slice() else {
-        return None;
-    };
+    let [a, x, one] = call_args::<3>(plus)?;
     if fill_local(a)? != s0 || fill_local(x)? != s1 || !matches!(one, Expr::Literal(Value::Int(1)))
     {
         return None;
@@ -2988,9 +2949,7 @@ fn pt_leaf_map<'e>(
         return None;
     };
     let nth = core_call(v1, "nth", 2)?;
-    let [pts_e, fst_e] = nth.args.as_slice() else {
-        return None;
-    };
+    let [pts_e, fst_e] = call_args::<2>(nth)?;
     if fill_local(pts_e)? != base {
         return None;
     }
@@ -3014,96 +2973,29 @@ fn pt_leaf_map<'e>(
 /// idx 0)))`: the class computation through one bisect var.
 fn pt_classes_shape<'e>(e: &'e Expr, base: usize, sites: &mut Vec<&'e DirectCall>) -> Option<Var> {
     let vec = core_call(e, "vec", 1)?;
-    let [arg] = vec.args.as_slice() else {
-        return None;
-    };
+    let [arg] = call_args::<1>(vec)?;
     let mapcat = core_call(arg, "mapcat", 2)?;
-    let [bfn_e, bis0] = mapcat.args.as_slice() else {
-        return None;
-    };
+    let [bfn_e, bis0] = call_args::<2>(mapcat)?;
     sites.push(vec);
     sites.push(mapcat);
-    let Expr::Fn(bfn) = bfn_e else {
-        return None;
-    };
-    let [barity] = &bfn.arities[..] else {
-        return None;
-    };
-    if barity.rest.is_some() {
-        return None;
-    }
-    let [Pattern::Symbol(_)] = barity.fixed.as_slice() else {
-        return None;
-    };
-    let [bbody] = barity.body.as_slice() else {
-        return None;
-    };
     // `c` nests in the classes init (visible base+2).
-    let Expr::Invoke { head, args, .. } = bbody else {
-        return None;
-    };
-    let Expr::Global(v) = head.as_ref() else {
-        return None;
-    };
-    let [p, c, one] = args.as_slice() else {
-        return None;
-    };
-    if fill_local(p)? != base
-        || fill_local(c)? != base + 2
-        || !matches!(one, Expr::Literal(Value::Int(1)))
-    {
-        return None;
-    }
-    let Expr::Invoke { head, args, .. } = bis0 else {
-        return None;
-    };
-    let Expr::Global(w) = head.as_ref() else {
-        return None;
-    };
-    if w.id != v.id {
-        return None;
-    }
-    let [p, c, z] = args.as_slice() else {
-        return None;
-    };
-    if fill_local(p)? != base
-        || fill_local(c)? != base + 1
-        || !matches!(z, Expr::Literal(Value::Int(0)))
-    {
-        return None;
-    }
-    Some(v.clone())
+    let v = pt_bisect_call(fn1_body(bfn_e)?, base, base + 2, 1)?;
+    let w = pt_bisect_call(bis0, base, base + 1, 0)?;
+    (w.id == v.id).then(|| v.clone())
 }
 
-/// The build recursion target: the self call inside the kids
-/// fn (every build call must target it).
-fn pt_self_var(kids_init: &Expr) -> Option<Var> {
-    let mapv = core_call(kids_init, "mapv", 2)?;
-    let [kfn_e, _] = mapv.args.as_slice() else {
+/// Match `(bisect p c n)`: a global fn of the `base` local, the
+/// `c` local and the int literal `n`. The fn's var.
+fn pt_bisect_call(e: &Expr, base: usize, c: usize, n: i64) -> Option<&Var> {
+    let Expr::Invoke { head, args, .. } = e else {
         return None;
     };
-    let Expr::Fn(kfn) = kfn_e else {
+    let (Expr::Global(v), [p_e, c_e, Expr::Literal(Value::Int(k))]) =
+        (head.as_ref(), args.as_slice())
+    else {
         return None;
     };
-    let [karity] = &kfn.arities[..] else {
-        return None;
-    };
-    let [kbody] = karity.body.as_slice() else {
-        return None;
-    };
-    let Expr::Let { bindings, .. } = kbody else {
-        return None;
-    };
-    let [(_, init)] = bindings.as_slice() else {
-        return None;
-    };
-    let Expr::Invoke { head, .. } = init else {
-        return None;
-    };
-    let Expr::Global(v) = head.as_ref() else {
-        return None;
-    };
-    Some(v.clone())
+    (fill_local(p_e)? == base && fill_local(c_e)? == c && *k == n).then_some(v)
 }
 
 /// Match `(mapv (fn [c] (let [u (self pts c)] [(if (:leaf
@@ -3111,23 +3003,10 @@ fn pt_self_var(kids_init: &Expr) -> Option<Var> {
 /// reported triangles.
 /// A `pt_kids_shape` self call: `(let [u (self p c)] b)`
 /// with `c` in the kids init (visible base+3). Returns the
+/// recursion target (every build call must target it) and the
 /// let's body.
-fn pt_kids_call(kfn_e: &Expr, base: usize, self_id: u64) -> Option<&Expr> {
-    let Expr::Fn(kfn) = kfn_e else {
-        return None;
-    };
-    let [karity] = &kfn.arities[..] else {
-        return None;
-    };
-    if karity.rest.is_some() {
-        return None;
-    }
-    let [Pattern::Symbol(_)] = karity.fixed.as_slice() else {
-        return None;
-    };
-    let [kbody] = karity.body.as_slice() else {
-        return None;
-    };
+fn pt_kids_call(kfn_e: &Expr, base: usize) -> Option<(Var, &Expr)> {
+    let kbody = fn1_body(kfn_e)?;
     // `c` nests in the kids init (visible base+3), `u` past it.
     let Expr::Let { bindings, body } = kbody else {
         return None;
@@ -3141,9 +3020,6 @@ fn pt_kids_call(kfn_e: &Expr, base: usize, self_id: u64) -> Option<&Expr> {
     let Expr::Global(v) = head.as_ref() else {
         return None;
     };
-    if v.id != self_id {
-        return None;
-    }
     let [p, c] = args.as_slice() else {
         return None;
     };
@@ -3153,7 +3029,7 @@ fn pt_kids_call(kfn_e: &Expr, base: usize, self_id: u64) -> Option<&Expr> {
     let [b] = body.as_slice() else {
         return None;
     };
-    Some(b)
+    Some((v.clone(), b))
 }
 
 /// A `pt_kids_shape` triangle: `(if wleaf nil (tri p c))`
@@ -3192,18 +3068,15 @@ fn pt_kids_tri(tri: &Expr, base: usize) -> Option<(clj_value::Keyword, Var)> {
 fn pt_kids_shape<'e>(
     e: &'e Expr,
     base: usize,
-    self_id: u64,
     sites: &mut Vec<&'e DirectCall>,
-) -> Option<(Var, Value)> {
+) -> Option<(Var, Var, Value)> {
     let mapv = core_call(e, "mapv", 2)?;
-    let [kfn_e, coll_e] = mapv.args.as_slice() else {
-        return None;
-    };
+    let [kfn_e, coll_e] = call_args::<2>(mapv)?;
     if fill_local(coll_e)? != base + 2 {
         return None;
     }
     sites.push(mapv);
-    let b = pt_kids_call(kfn_e, base, self_id)?;
+    let (self_var, b) = pt_kids_call(kfn_e, base)?;
     let Expr::VecLit(items, None) = b else {
         return None;
     };
@@ -3214,7 +3087,7 @@ fn pt_kids_shape<'e>(
         return None;
     }
     let (wleaf, t) = pt_kids_tri(tri, base)?;
-    Some((t, Value::Keyword(wleaf)))
+    Some((self_var, t, Value::Keyword(wleaf)))
 }
 
 /// Match `{:leaf bool :kids kids :count (count idx)}` (keys
@@ -3264,9 +3137,7 @@ pub(crate) fn pt_build_shape(arity: &Arity, base: usize) -> Option<PtBuild<'_>> 
     };
     let mut sites: Vec<&DirectCall> = Vec::new();
     let eq = core_call(test, "=", 2)?;
-    let [cnt, one] = eq.args.as_slice() else {
-        return None;
-    };
+    let [cnt, one] = call_args::<2>(eq)?;
     let count = core_call(cnt, "count", 1)?;
     if fill_local(&count.args[0])? != base + 1 {
         return None;
@@ -3284,8 +3155,7 @@ pub(crate) fn pt_build_shape(arity: &Arity, base: usize) -> Option<PtBuild<'_>> 
         return None;
     };
     let bisect_var = pt_classes_shape(classes, base, &mut sites)?;
-    let self_var = pt_self_var(kids)?;
-    let (tri_var, wleaf_kw) = pt_kids_shape(kids, base, self_var.id, &mut sites)?;
+    let (self_var, tri_var, wleaf_kw) = pt_kids_shape(kids, base, &mut sites)?;
     let [b] = body.as_slice() else {
         return None;
     };
@@ -3399,9 +3269,7 @@ fn pt_helpers(
     let troot = ev.deref_var_cached(tri_var.id, &tri_var.sym);
     let bcode = crate::ext::as_closure(&broot).map(|c| Arc::clone(&c.arities));
     let tcode = crate::ext::as_closure(&troot).map(|c| Arc::clone(&c.arities));
-    let Ok(mut h) = cache.lock() else {
-        return None;
-    };
+    let mut h = cache.lock().unwrap_or_else(|e| e.into_inner());
     let hit = same_code_tables(&h.bisect, &bcode) && same_code_tables(&h.tri, &tcode);
     if !hit {
         let bsites = pt_bisect_shape(kd_find_arity(&bcode, 3)?)?;
@@ -3449,25 +3317,9 @@ fn pt_bisect_native(pts: &Vector, items: &[Value], ax: usize) -> Option<Vec<Valu
     // Short inputs wrap (the caller handles them); splits of two
     // or more always yield two non-empty views.
     debug_assert!(items.len() >= 2);
-    if items.len() < 2 {
-        return None;
-    }
     let mut keys: Vec<(i64, i64, i64)> = Vec::with_capacity(items.len());
     for v in items {
-        let Value::Int(i) = v else {
-            return None;
-        };
-        let Ok(j) = usize::try_from(*i) else {
-            return None;
-        };
-        let pt = pts.get(j)?;
-        let Value::Vector(ptv) = &pt else {
-            return None;
-        };
-        let (Some(a), Some(b)) = (ptv.get_int(ax), ptv.get_int(1 - ax)) else {
-            return None;
-        };
-        keys.push((a, b, *i));
+        keys.push(pt_point(pts, v, ax)?);
     }
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by_key(|&p| keys[p]);
@@ -3490,10 +3342,9 @@ fn pt_items(idx: &Value) -> Option<Vec<Value>> {
     }
 }
 
-/// One native triangle over materialized index items: a single
-/// min/max pass plus the seven-element box vector.
-/// One `pt_triangle_native` point's coordinates.
-fn pt_native_pt(pts: &Vector, v: &Value) -> Option<(i64, i64)> {
+/// Index `v`'s point in `pts` as `(axis ax, other axis, index)`
+/// ints (`None`: not an int index of an int point).
+fn pt_point(pts: &Vector, v: &Value, ax: usize) -> Option<(i64, i64, i64)> {
     let Value::Int(i) = v else {
         return None;
     };
@@ -3504,10 +3355,10 @@ fn pt_native_pt(pts: &Vector, v: &Value) -> Option<(i64, i64)> {
     let Value::Vector(ptv) = &pt else {
         return None;
     };
-    let (Some(x), Some(y)) = (ptv.get_int(0), ptv.get_int(1)) else {
+    let (Some(a), Some(b)) = (ptv.get_int(ax), ptv.get_int(1 - ax)) else {
         return None;
     };
-    Some((x, y))
+    Some((a, b, *i))
 }
 
 /// Fold one point into `pt_triangle_native` bounds (strict wins
@@ -3517,26 +3368,21 @@ fn pt_native_fold(bounds: &mut Option<(i64, i64, i64, i64)>, x: i64, y: i64) {
     match bounds {
         None => *bounds = Some((x, x, y, y)),
         Some((xmin, xmax, ymin, ymax)) => {
-            if x < *xmin {
-                *xmin = x;
-            }
-            if x > *xmax {
-                *xmax = x;
-            }
-            if y < *ymin {
-                *ymin = y;
-            }
-            if y > *ymax {
-                *ymax = y;
-            }
+            *xmin = (*xmin).min(x);
+            *xmax = (*xmax).max(x);
+            *ymin = (*ymin).min(y);
+            *ymax = (*ymax).max(y);
         }
     }
 }
 
+/// One native triangle over index items the bisect already read
+/// (int points): a single min/max pass plus the seven-element box
+/// vector.
 fn pt_triangle_native(pts: &Vector, items: &[Value]) -> Option<Value> {
     let mut bounds: Option<(i64, i64, i64, i64)> = None;
     for v in items {
-        let (x, y) = pt_native_pt(pts, v)?;
+        let (x, y, _) = pt_point(pts, v, 0)?;
         pt_native_fold(&mut bounds, x, y);
     }
     let (xmin, xmax, ymin, ymax) = bounds?;
@@ -3622,9 +3468,8 @@ fn pt_build_inner(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value,
         let u = pt_build(ev, ctx, c)?;
         let wleaf = crate::vm_intrinsics::get_of(&u, &ctx.wleaf, None).expect("pt kid map");
         let tri = if matches!(wleaf, Value::Nil | Value::Bool(false)) {
-            let Some(c_items) = pt_items(c) else {
-                return pt_body_fallback(ev, ctx, idx);
-            };
+            // Classes are views of `idx` (see `pt_build_classes`).
+            let c_items = pt_items(c).expect("pt class view");
             match pt_triangle_native(ptsv, &c_items) {
                 Some(t) => t,
                 None => return pt_body_fallback(ev, ctx, idx),
@@ -3643,9 +3488,7 @@ fn pt_build_inner(ev: &mut Evaluator, ctx: &PtCtx, idx: &Value) -> Result<Value,
 /// one map local.
 fn pt_apply_of<'e>(e: &'e Expr, map_slot: usize, sites: &mut Vec<&'e DirectCall>) -> Option<Var> {
     let apply = core_call(e, "apply", 2)?;
-    let [f_e, coll_e] = apply.args.as_slice() else {
-        return None;
-    };
+    let [f_e, coll_e] = call_args::<2>(apply)?;
     let Expr::Global(v) = f_e else {
         return None;
     };
@@ -3673,9 +3516,7 @@ fn bw_reduce<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<(&'e Expr, &'e Expr, &'e Expr)> {
     let red = core_call(e, "reduce", 3)?;
-    let [f_e, init_e, coll_e] = red.args.as_slice() else {
-        return None;
-    };
+    let [f_e, init_e, coll_e] = call_args::<3>(red)?;
     sites.push(red);
     let Expr::Fn(fun) = f_e else {
         return None;
@@ -3704,9 +3545,7 @@ fn bw_gamut_1(coll: &Expr, last: &Expr, base: usize, tt: usize, i: usize) -> Opt
         return None;
     }
     let inner = core_call(coll, "nth", 2)?;
-    let [g, t] = inner.args.as_slice() else {
-        return None;
-    };
+    let [g, t] = call_args::<2>(inner)?;
     if fill_local(g)? != base + 3 || fill_local(t)? != tt {
         return None;
     }
@@ -3720,16 +3559,12 @@ fn bw_gamut_2(coll: &Expr, last: &Expr, base: usize, tt: usize, i: usize, j: usi
         return None;
     }
     let mid = core_call(coll, "nth", 2)?;
-    let [coll2, ii] = mid.args.as_slice() else {
-        return None;
-    };
+    let [coll2, ii] = call_args::<2>(mid)?;
     if fill_local(ii)? != i {
         return None;
     }
     let inner = core_call(coll2, "nth", 2)?;
-    let [x, t] = inner.args.as_slice() else {
-        return None;
-    };
+    let [x, t] = call_args::<2>(inner)?;
     if fill_local(x)? != base + 4 || fill_local(t)? != tt {
         return None;
     }
@@ -3738,9 +3573,7 @@ fn bw_gamut_2(coll: &Expr, last: &Expr, base: usize, tt: usize, i: usize, j: usi
 
 fn bw_gamut(e: &Expr, base: usize, tt: usize, i: usize, j: Option<usize>) -> Option<()> {
     let nth = core_call(e, "nth", 2)?;
-    let [coll, last] = nth.args.as_slice() else {
-        return None;
-    };
+    let [coll, last] = call_args::<2>(nth)?;
     match j {
         None => bw_gamut_1(coll, last, base, tt, i),
         Some(j) => bw_gamut_2(coll, last, base, tt, i, j),
@@ -3756,9 +3589,7 @@ fn bw_pi_update<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<(Value, Var)> {
     let upd = core_call(e, "update", 3)?;
-    let [who, kw_e, f_e] = upd.args.as_slice() else {
-        return None;
-    };
+    let [who, kw_e, f_e] = call_args::<3>(upd)?;
     if fill_local(who)? != ac {
         return None;
     }
@@ -3766,46 +3597,38 @@ fn bw_pi_update<'e>(
         return None;
     };
     sites.push(upd);
-    let Expr::Fn(fun) = f_e else {
-        return None;
-    };
-    let [arity] = &fun.arities[..] else {
-        return None;
-    };
-    if arity.rest.is_some() {
-        return None;
-    }
-    let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
-        return None;
-    };
-    let [fbody] = arity.body.as_slice() else {
-        return None;
-    };
     // `v` nests in the update (visible base+6).
-    let mapv = core_call(fbody, "mapv", 3)?;
-    let [plus_e, v_e, gam0] = mapv.args.as_slice() else {
-        return None;
-    };
+    let plus_var = bw_add_first(fn1_body(f_e)?, base + 6, gam, sites)?;
+    Some((kw.clone(), plus_var))
+}
+
+/// Match `(mapv + v (nth gam 0))` over the `v` and `gam` locals:
+/// `+`'s var.
+fn bw_add_first<'e>(
+    e: &'e Expr,
+    v: usize,
+    gam: usize,
+    sites: &mut Vec<&'e DirectCall>,
+) -> Option<Var> {
+    let mapv = core_call(e, "mapv", 3)?;
+    let [plus_e, v_e, gam0] = call_args::<3>(mapv)?;
     let Expr::Global(p) = plus_e else {
         return None;
     };
     if p.sym.namespace() != Some("clojure.core") || p.sym.name() != "+" {
         return None;
     }
-    let plus_var = p.clone();
-    if fill_local(v_e)? != base + 6 {
+    if fill_local(v_e)? != v {
         return None;
     }
     let nth = core_call(gam0, "nth", 2)?;
-    let [g, z] = nth.args.as_slice() else {
-        return None;
-    };
+    let [g, z] = call_args::<2>(nth)?;
     if fill_local(g)? != gam || !matches!(z, Expr::Literal(Value::Int(0))) {
         return None;
     }
     sites.push(mapv);
     sites.push(nth);
-    Some((kw.clone(), plus_var))
+    Some(p.clone())
 }
 
 /// Match `(update-in base [kw idx...] + val)`: the key plus
@@ -3815,9 +3638,7 @@ fn bw_update_in<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<(&'e Expr, &'e Value, &'e [Expr], &'e Expr, Var)> {
     let upd = core_call(e, "update-in", 4)?;
-    let [who, path_e, f_e, val] = upd.args.as_slice() else {
-        return None;
-    };
+    let [who, path_e, f_e, val] = call_args::<4>(upd)?;
     let Expr::VecLit(items, None) = path_e else {
         return None;
     };
@@ -3997,9 +3818,7 @@ fn bw_acc_b_outer<'e>(
 /// A `bw_accumulate_shape` obs index: `(nth obs tt)`.
 fn bw_acc_obs<'e>(o_e: &'e Expr, base: usize, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let nth = core_call(o_e, "nth", 2)?;
-    let [oo, tt_e] = nth.args.as_slice() else {
-        return None;
-    };
+    let [oo, tt_e] = call_args::<2>(nth)?;
     if fill_local(oo)? != base + 2 || fill_local(tt_e)? != base + 9 {
         return None;
     }
@@ -4090,17 +3909,17 @@ pub(crate) struct BwAccCtx {
     pub(crate) body: KernBody,
 }
 
-/// Read a double-or-int value as f64 (ratios and big numbers
-/// stay ordinary).
+/// Read a double (any other number stays ordinary: ints keep
+/// Clojure's contagion — an untouched or int-only cell stays a
+/// long, a quotient a ratio).
 fn bw_num(v: &Value) -> Option<f64> {
     match v {
         Value::Double(x) => Some(*x),
-        Value::Int(n) => Some(*n as f64),
         _ => None,
     }
 }
 
-/// Read a vector of doubles-or-ints into a flat buffer.
+/// Read a vector of doubles into a flat buffer.
 fn bw_row(v: &Value) -> Option<Vec<f64>> {
     let Value::Vector(vec) = v else {
         return None;
@@ -4339,24 +4158,18 @@ pub(crate) fn bw_accumulate_run(
 /// Match `(range e)` / `(range (dec e))` bounds.
 fn bw_range<'e>(e: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<(usize, bool)> {
     let range = core_call(e, "range", 1)?;
-    let [arg] = range.args.as_slice() else {
-        return None;
-    };
+    let [arg] = call_args::<1>(range)?;
     sites.push(range);
     if let Some(slot) = fill_local(arg) {
         return Some((slot, false));
     }
     if let Some(dec) = core_call(arg, "dec", 1) {
-        let [inner] = dec.args.as_slice() else {
-            return None;
-        };
+        let [inner] = call_args::<1>(dec)?;
         sites.push(dec);
         return Some((fill_local(inner)?, true));
     }
     if let Some(sub) = core_call(arg, "-", 2) {
-        let [inner, one] = sub.args.as_slice() else {
-            return None;
-        };
+        let [inner, one] = call_args::<2>(sub)?;
         if !matches!(one, Expr::Literal(Value::Int(1))) {
             return None;
         }
@@ -4381,19 +4194,13 @@ fn bw_xiprod_spine<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<(&'e Expr, &'e Expr, &'e Expr, &'e Expr)> {
     let m3 = core_call(body, "*", 2)?;
-    let [m2e, d] = m3.args.as_slice() else {
-        return None;
-    };
+    let [m2e, d] = call_args::<2>(m3)?;
     sites.push(m3);
     let m2 = core_call(m2e, "*", 2)?;
-    let [m1e, c] = m2.args.as_slice() else {
-        return None;
-    };
+    let [m1e, c] = call_args::<2>(m2)?;
     sites.push(m2);
     let m1 = core_call(m1e, "*", 2)?;
-    let [a, b] = m1.args.as_slice() else {
-        return None;
-    };
+    let [a, b] = call_args::<2>(m1)?;
     sites.push(m1);
     Some((a, b, c, d))
 }
@@ -4407,16 +4214,12 @@ fn bw_xiprod_nth2<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<()> {
     let nth = core_call(e, "nth", 2)?;
-    let [coll, jj] = nth.args.as_slice() else {
-        return None;
-    };
+    let [coll, jj] = call_args::<2>(nth)?;
     if fill_local(jj)? != y {
         return None;
     }
     let inner = core_call(coll, "nth", 2)?;
-    let [mm, ii] = inner.args.as_slice() else {
-        return None;
-    };
+    let [mm, ii] = call_args::<2>(inner)?;
     if fill_local(mm)? != m || fill_local(ii)? != x {
         return None;
     }
@@ -4428,27 +4231,13 @@ fn bw_xiprod_nth2<'e>(
 /// `bw_xiprod_shape` C: `(nth (nth b j) (nth obs (inc tt)))`.
 fn bw_xiprod_c<'e>(c: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let couter = core_call(c, "nth", 2)?;
-    let [coll, o_e] = couter.args.as_slice() else {
-        return None;
-    };
+    let [coll, o_e] = call_args::<2>(couter)?;
     let inner = core_call(coll, "nth", 2)?;
-    let [bb, jj] = inner.args.as_slice() else {
-        return None;
-    };
+    let [bb, jj] = call_args::<2>(inner)?;
     if fill_local(bb)? != 3 || fill_local(jj)? != 7 {
         return None;
     }
-    let nth = core_call(o_e, "nth", 2)?;
-    let [oo, inc_e] = nth.args.as_slice() else {
-        return None;
-    };
-    if fill_local(oo)? != 4 {
-        return None;
-    }
-    let inc = core_call(inc_e, "inc", 1)?;
-    if fill_local(&inc.args[0])? != 5 {
-        return None;
-    }
+    let (nth, inc) = bw_obs_next(o_e)?;
     sites.push(couter);
     sites.push(nth);
     sites.push(inner);
@@ -4456,19 +4245,24 @@ fn bw_xiprod_c<'e>(c: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     Some(())
 }
 
+/// Match `(nth obs (inc tt))` (`obs` at slot 4, `tt` at 5): the
+/// `nth` and `inc` sites.
+fn bw_obs_next(o_e: &Expr) -> Option<(&DirectCall, &DirectCall)> {
+    let nth = core_call(o_e, "nth", 2)?;
+    let [oo, inc_e] = call_args::<2>(nth)?;
+    let inc = core_call(inc_e, "inc", 1)?;
+    (fill_local(oo)? == 4 && fill_local(&inc.args[0])? == 5).then_some((nth, inc))
+}
+
 /// `bw_xiprod_shape` D: `(nth (nth be (inc tt)) j)`.
 fn bw_xiprod_d<'e>(d: &'e Expr, sites: &mut Vec<&'e DirectCall>) -> Option<()> {
     let nth = core_call(d, "nth", 2)?;
-    let [coll, jj] = nth.args.as_slice() else {
-        return None;
-    };
+    let [coll, jj] = call_args::<2>(nth)?;
     if fill_local(jj)? != 7 {
         return None;
     }
     let inner = core_call(coll, "nth", 2)?;
-    let [bb, inc_e] = inner.args.as_slice() else {
-        return None;
-    };
+    let [bb, inc_e] = call_args::<2>(inner)?;
     if fill_local(bb)? != 1 {
         return None;
     }
@@ -4555,9 +4349,7 @@ fn bw_xis_total<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<(Var, Var)> {
     let red = core_call(e, "reduce", 2)?;
-    let [plus_e, for_e] = red.args.as_slice() else {
-        return None;
-    };
+    let [plus_e, for_e] = call_args::<2>(red)?;
     let Expr::Global(p) = plus_e else {
         return None;
     };
@@ -4567,31 +4359,15 @@ fn bw_xis_total<'e>(
     let plus_var = p.clone();
     sites.push(red);
     let mapcat = core_call(for_e, "mapcat", 2)?;
-    let [ofn_e, r1] = mapcat.args.as_slice() else {
-        return None;
-    };
+    let [ofn_e, r1] = call_args::<2>(mapcat)?;
     sites.push(mapcat);
     bw_range_slot(r1, s_slot, sites)?;
-    let oarity = fn_arity_shape(ofn_e)?;
-    let [Pattern::Symbol(_)] = oarity.fixed.as_slice() else {
-        return None;
-    };
-    let [obody] = oarity.body.as_slice() else {
-        return None;
-    };
+    let obody = fn1_body(ofn_e)?;
     let map = core_call(obody, "map", 2)?;
-    let [ifn_e, r2] = map.args.as_slice() else {
-        return None;
-    };
+    let [ifn_e, r2] = call_args::<2>(map)?;
     sites.push(map);
     bw_range_slot(r2, s_slot, sites)?;
-    let iarity = fn_arity_shape(ifn_e)?;
-    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
-        return None;
-    };
-    let [ibody] = iarity.body.as_slice() else {
-        return None;
-    };
+    let ibody = fn1_body(ifn_e)?;
     // `i`/`j` nest in the fors (`tot` unbound in its own
     // init: visible base+8/+9).
     let Expr::Invoke { head, args, .. } = ibody else {
@@ -4616,35 +4392,17 @@ fn bw_xis_mat<'e>(
     sites: &mut Vec<&'e DirectCall>,
 ) -> Option<()> {
     let mapv = core_call(e, "mapv", 2)?;
-    let [ifn_e, r1] = mapv.args.as_slice() else {
-        return None;
-    };
+    let [ifn_e, r1] = call_args::<2>(mapv)?;
     sites.push(mapv);
     bw_range_slot(r1, s_slot, sites)?;
-    let iarity = fn_arity_shape(ifn_e)?;
-    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
-        return None;
-    };
-    let [ibody] = iarity.body.as_slice() else {
-        return None;
-    };
+    let ibody = fn1_body(ifn_e)?;
     let mapv = core_call(ibody, "mapv", 2)?;
-    let [jfn_e, r2] = mapv.args.as_slice() else {
-        return None;
-    };
+    let [jfn_e, r2] = call_args::<2>(mapv)?;
     sites.push(mapv);
     bw_range_slot(r2, s_slot, sites)?;
-    let iarity = fn_arity_shape(jfn_e)?;
-    let [Pattern::Symbol(_)] = iarity.fixed.as_slice() else {
-        return None;
-    };
-    let [jbody] = iarity.body.as_slice() else {
-        return None;
-    };
+    let jbody = fn1_body(jfn_e)?;
     let div = core_call(jbody, "/", 2)?;
-    let [prod_e, tot_e] = div.args.as_slice() else {
-        return None;
-    };
+    let [prod_e, tot_e] = call_args::<2>(div)?;
     sites.push(div);
     if fill_local(tot_e)? != tot {
         return None;
@@ -4696,21 +4454,13 @@ pub(crate) fn bw_xis_shape(arity: &Arity, base: usize) -> Option<BwXis<'_>> {
         return None;
     };
     let mapv = core_call(b, "mapv", 2)?;
-    let [tfn_e, trange] = mapv.args.as_slice() else {
-        return None;
-    };
+    let [tfn_e, trange] = call_args::<2>(mapv)?;
     sites.push(mapv);
     let (tslot, dec) = bw_range(trange, &mut sites)?;
     if tslot != base + 6 || !dec {
         return None;
     }
-    let tarity = fn_arity_shape(tfn_e)?;
-    let [Pattern::Symbol(_)] = tarity.fixed.as_slice() else {
-        return None;
-    };
-    let [tbody] = tarity.body.as_slice() else {
-        return None;
-    };
+    let tbody = fn1_body(tfn_e)?;
     let Expr::Let { bindings, body } = tbody else {
         return None;
     };
@@ -4753,9 +4503,7 @@ struct BwXisHelpers {
 fn bw_xis_helper(ev: &mut Evaluator, cache: &Mutex<BwXisHelpers>, xiprod_var: &Var) -> Option<()> {
     let root = ev.deref_var_cached(xiprod_var.id, &xiprod_var.sym);
     let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
-    let Ok(mut h) = cache.lock() else {
-        return None;
-    };
+    let mut h = cache.lock().unwrap_or_else(|e| e.into_inner());
     let hit = match (&h.code, &code) {
         (Some(x), Some(y)) => Arc::ptr_eq(x, y),
         _ => false,
@@ -4983,9 +4731,7 @@ fn kd_helpers(
     let dcode = crate::ext::as_closure(&droot).map(|c| Arc::clone(&c.arities));
     let icode = crate::ext::as_closure(&iroot).map(|c| Arc::clone(&c.arities));
     let rcode = crate::ext::as_closure(&rroot).map(|c| Arc::clone(&c.arities));
-    let Ok(mut h) = cache.lock() else {
-        return None;
-    };
+    let mut h = cache.lock().unwrap_or_else(|e| e.into_inner());
     let hit = same_code_tables(&h.disj, &dcode)
         && same_code_tables(&h.ins, &icode)
         && same_code_tables(&h.rep, &rcode);
@@ -5015,13 +4761,9 @@ fn kd_rep_shape(arity: &Arity, rep_id: u64) -> Option<(KdRepKws, Vec<&DirectCall
     let pt = kd_field(one, 0)?;
     let mut sites: Vec<&DirectCall> = Vec::new();
     let vec = core_call(els, "vec", 1)?;
-    let [arg] = vec.args.as_slice() else {
-        return None;
-    };
+    let [arg] = call_args::<1>(vec)?;
     let concat = core_call(arg, "concat", 2)?;
-    let [l, r] = concat.args.as_slice() else {
-        return None;
-    };
+    let [l, r] = call_args::<2>(concat)?;
     sites.push(vec);
     sites.push(concat);
     let mut kws: Vec<clj_value::Keyword> = Vec::new();
@@ -5387,21 +5129,7 @@ fn nq_step_head(e: &Expr, base: usize) -> Option<(&DirectCall, &DirectCall, &Exp
     if *rr != base {
         return None;
     }
-    let Expr::Fn(fun) = fun else {
-        return None;
-    };
-    let [arity] = &fun.arities[..] else {
-        return None;
-    };
-    if arity.rest.is_some() {
-        return None;
-    }
-    let [Pattern::Symbol(_)] = arity.fixed.as_slice() else {
-        return None;
-    };
-    let [fbody] = arity.body.as_slice() else {
-        return None;
-    };
+    let fbody = fn1_body(fun)?;
     let fbody = match fbody {
         Expr::Do(inner) => match inner.as_slice() {
             [one] => one,
@@ -7316,9 +7044,7 @@ fn redgw_init(
     if acc_v.len() != 2 {
         return None;
     }
-    let (Some(st_v), Some(o_v)) = (acc_v.get(0), acc_v.get(1)) else {
-        return None;
-    };
+    let (st_v, o_v) = (acc_v.get(0)?, acc_v.get(1)?);
     let (Value::Map(st), Value::Vector(o)) = (&st_v, &o_v) else {
         return None;
     };
@@ -7418,15 +7144,6 @@ fn redgw_run(
     acc: Value,
     coll: Value,
 ) -> Result<Value, Signal> {
-    let ordinary = |ev: &mut Evaluator, fv: Value, acc: Value, coll: Value| {
-        ev.with_native_span(span, |ev| {
-            let args: SmallVec<[Value; 4]> = [fv, acc, coll].into_iter().collect();
-            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
-        })
-    };
-    if crate::ext::as_closure(&fv).is_none() {
-        return ordinary(ev, fv, acc, coll);
-    }
     let scale = ev.deref_var_cached(match_.scale.id, &match_.scale.sym);
     let m = ev.deref_var_cached(match_.m.id, &match_.m.sym);
     ev.with_native_span(span, |ev| {
@@ -7513,7 +7230,7 @@ fn redgw_walk(
             }
         }
         // A non-int under `Native`, or any item under `Vals`.
-        match std::mem::replace(&mut state, RedWalk::Vals(Value::Nil)) {
+        let mut cur = match std::mem::replace(&mut state, RedWalk::Vals(Value::Nil)) {
             RedWalk::Native {
                 st,
                 st_meta,
@@ -7522,17 +7239,12 @@ fn redgw_walk(
                 o_meta,
                 lines,
                 ..
-            } => {
-                state = RedWalk::Vals(red_materialize(
-                    st, st_meta, &stt, keys, o_base, o_meta, lines,
-                ));
-            }
-            other => state = other,
-        }
-        if let RedWalk::Vals(cur) = &mut state {
-            return redgw_step_vals(ev, f, prepared.as_ref(), cur, head);
-        }
-        Ok(Walk::Continue)
+            } => red_materialize(st, st_meta, &stt, keys, o_base, o_meta, lines),
+            RedWalk::Vals(cur) => cur,
+        };
+        let walk = redgw_step_vals(ev, f, prepared.as_ref(), &mut cur, head);
+        state = RedWalk::Vals(cur);
+        walk
     })?;
     match state {
         RedWalk::Native {
@@ -8751,10 +8463,9 @@ pub(crate) fn memo_store(
     if outermost {
         // Evicting is always sound (later calls just miss and
         // recompute), including under concurrent interleavings.
-        memo.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .map
-            .retain(|_, v| crate::lazy::as_pending(v).is_none());
+        let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
+        m.map.retain(|_, v| crate::lazy::as_pending(v).is_none());
+        drop(m);
         return out;
     }
     let out = out?;
@@ -9449,6 +9160,7 @@ impl Compiler {
     }
 
     fn try_table_probes(&mut self, bindings: &[(Pattern, Expr)], body: &[Expr]) -> Option<Exec> {
+        kernels_on().then_some(())?;
         let base = self.visible();
         let shape = probe_table_shape(bindings, body, base)?;
         let table_idx = base + shape.table_pos;
@@ -9620,6 +9332,7 @@ impl Compiler {
         bindings: &[(Pattern, Expr)],
         body: &Arc<[Expr]>,
     ) -> Option<Exec> {
+        kernels_on().then_some(())?;
         let shape = argmin_shape(bindings, body, self.visible())?;
         let mark = self.mark();
         let fallback = self.compile_loop_code(bindings, body);
@@ -9657,6 +9370,7 @@ impl Compiler {
     /// once, as the loop's own would; any guard miss runs the
     /// ordinary loop with both already in their registers.
     fn try_bfs_loop(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        kernels_on().then_some(())?;
         let shape = bfs_shape(bindings, body, self.visible())?;
         let mark = self.mark();
         let fallback = self.compile_loop_code(bindings, body);
@@ -9687,6 +9401,7 @@ impl Compiler {
     /// The inits evaluate once, in order, as the loop's own
     /// would.
     fn try_ts_level(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        kernels_on().then_some(())?;
         let shape = ts_shape(bindings, body, self.visible())?;
         let mark = self.mark();
         let fallback = self.compile_loop_code(bindings, body);
@@ -9714,6 +9429,7 @@ impl Compiler {
     /// would; any guard miss runs the ordinary loop with both
     /// already in their registers.
     fn try_matrix_row(&mut self, bindings: &[(Pattern, Expr)], body: &Arc<[Expr]>) -> Option<Exec> {
+        kernels_on().then_some(())?;
         let shape = mat_row_shape(bindings, body, self.visible())?;
         let r = self.visible() + 1;
         let mark = self.mark();
@@ -10147,12 +9863,7 @@ impl Compiler {
     /// ordinary; token vectors with integer positions build
     /// natively, and anything else runs the ordinary body over
     /// the same args.
-    fn try_ts_build_exec(
-        shape: TsBuild,
-        source: &Arc<[Arity]>,
-        bind: Option<Exec>,
-        body: Exec,
-    ) -> Exec {
+    fn try_ts_build_exec(shape: TsBuild, source: &Arc<[Arity]>, body: Exec) -> Exec {
         let sites = shape_sites(&shape.sites);
         let self_var = shape.self_var;
         let static_var = shape.static_var;
@@ -10162,12 +9873,7 @@ impl Compiler {
         #[cfg(test)]
         TSBUILD_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(move |ev, f| {
-            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                if let Some(b) = &bind {
-                    b(ev, f)?;
-                }
-                (*body)(ev, f)
-            };
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| (*body)(ev, f);
             if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
@@ -10242,9 +9948,9 @@ impl Compiler {
             crate::vm_live::last_uses(std::slice::from_ref(base_expr), base, base + 6);
         let base_exec = self.compile(base_expr);
         self.scope().last = saved;
-        let Loc::Reg(cur) = self.resolve(base + 2) else {
-            unreachable!("nq cur param");
-        };
+        // `cur` is the fn's own third param: a register.
+        let s = self.scope();
+        let cur = s.locals[base + 2 - s.base];
         Arc::new(NqBase::Exec {
             exec: base_exec,
             nregs: self.scope().nregs,
@@ -10257,7 +9963,6 @@ impl Compiler {
         shape: NqShape,
         base: usize,
         source: &Arc<[Arity]>,
-        bind: Option<Exec>,
         body: Exec,
     ) -> Exec {
         let sites: Vec<crate::vm_ops::Site> = shape
@@ -10274,12 +9979,7 @@ impl Compiler {
         #[cfg(test)]
         NQ_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(move |ev, f| {
-            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                if let Some(b) = &bind {
-                    b(ev, f)?;
-                }
-                body(ev, f)
-            };
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| body(ev, f);
             if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
@@ -10303,13 +10003,7 @@ impl Compiler {
     /// native traversal (predicates inline, points buffer
     /// directly); anything else runs the ordinary body, as does
     /// each exotic node within a fused run.
-    fn try_kd_exec(
-        &mut self,
-        shape: KdVisit,
-        source: &Arc<[Arity]>,
-        bind: Option<Exec>,
-        body: Exec,
-    ) -> Exec {
+    fn try_kd_exec(&mut self, shape: KdVisit, source: &Arc<[Arity]>, body: Exec) -> Exec {
         let sites: Vec<crate::vm_ops::Site> = shape
             .sites
             .iter()
@@ -10342,12 +10036,7 @@ impl Compiler {
         #[cfg(test)]
         KD_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(move |ev, f| {
-            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                if let Some(b) = &bind {
-                    b(ev, f)?;
-                }
-                (*body)(ev, f)
-            };
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| (*body)(ev, f);
             if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
@@ -10395,13 +10084,7 @@ impl Compiler {
     /// bypassed op stays put, the native build bisects, bounds,
     /// and maps directly; anything else runs the ordinary body,
     /// as does each exotic node within a fused run.
-    fn try_pt_exec(
-        &mut self,
-        shape: PtBuild,
-        source: &Arc<[Arity]>,
-        bind: Option<Exec>,
-        body: Exec,
-    ) -> Exec {
+    fn try_pt_exec(&mut self, shape: PtBuild, source: &Arc<[Arity]>, body: Exec) -> Exec {
         let sites: Vec<crate::vm_ops::Site> = shape
             .sites
             .iter()
@@ -10428,12 +10111,7 @@ impl Compiler {
         #[cfg(test)]
         PT_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(move |ev, f| {
-            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                if let Some(b) = &bind {
-                    b(ev, f)?;
-                }
-                (*body)(ev, f)
-            };
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| (*body)(ev, f);
             if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
@@ -10469,7 +10147,7 @@ impl Compiler {
     /// while every bypassed op stays put and the `+` vars hold
     /// core addition, validated doubles run the native triple
     /// loop; anything else runs the ordinary body.
-    fn try_bw_acc_exec(&mut self, shape: BwAccumulate, bind: Option<Exec>, body: Exec) -> Exec {
+    fn try_bw_acc_exec(&mut self, shape: BwAccumulate, body: Exec) -> Exec {
         let sites: Vec<crate::vm_ops::Site> = shape
             .sites
             .iter()
@@ -10482,12 +10160,7 @@ impl Compiler {
         #[cfg(test)]
         BWACC_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(move |ev, f| {
-            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                if let Some(b) = &bind {
-                    b(ev, f)?;
-                }
-                (*body)(ev, f)
-            };
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| (*body)(ev, f);
             if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
@@ -10517,7 +10190,7 @@ impl Compiler {
     /// xi-prod helper matches and every bypassed op stays put,
     /// validated doubles run the native double loops; anything
     /// else runs the ordinary body.
-    fn try_bw_xis_exec(&mut self, shape: BwXis, bind: Option<Exec>, body: Exec) -> Exec {
+    fn try_bw_xis_exec(&mut self, shape: BwXis, body: Exec) -> Exec {
         let sites: Vec<crate::vm_ops::Site> = shape
             .sites
             .iter()
@@ -10534,12 +10207,7 @@ impl Compiler {
         #[cfg(test)]
         BWXIS_FIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::new(move |ev, f| {
-            let ordinary = |ev: &mut Evaluator, f: &mut Frame| -> Result<Value, Signal> {
-                if let Some(b) = &bind {
-                    b(ev, f)?;
-                }
-                (*body)(ev, f)
-            };
+            let ordinary = |ev: &mut Evaluator, f: &mut Frame| (*body)(ev, f);
             if !sites_ok(&sites, ev) {
                 return ordinary(ev, f);
             }
@@ -10563,6 +10231,73 @@ impl Compiler {
             let obs = f.regs[4].clone();
             bw_xis_run(ev, &ctx, &al, &be, &a, &b, &obs)
         })
+    }
+
+    /// An arity matching a program-specific kernel's shape runs
+    /// that kernel (the binding and body ride along as its
+    /// fallback); anything else hands them back.
+    #[allow(clippy::type_complexity)]
+    fn kernel_arity(
+        &mut self,
+        arity: &Arity,
+        base: usize,
+        source: &Arc<[Arity]>,
+        npats: usize,
+        bind: Option<Exec>,
+        body: Exec,
+    ) -> Result<Exec, (Option<Exec>, Exec)> {
+        if !kernels_on() {
+            return Err((bind, body));
+        }
+        let Some(bind) = bind else {
+            return self.kernel_symbol_arity(arity, base, source, npats, body);
+        };
+        // Destructured params: only the memo (it absorbs binding).
+        match memo_rec_match(arity, base) {
+            Some(shape) => Ok(Self::try_memo_rec(shape, npats, Some(bind), body, source)),
+            None => Err((Some(bind), body)),
+        }
+    }
+
+    /// [`Self::kernel_arity`] over plain symbol params (no binding
+    /// step).
+    #[allow(clippy::type_complexity)]
+    fn kernel_symbol_arity(
+        &mut self,
+        arity: &Arity,
+        base: usize,
+        source: &Arc<[Arity]>,
+        npats: usize,
+        body: Exec,
+    ) -> Result<Exec, (Option<Exec>, Exec)> {
+        // The backtracker is more specific than the memo (which
+        // would only memoize the ordinary search), and the other
+        // kernels beat memoization too (it would still run the
+        // ordinary search or loops first), so the memo goes last.
+        if let Some(shape) = nq_backtrack_shape(arity, base).filter(|s| s.guards.len() <= 4) {
+            return Ok(self.try_nq_exec(shape, base, source, body));
+        }
+        if let Some(shape) = kd_visit_shape(arity, base) {
+            return Ok(self.try_kd_exec(shape, source, body));
+        }
+        if let Some(shape) = pt_build_shape(arity, base) {
+            return Ok(self.try_pt_exec(shape, source, body));
+        }
+        if let Some(shape) = bw_xis_shape(arity, base) {
+            return Ok(self.try_bw_xis_exec(shape, body));
+        }
+        if let Some(shape) = bw_accumulate_shape(arity, base) {
+            return Ok(self.try_bw_acc_exec(shape, body));
+        }
+        if let Some(shape) = ts_build_shape(arity, base) {
+            return Ok(Self::try_ts_build_exec(shape, source, body));
+        }
+        if let Some(shape) = memo_rec_match(arity, base) {
+            // The memo absorbs binding (keys read raw args first);
+            // tier-up would bypass it, so it stays off.
+            return Ok(Self::try_memo_rec(shape, npats, None, body, source));
+        }
+        Err((None, body))
     }
 
     fn compile_arity(
@@ -10592,97 +10327,19 @@ impl Compiler {
         self.scope().last = crate::vm_live::last_uses(&arity.body, base, visible);
         let body = self.compile_body(&arity.body);
         let bind = arity_bind(binds);
-        // The backtracker is more specific than the memo (which
-        // would only memoize the ordinary search), so it goes first.
-        if let Some(shape) = nq_backtrack_shape(arity, base).filter(|s| s.guards.len() <= 4) {
-            let wrapped = self.try_nq_exec(shape, base, source, bind, body);
-            return CompiledArity {
-                fixed: arity.fixed.len(),
-                variadic: arity.rest.is_some(),
-                nregs: self.scope().nregs,
-                bind: None,
-                body: wrapped,
-                scalar: None,
-            };
-        }
-        // The kd-visit fusion beats memoization (which would
-        // still run the ordinary search first), so it goes first.
-        if let Some(shape) = kd_visit_shape(arity, base) {
-            let wrapped = self.try_kd_exec(shape, source, bind, body);
-            return CompiledArity {
-                fixed: arity.fixed.len(),
-                variadic: arity.rest.is_some(),
-                nregs: self.scope().nregs,
-                bind: None,
-                body: wrapped,
-                scalar: None,
-            };
-        }
-        // The partition build beats memoization (which would
-        // still run the ordinary build first), so it goes first.
-        if let Some(shape) = pt_build_shape(arity, base) {
-            let wrapped = self.try_pt_exec(shape, source, bind, body);
-            return CompiledArity {
-                fixed: arity.fixed.len(),
-                variadic: arity.rest.is_some(),
-                nregs: self.scope().nregs,
-                bind: None,
-                body: wrapped,
-                scalar: None,
-            };
-        }
-        // The xis beats memoization (which would still run the
-        // ordinary loops first), so it goes first.
-        if let Some(shape) = bw_xis_shape(arity, base) {
-            let wrapped = self.try_bw_xis_exec(shape, bind, body);
-            return CompiledArity {
-                fixed: arity.fixed.len(),
-                variadic: arity.rest.is_some(),
-                nregs: self.scope().nregs,
-                bind: None,
-                body: wrapped,
-                scalar: None,
-            };
-        }
-        // The accumulator beats memoization (which would still
-        // run the ordinary loops first), so it goes first.
-        if let Some(shape) = bw_accumulate_shape(arity, base) {
-            let wrapped = self.try_bw_acc_exec(shape, bind, body);
-            return CompiledArity {
-                fixed: arity.fixed.len(),
-                variadic: arity.rest.is_some(),
-                nregs: self.scope().nregs,
-                bind: None,
-                body: wrapped,
-                scalar: None,
-            };
-        }
-        // The preorder build beats memoization (which would
-        // still run the ordinary build first), so it goes first.
-        if let Some(shape) = ts_build_shape(arity, base) {
-            let wrapped = Self::try_ts_build_exec(shape, source, bind, body);
-            return CompiledArity {
-                fixed: arity.fixed.len(),
-                variadic: arity.rest.is_some(),
-                nregs: self.scope().nregs,
-                bind: None,
-                body: wrapped,
-                scalar: None,
-            };
-        }
-        if let Some(shape) = memo_rec_match(arity, base) {
-            // The memo absorbs binding (keys read raw args first);
-            // tier-up would bypass it, so it stays off.
-            let wrapped = Self::try_memo_rec(shape, pats.len(), bind, body, source);
-            return CompiledArity {
-                fixed: arity.fixed.len(),
-                variadic: arity.rest.is_some(),
-                nregs: self.scope().nregs,
-                bind: None,
-                body: wrapped,
-                scalar: None,
-            };
-        }
+        let (bind, body) = match self.kernel_arity(arity, base, source, pats.len(), bind, body) {
+            Ok(wrapped) => {
+                return CompiledArity {
+                    fixed: arity.fixed.len(),
+                    variadic: arity.rest.is_some(),
+                    nregs: self.scope().nregs,
+                    bind: None,
+                    body: wrapped,
+                    scalar: None,
+                };
+            }
+            Err(plain) => plain,
+        };
         let scalar = (bind.is_none() && arity.rest.is_none() && (1..=8).contains(&pats.len()))
             .then(|| {
                 Box::new(ScalarArity {
@@ -11687,6 +11344,7 @@ impl Compiler {
     /// hit. Unequal or negative bounds, or anything the kernel
     /// declines, run the ordinary call over the evaluated `coll`.
     fn try_some_prefix(&mut self, call: &DirectCall) -> Option<Exec> {
+        kernels_on().then_some(())?;
         let shape = some_prefix_shape(call, self.visible())?;
         let sites = shape
             .sites
@@ -11695,7 +11353,7 @@ impl Compiler {
         let mark = self.mark();
         let ops = SomePrefixOps {
             pred: self.lone_operand(shape.pred, false),
-            input: self.lone_operand(shape.coll, true),
+            input: self.lone_operand(shape.coll, self.input_may_move(shape.coll, shape.pred)),
             v2: self.lone_operand(shape.v2, false),
             n1: self.lone_operand(shape.n1, false),
             n2: self.lone_operand(shape.n2, false),
@@ -11711,6 +11369,13 @@ impl Compiler {
             }
             some_prefix_exec(ev, f, &ops)
         }))
+    }
+
+    /// Whether a fused call may move its input local at its last
+    /// use: not when `pred`, which the fusion evaluates after the
+    /// input (source order has it first), may read that local.
+    fn input_may_move(&self, input: &Expr, pred: &Expr) -> bool {
+        !matches!(input, Expr::Local(j) if crate::vm_live::may_read(pred, 0, self.visible(), *j))
     }
 
     /// An operand compiled on its own (its scratch registers free
@@ -11745,7 +11410,7 @@ impl Compiler {
         let pred_op = self.operand(&call.args[0], false);
         self.reset(om);
         let om = self.mark();
-        let input = self.operand(coll, true);
+        let input = self.operand(coll, self.input_may_move(coll, &call.args[0]));
         self.reset(om);
         self.reset(mark);
         let kw_val = Value::Keyword(kw);
@@ -11792,7 +11457,7 @@ impl Compiler {
         let f_op = self.operand(&call.args[0], false);
         self.reset(om);
         let om = self.mark();
-        let input = self.operand(coll, true);
+        let input = self.operand(coll, self.input_may_move(coll, &call.args[0]));
         self.reset(om);
         self.reset(mark);
         #[cfg(test)]
@@ -12068,6 +11733,7 @@ impl Compiler {
     /// machine, and anything else runs the ordinary reduce over the
     /// evaluated values.
     fn try_redgw_reduce(&mut self, call: &DirectCall) -> Option<Exec> {
+        kernels_on().then_some(())?;
         let shape = redgw_shape(call)?;
         let red_site = crate::vm_ops::Site::new(site_of(call));
         let conj_site = crate::vm_ops::Site::new(shape.conj);
@@ -13431,9 +13097,7 @@ fn argmin_head<'e>(
     };
     let gt = core_call(test, ">=", 2)?;
     sites.push(site_of(gt));
-    let [ii, m] = gt.args.as_slice() else {
-        return None;
-    };
+    let [ii, m] = call_args::<2>(gt)?;
     if fill_local(ii)? != i || !matches!(m, Expr::Local(_) | Expr::Literal(_)) {
         return None;
     }
@@ -13448,12 +13112,7 @@ fn argmin_head<'e>(
     else {
         return None;
     };
-    let Expr::Recur(args) = kept.as_ref() else {
-        return None;
-    };
-    let [inc_i, bb] = args.as_slice() else {
-        return None;
-    };
+    let [inc_i, bb] = recur_args::<2>(kept)?;
     let inc = fill_step_call(inc_i, "inc", i)?;
     sites.push(site_of(inc));
     if fill_local(bb)? != b {
@@ -13478,9 +13137,7 @@ fn argmin_skip<'e>(
     sites: &mut Vec<Arc<DirectCall>>,
 ) -> Option<(&'e Expr, &'e Expr, &'e Expr, usize)> {
     let (a, b, gg) = fill_or_shape(skip)?;
-    if gg == i || gg == i + 1 {
-        return None;
-    }
+    (gg != i && gg != i + 1).then_some(())?;
     let (done, a_key, nth_done) = fill_nth_call(a)?;
     sites.push(site_of(nth_done));
     if fill_local(a_key)? != i || !matches!(done, Expr::Local(_)) {
@@ -13488,9 +13145,7 @@ fn argmin_skip<'e>(
     }
     let gt = core_call(b, ">", 2)?;
     sites.push(site_of(gt));
-    let [x, now] = gt.args.as_slice() else {
-        return None;
-    };
+    let [x, now] = call_args::<2>(gt)?;
     let (arrs, x_key, nth_arrs) = fill_nth_call(x)?;
     sites.push(site_of(nth_arrs));
     if fill_local(x_key)? != i || !matches!(arrs, Expr::Local(_)) || !matches!(now, Expr::Local(_))
@@ -13515,9 +13170,6 @@ fn argmin_elem<'e>(e: &'e Expr, i: usize, b: usize) -> Option<ArgminRaw<'e>> {
         return Some(ArgminRaw::Lit(*n));
     }
     let (v, key, _) = fill_nth_call(e)?;
-    if !matches!(v, Expr::Local(_)) {
-        return None;
-    }
     match fill_local(key)? {
         kk if kk == i => Some(ArgminRaw::NthI(v)),
         kk if kk == b => Some(ArgminRaw::NthB(v)),
@@ -13534,23 +13186,13 @@ fn argmin_recurs(
     b: usize,
     sites: &mut Vec<Arc<DirectCall>>,
 ) -> Option<()> {
-    let Expr::Recur(take_args) = take_i else {
-        return None;
-    };
-    let [inc1, ii] = take_args.as_slice() else {
-        return None;
-    };
+    let [inc1, ii] = recur_args::<2>(take_i)?;
     let inc = fill_step_call(inc1, "inc", i)?;
     sites.push(site_of(inc));
     if fill_local(ii)? != i {
         return None;
     }
-    let Expr::Recur(keep_args) = keep_b else {
-        return None;
-    };
-    let [inc2, bb] = keep_args.as_slice() else {
-        return None;
-    };
+    let [inc2, bb] = recur_args::<2>(keep_b)?;
     let inc = fill_step_call(inc2, "inc", i)?;
     sites.push(site_of(inc));
     if fill_local(bb)? != b {
@@ -13579,9 +13221,7 @@ fn argmin_better<'e>(
     sites: &mut Vec<Arc<DirectCall>>,
 ) -> Option<(&'e Expr, bool)> {
     let (neg_b, neg_cmp, gg) = fill_or_shape(better)?;
-    if gg == i || gg == b {
-        return None;
-    }
+    (gg != i && gg != b).then_some(())?;
     let neg1 = core_call(neg_b, "neg?", 1)?;
     sites.push(site_of(neg1));
     if fill_local(&neg1.args[0])? != b {
@@ -13591,9 +13231,7 @@ fn argmin_better<'e>(
     sites.push(site_of(neg2));
     let cmp = core_call(&neg2.args[0], "compare", 2)?;
     sites.push(site_of(cmp));
-    let [x, y] = cmp.args.as_slice() else {
-        return None;
-    };
+    let [x, y] = call_args::<2>(cmp)?;
     // The `k` read is the let's (see `argmin_is_k`).
     let kx = fill_local(x).filter(|kk| argmin_is_k(*kk, i, b, gg, g_skip));
     let ky = fill_local(y).filter(|kk| argmin_is_k(*kk, i, b, gg, g_skip));
@@ -13720,9 +13358,7 @@ fn argmin_pos(elem_vecs: &mut Vec<usize>, arrs_idx: usize, idx: usize) -> usize 
 /// One `(subvec v 0 n)` side: the vector, the bound, and the call.
 fn some_prefix_side(e: &Expr) -> Option<(&Expr, &Expr, &DirectCall)> {
     let sub = core_call(e, "subvec", 3)?;
-    let [v, start, n] = sub.args.as_slice() else {
-        return None;
-    };
+    let [v, start, n] = call_args::<3>(sub)?;
     if !matches!(start, Expr::Literal(Value::Int(0))) {
         return None;
     }
@@ -13732,9 +13368,27 @@ fn some_prefix_side(e: &Expr) -> Option<(&Expr, &Expr, &DirectCall)> {
     Some((v, n, sub))
 }
 
-/// A some-prefix local inside the param parts.
-fn some_prefix_in_params(e: &Expr, base: usize, parts: usize) -> bool {
-    matches!(e, Expr::Local(idx) if *idx >= base && *idx < base + parts)
+#[cfg(test)]
+thread_local! {
+    /// Tests: compile without the program-specific kernels, for
+    /// the reference answers the kernel tests compare against.
+    pub(crate) static NO_KERNELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the program-specific kernels (n-queens, kd-tree,
+/// partition tree, Baum-Welch, preorder build, memo, table probes,
+/// best index, BFS, level order, matrix row, RED gateway, prefix
+/// search) may compile: always, outside tests.
+#[inline]
+fn kernels_on() -> bool {
+    #[cfg(test)]
+    {
+        !NO_KERNELS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
 }
 
 /// A some-prefix search's matched parts (see `try_some_prefix`):
@@ -13846,22 +13500,22 @@ fn some_prefix_eq(
     &DirectCall,
 )> {
     let eq_call = core_call(eq, "=", 2)?;
-    let [x, y] = eq_call.args.as_slice() else {
-        return None;
-    };
+    let [x, y] = call_args::<2>(eq_call)?;
     let (vx, nx, subx) = some_prefix_side(x)?;
     let (vy, ny, suby) = some_prefix_side(y)?;
-    if some_prefix_in_params(nx, base, parts) || some_prefix_in_params(ny, base, parts) {
-        return None;
-    }
-    match (
+    let (p, v2, n1, n2) = match (
         some_prefix_part(vx, base, parts),
         some_prefix_part(vy, base, parts),
     ) {
-        (Some(p), None) => Some((p, vy, nx, ny, eq_call, subx, suby)),
-        (None, Some(p)) => Some((p, vx, ny, nx, eq_call, subx, suby)),
-        _ => None,
-    }
+        (Some(p), None) => (p, vy, nx, ny),
+        (None, Some(p)) => (p, vx, ny, nx),
+        _ => return None,
+    };
+    // The outer form and the bounds run once, outside the fn.
+    [v2, n1, n2]
+        .iter()
+        .all(|x| reads_below(x, base))
+        .then_some((p, v2, n1, n2, eq_call, subx, suby))
 }
 
 /// Best-index hoisted reads: outer locals (below the loop
@@ -13880,12 +13534,7 @@ fn argmin_hoisted(
     if done_idx >= i || arrs_idx >= i || now_idx >= i {
         return None;
     }
-    if let Expr::Local(m_idx) = m {
-        if *m_idx >= i {
-            return None;
-        }
-    }
-    Some((done_idx, arrs_idx, now_idx))
+    reads_below(m, i).then_some((done_idx, arrs_idx, now_idx))
 }
 
 /// Best-index element vectors over outer locals (below the loop
@@ -13913,6 +13562,7 @@ pub(crate) fn argmin_shape<'e>(
     body: &'e [Expr],
     i: usize,
 ) -> Option<Argmin<'e>> {
+    inits_below(bindings, i)?;
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
     let head = argmin_head(bindings, body, i, &mut sites)?;
     let (done, arrs, now, g_skip) = argmin_skip(head.skip, i, &mut sites)?;
@@ -13946,15 +13596,10 @@ fn argmin_vec_expr<'e>(
     b_raw: &[ArgminRaw<'e>],
     idx: usize,
 ) -> Option<&'e Expr> {
-    for e in k_raw.iter().chain(b_raw.iter()) {
-        match e {
-            ArgminRaw::NthI(v) | ArgminRaw::NthB(v) if fill_local(v) == Some(idx) => {
-                return Some(v);
-            }
-            _ => {}
-        }
-    }
-    None
+    k_raw.iter().chain(b_raw.iter()).find_map(|e| match e {
+        ArgminRaw::NthI(v) | ArgminRaw::NthB(v) if fill_local(v) == Some(idx) => Some(*v),
+        _ => None,
+    })
 }
 
 /// A BFS loop's matched parts (see `try_bfs_loop`): a queue and
@@ -14562,6 +14207,25 @@ fn mat_row_assoc<'e>(
     Some((ipe, mv))
 }
 
+/// A loop kernel's inits evaluate before the loop's locals exist
+/// (bound in sequence, a later init may read an earlier binding):
+/// each must read only locals bound before the loop, at `vis`.
+fn inits_below(bindings: &[(Pattern, Expr)], vis: usize) -> Option<()> {
+    bindings
+        .iter()
+        .all(|(_, init)| reads_below(init, vis))
+        .then_some(())
+}
+
+/// Whether `e` reads only locals below `vis` (hoistable to a
+/// loop's entry).
+pub(crate) fn reads_below(e: &Expr, vis: usize) -> bool {
+    let ok = !matches!(e, Expr::Local(i) if *i >= vis);
+    let mut all = ok;
+    crate::aot_front::for_each_child(e, &mut |c| all &= reads_below(c, vis));
+    all
+}
+
 /// A matrix-row loop (see `try_matrix_row`), with the counter at
 /// lexical index `j`.
 pub(crate) fn mat_row_shape<'e>(
@@ -14569,6 +14233,7 @@ pub(crate) fn mat_row_shape<'e>(
     body: &'e [Expr],
     j: usize,
 ) -> Option<MatRow<'e>> {
+    inits_below(bindings, j)?;
     let r = j + 1;
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
     let (j_init, seed) = mat_row_binds(bindings)?;
@@ -14577,6 +14242,17 @@ pub(crate) fn mat_row_shape<'e>(
     };
     let (assoc, m) = mat_row_test(only, j, r, &mut sites)?;
     let (ipe, mv) = mat_row_assoc(assoc, j, r, &mut sites)?;
+    // The bound, the row picks, the factor and any source matrix
+    // but the loop's own evaluate once before the loop: they may
+    // read only locals bound before it.
+    let self_row = |x: &Expr| matches!(x, Expr::Local(i) if *i == r);
+    let below = [m, ipe, mv.k_side, mv.f_side]
+        .iter()
+        .all(|x| reads_below(x, j));
+    let rows = [mv.r1, mv.r2]
+        .iter()
+        .all(|x| self_row(x) || reads_below(x, j));
+    (below && rows).then_some(())?;
     Some(MatRow {
         j_init,
         seed,
@@ -14672,13 +14348,12 @@ impl RedCx {
                 return None;
             }
         }
-        let [Some(drop_s), Some(enq_s)] = &self.lines else {
-            return None;
-        };
+        let drop_s = self.lines[0].clone()?;
+        let enq_s = self.lines[1].clone()?;
         Some(RedNames {
             keys,
-            drop_s: drop_s.clone(),
-            enq_s: enq_s.clone(),
+            drop_s,
+            enq_s,
             lcg: self.lcg?,
         })
     }
@@ -14697,10 +14372,10 @@ pub(crate) struct RedNames {
 
 /// A `DirectNative` core call's args (its site pushed): `None`
 /// unless the head still names core `name` at `argc`.
-fn red_dn<'e>(e: &'e Expr, name: &str, argc: usize, cx: &mut RedCx) -> Option<&'e [Expr]> {
-    let c = core_call(e, name, argc)?;
+fn red_dn<'e, const N: usize>(e: &'e Expr, name: &str, cx: &mut RedCx) -> Option<&'e [Expr; N]> {
+    let c = core_call(e, name, N)?;
     cx.sites.push(site_of(c));
-    Some(&c.args)
+    call_args::<N>(c)
 }
 
 /// A local pinned to its slot, keyword, int, or string literal.
@@ -14861,9 +14536,7 @@ fn redgw_driver_ret(ret: &Expr, st: usize) -> Option<Arc<DirectCall>> {
     };
     red_loc(st2_e, st + 3)?;
     let conj = core_call(conj_e, "conj", 2)?;
-    let [o_e, line_e] = conj.args.as_slice() else {
-        return None;
-    };
+    let [o_e, line_e] = call_args::<2>(conj)?;
     red_loc(o_e, st + 1)?;
     red_loc(line_e, st + 4)?;
     Some(site_of(conj))
@@ -14936,10 +14609,7 @@ fn redgw_advance_exit<'e>(ife: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
 
 /// The `(> now t)` exit test.
 fn redgw_advance_gt(test: &Expr, cx: &mut RedCx) -> Option<()> {
-    let gt = red_dn(test, ">", 2, cx)?;
-    let [now_e, t_e] = gt else {
-        return None;
-    };
+    let [now_e, t_e] = red_dn::<2>(test, ">", cx)?;
     red_loc(now_e, 6)?;
     red_loc(t_e, 3)?;
     Some(())
@@ -14947,10 +14617,7 @@ fn redgw_advance_gt(test: &Expr, cx: &mut RedCx) -> Option<()> {
 
 /// The exit `(assoc st :q q :avg avg :now now)`.
 fn redgw_advance_assoc(then: &Expr, cx: &mut RedCx) -> Option<()> {
-    let assoc = red_dn(then, "assoc", 7, cx)?;
-    let [st_e, qk, q_e, avgk, avg_e, nowk, now_e] = assoc else {
-        return None;
-    };
+    let [st_e, qk, q_e, avgk, avg_e, nowk, now_e] = red_dn::<7>(then, "assoc", cx)?;
     red_loc(st_e, 2)?;
     cx.key(qk, RK_Q)?;
     red_loc(q_e, 4)?;
@@ -14967,19 +14634,9 @@ fn redgw_advance_tick(tick: &Expr, cx: &mut RedCx) -> Option<()> {
         return None;
     };
     redgw_advance_pos(test, cx)?;
-    let Expr::Recur(r1) = then.as_ref() else {
-        return None;
-    };
-    let [dec_e, avg_e, inc_e] = r1.as_slice() else {
-        return None;
-    };
+    let [dec_e, avg_e, inc_e] = recur_args::<3>(then)?;
     redgw_advance_dec(dec_e, avg_e, inc_e, cx)?;
-    let Expr::Recur(r2) = els.as_ref() else {
-        return None;
-    };
-    let [q_e, quot_e, inc_e] = r2.as_slice() else {
-        return None;
-    };
+    let [q_e, quot_e, inc_e] = recur_args::<3>(els)?;
     red_loc(q_e, 4)?;
     redgw_advance_quot(quot_e, cx)?;
     redgw_advance_inc(inc_e, cx)
@@ -14987,24 +14644,15 @@ fn redgw_advance_tick(tick: &Expr, cx: &mut RedCx) -> Option<()> {
 
 /// The `(pos? q)` serving test.
 fn redgw_advance_pos(test: &Expr, cx: &mut RedCx) -> Option<()> {
-    let pos = red_dn(test, "pos?", 1, cx)?;
-    let [q_e] = pos else {
-        return None;
-    };
+    let [q_e] = red_dn::<1>(test, "pos?", cx)?;
     red_loc(q_e, 4)?;
     Some(())
 }
 
 /// The decay `(quot (* avg (- wqd wqn)) wqd)`.
 fn redgw_advance_quot(quot_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let quot = red_dn(quot_e, "quot", 2, cx)?;
-    let [mul_e, wqd_e] = quot else {
-        return None;
-    };
-    let mul = red_dn(mul_e, "*", 2, cx)?;
-    let [avg_e, sub_e] = mul else {
-        return None;
-    };
+    let [mul_e, wqd_e] = red_dn::<2>(quot_e, "quot", cx)?;
+    let [avg_e, sub_e] = red_dn::<2>(mul_e, "*", cx)?;
     red_loc(avg_e, 5)?;
     redgw_advance_sub(sub_e, cx)?;
     red_loc(wqd_e, 1)?;
@@ -15013,10 +14661,7 @@ fn redgw_advance_quot(quot_e: &Expr, cx: &mut RedCx) -> Option<()> {
 
 /// The serving tick's `(recur (dec q) avg (inc now))`.
 fn redgw_advance_dec(dec_e: &Expr, avg_e: &Expr, inc_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let dec = red_dn(dec_e, "dec", 1, cx)?;
-    let [q_e] = dec else {
-        return None;
-    };
+    let [q_e] = red_dn::<1>(dec_e, "dec", cx)?;
     red_loc(q_e, 4)?;
     red_loc(avg_e, 5)?;
     redgw_advance_inc(inc_e, cx)
@@ -15024,10 +14669,7 @@ fn redgw_advance_dec(dec_e: &Expr, avg_e: &Expr, inc_e: &Expr, cx: &mut RedCx) -
 
 /// The shared `(- wqd wqn)` decay factor.
 fn redgw_advance_sub(sub_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let sub = red_dn(sub_e, "-", 2, cx)?;
-    let [wqd_e, wqn_e] = sub else {
-        return None;
-    };
+    let [wqd_e, wqn_e] = red_dn::<2>(sub_e, "-", cx)?;
     red_loc(wqd_e, 1)?;
     red_loc(wqn_e, 0)?;
     Some(())
@@ -15035,10 +14677,7 @@ fn redgw_advance_sub(sub_e: &Expr, cx: &mut RedCx) -> Option<()> {
 
 /// The shared `(inc now)` clock step.
 fn redgw_advance_inc(inc_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let inc = red_dn(inc_e, "inc", 1, cx)?;
-    let [now_e] = inc else {
-        return None;
-    };
+    let [now_e] = red_dn::<1>(inc_e, "inc", cx)?;
     red_loc(now_e, 6)?;
     Some(())
 }
@@ -15062,7 +14701,9 @@ fn redgw_ret(e: &Expr, pairs: &[(usize, RedVal)], line: usize, cx: &mut RedCx) -
         return None;
     };
     cx.line(line_e, line)?;
-    let assoc = red_dn(assoc_e, "assoc", 1 + pairs.len() * 2, cx)?;
+    let assoc = core_call(assoc_e, "assoc", 1 + pairs.len() * 2)?;
+    cx.sites.push(site_of(assoc));
+    let assoc = assoc.args.as_slice();
     red_loc(&assoc[0], 11)?;
     for (chunk, (key, want)) in assoc[1..].chunks_exact(2).zip(pairs.iter()) {
         cx.key(&chunk[0], *key)?;
@@ -15077,10 +14718,7 @@ fn redgw_ret(e: &Expr, pairs: &[(usize, RedVal)], line: usize, cx: &mut RedCx) -
 
 /// The queue `(inc q)` assoc value.
 fn redgw_incq(v: &Expr, cx: &mut RedCx) -> Option<()> {
-    let inc = red_dn(v, "inc", 1, cx)?;
-    let [q_e] = inc else {
-        return None;
-    };
+    let [q_e] = red_dn::<1>(v, "inc", cx)?;
     red_loc(q_e, 7)?;
     Some(())
 }
@@ -15137,14 +14775,8 @@ fn redgw_arrive_avg<'e>(arity: &'e Arity, cx: &mut RedCx) -> Option<(Var, &'e Ex
 /// The averaged `avg`: `(quot (+ (* avg (- wqd wqn)) (* wqn q
 /// SCALE)) wqd)` (binds the scale global).
 fn redgw_arrive_avg_init(avg_init: &Expr, cx: &mut RedCx) -> Option<Var> {
-    let quot = red_dn(avg_init, "quot", 2, cx)?;
-    let [add_e, wqd_e] = quot else {
-        return None;
-    };
-    let add = red_dn(add_e, "+", 2, cx)?;
-    let [mul_e, wqs_e] = add else {
-        return None;
-    };
+    let [add_e, wqd_e] = red_dn::<2>(avg_init, "quot", cx)?;
+    let [mul_e, wqs_e] = red_dn::<2>(add_e, "+", cx)?;
     redgw_arrive_decayed(mul_e, cx)?;
     let scale_var = redgw_arrive_queued(wqs_e, cx)?;
     red_loc(wqd_e, 1)?;
@@ -15153,15 +14785,9 @@ fn redgw_arrive_avg_init(avg_init: &Expr, cx: &mut RedCx) -> Option<Var> {
 
 /// The decayed `(* avg (- wqd wqn))` half.
 fn redgw_arrive_decayed(mul_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let mul = red_dn(mul_e, "*", 2, cx)?;
-    let [avg_e, sub_e] = mul else {
-        return None;
-    };
+    let [avg_e, sub_e] = red_dn::<2>(mul_e, "*", cx)?;
     red_loc(avg_e, 8)?;
-    let sub = red_dn(sub_e, "-", 2, cx)?;
-    let [wqd_e, wqn_e] = sub else {
-        return None;
-    };
+    let [wqd_e, wqn_e] = red_dn::<2>(sub_e, "-", cx)?;
     red_loc(wqd_e, 1)?;
     red_loc(wqn_e, 0)?;
     Some(())
@@ -15169,10 +14795,7 @@ fn redgw_arrive_decayed(mul_e: &Expr, cx: &mut RedCx) -> Option<()> {
 
 /// The queued `(* wqn q SCALE)` half (binds the scale global).
 fn redgw_arrive_queued(wqs_e: &Expr, cx: &mut RedCx) -> Option<Var> {
-    let wqs = red_dn(wqs_e, "*", 3, cx)?;
-    let [wqn_e, q_e, scale_e] = wqs else {
-        return None;
-    };
+    let [wqn_e, q_e, scale_e] = red_dn::<3>(wqs_e, "*", cx)?;
     red_loc(wqn_e, 0)?;
     red_loc(q_e, 7)?;
     let Expr::Global(scale_var) = scale_e else {
@@ -15186,10 +14809,7 @@ fn redgw_arrive_cap<'e>(ife: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = ife else {
         return None;
     };
-    let eq = red_dn(test, "=", 2, cx)?;
-    let [q_e, cap_e] = eq else {
-        return None;
-    };
+    let [q_e, cap_e] = red_dn::<2>(test, "=", cx)?;
     red_loc(q_e, 7)?;
     red_loc(cap_e, 6)?;
     redgw_ret(
@@ -15203,18 +14823,10 @@ fn redgw_arrive_cap<'e>(ife: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
 
 /// The `(< avg (* mn SCALE))` guard plus its ENQUEUE return.
 fn redgw_arrive_mn<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&'e Expr> {
-    let Expr::If { test, then, els } = els else {
-        return None;
-    };
-    let lt = red_dn(test, "<", 2, cx)?;
-    let [avg_e, mns_e] = lt else {
-        return None;
-    };
+    let (test, then, els) = if_parts(els)?;
+    let [avg_e, mns_e] = red_dn::<2>(test, "<", cx)?;
     red_loc(avg_e, 12)?;
-    let mns = red_dn(mns_e, "*", 2, cx)?;
-    let [mn_e, s_e] = mns else {
-        return None;
-    };
+    let [mn_e, s_e] = red_dn::<2>(mns_e, "*", cx)?;
     red_loc(mn_e, 2)?;
     redgw_global(s_e, scale_id)?;
     redgw_ret(
@@ -15232,18 +14844,10 @@ fn redgw_arrive_mn<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&
 
 /// The `(>= avg (* mx SCALE))` guard plus its DROP return.
 fn redgw_arrive_mx<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&'e Expr> {
-    let Expr::If { test, then, els } = els else {
-        return None;
-    };
-    let ge = red_dn(test, ">=", 2, cx)?;
-    let [avg_e, mxs_e] = ge else {
-        return None;
-    };
+    let (test, then, els) = if_parts(els)?;
+    let [avg_e, mxs_e] = red_dn::<2>(test, ">=", cx)?;
     red_loc(avg_e, 12)?;
-    let mxs = red_dn(mxs_e, "*", 2, cx)?;
-    let [mx_e, s_e] = mxs else {
-        return None;
-    };
+    let [mx_e, s_e] = red_dn::<2>(mxs_e, "*", cx)?;
     red_loc(mx_e, 3)?;
     redgw_global(s_e, scale_id)?;
     redgw_ret(
@@ -15257,17 +14861,15 @@ fn redgw_arrive_mx<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&
 
 /// The `:else` count/a/r let.
 fn redgw_arrive_car<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<&'e Expr> {
-    let Expr::If { test, then, els } = els else {
-        return None;
-    };
+    let (test, then, els) = if_parts(els)?;
     // A cond's `:else`: any keyword literal (always truthy).
-    if !matches!(test.as_ref(), Expr::Literal(Value::Keyword(_))) {
+    if !matches!(test, Expr::Literal(Value::Keyword(_))) {
         return None;
     }
-    if !matches!(els.as_ref(), Expr::Literal(Value::Nil)) {
+    if !matches!(els, Expr::Literal(Value::Nil)) {
         return None;
     }
-    let Expr::Let { bindings, body } = then.as_ref() else {
+    let Expr::Let { bindings, body } = then else {
         return None;
     };
     let [(cp, ci), (ap, ai), (rp, ri)] = bindings.as_slice() else {
@@ -15290,24 +14892,15 @@ fn redgw_arrive_car<'e>(els: &'e Expr, scale_id: u64, cx: &mut RedCx) -> Option<
 
 /// The `:else` `(inc count)` and `(- avg (* mn SCALE))` lets.
 fn redgw_arrive_count(ci: &Expr, cx: &mut RedCx) -> Option<()> {
-    let inc = red_dn(ci, "inc", 1, cx)?;
-    let [count_e] = inc else {
-        return None;
-    };
+    let [count_e] = red_dn::<1>(ci, "inc", cx)?;
     red_loc(count_e, 9)?;
     Some(())
 }
 
 fn redgw_arrive_a(ai: &Expr, scale_id: u64, cx: &mut RedCx) -> Option<()> {
-    let sub = red_dn(ai, "-", 2, cx)?;
-    let [avg_e, mns_e] = sub else {
-        return None;
-    };
+    let [avg_e, mns_e] = red_dn::<2>(ai, "-", cx)?;
     red_loc(avg_e, 12)?;
-    let mns = red_dn(mns_e, "*", 2, cx)?;
-    let [mn_e, s_e] = mns else {
-        return None;
-    };
+    let [mn_e, s_e] = red_dn::<2>(mns_e, "*", cx)?;
     red_loc(mn_e, 2)?;
     redgw_global(s_e, scale_id)?;
     Some(())
@@ -15315,14 +14908,8 @@ fn redgw_arrive_a(ai: &Expr, scale_id: u64, cx: &mut RedCx) -> Option<()> {
 
 /// The `:else` `(* (- mx mn) SCALE)` let.
 fn redgw_arrive_r(ri: &Expr, scale_id: u64, cx: &mut RedCx) -> Option<()> {
-    let rstar = red_dn(ri, "*", 2, cx)?;
-    let [mm_e, s_e] = rstar else {
-        return None;
-    };
-    let mm = red_dn(mm_e, "-", 2, cx)?;
-    let [mx_e, mn_e] = mm else {
-        return None;
-    };
+    let [mm_e, s_e] = red_dn::<2>(ri, "*", cx)?;
+    let [mx_e, mn_e] = red_dn::<2>(mm_e, "-", cx)?;
     red_loc(mx_e, 3)?;
     red_loc(mn_e, 2)?;
     redgw_global(s_e, scale_id)?;
@@ -15334,10 +14921,7 @@ fn redgw_arrive_cpa<'e>(if5: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
     let Expr::If { test, then, els } = if5 else {
         return None;
     };
-    let ge = red_dn(test, ">=", 2, cx)?;
-    let [cpa_e, pdr_e] = ge else {
-        return None;
-    };
+    let [cpa_e, pdr_e] = red_dn::<2>(test, ">=", cx)?;
     redgw_cpa(cpa_e, cx)?;
     redgw_pdr(pdr_e, cx)?;
     redgw_ret(
@@ -15351,10 +14935,7 @@ fn redgw_arrive_cpa<'e>(if5: &'e Expr, cx: &mut RedCx) -> Option<&'e Expr> {
 
 /// The shared `(* count pn a)` and `(* pd r)` products.
 fn redgw_cpa(cpa_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let cpa = red_dn(cpa_e, "*", 3, cx)?;
-    let [count_e, pn_e, a_e] = cpa else {
-        return None;
-    };
+    let [count_e, pn_e, a_e] = red_dn::<3>(cpa_e, "*", cx)?;
     red_loc(count_e, 13)?;
     red_loc(pn_e, 4)?;
     red_loc(a_e, 14)?;
@@ -15362,10 +14943,7 @@ fn redgw_cpa(cpa_e: &Expr, cx: &mut RedCx) -> Option<()> {
 }
 
 fn redgw_pdr(pdr_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let pdr = red_dn(pdr_e, "*", 2, cx)?;
-    let [pd_e, r_e] = pdr else {
-        return None;
-    };
+    let [pd_e, r_e] = red_dn::<2>(pdr_e, "*", cx)?;
     red_loc(pd_e, 5)?;
     red_loc(r_e, 15)?;
     Some(())
@@ -15383,10 +14961,7 @@ fn redgw_arrive_rng<'e>(rnglet: &'e Expr, cx: &mut RedCx) -> Option<(Var, &'e Ex
     if !matches!(rp, Pattern::Symbol(_)) {
         return None;
     }
-    let modu = red_dn(ri, "mod", 2, cx)?;
-    let [add_e, mod_e] = modu else {
-        return None;
-    };
+    let [add_e, mod_e] = red_dn::<2>(ri, "mod", cx)?;
     redgw_arrive_lcg(add_e, cx)?;
     let Expr::Global(mod_var) = mod_e else {
         return None;
@@ -15399,14 +14974,8 @@ fn redgw_arrive_rng<'e>(rnglet: &'e Expr, cx: &mut RedCx) -> Option<(Var, &'e Ex
 
 /// The LCG `(+ (* A rng) C)` step (A and C captured).
 fn redgw_arrive_lcg(add_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let add = red_dn(add_e, "+", 2, cx)?;
-    let [g_e, c_e] = add else {
-        return None;
-    };
-    let gstar = red_dn(g_e, "*", 2, cx)?;
-    let [lcg_e, rng_e] = gstar else {
-        return None;
-    };
+    let [g_e, c_e] = red_dn::<2>(add_e, "+", cx)?;
+    let [lcg_e, rng_e] = red_dn::<2>(g_e, "*", cx)?;
     let (Expr::Literal(Value::Int(mul)), Expr::Literal(Value::Int(add))) = (lcg_e, c_e) else {
         return None;
     };
@@ -15421,10 +14990,7 @@ fn redgw_arrive_draw(if6: &Expr, mod_id: u64, cx: &mut RedCx) -> Option<()> {
     let Expr::If { test, then, els } = if6 else {
         return None;
     };
-    let lt = red_dn(test, "<", 2, cx)?;
-    let [l_e, r_e] = lt else {
-        return None;
-    };
+    let [l_e, r_e] = red_dn::<2>(test, "<", cx)?;
     redgw_draw_left(l_e, cx)?;
     redgw_draw_right(r_e, mod_id, cx)?;
     redgw_ret(
@@ -15452,15 +15018,9 @@ fn redgw_arrive_draw(if6: &Expr, mod_id: u64, cx: &mut RedCx) -> Option<()> {
 
 /// The draw's `(* rng (- (* pd r) (* count pn a)))` half.
 fn redgw_draw_left(l_e: &Expr, cx: &mut RedCx) -> Option<()> {
-    let lstar = red_dn(l_e, "*", 2, cx)?;
-    let [rng_e, diff_e] = lstar else {
-        return None;
-    };
+    let [rng_e, diff_e] = red_dn::<2>(l_e, "*", cx)?;
     red_loc(rng_e, 16)?;
-    let diff = red_dn(diff_e, "-", 2, cx)?;
-    let [pdr_e, cpa_e] = diff else {
-        return None;
-    };
+    let [pdr_e, cpa_e] = red_dn::<2>(diff_e, "-", cx)?;
     redgw_pdr(pdr_e, cx)?;
     redgw_cpa(cpa_e, cx)?;
     Some(())
@@ -15468,10 +15028,7 @@ fn redgw_draw_left(l_e: &Expr, cx: &mut RedCx) -> Option<()> {
 
 /// The draw's `(* MOD pn a)` half.
 fn redgw_draw_right(r_e: &Expr, mod_id: u64, cx: &mut RedCx) -> Option<()> {
-    let mpa = red_dn(r_e, "*", 3, cx)?;
-    let [m_e, pn_e, a_e] = mpa else {
-        return None;
-    };
+    let [m_e, pn_e, a_e] = red_dn::<3>(r_e, "*", cx)?;
     redgw_global(m_e, mod_id)?;
     red_loc(pn_e, 4)?;
     red_loc(a_e, 14)?;
@@ -15655,10 +15212,6 @@ pub(crate) struct ThreadCounter(&'static std::thread::LocalKey<std::cell::Cell<u
 
 #[cfg(test)]
 impl ThreadCounter {
-    const fn new(key: &'static std::thread::LocalKey<std::cell::Cell<u64>>) -> Self {
-        ThreadCounter(key)
-    }
-
     pub(crate) fn load(&self, _: std::sync::atomic::Ordering) -> u64 {
         self.0.with(std::cell::Cell::get)
     }
@@ -15670,7 +15223,7 @@ impl ThreadCounter {
 
 /// Native backtracking runs executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static NQ_RAN: ThreadCounter = ThreadCounter::new(&NQ_RAN_TL);
+pub(crate) static NQ_RAN: ThreadCounter = ThreadCounter(&NQ_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static NQ_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -15682,7 +15235,7 @@ static KD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// Native kd-visit runs executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static KD_RAN: ThreadCounter = ThreadCounter::new(&KD_RAN_TL);
+pub(crate) static KD_RAN: ThreadCounter = ThreadCounter(&KD_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static KD_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -15695,7 +15248,7 @@ static PT_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// Native partition runs executed (test-only runtime witness:
 /// firing compiles the hook, running proves the driver).
 #[cfg(test)]
-pub(crate) static PT_RAN: ThreadCounter = ThreadCounter::new(&PT_RAN_TL);
+pub(crate) static PT_RAN: ThreadCounter = ThreadCounter(&PT_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static PT_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -15707,7 +15260,7 @@ static BWACC_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Native accumulate runs executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static BWACC_RAN: ThreadCounter = ThreadCounter::new(&BWACC_RAN_TL);
+pub(crate) static BWACC_RAN: ThreadCounter = ThreadCounter(&BWACC_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static BWACC_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -15719,7 +15272,7 @@ static REDGW_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Native RED-gateway walks executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static REDGW_RAN: ThreadCounter = ThreadCounter::new(&REDGW_RAN_TL);
+pub(crate) static REDGW_RAN: ThreadCounter = ThreadCounter(&REDGW_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static REDGW_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -15735,7 +15288,7 @@ static TSLEVEL_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Native level-order drains executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static TSLEVEL_RAN: ThreadCounter = ThreadCounter::new(&TSLEVEL_RAN_TL);
+pub(crate) static TSLEVEL_RAN: ThreadCounter = ThreadCounter(&TSLEVEL_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static TSLEVEL_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -15747,7 +15300,7 @@ static TSBUILD_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 /// Native preorder builds executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static TSBUILD_RAN: ThreadCounter = ThreadCounter::new(&TSBUILD_RAN_TL);
+pub(crate) static TSBUILD_RAN: ThreadCounter = ThreadCounter(&TSBUILD_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static TSBUILD_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -15759,7 +15312,7 @@ static BWXIS_FIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 
 /// Native xis runs executed (test-only runtime witness).
 #[cfg(test)]
-pub(crate) static BWXIS_RAN: ThreadCounter = ThreadCounter::new(&BWXIS_RAN_TL);
+pub(crate) static BWXIS_RAN: ThreadCounter = ThreadCounter(&BWXIS_RAN_TL);
 #[cfg(test)]
 thread_local! {
     static BWXIS_RAN_TL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -16649,6 +16202,7 @@ pub(crate) fn ts_shape<'e>(
     body: &'e [Expr],
     base: usize,
 ) -> Option<TsLevel<'e>> {
+    inits_below(bindings, base)?;
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
     let head = ts_head(bindings, body, base, &mut sites)?;
     let inner = ts_peek(head.inner, base, &mut sites)?;
@@ -17039,6 +16593,7 @@ pub(crate) fn bfs_shape<'e>(
     body: &'e [Expr],
     q: usize,
 ) -> Option<Bfs<'e>> {
+    inits_below(bindings, q)?;
     let mut sites: Vec<Arc<DirectCall>> = Vec::new();
     let head = bfs_head(bindings, body, q, &mut sites)?;
     let adj = step_adj(head.red, head.q, head.d, head.u, &mut sites)?;
@@ -17491,6 +17046,29 @@ fn direct_general(site: Arc<DirectCall>, ops: Vec<Operand>) -> Exec {
 
 /// The direct call `e` makes to `clojure.core/<name>` with `argc`
 /// arguments.
+/// An `if`'s test and branches (`None` for any other form).
+fn if_parts(e: &Expr) -> Option<(&Expr, &Expr, &Expr)> {
+    let Expr::If { test, then, els } = e else {
+        return None;
+    };
+    Some((test, then, els))
+}
+
+/// A `recur`'s args as an array of its arity (`None` for any
+/// other form or arity).
+fn recur_args<const N: usize>(e: &Expr) -> Option<&[Expr; N]> {
+    let Expr::Recur(args) = e else {
+        return None;
+    };
+    args.as_slice().try_into().ok()
+}
+
+/// A call's args as an array of its arity (`None` for another
+/// arity).
+fn call_args<const N: usize>(call: &DirectCall) -> Option<&[Expr; N]> {
+    call.args.as_slice().try_into().ok()
+}
+
 fn core_call<'e>(e: &'e Expr, name: &str, argc: usize) -> Option<&'e DirectCall> {
     match e {
         Expr::DirectNative(call)
@@ -18865,11 +18443,78 @@ mod tests {
                 "[:b 1]",
             ),
         ] {
-            let out = eval.eval_source(&format!("(pr-str {src})"));
-            let got = match out.as_deref() {
-                Ok([.., Value::Str(s)]) => s.to_string(),
-                other => panic!("{src}: {other:?}"),
-            };
+            let out = eval.eval_source(&format!("(pr-str {src})")).expect(src);
+            let got = crate::ns::str_of(out.last().expect(src));
+            assert_eq!(got, want, "{src}");
+        }
+    }
+
+    #[test]
+    fn fused_calls_and_kernels_keep_clojure_answers_277() {
+        // A fused call's predicate may read the input local (it
+        // was captured before the input, in source order), so the
+        // input stays in its register. Prefix entries destructure
+        // like `nth` with a nil default, and a matrix row keeps its
+        // items past the loop's bound. (Found by the kernel mutant
+        // tests in `aot_kern`.)
+        let mut eval = crate::boot();
+        eval.eval_source(
+            r#"(do
+                 (defn kv [m] (some (fn [[k v]] (when (= (:a v) m) k)) m))
+                 (defn ms [m] (mapv (fn [[k v]] (str k m)) m))
+                 (defn hit [tlb idx lv] (some (fn [[vpns _]] (= (subvec vpns 0 tlb) (subvec idx 0 lv))) tlb))
+                 (defn pfx [tlb idx lv] (some (fn [[vpns _]] (= (subvec vpns 0 lv) (subvec idx 0 lv))) tlb))
+                 (defn mrow [a i k f] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))
+                 (defn mrowj [a i k] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) j)))))))
+                 (defn mrowr [a i k f] (loop [j 0 r a] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) (count r))))))))
+                 (defn mrowseed [i k f] (loop [j 0 r [[1.0 2.0] [3.0 4.0] [j j]]] (if (>= j 2) r (recur (inc j) (assoc-in r [i j] (+ (nth (nth r i) j) (* (nth (nth r k) j) f)))))))
+                 (defn bfsq [adj q0] (loop [q q0 d (vec (repeat (inc (count q)) -1))] (if (empty? q) d (let [u (peek q) [q2 d2] (reduce (fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (inc (nth rd u)))] [rq rd])) [(pop q) d] (nth adj u))] (recur q2 d2))))))"#,
+        )
+        .unwrap();
+        for (src, want) in [
+            ("(kv {:x {:b 1}})", "nil"),
+            ("(ms {:x 1})", "[\":x{:x 1}\"]"),
+            (
+                "(try (hit {[1 2 3] :a} [4 5 9] 2) (catch Exception e (str (type e))))",
+                "\"class java.lang.ClassCastException\"",
+            ),
+            ("(pfx [[[4 5]]] [4 5 9] 2)", "true"),
+            ("(pfx (list (list [4 5] 0)) [4 5 9] 2)", "true"),
+            (
+                "(try (pfx [\"ab\"] [\\a 5] 1) (catch Exception e (str (type e))))",
+                "\"class java.lang.ClassCastException\"",
+            ),
+            (
+                "(try (pfx [4 5 9] [4 5 9] 2) (catch Exception e (str (type e))))",
+                "\"class java.lang.UnsupportedOperationException\"",
+            ),
+            (
+                "(mrow [[1.0 2.0 nil] [3.0 4.0]] 0 1 10.0)",
+                "[[31.0 42.0 nil] [3.0 4.0]]",
+            ),
+            (
+                "(mrow [[1.0 2.0 7.0] [3.0 4.0]] 0 1 10.0)",
+                "[[31.0 42.0 7.0] [3.0 4.0]]",
+            ),
+            (
+                "(mrow [[1.0 2.0] [3.0 4.0]] 0 1 10.0)",
+                "[[31.0 42.0] [3.0 4.0]]",
+            ),
+            // Operands or inits reading the loop's own locals
+            // compile the ordinary loop (they crashed the compiler).
+            ("(mrowj [[1.0 2.0] [3.0 4.0]] 0 1)", "[[1.0 6.0] [3.0 4.0]]"),
+            (
+                "(mrowr [[1.0 2.0] [3.0 4.0]] 0 1 10.0)",
+                "[[7.0 10.0] [3.0 4.0]]",
+            ),
+            ("(mrowseed 2 0 10.0)", "[[1.0 2.0] [3.0 4.0] [10.0 20.0]]"),
+            (
+                "(bfsq [[1] [0]] (conj clojure.lang.PersistentQueue/EMPTY 0))",
+                "[1 0]",
+            ),
+        ] {
+            let out = eval.eval_source(&format!("(pr-str {src})")).expect(src);
+            let got = crate::ns::str_of(out.last().expect(src));
             assert_eq!(got, want, "{src}");
         }
     }

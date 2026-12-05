@@ -1842,10 +1842,10 @@ pub(crate) fn argmin_select(
     if b0 >= 0 && b0 as u64 >= m as u64 {
         return None;
     }
-    let flats = argmin_flats(vecs, m)?;
     let Value::Vector(done) = &vecs[0] else {
         return None;
     };
+    let flats = argmin_flats(vecs, m)?;
     Some(argmin_scan(&flats, done, *now, i0, m, b0, k, b_elems))
 }
 
@@ -2002,10 +2002,20 @@ fn mat_flat_cow(row: &clj_value::Vector, m: usize) -> Option<std::borrow::Cow<'_
     Some(Cow::Owned(flat))
 }
 
-/// `matrix_row_update` bounds plus the seed row flattened: `(m,
-/// j0, row_i, seed_i, row)`. `None` (any guard fails) runs the
-/// generic loop.
-fn mat_row_head(inp: &MatRowIn) -> Option<(usize, usize, usize, Vector, Vec<f64>)> {
+/// `matrix_row_update` bounds plus the seed and its row
+/// flattened (see [`mat_row_head`]).
+struct MatRowHead<'v> {
+    m: usize,
+    j0: usize,
+    row_i: usize,
+    seed: &'v Vector,
+    seed_i: Vector,
+    row: Vec<f64>,
+}
+
+/// `matrix_row_update`'s [`MatRowHead`]. `None` (any guard fails)
+/// runs the generic loop.
+fn mat_row_head<'v>(inp: &MatRowIn<'v>) -> Option<MatRowHead<'v>> {
     if inp.j0 < 0 || inp.row_i < 0 || inp.row_k < 0 {
         return None;
     }
@@ -2018,7 +2028,14 @@ fn mat_row_head(inp: &MatRowIn) -> Option<(usize, usize, usize, Vector, Vec<f64>
     }
     let seed_i = mat_row_vec(inp.seed, row_i)?;
     let row = mat_flat_cow(&seed_i, m)?.into_owned();
-    Some((m, j0, row_i, seed_i, row))
+    Some(MatRowHead {
+        m,
+        j0,
+        row_i,
+        seed,
+        seed_i,
+        row,
+    })
 }
 
 /// `matrix_row_update` compute: `row[j0..m]` from the op pair over
@@ -2077,17 +2094,32 @@ fn mat_row_src2(
 }
 
 /// `matrix_row_update` rebuild: the seed with row `row_i` replaced
-/// by `row` (keeping the row's meta). `None` runs the generic loop.
-fn mat_row_store(seed: &Value, row_i: usize, seed_i: &Vector, row: Vec<f64>) -> Option<Value> {
+/// by `row` followed by the row's items past the loop's bound, as
+/// they were (keeping the row's meta). `None` runs the generic
+/// loop.
+fn mat_row_store(seed: &Vector, row_i: usize, seed_i: &Vector, mut row: Vec<f64>) -> Option<Value> {
     let row_meta = seed_i.meta().cloned();
-    let mut out = seed.clone();
-    let Value::Vector(out_v) = &mut out else {
-        return None;
+    let tail: Vec<Value> = (row.len()..seed_i.len())
+        .filter_map(|j| seed_i.get(j))
+        .collect();
+    let tail_doubles: Option<Vec<f64>> = tail
+        .iter()
+        .map(|v| match v {
+            Value::Double(x) => Some(*x),
+            _ => None,
+        })
+        .collect();
+    let packed = match tail_doubles {
+        Some(xs) => {
+            row.extend(xs);
+            clj_value::Vector::from_doubles(row)
+        }
+        None => {
+            clj_value::Vector::from_vec(row.into_iter().map(Value::Double).chain(tail).collect())
+        }
     };
-    let cell = Value::Vector(clj_value::Vector::from_doubles(row).with_meta(row_meta));
-    let updated = out_v.clone().set_nth_owned(row_i, cell)?;
-    *out_v = updated;
-    Some(out)
+    let cell = Value::Vector(packed.with_meta(row_meta));
+    Some(Value::Vector(seed.clone().set_nth_owned(row_i, cell)?))
 }
 
 /// A matrix-row loop step over flat `Double` buffers (see
@@ -2097,7 +2129,14 @@ pub(crate) fn matrix_row_update(inp: &MatRowIn) -> Option<Value> {
     if inp.j0 >= inp.m {
         return Some(inp.seed.clone());
     }
-    let (m, j0, row_i, seed_i, mut row) = mat_row_head(inp)?;
+    let MatRowHead {
+        m,
+        j0,
+        row_i,
+        seed,
+        seed_i,
+        mut row,
+    } = mat_row_head(inp)?;
     let row_k = inp.row_k as usize;
     let r1_h = mat_row_src1(inp.r1, row_i)?;
     let r1: std::borrow::Cow<'_, [f64]> = match &r1_h {
@@ -2121,7 +2160,7 @@ pub(crate) fn matrix_row_update(inp: &MatRowIn) -> Option<Value> {
         inp.a_first,
         inp.f_first,
     );
-    mat_row_store(inp.seed, row_i, &seed_i, row)
+    mat_row_store(seed, row_i, &seed_i, row)
 }
 
 fn fast_inc_dec_delta(f: &Value) -> Option<i64> {
@@ -4161,15 +4200,9 @@ mod tests {
             f_first: true,
         };
         let out = matrix_row_update(&inp).expect("self sources fuse");
-        let Value::Vector(outer) = out else {
-            panic!("vector out");
-        };
-        assert_eq!(outer.len(), 2);
-        let Value::Vector(first) = outer.get(0).expect("row") else {
-            panic!("vector row");
-        };
-        assert_eq!(first.get(0), Some(Value::Double(11.0)));
-        assert_eq!(first.get(1), Some(Value::Double(22.0)));
+        let row0 = Value::Vector(Vector::from_doubles(vec![11.0, 22.0]));
+        let row1 = Value::Vector(Vector::from_doubles(vec![3.0, 4.0]));
+        assert_eq!(out, Value::Vector(Vector::from_vec(vec![row0, row1])));
     }
 }
 
