@@ -9464,7 +9464,10 @@ mod tests {
              (defn t15 [xs] (reduce (fn [[a :as all] x] [(+ a x) (count all)]) [0] xs))
              (defn t16 [xs] (reduce (fn [[a & r] x] [(+ a x)]) [0] xs))
              (defn t17 [xs] (reduce (fn [[a b] x] [(+ a x) b]) [0 :b] (eduction (map inc) xs)))
-             (defn t18 [i xs] (reduce (fn [[a b] x] [(+ a x) b]) [i (* 2 i)] xs))",
+             (defn t18 [i xs] (reduce (fn [[a b] x] [(+ a x) b]) [i (* 2 i)] xs))
+             (defn t19 [init xs] (reduce (fn [[a b] x] [(+ a x) b]) init (eduction (map inc) xs)))
+             (defn t20 [xs] (reduce (fn [[a b] x]) [1 2] xs))
+             (defn t21 [xs] (reduce (fn [[a b] x] (if (odd? x) [b a] (let [y x]))) [1 2] xs))",
         )
         .unwrap();
         for (src, want) in [
@@ -9493,6 +9496,14 @@ mod tests {
             ("(t17 [1 2])", "[5 :b]"),
             ("(t18 1 [])", "[1 2]"),
             ("(t18 1 [5 6])", "[12 2]"),
+            ("(t19 [0 :b] [1 2])", "[5 :b]"),
+            ("[(t20 []) (t20 [1])]", "[[1 2] nil]"),
+            ("[(t21 [1]) (t21 [2 1])]", "[[2 1] [nil nil]]"),
+            ("(with-redefs [reduce (fn [& _] :v)] (t1 [1 2]))", ":v"),
+            (
+                "[(apply peek [(conj clojure.lang.PersistentQueue/EMPTY 4 5)]) (apply range [1 4])]",
+                "[4 (1 2 3)]",
+            ),
         ] {
             let check = format!("(= {src} (quote {want}))");
             assert_eq!(

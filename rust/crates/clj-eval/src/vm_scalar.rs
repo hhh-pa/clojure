@@ -1109,7 +1109,7 @@ fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]
     }
     let swapped = own_vectors(f, sc, targets)?;
     let out = run_program(ev, f, sc, s);
-    let out = release_vectors(f, &swapped, out);
+    let out = release_vectors(f, swapped, out);
     if out.is_none() {
         for (p, r) in targets.iter().enumerate() {
             if sc.scalar[p] {
@@ -1127,38 +1127,41 @@ fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]
 /// so its persistent updates run in place. Any other value stays: an
 /// update on it misses, which the boxed road answers. `None` (nothing
 /// changed) when one holds a transient, which a persistent op must
-/// not touch; else the registers swapped.
-fn own_vectors(
-    f: &mut Frame<'_>,
-    sc: &ScalarLoop,
-    targets: &[usize],
-) -> Option<SmallVec<[usize; 4]>> {
-    let owned = sc
+/// not touch; else the registers swapped, with their transients.
+fn own_vectors(f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]) -> Option<Swapped> {
+    let owned: SmallVec<[usize; 4]> = sc
         .owned
         .iter()
         .zip(targets)
         .filter(|(o, _)| **o)
-        .map(|(_, r)| *r);
+        .map(|(_, r)| *r)
+        .collect();
+    if owned
+        .iter()
+        .any(|r| matches!(f.regs[*r], Value::Transient(_)))
+    {
+        return None;
+    }
     let worth = own_worth(sc);
     let span = OWN_SPAN + OWN_PER_TRIP * own_trips(sc) as usize;
     let mut swapped = SmallVec::new();
     for r in owned {
-        match &f.regs[r] {
-            Value::Transient(_) => return None,
-            Value::Vector(v) if worth && v.is_unique() && v.len() <= span => swapped.push(r),
-            _ => {}
-        }
-    }
-    for r in &swapped {
-        if let Value::Vector(v) = std::mem::replace(&mut f.regs[*r], Value::Nil) {
-            let meta = v.meta().cloned();
-            let tv = clj_value::TransientVector::from_vector_owned(v);
-            let t = clj_value::Transient::with_meta(clj_value::TransientKind::Vector(tv), meta);
-            f.regs[*r] = Value::Transient(t);
-        }
+        f.regs[r] = match std::mem::replace(&mut f.regs[r], Value::Nil) {
+            Value::Vector(v) if worth && v.is_unique() && v.len() <= span => {
+                let meta = v.meta().cloned();
+                let tv = clj_value::TransientVector::from_vector_owned(v);
+                let t = clj_value::Transient::with_meta(clj_value::TransientKind::Vector(tv), meta);
+                swapped.push((r, t.clone()));
+                Value::Transient(t)
+            }
+            other => other,
+        };
     }
     Some(swapped)
 }
+
+/// The registers [`own_vectors`] swapped, with the transients they got.
+type Swapped = SmallVec<[(usize, clj_value::Transient); 4]>;
 
 /// Vectors an owned loop variable may hold beyond [`OWN_PER_TRIP`] per
 /// usual trip (a trie's items copy in and out once per entry).
@@ -1184,19 +1187,12 @@ fn own_worth(sc: &ScalarLoop) -> bool {
 
 /// Turn the `swapped` registers back into the vectors they stand for
 /// (see [`own_vectors`]), the loop's value included when it is one.
-fn release_vectors(f: &mut Frame<'_>, swapped: &[usize], out: Option<Value>) -> Option<Value> {
-    let mut out = out;
-    for r in swapped {
-        let held = &mut f.regs[*r];
-        if let Value::Transient(t) = held {
-            let t = t.clone();
-            let same = matches!(&out, Some(Value::Transient(x)) if x.same_cell(&t));
-            let v = owned_vector(t);
-            if same {
-                out = Some(v.clone());
-            }
-            *held = v;
-        }
+fn release_vectors(f: &mut Frame<'_>, swapped: Swapped, mut out: Option<Value>) -> Option<Value> {
+    for (r, t) in swapped {
+        let in_out = matches!(&out, Some(Value::Transient(x)) if x.same_cell(&t));
+        let v = owned_vector(t);
+        out = if in_out { Some(v.clone()) } else { out };
+        f.regs[r] = v;
     }
     out
 }
@@ -3401,22 +3397,16 @@ impl<'h> Builder<'h> {
     /// order, so the other operands must read no collection (see
     /// [`sinks`]): otherwise the leaf misses, as the operand would.
     fn recur_self_effects(&mut self, args: &[Expr]) -> Option<Node> {
-        let mut rest: Vec<Expr> = Vec::new();
+        let mut rest: Option<Vec<Expr>> = None;
         let mut calls = Vec::new();
         for (p, a) in args.iter().enumerate() {
             let Some((t, call, op)) = self.self_effect_target(p, a) else {
                 continue;
             };
-            if rest.is_empty() {
-                rest = args.to_vec();
-            }
-            rest[p] = Expr::Local(t);
+            rest.get_or_insert_with(|| args.to_vec())[p] = Expr::Local(t);
             calls.push((call, op));
         }
-        if calls.is_empty() {
-            return None;
-        }
-        let Some(ops) = self.recur(&rest) else {
+        let Some(ops) = self.recur(&rest?) else {
             return Some(Node::Deopt);
         };
         if ops.iter().flatten().any(reads_coll) {
@@ -3808,6 +3798,15 @@ mod tests {
   (cond (>= i n) [v s] (odd? i) (recur (inc i) v (+ s i)) :else (recur (inc i) (conj v i) s))))
 (defn bm [n] (loop [j 0 mp {} t (transient [0 0 0])]
   (if (= j n) [mp (persistent! t)] (if (odd? j) (do (assoc! t 0 j) (recur (inc j) mp t)) (recur (inc j) (assoc mp j j) t)))))
+(defn a1 [n] (loop [i 0 v (vec (range 1)) w nil]
+  (cond (>= i n) [v w] (= i 1) (recur (inc i) v v) :else (recur (inc i) (conj v i) w))))
+(defn a2 [n] (loop [i 0 v (vec (range 1)) w [7]]
+  (cond (>= i n) [v w] (= i 2) (recur (inc i) w w) :else (recur (inc i) (conj v i) w))))
+(defn a3 [n] (loop [i 0 v (vec (range 1)) w nil] (if (< i n) (recur (inc i) (conj v i) v) [v w])))
+(defn a4 [n] (loop [i 0 v (vec (range 1)) w nil]
+  (cond (>= i n) [v w] (= i 1) (recur (inc i) v v) :else (recur (inc i) (assoc v 0 i) w))))
+(defn two [n] (loop [i 0 a (vec (range 1)) b (vec (range 1))]
+  (if (< i n) (recur (inc i) (conj a i) (conj b (- i))) [a b])))
 (let [shared (vec (range 6))]
   [(fill 6)
    (sq (vec (range 40)) 40)
@@ -3824,7 +3823,8 @@ mod tests {
    (reads 5)
    (with-redefs [assoc (fn [& _] [:r])] (sq [0] 2))
    [(rc 4) (rn 3) (c1 2) (nl 2) (lw 2) (sw 2) (gb 3) (pb 2) (cnt 4) (ot 3) (try (ut 2) (catch Throwable _ :ut)) (bm 4)]
-   [(grow 3) (grow 3) (pw 4) (pw 4)]])"#;
+   [(grow 3) (grow 3) (pw 4) (pw 4)]
+   [(a1 3) (a2 4) (a3 3) (a4 3) (two 3)]])"#;
         let values = ev.eval_source(src).expect("owned vector loops");
         assert_eq!(
             clj_value::pr_to_string(values.last().unwrap(), &clj_value::PrintOpts::pr()),
@@ -3832,7 +3832,8 @@ mod tests {
              [0 1 4 9 16 25 36 49 64 81 100 121 144 169 196 225 256 289 324 361 400 441 484 529 576 625 676 729 784 841 900 961 1024 1089 1156 1225 1296 1369 1444 1521] \
              [[0 1 2 3 4 5] [0 1 4 3 4 5]] {:m 1} [0 1 2 3 4] [1 2] :empty :oob 4498499 {0 0, 1 1} :mixed [4 3] [1 2 4 7 11] [:r] \
              [[[2 3] 2] [0 1 2] [1] [1] [1] [[1] [0]] [0 1 2] [1] 4 [0 1 2] :ut [{0 0, 2 2} [3 0 0]]] \
-             [[0 1 2] [0 1 2] [[0 0 2] 4] [[0 0 2] 4]]]"
+             [[0 1 2] [0 1 2] [[0 0 2] 4] [[0 0 2] 4]] \
+             [[[0 0 2] [0 0]] [[7 3] [7]] [[0 0 1 2] [0 0 1]] [[2] [0]] [[0 0 1 2] [0 0 -1 -2]]]]"
         );
     }
 
