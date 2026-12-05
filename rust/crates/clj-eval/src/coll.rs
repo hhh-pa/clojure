@@ -2202,6 +2202,9 @@ pub(crate) fn vec_concat_owned(
     eval: &mut Evaluator,
     parts: SmallVec<[Value; 4]>,
 ) -> Result<Value, NativeError> {
+    if let Some(ints) = concat_long_parts(&parts).filter(|ints| !ints.is_empty()) {
+        return Ok(Value::Vector(clj_value::Vector::from_ints(ints)));
+    }
     let mut tv = TransientVector::new();
     for part in parts {
         match part {
@@ -2222,6 +2225,31 @@ pub(crate) fn vec_concat_owned(
     Ok(Value::Vector(
         tv.persistent().expect("fresh transient is valid at freeze"),
     ))
+}
+
+/// [`vec_concat_owned`]'s parts as one run of longs, when every part
+/// is nil, a flat long vector, a window of one, or a counted long
+/// range: one copy per part instead of a step and a `conj` per item
+/// (`None` leaves the parts to the general splice).
+fn concat_long_parts(parts: &[Value]) -> Option<Vec<i64>> {
+    let mut out = Vec::new();
+    for part in parts {
+        if let Some((start, step, n)) = crate::seqs::long_range(part) {
+            out.extend((0..n).map(|i| start + i * step));
+            continue;
+        }
+        let ints = match part {
+            Value::Nil => &[][..],
+            Value::Vector(v) => v.as_flat_ints()?,
+            Value::Extension(e) => {
+                let (v, start, end) = e.as_subvector_parts()?;
+                v.as_flat_ints()?.get(start..end)?
+            }
+            _ => return None,
+        };
+        out.extend_from_slice(ints);
+    }
+    Some(out)
 }
 
 fn native_merge(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {

@@ -8245,6 +8245,13 @@ mod tests {
             "(= (vec (concat [1] (list 2 3) (range 3 5))) [1 2 3 3 4])",
             "(= (vec (concat \"ab\" [1])) [\\a \\b 1])",
             "(= (try (vec (concat [1] 2)) (catch IllegalArgumentException _ :err)) :err)",
+            // Runs of longs copy whole: windows, ranges, nils, vectors.
+            "(= (vec (concat (subvec [1 2 3 4] 1 3) (range 5 8) nil [9])) [2 3 5 6 7 9])",
+            "(= (vec (concat (range 10 0 -3) [])) [10 7 4 1])",
+            // Anything else splices item by item.
+            "(= (vec (concat (subvec [:a :b :c] 1) [1])) [:b :c 1])",
+            "(= (vec (concat (range 0.5 2) [1])) [0.5 1.5 1])",
+            "(= (vec (concat [1.5] [2])) [1.5 2])",
             "(= (vc2 [1 2] [3]) [1 2 3])",
             "(= (with-redefs [concat (fn [& _] [:rebound])] (vc2 [1] [2])) [:rebound])",
             "(= (with-redefs [vec (fn [_] :v)] (vc2 [1] [2])) :v)",
