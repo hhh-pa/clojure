@@ -1320,27 +1320,24 @@ pub(crate) fn nth_nth(
             && n.valid(ev)
             && plain_row(coll.read(f, cc.as_ref()), row.read(f, cr.as_ref())).is_some();
         if !plain {
-            let (v, r) = (coll.read(f, cc.as_ref()), row.read(f, cr.as_ref()));
-            let cells = match n.valid(ev).then(|| Nth::apply(v, r)).flatten() {
-                Some(cells) => cells,
-                None => native2(ev, &n, v, r)?,
-            };
+            let cells = nth_at(ev, &n, coll.read(f, cc.as_ref()), row.read(f, cr.as_ref()))?;
             let ccol = col.computed(ev, f)?;
-            let j = col.read(f, ccol.as_ref());
-            return match o.valid(ev).then(|| Nth::apply(&cells, j)).flatten() {
-                Some(x) => Ok(x),
-                None => native2(ev, &o, &cells, j),
-            };
+            return nth_at(ev, &o, &cells, col.read(f, ccol.as_ref()));
         }
         let ccol = col.computed(ev, f)?;
         let cells = plain_row(coll.read(f, cc.as_ref()), row.read(f, cr.as_ref()))
             .expect("checked before the column evaluated");
-        let j = col.read(f, ccol.as_ref());
-        match Nth::apply(cells, j) {
-            Some(x) => Ok(x),
-            None => native2(ev, &o, cells, j),
-        }
+        nth_at(ev, &o, cells, col.read(f, ccol.as_ref()))
     })
+}
+
+/// `(nth v i)` at site `c`: inline while valid, else the native (or
+/// its redefinition).
+fn nth_at(ev: &mut Evaluator, c: &Site, v: &Value, i: &Value) -> Result<Value, Signal> {
+    match c.valid(ev).then(|| Nth::apply(v, i)).flatten() {
+        Some(x) => Ok(x),
+        None => native2(ev, c, v, i),
+    }
 }
 
 /// Row `i` of a vector, borrowed (`None` for any other shape, typed
