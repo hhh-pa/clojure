@@ -54,7 +54,10 @@ use crate::vm::{
     redgw_exec, redgw_static_match, some_prefix_shape, table_probe_exact, table_probe_scan,
     ts_build_run, ts_build_shape, ts_drain, ts_shape,
 };
-use crate::vm::{doseq_print_rows, doseq_print_shape, trim_vector_tail_shape};
+use crate::vm::{
+    KvOut, MapvStrPart, conj_disj_shape, doseq_print_rows, doseq_print_shape, mapv_map_str_shape,
+    some_map_kv_shape, trim_vector_tail_shape,
+};
 
 /// The kernel entry points, installed in `clojure.core` (full and
 /// Lite boots alike).
@@ -80,6 +83,10 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-bwxis", native_bwxis),
     ("__k-dprint", native_dprint),
     ("__k-trim", native_trim),
+    ("__k-conjdisj", native_conjdisj),
+    ("__k-vconcat", native_vconcat),
+    ("__k-mapvstr", native_mapvstr),
+    ("__k-somekv", native_somekv),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -1929,13 +1936,19 @@ fn native_bwxis(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError
 // ---- core idioms ----------------------------------------------------
 
 /// A core-idiom call the interpreter fuses (its VM compiler's
-/// `try_doseq_print` and `try_trim_vector_tail`), rewritten to the
-/// same native road at visible count `vis`.
+/// `try_doseq_print`, `try_trim_vector_tail`, `try_conj_disj`,
+/// `try_vec_concat`, `try_mapv_map_str` and `try_some_map_kv`),
+/// rewritten to the same native road at visible count `vis`.
 fn idiom_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     let Expr::DirectNative(call) = e else {
         return None;
     };
-    dprint_rewrite(eval, call, vis).or_else(|| trim_rewrite(eval, call))
+    dprint_rewrite(eval, call, vis)
+        .or_else(|| trim_rewrite(eval, call))
+        .or_else(|| conjdisj_rewrite(eval, call))
+        .or_else(|| vconcat_rewrite(eval, call))
+        .or_else(|| mapvstr_rewrite(eval, call, vis))
+        .or_else(|| somekv_rewrite(eval, call, vis))
 }
 
 /// `(__k-dprint COLL MASK PARTS)` for a printable doseq `(dorun
@@ -2045,6 +2058,231 @@ fn native_trim(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError>
         _ => ev.call(callback, &[]),
     };
     out.map_err(crate::ns::signal_to_native)
+}
+
+/// `(__k-conjdisj H K V)` for `(conj (disj H K) V)` (the VM's
+/// `try_conj_disj`) whose `K` and `V` read nothing that can throw
+/// or change (see [`pure_operand`]): they evaluate before the
+/// removal, as the fused op reads them.
+fn conjdisj_rewrite(eval: &mut Evaluator, call: &crate::expr::DirectCall) -> Option<Expr> {
+    let (_, h, k, v) = conj_disj_shape(call)?;
+    (pure_operand(k) && pure_operand(v)).then_some(())?;
+    let mut out = template_body(eval, "(fn* [] (clojure.core/__k-conjdisj :h :k :v))")?;
+    splice_with(
+        &mut out,
+        &[("h", h.clone()), ("k", k.clone()), ("v", v.clone())],
+    );
+    Some(out)
+}
+
+/// A local, a literal, or a non-empty vector literal of those (the
+/// VM's `pure_src` operands).
+fn pure_operand(e: &Expr) -> bool {
+    match e {
+        Expr::VecLit(items, None) => !items.is_empty() && items.iter().all(pure_leaf),
+        other => pure_leaf(other),
+    }
+}
+
+/// A local or a literal.
+fn pure_leaf(e: &Expr) -> bool {
+    matches!(e, Expr::Local(_) | Expr::Literal(_))
+}
+
+/// `(__k-conjdisj h k v)`, borrowing its args (see
+/// [`native_conjdisj_owned`]).
+fn native_conjdisj(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    native_conjdisj_owned(ev, args.iter().cloned().collect())
+}
+
+/// `(__k-conjdisj h k v)`: `(conj (disj h k) v)`, a sorted set in one
+/// removal and insertion (`coll::sorted_conj_disj_at`), anything else
+/// through `disj` then `conj`. A uniquely held `h` updates in place.
+pub(crate) fn native_conjdisj_owned(
+    ev: &mut Evaluator,
+    mut args: SmallVec<[Value; 4]>,
+) -> Result<Value, NativeError> {
+    let n = args.len();
+    let (3, Some(v), Some(k), Some(h)) = (n, args.pop(), args.pop(), args.pop()) else {
+        return Err(NativeError::arity("clojure.core/__k-conjdisj", n));
+    };
+    match h {
+        Value::Set(s) if s.is_sorted() => {
+            let kpos = crate::coll::conj_disj_kpos(ev, &s, &k)?;
+            crate::coll::sorted_conj_disj_at(ev, s, kpos, v).map(Value::Set)
+        }
+        h => {
+            let rest = crate::coll::native_disj_owned(ev, smallvec::smallvec![h, k])?;
+            crate::coll::native_conj_owned(ev, smallvec::smallvec![rest, v])
+        }
+    }
+}
+
+/// `(__k-vconcat PART…)` for `(vec (concat PART…))` (the VM's
+/// `try_vec_concat`): the parts collected straight into a vector.
+fn vconcat_rewrite(eval: &mut Evaluator, call: &crate::expr::DirectCall) -> Option<Expr> {
+    let ([Expr::DirectNative(inner)], Some("vec")) =
+        (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    (crate::vm_ops::core_name(inner) == Some("concat")).then_some(())?;
+    let names: Vec<String> = (0..inner.args.len()).map(|i| format!("p{i}")).collect();
+    let holes: Vec<String> = names.iter().map(|n| format!(":{n}")).collect();
+    let text = format!("(fn* [] (clojure.core/__k-vconcat {}))", holes.join(" "));
+    let mut out = template_body(eval, &text)?;
+    let parts: Vec<(&str, Expr)> = names
+        .iter()
+        .map(String::as_str)
+        .zip(inner.args.iter().cloned())
+        .collect();
+    splice_with(&mut out, &parts);
+    Some(out)
+}
+
+/// `(__k-vconcat part…)`, borrowing its args (`coll::vec_concat_owned`
+/// takes them owned).
+fn native_vconcat(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    crate::coll::vec_concat_owned(ev, args.iter().cloned().collect())
+}
+
+/// `(__k-mapvstr COLL KINDS PARTS F)` for `(mapv F COLL)` with `F` a
+/// `(fn [[k v]] (str PART…))` (the VM's `try_mapv_map_str`): one
+/// `KINDS` code per part — 0 the key, 1 the value, 2 a `(:kw v)`
+/// lookup (its `PARTS` item the keyword), 3 a local bound outside
+/// `F` or a literal (the item itself, read once).
+fn mapvstr_rewrite(
+    eval: &mut Evaluator,
+    call: &crate::expr::DirectCall,
+    vis: usize,
+) -> Option<Expr> {
+    let (coll, str_call) = mapv_map_str_shape(call)?;
+    let mut kinds = Vec::with_capacity(str_call.args.len());
+    let mut parts = Vec::with_capacity(str_call.args.len());
+    for p in &str_call.args {
+        let (kind, part) = mapvstr_part(p, vis)?;
+        kinds.push(Value::Int(kind));
+        parts.push(part);
+    }
+    let mut out = template_body(
+        eval,
+        "(fn* [] (clojure.core/__k-mapvstr :coll :kinds :parts :f))",
+    )?;
+    splice_with(
+        &mut out,
+        &[
+            ("coll", coll.clone()),
+            (
+                "kinds",
+                Expr::Literal(Value::Vector(Vector::from_vec(kinds))),
+            ),
+            ("parts", vec_expr(parts)),
+            ("f", call.args[0].clone()),
+        ],
+    );
+    Some(out)
+}
+
+/// One [`mapvstr_rewrite`] part at visible count `vis` (the entry's
+/// key at slot `vis`, its value at `vis + 1`): its kind and item.
+fn mapvstr_part(p: &Expr, vis: usize) -> Option<(i64, Expr)> {
+    match p {
+        Expr::Local(i) if *i == vis => Some((0, Expr::Literal(Value::Nil))),
+        Expr::Local(i) if *i == vis + 1 => Some((1, Expr::Literal(Value::Nil))),
+        Expr::Local(i) if *i < vis => Some((3, p.clone())),
+        Expr::Literal(_) => Some((3, p.clone())),
+        _ => crate::vm::map_kv_target(p, vis + 1).map(|kw| (2, Expr::Literal(Value::Keyword(kw)))),
+    }
+}
+
+/// A vector of `items`: a constant when every item is a literal.
+fn vec_expr(items: Vec<Expr>) -> Expr {
+    let lits: Option<Vec<Value>> = items
+        .iter()
+        .map(|x| match x {
+            Expr::Literal(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    match lits {
+        Some(vs) => Expr::Literal(Value::Vector(Vector::from_vec(vs))),
+        None => Expr::VecLit(items, None),
+    }
+}
+
+/// `(__k-mapvstr coll kinds parts f)`: a map's entries as strings
+/// (`vm::mapv_map_str_rows`); anything else (no map, a keyword part
+/// over a value that is no map) runs `(mapv f coll)`.
+fn native_mapvstr(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [coll, kinds, parts, f] = args else {
+        return Err(NativeError::arity("clojure.core/__k-mapvstr", args.len()));
+    };
+    if let (Value::Map(m), Value::Vector(kinds), Value::Vector(parts)) = (coll, kinds, parts) {
+        let (ps, hoisted) = mapvstr_parts_of(kinds, parts);
+        let has_kw = ps.iter().any(|p| matches!(p, MapvStrPart::Kw(_)));
+        if !has_kw || crate::vm::map_vals_lookupable(m) {
+            return crate::vm::mapv_map_str_rows(ev, m, &ps, &hoisted);
+        }
+    }
+    crate::seqs::native_mapv_owned(ev, smallvec::smallvec![f.clone(), coll.clone()])
+}
+
+/// [`native_mapvstr`]'s parts from its kinds and items.
+fn mapvstr_parts_of(kinds: &Vector, parts: &Vector) -> (Vec<MapvStrPart>, Vec<Value>) {
+    let mut out = Vec::with_capacity(kinds.len());
+    let mut hoisted = Vec::new();
+    for (k, p) in kinds.iter().zip(parts.iter()) {
+        out.push(match k {
+            Value::Int(0) => MapvStrPart::Key,
+            Value::Int(1) => MapvStrPart::Val,
+            Value::Int(2) => MapvStrPart::Kw(p.clone()),
+            _ => {
+                hoisted.push(p.clone());
+                MapvStrPart::Hoist(hoisted.len() - 1)
+            }
+        });
+    }
+    (out, hoisted)
+}
+
+/// `(__k-somekv COLL KW X F)` for `(some F COLL)` with `F` a `(fn
+/// [[k v]] (when (= (KW v) X) k))` and `X` a local bound outside
+/// `F` or a literal (the VM's `try_some_map_kv`).
+fn somekv_rewrite(
+    eval: &mut Evaluator,
+    call: &crate::expr::DirectCall,
+    vis: usize,
+) -> Option<Expr> {
+    let (coll, _, kw, x) = some_map_kv_shape(call, vis)?;
+    crate::vm::outer_operand(x, vis).then_some(())?;
+    let mut out = template_body(eval, "(fn* [] (clojure.core/__k-somekv :coll :kw :x :f))")?;
+    splice_with(
+        &mut out,
+        &[
+            ("coll", coll.clone()),
+            ("kw", Expr::Literal(Value::Keyword(kw))),
+            ("x", x.clone()),
+            ("f", call.args[0].clone()),
+        ],
+    );
+    Some(out)
+}
+
+/// `(__k-somekv coll kw x f)`: the first key of map `coll` whose
+/// value's `kw` equals `x` (`vm::some_map_kv_walk`); anything the
+/// walk declines runs `(some f coll)`.
+fn native_somekv(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [coll, kw, x, f] = args else {
+        return Err(NativeError::arity("clojure.core/__k-somekv", args.len()));
+    };
+    if let Value::Map(m) = coll {
+        match crate::vm::some_map_kv_walk(m, kw, x) {
+            KvOut::Hit(k) => return Ok(k),
+            KvOut::Miss => return Ok(Value::Nil),
+            KvOut::Decline => {}
+        }
+    }
+    crate::seqs::native_some_owned(ev, smallvec::smallvec![f.clone(), coll.clone()])
 }
 
 #[cfg(test)]
@@ -2358,8 +2596,21 @@ mod tests {
             kernel_names(&u.expr, &mut sites);
             eval.eval(&u.expr, &Env::new()).expect("unit");
         }
+        // The core-idiom rewrites fire wherever their idiom appears
+        // (their own tests check them).
+        sites.retain(|n| !IDIOMS.contains(&n.as_str()));
         (eval, sites)
     }
+
+    /// The core-idiom natives (see `idiom_rewrite`).
+    const IDIOMS: [&str; 6] = [
+        "__k-dprint",
+        "__k-trim",
+        "__k-conjdisj",
+        "__k-vconcat",
+        "__k-mapvstr",
+        "__k-somekv",
+    ];
 
     #[test]
     fn redgw_rewrite_folds_with_the_ordinary_answers() {
@@ -3211,11 +3462,17 @@ mod tests {
 
     /// `s` with each printed identity (`0x` and hex digits) blanked.
     fn without_addresses(s: &str) -> String {
+        hex_after(&hex_after(s, "0x"), "@")
+    }
+
+    /// `s` without the hex digits after each `mark` (an object's
+    /// address or identity hash, which depend on what ran before).
+    fn hex_after(s: &str, mark: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let mut rest = s;
-        while let Some(at) = rest.find("0x") {
-            out.push_str(&rest[..at + 2]);
-            rest = rest[at + 2..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
+        while let Some(at) = rest.find(mark) {
+            out.push_str(&rest[..at + mark.len()]);
+            rest = rest[at + mark.len()..].trim_start_matches(|c: char| c.is_ascii_hexdigit());
         }
         out.push_str(rest);
         out
@@ -3647,8 +3904,125 @@ mod tests {
             &[
                 "(clojure.core/__k-dprint [1])",
                 "(clojure.core/__k-trim nil? [1])",
+                "(clojure.core/__k-conjdisj #{1} 1)",
+                "(apply clojure.core/__k-conjdisj [(sorted-set 1 2) 1 3])",
+                "(apply clojure.core/__k-vconcat [[1] '(2)])",
+                "(clojure.core/__k-mapvstr {1 2} 1)",
+                "(clojure.core/__k-mapvstr {1 2} 5 [] str)",
+                "(clojure.core/__k-mapvstr {1 2} [9 0] [\"x\" nil] str)",
+                "(clojure.core/__k-somekv {1 2} :a)",
             ],
         );
+    }
+
+    #[test]
+    fn conj_disjs_answer_alike() {
+        let src = "(defn cd [h k v] (conj (disj h k) v))
+                   (defn cd2 [h a b] (conj (disj h [a b]) [b a]))
+                   (defn cd3 [h] (loop [h h i 0]
+                                   (if (= i 5)
+                                     h
+                                     (let [[l j] (first h)]
+                                       (recur (conj (disj h [l j]) [(+ l 3) j]) (inc i))))))";
+        assert!(fires(src, "__k-conjdisj"));
+        same_answers(
+            src,
+            &[
+                "(cd (sorted-set 1 2 3) 2 5)",
+                "(cd (sorted-set 1 2 3) 1 9)",
+                "(cd (sorted-set 1 2 3) 7 0)",
+                "(cd (sorted-set 1 2 3) 2 3)",
+                "(cd (sorted-set 1 2 3) 2 2)",
+                "(cd (sorted-set-by > 1 2 3) 3 0)",
+                "(cd #{1 2} 1 3)",
+                "(cd nil 1 2)",
+                "(cd (sorted-set 1 2) :a 3)",
+                "(cd (sorted-set 1 2) 1 :a)",
+                "(cd [1 2] 1 3)",
+                "(meta (cd (with-meta (sorted-set 1 2) {:m 1}) 1 3))",
+                "(cd2 (sorted-set [0 0] [0 1]) 0 0)",
+                "(cd3 (sorted-set [0 0] [0 1] [0 2]))",
+            ],
+        );
+        // An operand that computes: the ordinary road.
+        let src = "(defn cd4 [h k] (conj (disj h (inc k)) k))";
+        assert!(!fires(src, "__k-conjdisj"));
+        same_answers(src, &["(cd4 (sorted-set 1 2) 0)"]);
+    }
+
+    #[test]
+    fn vec_concats_answer_alike() {
+        let src = "(defn vc [a b] (vec (concat a b)))
+                   (defn vc0 [] (vec (concat)))
+                   (defn vc3 [v k n] (vec (concat (subvec v 0 k) (range n) nil)))";
+        assert!(fires(src, "__k-vconcat"));
+        same_answers(
+            src,
+            &[
+                "(vc [1 2] '(3))",
+                "(vc nil nil)",
+                "(vc {:a 1} \"xy\")",
+                "(vc 1 [2])",
+                "(vc0)",
+                "(vc3 [1 2 3] 2 3)",
+                "(meta (vc (with-meta [1] {:m 1}) []))",
+            ],
+        );
+    }
+
+    #[test]
+    fn map_str_rows_answer_alike() {
+        let src = "(defn ms [m sep] (mapv (fn [[k v]] (str k sep v \"!\")) m))
+                   (defn ms2 [m] (mapv (fn [[k v]] (str k \" \" (:a v) \" \" (:b v))) m))";
+        assert!(fires(src, "__k-mapvstr"));
+        same_answers(
+            src,
+            &[
+                "(ms {1 2 :x \"y\"} \"=\")",
+                "(ms (sorted-map 2 1 1 2) nil)",
+                "(ms [[1 2] [3 4]] \"-\")",
+                "(ms nil \"-\")",
+                "(ms {} \"-\")",
+                "(ms2 {1 {:a 1 :b \"x\"} 2 nil 3 {}})",
+                "(ms2 {1 5})",
+                "(ms2 (sorted-map 1 {:a [1]}))",
+            ],
+        );
+        // A part the fn computes, a lookup with a default, a `get`:
+        // the ordinary road.
+        for body in ["(str (inc k))", "(str (:a v 0))", "(str k (get v :a))"] {
+            let src = format!("(defn ms3 [m] (mapv (fn [[k v]] {body}) m))");
+            assert!(!fires(&src, "__k-mapvstr"), "{body}");
+            same_answers(&src, &["(ms3 {1 {:a 2}})"]);
+        }
+    }
+
+    #[test]
+    fn map_kv_searches_answer_alike() {
+        let src = "(defn sk [m x] (some (fn [[k v]] (when (= (:s v) x) k)) m))
+                   (defn sk2 [m] (some (fn [[k v]] (when (= \"FG\" (:s v)) k)) m))";
+        assert!(fires(src, "__k-somekv"));
+        same_answers(
+            src,
+            &[
+                "(sk {1 {:s 2} 3 {:s 4}} 4)",
+                "(sk (sorted-map 1 {:s 2} 3 {:s 2}) 2)",
+                "(sk {1 {:s 2}} 9)",
+                "(sk {1 nil 2 {:s nil}} nil)",
+                "(sk {1 5} 5)",
+                "(sk {1 {:s 1}} 1.0)",
+                "(sk [[1 {:s 2}]] 2)",
+                "(sk nil 1)",
+                "(sk2 {1 {:s \"BG\"} 2 {:s \"FG\"}})",
+            ],
+        );
+        // A compared form the fn computes or reads per entry: the
+        // ordinary road.
+        for test in ["(= (:s v) (inc 1))", "(= (:s v) v)", "(= (:s v) k)"] {
+            let src = format!("(defn sk3 [m] (some (fn [[k v]] (when {test} k)) m))");
+            assert!(!fires(&src, "__k-somekv"), "{test}");
+            same_answers(&src, &["(sk3 {1 {:s 2} 2 {:s {:s 2}} 3 {:s 3}})"]);
+        }
     }
 
     #[test]

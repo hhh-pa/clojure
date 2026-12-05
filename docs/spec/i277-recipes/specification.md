@@ -174,6 +174,30 @@ The mutants found four answer bugs, now fixed:
 - **Prefix search.** An entry's destructure now reads `(nth entry j nil)` for each part in order, as the source's destructure does. A short entry gives `nil`, and a type `nth` does not take throws the same error.
 - **Matrix row.** The update dropped the row's items past the loop bound. They now stay as they were.
 
+### Core idioms in AOT builds
+
+The `aot-run` gate compares each case's AOT build with the same revision's interpreter. Several of the interpreter's single-idiom VM fusions had no AOT counterpart, so their programs ran slower compiled than interpreted. On the workstation (instructions), `tree_serialize` tc6 ran at 1.80x and `hanoi` tc6 at 1.44x. CI at 171c measured `job_control` at 1.33x, `makespan` at 1.21x and `combinations` at 1.20x.
+
+The kernel pass now also rewrites these idioms wherever they appear, at the visible-local count of the call. Each idiom becomes a `clojure.core/__k-*` native that runs the VM fusion's own core:
+
+| Idiom | Native | Shared core | Anything else |
+|---|---|---|---|
+| `(dorun (map (fn [x] (print ARG)) coll))`, `ARG` the item or a `str` of it, outer locals and literals | `__k-dprint` | `vm::doseq_print_rows` | — |
+| `(vec (reverse (drop-while p (reverse v))))` | `__k-trim` | `lazy::trim_vector_tail` | the composition, for a non-vector |
+| `(conj (disj h k) v)`, `k` and `v` locals, literals, or vector literals of those | `__k-conjdisj` | `coll::conj_disj_kpos`, `coll::sorted_conj_disj_at` | `disj`, then `conj` |
+| `(vec (concat part…))` | `__k-vconcat` | `coll::vec_concat_owned` | — |
+| `(mapv (fn [[k v]] (str part…)) coll)`, parts the key, the value, `(:kw v)`, outer locals or literals | `__k-mapvstr` | `vm::mapv_map_str_rows` | `(mapv f coll)` for a non-map, or a keyword part over a value that is not a map |
+| `(some (fn [[k v]] (when (= (:kw v) x) k)) coll)`, `x` an outer local or a literal | `__k-somekv` | `vm::some_map_kv_walk` | `(some f coll)` when the walk declines |
+
+Operands that are read once (a `str` part, `k`, `v`, `x`) must read nothing that can throw or change. They then evaluate before the fused work, as the VM fusion reads them, without any visible difference. `__k-conjdisj` and `__k-vconcat` also have owned-argument entries (`OWNED_CORE_ENTRIES`), and the AOT moves a last-use local into them. A heap that a loop holds alone then updates in place, as in the VM.
+
+Making the idioms shared found two VM bugs, now fixed:
+
+- **Doseq print.** The doseq-print fusion printed a bare item `(print x)` with `str` semantics, so `nil` printed nothing and `["a"]` kept its quotes. A bare item now prints through `print` itself.
+- **Map search.** The map-search fusion read its compared form `x` at the call site, but when `x` was the entry's own key or value param, that slot is not bound there yet. `(some (fn [[k v]] (when (= (:s v) v) k)) m)` then made the VM index past its registers and panic. The compared form must now be a literal or a local bound outside the fn (`vm::outer_operand`). Otherwise the ordinary call runs.
+
+The memoized-recursion kernel keyed each call on all its args. A recursion that threads a whole tree, such as `segment_stabbing`'s `st-insert`, hashed the tree on every call, which cost 27% more instructions than 171c on its tc3. Calls now key only on scalars that hash in constant time: nil, booleans, numbers, chars, keywords, and strings up to 64 bytes (`vm::memo_keyable`). Any other arg runs the ordinary body. This holds in the interpreter and in the AOT memo natives alike.
+
 ### Generic replacements for the stripped fusions
 
 The stripped fusions each recognized one program's whole algorithm. Where a common idiom sat under that algorithm, the VM now optimizes the idiom wherever it appears, the way a compiler pass rewrites an AST pattern:

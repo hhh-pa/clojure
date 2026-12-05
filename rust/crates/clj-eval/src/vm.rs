@@ -748,7 +748,7 @@ const MAP_KV_NIL: Value = Value::Nil;
 
 /// One `try_mapv_map_str` part: the key, the value, a `(:kw
 /// v)` lookup, or a hoisted read.
-enum MapvStrPart {
+pub(crate) enum MapvStrPart {
     Key,
     Val,
     Kw(Value),
@@ -758,7 +758,7 @@ enum MapvStrPart {
 /// A mappable map-str (see `try_mapv_map_str`): `(mapv (fn
 /// [[k v]] (str ...)) coll)`. Returns the collection and the
 /// `str` call.
-fn mapv_map_str_shape(call: &DirectCall) -> Option<(&Expr, &DirectCall)> {
+pub(crate) fn mapv_map_str_shape(call: &DirectCall) -> Option<(&Expr, &DirectCall)> {
     let ([pred, coll], Some("mapv")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
     else {
         return None;
@@ -842,37 +842,54 @@ fn mapv_map_str_walk(
     hoisted: &[Value],
     has_kw: bool,
 ) -> Result<Option<Value>, Signal> {
-    if has_kw
-        && m.iter()
-            .any(|(_, v)| !matches!(v, Value::Map(_) | Value::Nil))
-    {
+    if has_kw && !map_vals_lookupable(m) {
         return Ok(None);
     }
     ev.with_native_span(span, |ev| {
-        let mut out = Vec::with_capacity(m.iter().size_hint().0);
-        for (k, v) in m.iter() {
-            let mut s = String::new();
-            for p in parts {
-                let pv: &Value = match p {
-                    MapvStrPart::Key => k,
-                    MapvStrPart::Val => v,
-                    MapvStrPart::Kw(kv) => match v {
-                        Value::Map(vm) => vm.get(kv).unwrap_or(&MAP_KV_NIL),
-                        _ => &MAP_KV_NIL,
-                    },
-                    MapvStrPart::Hoist(i) => &hoisted[*i],
-                };
-                crate::core::str_push(&mut s, ev, pv).map_err(|e| ev.throw(e))?;
-            }
-            out.push(Value::Str(s.into()));
-        }
-        Ok(Some(Value::Vector(Vector::from_vec(out))))
+        mapv_map_str_rows(ev, m, parts, hoisted).map_err(|e| ev.throw(e))
     })
+    .map(Some)
+}
+
+/// Whether every value of `m` answers a keyword lookup without a
+/// call (a map or nil): a `try_mapv_map_str` keyword part reads
+/// only those.
+pub(crate) fn map_vals_lookupable(m: &Map) -> bool {
+    m.iter()
+        .all(|(_, v)| matches!(v, Value::Map(_) | Value::Nil))
+}
+
+/// The `try_mapv_map_str` rows of `m` (see [`mapv_map_str_walk`]):
+/// one string per entry, its parts through the `str` builder.
+pub(crate) fn mapv_map_str_rows(
+    ev: &mut Evaluator,
+    m: &Map,
+    parts: &[MapvStrPart],
+    hoisted: &[Value],
+) -> Result<Value, NativeError> {
+    let mut out = Vec::with_capacity(m.iter().size_hint().0);
+    for (k, v) in m.iter() {
+        let mut s = String::new();
+        for p in parts {
+            let pv: &Value = match p {
+                MapvStrPart::Key => k,
+                MapvStrPart::Val => v,
+                MapvStrPart::Kw(kv) => match v {
+                    Value::Map(vm) => vm.get(kv).unwrap_or(&MAP_KV_NIL),
+                    _ => &MAP_KV_NIL,
+                },
+                MapvStrPart::Hoist(i) => &hoisted[*i],
+            };
+            crate::core::str_push(&mut s, ev, pv)?;
+        }
+        out.push(Value::Str(s.into()));
+    }
+    Ok(Value::Vector(Vector::from_vec(out)))
 }
 
 /// One `try_some_map_kv` walk outcome: a hit key, a miss, or a
 /// decline (the ordinary call).
-enum KvOut {
+pub(crate) enum KvOut {
     Hit(Value),
     Miss,
     Decline,
@@ -880,7 +897,7 @@ enum KvOut {
 
 /// Walk one `try_some_map_kv` map: the first key whose value
 /// equals `x` under the keyword.
-fn some_map_kv_walk(m: &Map, kw: &Value, x: &Value) -> KvOut {
+pub(crate) fn some_map_kv_walk(m: &Map, kw: &Value, x: &Value) -> KvOut {
     for (k, v) in m.iter() {
         let kv: &Value = match v {
             Value::Map(vm) => vm.get(kw).unwrap_or(&MAP_KV_NIL),
@@ -916,7 +933,7 @@ fn some_map_kv_ret(then: &Expr, base: usize) -> Option<()> {
 /// A searchable map-kv (see `try_some_map_kv`): `(some (fn [[k
 /// v]] (when (= (:kw v) x) k)) coll)`. Returns the collection,
 /// the `=` call, the keyword, and the compared form.
-fn some_map_kv_shape(
+pub(crate) fn some_map_kv_shape(
     call: &DirectCall,
     base: usize,
 ) -> Option<(&Expr, &DirectCall, clj_value::Keyword, &Expr)> {
@@ -975,9 +992,17 @@ fn some_map_kv_shape(
     Some((coll, eq, kw, x_expr))
 }
 
+/// A literal or a local bound before visible count `base`: an
+/// operand a fused walk reads once, outside the fn whose params
+/// start at `base` (#277: the key or value param itself is unbound
+/// there).
+pub(crate) fn outer_operand(e: &Expr, base: usize) -> bool {
+    matches!(e, Expr::Literal(_)) || matches!(e, Expr::Local(i) if *i < base)
+}
+
 /// A `(:kw v)` one-arg keyword lookup of local `v`: the keyword
 /// (`None` for any other shape, including a fallback arg).
-fn map_kv_target(e: &Expr, v: usize) -> Option<clj_value::Keyword> {
+pub(crate) fn map_kv_target(e: &Expr, v: usize) -> Option<clj_value::Keyword> {
     let Expr::Invoke { head, args, .. } = e else {
         return None;
     };
@@ -11412,6 +11437,7 @@ impl Compiler {
     fn try_some_map_kv(&mut self, call: &DirectCall) -> Option<Exec> {
         let base = self.visible();
         let (coll, eq, kw, x_expr) = some_map_kv_shape(call, base)?;
+        outer_operand(x_expr, base).then_some(())?;
         let x_ip = self.in_place(x_expr)?;
         let site = site_of(call);
         let sites: Vec<crate::vm_ops::Site> = [call, eq]
@@ -17174,7 +17200,7 @@ fn assoc_conj_shape(call: &DirectCall) -> Option<AssocConj<'_>> {
 
 /// `(conj (disj h k) v)`'s parts: the inner `disj` call and the
 /// set, key, and value forms (`None` for any other shape).
-fn conj_disj_shape(call: &DirectCall) -> Option<(&DirectCall, &Expr, &Expr, &Expr)> {
+pub(crate) fn conj_disj_shape(call: &DirectCall) -> Option<(&DirectCall, &Expr, &Expr, &Expr)> {
     let ([inner, v], Some("conj")) = (&call.args[..], crate::vm_ops::core_name(call)) else {
         return None;
     };

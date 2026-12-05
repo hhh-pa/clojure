@@ -10114,7 +10114,8 @@ fn is_owned_move_op(ns: Option<&str>, name: &str, argc: usize) -> bool {
         (Some("clojure.core"), "assoc") => argc >= 3 && argc % 2 == 1,
         (Some("clojure.core"), "conj" | "into" | "merge" | "dissoc" | "disj") => argc >= 2,
         (Some("clojure.core"), "pop" | "next" | "rest" | "transient" | "persistent!") => argc == 1,
-        (Some("clojure.core"), "assoc-in") => argc == 3,
+        (Some("clojure.core"), "assoc-in" | "__k-conjdisj") => argc == 3,
+        (Some("clojure.core"), "__k-vconcat") => argc >= 1,
         (Some("clojure.core"), "update" | "update-in") => argc >= 3,
         (
             Some("clojure.core"),

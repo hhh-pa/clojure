@@ -2713,6 +2713,8 @@ pub(crate) type OwnedNativeFnPtr =
 /// binary search; kept separate from sequence/transducer entries so non-seq
 /// AOT binaries dead-strip `seqs`/`xform`).
 pub(crate) const OWNED_CORE_ENTRIES: &[(&str, OwnedNativeFnPtr)] = &[
+    ("__k-conjdisj", crate::aot_kern::native_conjdisj_owned),
+    ("__k-vconcat", crate::coll::vec_concat_owned),
     ("assoc", crate::coll::native_assoc_owned),
     ("assoc-in", crate::coll::native_assoc_in_owned),
     ("conj", crate::coll::native_conj_owned),
