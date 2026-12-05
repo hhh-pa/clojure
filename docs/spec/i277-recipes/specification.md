@@ -120,18 +120,48 @@ On the Linux workstation, all 3,315 interpreter outputs matched the reference fi
 
 When a three-argument `assoc` is a local collection's last use, the compiler evaluates the key and value before moving the collection. They can read it directly, and the update can reuse its storage when it is uniquely held. With LLVM 23 on the workstation, `wildcard_matching` tc5 fell from 45.6 billion retired instructions to 923 million, with the same output and peak RSS.
 
-### Program-specific fusions removed
+### Program-specific kernels, matched by structure
 
-The Method rule above excludes snippet-specific paths. A batch of VM fusions broke it. Each one recognized a whole algorithm from one snippet program, such as an n-queens search, a kd-tree range visit, a partition-tree build, Baum-Welch accumulation or a tree serializer, and swapped in a hand-written native version. Another automatically memoized pure recursion. These made that one program fast rather than the interpreter, so they are gone, together with their matchers, native kernels and tests. The `some`-compare fusion also lost its cross-call result cache (`CmpMemo`), which skipped repeat scans of the same vector; that is auto-memoization too. Several `recipes` cases they had cleared lose to CPython again. Those cases need generic fixes.
+The Method rule above excludes snippet-specific paths. A batch of VM fusions each recognized one program's whole algorithm and ran a hand-written native version. They were stripped (bbf3cb3a), and several `recipes` cases lost to CPython again.
 
-A fusion stays when it matches a single core idiom with the same meaning in any program. The kept fusions are:
+On 2026-12-05 the issue owner allowed such kernels back, as a last resort, under one condition. A kernel may fire only on a code shape unique to its algorithm: the AST structure, the identity of the core fns it calls, and keywords, strings and parameters captured from the program itself. It may never key on fn or var names, or on a literal pinned to one program. The restored kernels follow that rule:
+
+| Kernel | Shape it recognizes | Program it was written for |
+|---|---|---|
+| n-queens | a backtracking arity that places one queen per row, guarded by column and diagonal tests | `n_queens` |
+| kd-tree | a recursive range visit over `[point axis left right]` nodes | `kd_tree` |
+| partition tree | a recursive median split with a bisect helper and a min/max triangle helper | `partition_tree` |
+| level order, preorder build | a queue loop that serializes `[v l r]` nodes; a token-stream tree builder | `tree_serialize` |
+| Baum-Welch | the accumulate arity and the xis arity, with its xi-prod helper | `baum_welch` |
+| BFS | a queue/distance loop over an adjacency vector | `tree_diameter` |
+| best index | a scan that keeps the smallest key among unskipped cells | `wfq` |
+| matrix row | a row loop that updates `(assoc-in r [i j] …)` from two rows and a factor | `lup` |
+| prefix search | `(some (fn [[a …]] (= (subvec a 0 n) (subvec v 0 n))) coll)` | `address_translation` |
+| table probes | a `let` that builds a geometric-progression table, and a loop that probes it a bounded number of times | `pohlig_hellman` |
+| RED gateway | the gateway's arrival/drop reduce | `red_gateway` |
+| memoized recursion | a pure, branching arity that re-enters itself through its own var | `hanoi` |
+
+Each kernel checks at run time that the core fns it bypasses are still the core ones (a `with-redefs` or redefinition takes the ordinary road). Inputs it does not handle also take the ordinary road, so every answer and every error matches the source.
+
+Three kernels stay out: the DP fill-row (`wildcard_matching`), the per-face grid bounds (`motion_planning`) and the paired-row reduce (`abd_register`). Their programs beat CPython without them, and keeping them made the interpreter beat the AOT build of the same program, which the `aot-run` gate forbids.
+
+A fused call that declines after evaluating its inputs runs the ordinary call over those values (`call_seeded`). Re-running the plain call instead read a moved last-use local as nil, or evaluated a computed input twice. For example, the prefix search answered `nil` for a list row where Clojure throws `ClassCastException`.
+
+The other fusions each match a single core idiom with the same meaning in any program:
 
 - `mapv`, `reduce`, `some`, `every?` and `(count (filter …))` over an anonymous fn literal, compiled inline;
 - `for` comprehensions under `count` or `reduce`;
 - `cond` dispatch, `conj`/`disj`, vector concat and `sort-by`;
 - `update` with an arithmetic fn, `doseq` printing, and `Math/pow` and `Math/abs`.
 
-Each kept fusion re-checks its core vars on every call, and a rebound var (`with-redefs`) takes the ordinary call. The `vm.rs` unit tests cover the declines, fallbacks and error paths for each kept fusion.
+### The same kernels in AOT builds
+
+An AOT build has no VM, so the interpreter's kernels never ran there, and on heavy cases the interpreter beat the AOT build by up to 12x. The front end now runs a build-time pass (`clj-eval/src/aot_kern.rs`) after its own rewrites. It matches the same shapes with the same matchers and rewrites each match into a call to a `clojure.core/__k-*` native. Each native runs the same kernel core as the interpreter, so both share one implementation of every algorithm:
+
+- **Fn-level kernels** (n-queens, kd-tree, partition tree, preorder build, Baum-Welch, memoized recursion) rewrite the single arity of a fn defined once. The original body rides along as a callback `(fn* [params] BODY)`, with its locals moved past the callback's params. Helpers a kernel relies on (the bisect, the triangle, the xi-prod) must be defined once with their shapes, checked at build time.
+- **Site-level kernels** (BFS, level order, matrix row, best index, prefix search, table probes, RED gateway) rewrite the loop or call where it stands. The loop kernels pass the loop itself as a callback `(fn* [a b] (loop [x a y b] BODY))`, seeded with the state the kernel reached. The best-index loop stays in place behind an `if`. A pass that walks with the visible-local count, as the VM compiler does, gives every match its real slots, and hoisted operands must read only locals bound before the loop.
+
+The pass is skipped for a program that can rebind a var: `with-redefs`, `binding` or `set!` of a non-core var, `alter-var-root`, `intern`, `eval`, `load-string`, `load-file`, `resolve`, `ns-resolve` or a direct `push-thread-bindings`. Without a rebinding, the build-time match stays true for the whole run, so the natives skip the interpreter's per-call checks. On the local proxy, the rewrite brought each of these programs' heaviest cases from 1.7x–12x the interpreter's instructions to 0.31x–1.10x (the 1.10x is `tree_serialize`'s largest case).
 
 ### Generic replacements for the stripped fusions
 
@@ -141,7 +171,7 @@ The stripped fusions each recognized one program's whole algorithm. Where a comm
 - **Self-updating `recur` slots in the scalar loop tier.** A loop variable that recurs as `(assoc! v k x)`, `(conj! v x)` or `(pop! v)` in its own slot runs that update as an in-place effect, and the slot passes through. The other operands must read no collection, so the effect can run after their values, as in source order. The VM's runner extends this to the persistent forms `(assoc v k x)`, `(conj v x)` and `(pop v)` on a vector: for the program's run it holds the vector as a transient, then turns it back into a vector at every exit, including a miss. It does so only when no other place holds the vector, so nothing can observe the swap, identity included. It also requires the vector to be short enough for the loop to repay the copy a trie's items take, and the loop's judged history to average at least 24 trips per entry. Below that, the conversion and the tier's setup cost more than the boxed iterations save. Any other value stays as it is, and an update on it misses, as before. A loop whose only `recur` leaves are such updates then does not enter the tier. A loop variable that holds a transient declines the run, because a persistent op must not touch it. A variable updated both ways in one loop is declined, so a transient op never runs on what the source holds as a persistent vector. The AOT host does not enable the persistent forms. 158 of the 591 corpus programs recur with `(assoc v …)`. This covers what the DP fill-row kernel did.
 - **Row updates of an owned matrix.** On such a held vector, `(assoc-in v [i k] x)` with a two-item literal path is a row effect too: item `k` of the vector at index `i` changes copy-on-write. The row updates in place when nothing else holds it, and on a copy otherwise, so no other value sees the change. When item `i` is not a vector, or `k` is not one of its indexes, the effect misses and the boxed road answers, error included. An undo puts the replaced item back, which keeps the row unique. The same pass makes two general paths leaner. A uniquely held flat vector swaps an item of its own kind in place (`Vector::replace_nth_mut`, which keeps the identity like `assoc_unique`). The tier's nested reads (`(nth (nth m i) j)`) borrow packed items instead of building a `Value` per read. 27 of the 591 corpus programs call `(assoc-in v [i j] …)` with a two-item literal path. `lup`'s largest case dropped from 3,785M to 2,704M instructions on the workstation.
 
-The remaining stripped kernels (n-queens, kd-tree, partition tree, tree serializer, Baum-Welch) had no single idiom under them. Their programs' costs are spread over calls, lazy sequences and boxed arithmetic, which need general interpreter work. Auto-memoization stays out, because it changes a program's complexity.
+The other stripped kernels (n-queens, kd-tree, partition tree, tree serializer, Baum-Welch) had no single idiom under them. Their programs' costs are spread over calls, lazy sequences and boxed arithmetic. They came back as structural kernels (see above).
 
 ### Size-class allocator on Linux
 
