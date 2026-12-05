@@ -863,13 +863,19 @@ fn native_loops_walk_small_and_sorted_maps_by_entry() {
                            (some (fn [[k v]] (when (= v 39) k)) big)
                            (vec (for [[k v] jobs] k))
                            (mapv (fn [e] [(key e) (val e)]) (sorted-map))
-                           (mapv (fn [[k v z]] [k v z]) {:x 1}))";
+                           (mapv (fn [[k v z]] [k v z]) {:x 1}))
+                  (println (count (filter (fn [c] (= c \\a)) \"banana\"))
+                           (mapv (fn [c] (int c)) \"AZ\")
+                           (count (filter (fn [c] (= c \\é)) \"éaé\"))
+                           (some (fn [c] (when (Character/isDigit c) c)) \"ab7c\")
+                           (vec (for [c \"xy\"] (str c c))))";
     let (stdout, stderr, code, _) = build_mode_and_run("map-entries", source, &[]);
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
         (
             "2 nil [1=ST 2=FG 3=BG] [[1 :a] [2 :b] [3 :c]] true [[:a 1] [:c 3]]\n\
-             20540 39 [1 2 3] [] [[:x 1 nil]]\n",
+             20540 39 [1 2 3] [] [[:x 1 nil]]\n\
+             3 [65 90] 2 7 [xx yy]\n",
             "",
             0
         )

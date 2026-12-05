@@ -1493,15 +1493,17 @@ pub fn repack_own_args(id: u32, args: &mut smallvec::SmallVec<[Value; 4]>) {
 }
 
 /// A compiled loop's direct iteration plan (#271 Slice 4c/5k): `(1, count,
-/// 0, 0)` for a persistent vector, subvector, or split vector (items by
-/// index, [`vec_item`]), `(2, count, start, step)` for a long range (items
-/// `start`, `start + step`, …). `None`: the loop takes the general call,
+/// 0, 0)` for a persistent vector, subvector, or split vector, a shaped or
+/// sorted map (#277: entries in seq order), or an ASCII string (#277: one
+/// char per byte) — items by index, [`vec_item`]; `(2, count, start, step)`
+/// for a long range (items `start`, `start + step`, …). `None`: the loop takes the general call,
 /// which walks the seq exactly as `run` does (lazy forcing order included).
 #[must_use]
 pub fn iter_plan(coll: &Value) -> Option<(u8, i64, i64, i64)> {
     match coll {
         Value::Vector(v) => Some((1, i64::try_from(v.len()).ok()?, 0, 0)),
         Value::Map(m) if m.indexed() => Some((1, i64::try_from(m.size()).ok()?, 0, 0)),
+        Value::Str(s) if s.is_ascii() => Some((1, i64::try_from(s.len()).ok()?, 0, 0)),
         Value::Extension(e) => {
             let any = e.as_any();
             if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
@@ -1583,6 +1585,11 @@ pub fn vec_item(v: &Value, i: usize) -> Value {
         Value::Map(m) => m.entry_at(i).map_or(Value::Nil, |(k, v)| {
             clj_value::map_entry(k.clone(), v.clone())
         }),
+        // Planned only when ASCII, so byte `i` is char `i`.
+        Value::Str(s) => s
+            .as_bytes()
+            .get(i)
+            .map_or(Value::Nil, |b| Value::Char(char::from(*b))),
         Value::Extension(e) => {
             let any = e.as_any();
             if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
@@ -2229,6 +2236,12 @@ mod tests {
         assert_eq!(entry(&sorted, 40), None);
         assert_eq!(iter_plan(&trie), None);
         assert_eq!(entry(&trie, 0), None);
+        // ASCII strings loop by byte; any other string walks its seq.
+        let ascii = Value::Str(Arc::from("ab"));
+        assert_eq!(iter_plan(&ascii), Some((1, 2, 0, 0)));
+        assert_eq!(vec_item(&ascii, 1), Value::Char('b'));
+        assert_eq!(vec_item(&ascii, 2), Value::Nil);
+        assert_eq!(iter_plan(&Value::Str(Arc::from("é"))), None);
     }
 
     #[test]
