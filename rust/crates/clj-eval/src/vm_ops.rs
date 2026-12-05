@@ -2201,8 +2201,14 @@ op2!(Add, |a, b| arith(a, b, i64::checked_add, |x, y| x + y));
 op2!(Sub, |a, b| arith(a, b, i64::checked_sub, |x, y| x - y));
 op2!(Mul, |a, b| arith(a, b, i64::checked_mul, |x, y| x * y));
 // A `Double` on either side divides as `f64`, like the native; two
-// longs (exact quotient or ratio) take the native.
-op2!(Div, |a, b| arith(a, b, |_, _| None, |x, y| x / y));
+// longs answer an exact quotient inline (a ratio, `MIN`, or the zero
+// divisor take the native).
+op2!(Div, |a, b| arith(
+    a,
+    b,
+    |x, y| (y != 0 && x != i64::MIN && y != i64::MIN && x % y == 0).then(|| x / y),
+    |x, y| x / y
+));
 cmp2!(Lt, |a, b| compare(a, b, |x, y| x < y, |x, y| x < y));
 cmp2!(Lte, |a, b| compare(a, b, |x, y| x <= y, |x, y| x <= y));
 cmp2!(Gt, |a, b| compare(a, b, |x, y| x > y, |x, y| x > y));
@@ -3226,7 +3232,11 @@ mod tests {
         assert_eq!(Div::apply(&dbl(3.0), &int(2)), Some(dbl(1.5)));
         assert_eq!(Div::apply(&int(3), &dbl(2.0)), Some(dbl(1.5)));
         assert_eq!(Div::apply(&dbl(1.0), &dbl(0.0)), Some(dbl(f64::INFINITY)));
+        assert_eq!(Div::apply(&int(6), &int(-2)), Some(int(-3)));
         assert_eq!(Div::apply(&int(3), &int(2)), None);
+        assert_eq!(Div::apply(&int(3), &int(0)), None);
+        assert_eq!(Div::apply(&int(i64::MIN), &int(-1)), None);
+        assert_eq!(Div::apply(&int(4), &int(i64::MIN)), None);
         assert_eq!(Div::apply(&Value::Nil, &int(2)), None);
         // Compiled `/` sites answer exactly like the native, longs
         // (exact quotients, ratios, the zero divisor) included.

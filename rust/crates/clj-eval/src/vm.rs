@@ -2232,6 +2232,41 @@ fn update_arith_apply(
     crate::coll::assoc3(ev, m, k, new).map_err(|e| ev.throw(e))
 }
 
+/// Apply one fused `(update-in coll [k ...] f [x])` (see
+/// `try_update_in_arith`): like the native's recursion, each level's
+/// child comes out of its owned parent and goes back by `assoc`; the
+/// leaf's old value goes through a native arithmetic `f` inline, else
+/// the general call.
+fn update_in_arith_apply(
+    ev: &mut Evaluator,
+    mut m: Value,
+    ks: &[Value],
+    fv: &Value,
+    x: Option<Value>,
+) -> Result<Value, Signal> {
+    let (k, rest) = ks.split_first().expect("a non-empty literal path");
+    let old = crate::coll::take_lookup(ev, &mut m, k).map_err(|e| ev.throw(e))?;
+    let new = if rest.is_empty() {
+        let fast = match (&old, crate::ext::as_native(fv), &x) {
+            (Some(o), Some(n), Some(x)) => fast_arith2(n.fast, o, x),
+            (Some(o), Some(n), None) => fast_arith1(n.fast, o),
+            _ => None,
+        };
+        match fast {
+            Some(v) => v,
+            None => {
+                let mut cargs: SmallVec<[Value; 4]> = SmallVec::new();
+                cargs.push(old.unwrap_or(Value::Nil));
+                cargs.extend(x);
+                ev.call_owned(fv, cargs)?
+            }
+        }
+    } else {
+        update_in_arith_apply(ev, old.unwrap_or(Value::Nil), rest, fv, x)?
+    };
+    crate::coll::assoc3(ev, m, k, new).map_err(|e| ev.throw(e))
+}
+
 fn fast_arith2(op: FastArith, a: &Value, b: &Value) -> Option<Value> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Evaluator::fast_int2(op, *x, *y),
@@ -4216,6 +4251,9 @@ impl Compiler {
         if let Some(code) = self.try_update_arith(call) {
             return Some(code);
         }
+        if let Some(code) = self.try_update_in_arith(call) {
+            return Some(code);
+        }
         None
     }
 
@@ -5120,6 +5158,57 @@ impl Compiler {
                 m = m_op.eval(ev, f)?;
             }
             ev.with_native_span(span, |ev| update_arith_apply(ev, m, &k, &fv, x))
+        }))
+    }
+
+    /// Fuse `(update-in coll [k ...] f)` and `(update-in coll [k ...] f
+    /// x)` over a short vector-literal path (#277): the keys evaluate as
+    /// operands (no path vector built or stepped), each level takes its
+    /// child out of an owned parent (unique nests update in place), and
+    /// a native arithmetic `f` applies inline at the leaf, else the
+    /// general call. Evaluation order is the call's (see
+    /// `try_update_arith`); a rebound `update-in` runs the ordinary call.
+    fn try_update_in_arith(&mut self, call: &DirectCall) -> Option<Exec> {
+        let ([coll, Expr::VecLit(path, None), f, rest @ ..], Some("update-in")) =
+            (call.args.as_slice(), crate::vm_ops::core_name(call))
+        else {
+            return None;
+        };
+        if path.is_empty() || path.len() > 4 || rest.len() > 1 {
+            return None;
+        }
+        let site = crate::vm_ops::Site::new(site_of(call));
+        let span = call.span;
+        let fallback = self.compile_direct_plain(call);
+        let mark = self.mark();
+        let m_op = self.operand(coll, true);
+        let k_ops: Vec<Operand> = path.iter().map(|k| self.operand(k, true)).collect();
+        let f_op = self.operand(f, true);
+        let x_op = rest.first().map(|x| self.operand(x, true));
+        self.reset(mark);
+        Some(Box::new(move |ev, f| {
+            if !site.valid(ev) {
+                return fallback(ev, f);
+            }
+            let computed_first = matches!(m_op, Operand::Exec(_));
+            let mut m = if computed_first {
+                m_op.eval(ev, f)?
+            } else {
+                Value::Nil
+            };
+            let mut ks: SmallVec<[Value; 4]> = SmallVec::new();
+            for k in &k_ops {
+                ks.push(k.eval(ev, f)?);
+            }
+            let fv = f_op.eval(ev, f)?;
+            let x = match &x_op {
+                Some(x) => Some(x.eval(ev, f)?),
+                None => None,
+            };
+            if !computed_first {
+                m = m_op.eval(ev, f)?;
+            }
+            ev.with_native_span(span, |ev| update_in_arith_apply(ev, m, &ks, &fv, x))
         }))
     }
 
@@ -9039,6 +9128,36 @@ mod tests {
             "(= (let [n (atom 0)] (update [(do (swap! n inc) 1)] 0 + (do (swap! n inc) 10)) @n) 2)",
             "(= (loop [j 0 cp [1 2 3 4 5 6]] (if (>= j 5) cp (recur (inc j) (update cp (inc j) + (nth cp j))))) [1 3 6 10 15 21])",
             "(= (let [n (atom [])] (update (do (swap! n conj :m) [1]) (do (swap! n conj :k) 0) + (do (swap! n conj :x) 10)) @n) [:m :k :x])",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_in_arith_walks_literal_paths() {
+        // `(update-in coll [k ...] f [x])` over a literal path steps
+        // each level in place and applies native arithmetic inline;
+        // everything else answers exactly like the native.
+        let mut eval = crate::boot();
+        for src in [
+            "(= (update-in {:a [[0 0] [0 0]]} [:a 1 0] + 5) {:a [[0 0] [5 0]]})",
+            "(= (update-in {:a [1 2]} [:a 0] inc) {:a [2 2]})",
+            "(= (update-in {:d [1.0]} [:d 0] + 0.5) {:d [1.5]})",
+            "(= (update-in {:a {:b [1]}} [:a :b] conj 2) {:a {:b [1 2]}})",
+            "(= (update-in {:a 1} [:a] (fn [x] (* x 10))) {:a 10})",
+            "(= (update-in {} [:a :b] (fnil + 0) 3) {:a {:b 3}})",
+            "(= (try (update-in {:a {}} [:a :b] + 1) (catch NullPointerException _ :err)) :err)",
+            "(= (try (update-in [[9223372036854775807]] [0 0] + 1) (catch ArithmeticException _ :err)) :err)",
+            "(= (with-redefs [update-in (fn [& _] :v)] (update-in {} [:a] inc)) :v)",
+            "(= (let [n (atom [])] (update-in (do (swap! n conj :m) {:a 1}) [(do (swap! n conj :k) :a)] + (do (swap! n conj :x) 10)) @n) [:m :k :x])",
+            "(= (reduce (fn [m j] (update-in m [:a (mod j 2)] + j)) {:a [0 0]} (range 5)) {:a [6 4]})",
+            "(= (update-in {:a {:b {:c {:d {:e 1}}}}} [:a :b :c :d :e] inc) {:a {:b {:c {:d {:e 2}}}}})",
+            "(= (update-in {:a 1} [:a] + 1 2) {:a 4})",
+            "(= (let [p [:a]] (update-in {:a 1} p inc)) {:a 2})",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
