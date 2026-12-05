@@ -878,12 +878,12 @@ fn native_prn(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError
 
 /// Print one prebuilt line (`print`, human-readable, no newline).
 pub(crate) fn print_str(eval: &mut Evaluator, line: &str) -> Result<(), NativeError> {
-    print_impl(
-        eval,
-        std::slice::from_ref(&Value::Str(Arc::from(line))),
-        Some(false),
-        false,
-    )?;
+    print_value(eval, &Value::Str(Arc::from(line)))
+}
+
+/// `(print v)`: one value, as `print` renders it.
+pub(crate) fn print_value(eval: &mut Evaluator, v: &Value) -> Result<(), NativeError> {
+    print_impl(eval, std::slice::from_ref(v), Some(false), false)?;
     Ok(())
 }
 

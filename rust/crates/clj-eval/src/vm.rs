@@ -6380,7 +6380,9 @@ enum DoseqPart {
 /// A printable doseq (see `try_doseq_print`): `(dorun (map
 /// (fn [x] (print arg)) coll))`. Returns the collection, the
 /// print call, and the printed arg.
-fn doseq_print_shape(call: &DirectCall) -> Option<(&Expr, &DirectCall, &DirectCall, &Expr)> {
+pub(crate) fn doseq_print_shape(
+    call: &DirectCall,
+) -> Option<(&Expr, &DirectCall, &DirectCall, &Expr)> {
     let ([for_form], Some("dorun")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
         return None;
     };
@@ -6471,15 +6473,18 @@ fn doseq_hov(f: &Frame<'_>, parts: &[DoseqPart]) -> Vec<Option<Value>> {
     hov
 }
 
-/// Print one `try_doseq_print` row: the parts through the `str`
-/// builder (an empty part list still walks, printing nothing).
+/// Print one `try_doseq_print` row: a bare item (`(print x)`)
+/// as `print` renders it, else the `str` of the parts (`None`
+/// is the item).
 fn doseq_push_row(
     ev: &mut Evaluator,
     line: &mut String,
-    hov: &[Option<Value>],
+    hov: Option<&[Option<Value>]>,
     head: &Value,
-    do_print: bool,
 ) -> Result<(), Signal> {
+    let Some(hov) = hov else {
+        return crate::io::print_value(ev, head).map_err(|e| ev.throw(e));
+    };
     line.clear();
     for pv in hov {
         let v = match pv {
@@ -6488,46 +6493,38 @@ fn doseq_push_row(
         };
         crate::core::str_push(line, ev, v).map_err(|e| ev.throw(e))?;
     }
-    if do_print {
-        crate::io::print_str(ev, line).map_err(|e| ev.throw(e))?;
-    }
-    Ok(())
+    crate::io::print_str(ev, line).map_err(|e| ev.throw(e))
 }
 
-/// One `try_doseq_print` walk: each row printed (vectors read
-/// direct, seqs stepped).
-fn doseq_print_walk(
+/// One printable doseq's walk (`try_doseq_print`, the AOT
+/// `__k-dprint`): each row printed in order (vectors read
+/// direct, seqs stepped). `hov` is the `str` parts' values
+/// (`None` a bare item).
+pub(crate) fn doseq_print_rows(
     ev: &mut Evaluator,
-    span: Span,
     coll: Value,
-    parts: &[DoseqPart],
-    hov: &[Option<Value>],
+    hov: Option<&[Option<Value>]>,
 ) -> Result<Value, Signal> {
-    ev.with_native_span(span, |ev| {
-        use crate::seqs::{Walk, walk_seq};
-        let mut line = String::new();
-        let do_print = !parts.is_empty();
-        if let Value::Vector(v) = &coll {
-            let len = v.len();
-            let mut i = 0;
-            while i < len {
-                let step = v.read_at(i, |entry| {
-                    Some(doseq_push_row(ev, &mut line, hov, entry, do_print))
-                });
-                // `i < len`, so the read always lands.
-                step.unwrap_or(Ok(()))?;
-                i += 1;
-            }
-        } else {
-            use crate::ns::signal_to_native;
-            walk_seq(ev, coll, |ev, head| {
-                doseq_push_row(ev, &mut line, hov, head, do_print).map_err(signal_to_native)?;
-                Ok(Walk::Continue)
-            })
-            .map_err(|e| ev.throw(e))?;
+    use crate::seqs::{Walk, walk_seq};
+    let mut line = String::new();
+    if let Value::Vector(v) = &coll {
+        let len = v.len();
+        let mut i = 0;
+        while i < len {
+            let step = v.read_at(i, |entry| Some(doseq_push_row(ev, &mut line, hov, entry)));
+            // `i < len`, so the read always lands.
+            step.unwrap_or(Ok(()))?;
+            i += 1;
         }
-        Ok(Value::Nil)
-    })
+    } else {
+        use crate::ns::signal_to_native;
+        walk_seq(ev, coll, |ev, head| {
+            doseq_push_row(ev, &mut line, hov, head).map_err(signal_to_native)?;
+            Ok(Walk::Continue)
+        })
+        .map_err(|e| ev.throw(e))?;
+    }
+    Ok(Value::Nil)
 }
 
 /// A walk's estimated item count (O(1), never forcing): counted
@@ -8400,11 +8397,10 @@ fn memo_rec_probe(
     let code = crate::ext::as_closure(&root).map(|c| Arc::clone(&c.arities));
     let mut key: SmallVec<[Value; 8]> = SmallVec::new();
     for v in f.regs.iter().take(nargs) {
-        let v = v.clone();
-        if matches!(v, Value::Transient(_)) {
+        if !memo_keyable(v) {
             return MemoProbe::Ordinary;
         }
-        key.push(v);
+        key.push(v.clone());
     }
     let mut m = memo.lock().unwrap_or_else(|e| e.into_inner());
     // `code` is Some (non-closures returned above), so only the
@@ -8421,6 +8417,25 @@ fn memo_rec_probe(
         MemoProbe::Hit(hit.clone())
     } else {
         MemoProbe::Miss(Box::new(key))
+    }
+}
+
+/// Whether a memoized recursion may key a call on `v`: a scalar
+/// that hashes in constant time (a string up to 64 bytes). Any
+/// other arg (a collection, a transient, a big number) keeps the
+/// call ordinary: hashing it on every call can cost more than the
+/// recursion saves, as in a fn that threads a whole tree through
+/// its calls.
+pub(crate) fn memo_keyable(v: &Value) -> bool {
+    match v {
+        Value::Nil
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Double(_)
+        | Value::Char(_)
+        | Value::Keyword(_) => true,
+        Value::Str(s) => s.len() <= 64,
+        _ => false,
     }
 }
 
@@ -12046,6 +12061,7 @@ impl Compiler {
         let (coll, map, print, arg) = doseq_print_shape(call)?;
         let base = self.visible();
         let (parts, str_call) = doseq_print_parts(self, arg, base)?;
+        let by_str = str_call.is_some();
         let mut site_calls: Vec<&DirectCall> = vec![call, map, print];
         if let Some(str) = str_call {
             site_calls.push(str);
@@ -12066,7 +12082,8 @@ impl Compiler {
             }
             let coll = input.eval(ev, f)?;
             let hov = doseq_hov(f, &parts);
-            doseq_print_walk(ev, span, coll, &parts, &hov)
+            let hov = by_str.then_some(hov.as_slice());
+            ev.with_native_span(span, |ev| doseq_print_rows(ev, coll, hov))
         }))
     }
 
@@ -17117,7 +17134,9 @@ fn is_method_dispatch(eval: &mut Evaluator, var: &Var) -> bool {
 
 /// A suffix trim expressed as two reversals. The callable and input
 /// reads must leave the four native sites' evaluation order intact.
-fn trim_vector_tail_shape(call: &DirectCall) -> Option<(&Expr, &Expr, [&DirectCall; 4])> {
+pub(crate) fn trim_vector_tail_shape(
+    call: &DirectCall,
+) -> Option<(&Expr, &Expr, [&DirectCall; 4])> {
     let ([arg], Some("vec")) = (call.args.as_slice(), crate::vm_ops::core_name(call)) else {
         return None;
     };
@@ -20744,6 +20763,11 @@ mod tests {
         for src in [
             "(= (do (defn mfibd [n & {:keys [k] :or {k 0}}] (if (< n 2) (+ n k) (+ (mfibd (- n 1)) (mfibd (- n 2))))) (mfibd 10)) 55)",
             "(= (do (defn mf [n] (if (< n 2) n (+ (mf (- n 1)) (mf (- n 2))))) (def redop +) (with-redefs [+ (fn [a b] (redop a b))] (mf 10))) 55)",
+            // A collection or a long string arg keys no memo: the
+            // calls run ordinary, answering alike.
+            "(= (do (defn mtv [t n] (if (< n 2) (count t) (+ (mtv t (- n 1)) (mtv t (- n 2))))) (mtv [1 2 3] 15)) 2961)",
+            "(= (do (defn mls [s n] (if (< n 2) (count s) (+ (mls s (- n 1)) (mls s (- n 2))))) (mls (apply str (repeat 70 \"x\")) 15)) 69090)",
+            "(= (do (defn mss [s n] (if (< n 2) (count s) (+ (mss s (- n 1)) (mss s (- n 2))))) (mss \"abc\" 15)) 2961)",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
@@ -22330,6 +22354,9 @@ mod tests {
             "(do (defn dq5 [n] (doseq [x (range n)] (print (str x \",\")))) (= (dq5 3) nil))",
             "(do (defn dq6 [m] (doseq [x m] (print (str (first x) (second x))))) (= (dq6 {:a 1}) nil))",
             "(do (defn dq7 [xs] (doseq [x xs] (print (str x)))) (def dqlog (atom [])) (with-redefs [print (fn [& xs] (swap! dqlog into xs))] (dq7 [1 2])) (= @dqlog [\"1\" \"2\"]))",
+            // A bare item prints as `print` renders it, not as `str`.
+            "(do (defn dq8 [xs] (doseq [x xs] (print x))) (= (with-out-str (dq8 [nil [\"a\"] \\c])) \"nil[a]c\"))",
+            "(do (defn dq9 [xs s] (doseq [x xs] (print (str x s)))) (= (with-out-str (dq9 [nil [\"a\"]] 1)) \"1[\\\"a\\\"]1\"))",
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),

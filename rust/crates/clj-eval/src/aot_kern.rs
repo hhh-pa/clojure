@@ -54,6 +54,7 @@ use crate::vm::{
     redgw_exec, redgw_static_match, some_prefix_shape, table_probe_exact, table_probe_scan,
     ts_build_run, ts_build_shape, ts_drain, ts_shape,
 };
+use crate::vm::{doseq_print_rows, doseq_print_shape, trim_vector_tail_shape};
 
 /// The kernel entry points, installed in `clojure.core` (full and
 /// Lite boots alike).
@@ -77,6 +78,8 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-prefix", native_prefix),
     ("__k-bwacc", native_bwacc),
     ("__k-bwxis", native_bwxis),
+    ("__k-dprint", native_dprint),
+    ("__k-trim", native_trim),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -856,8 +859,8 @@ thread_local! {
 /// A memo key: the call's args.
 type MemoKey = SmallVec<[Value; 8]>;
 
-/// A memo call's site id and key (`None`: a transient arg, which
-/// never memoizes, like the interpreter's probe).
+/// A memo call's site id and key (`None`: an arg the interpreter's
+/// probe never keys on, see `vm::memo_keyable`).
 fn memo_key(args: &[Value]) -> Result<(i64, Option<MemoKey>), NativeError> {
     let [Value::Int(id), key @ ..] = args else {
         return Err(NativeError::new(
@@ -865,7 +868,7 @@ fn memo_key(args: &[Value]) -> Result<(i64, Option<MemoKey>), NativeError> {
             "__k-memo: no site id".into(),
         ));
     };
-    if key.iter().any(|v| matches!(v, Value::Transient(_))) {
+    if !key.iter().all(crate::vm::memo_keyable) {
         return Ok((*id, None));
     }
     Ok((*id, Some(key.iter().cloned().collect())))
@@ -1391,7 +1394,7 @@ fn native_kd(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
 /// kernel call (see [`bfs_rewrite`]).
 fn loop_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     let Expr::Loop { bindings, body } = e else {
-        return prefix_rewrite(eval, e, vis);
+        return prefix_rewrite(eval, e, vis).or_else(|| idiom_rewrite(eval, e, vis));
     };
     if let Ok(two) = <&[(Pattern, Expr); 2]>::try_from(bindings.as_slice()) {
         let out = bfs_rewrite(eval, two, body, vis)
@@ -1921,6 +1924,127 @@ fn native_bwxis(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError
         body: KernBody::Fn(callback.clone()),
     };
     bw_xis_run(ev, &ctx, al, be, a, b, obs).map_err(crate::ns::signal_to_native)
+}
+
+// ---- core idioms ----------------------------------------------------
+
+/// A core-idiom call the interpreter fuses (its VM compiler's
+/// `try_doseq_print` and `try_trim_vector_tail`), rewritten to the
+/// same native road at visible count `vis`.
+fn idiom_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
+    let Expr::DirectNative(call) = e else {
+        return None;
+    };
+    dprint_rewrite(eval, call, vis).or_else(|| trim_rewrite(eval, call))
+}
+
+/// `(__k-dprint COLL MASK PARTS)` for a printable doseq `(dorun
+/// (map (fn [x] (print ARG)) COLL))` (see `vm::doseq_print_shape`):
+/// `ARG` is the item itself (`MASK` nil) or a `str` of the item,
+/// locals bound outside the fn and literals (`MASK` one boolean per
+/// part, true for the item).
+fn dprint_rewrite(
+    eval: &mut Evaluator,
+    call: &crate::expr::DirectCall,
+    vis: usize,
+) -> Option<Expr> {
+    let (coll, _, _, arg) = doseq_print_shape(call)?;
+    let (mask, parts) = dprint_parts(arg, vis)?;
+    let mut out = template_body(
+        eval,
+        "(fn* [] (clojure.core/__k-dprint :coll :mask :parts))",
+    )?;
+    splice_with(
+        &mut out,
+        &[
+            ("coll", coll.clone()),
+            ("mask", Expr::Literal(mask)),
+            ("parts", parts),
+        ],
+    );
+    Some(out)
+}
+
+/// A printable doseq's arg (`x` at slot `vis`): the mask and the
+/// parts vector (see [`dprint_rewrite`]).
+fn dprint_parts(arg: &Expr, vis: usize) -> Option<(Value, Expr)> {
+    if matches!(arg, Expr::Local(i) if *i == vis) {
+        return Some((Value::Nil, Expr::Literal(Value::Nil)));
+    }
+    let Expr::DirectNative(str_call) = arg else {
+        return None;
+    };
+    (crate::vm_ops::core_name(str_call) == Some("str")).then_some(())?;
+    let mut mask = Vec::with_capacity(str_call.args.len());
+    let mut parts = Vec::with_capacity(str_call.args.len());
+    for p in &str_call.args {
+        let item = matches!(p, Expr::Local(i) if *i == vis);
+        let outer = matches!(p, Expr::Local(i) if *i < vis) || matches!(p, Expr::Literal(_));
+        (item || outer).then_some(())?;
+        mask.push(Value::Bool(item));
+        parts.push(if item {
+            Expr::Literal(Value::Nil)
+        } else {
+            p.clone()
+        });
+    }
+    Some((
+        Value::Vector(Vector::from_vec(mask)),
+        Expr::VecLit(parts, None),
+    ))
+}
+
+/// `(__k-dprint coll mask parts)`: each item of `coll` printed in
+/// order, as the bare item (`mask` nil) or the `str` of `parts`
+/// with the item where `mask` is true (`vm::doseq_print_rows`).
+fn native_dprint(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [coll, mask, parts] = args else {
+        return Err(NativeError::arity("clojure.core/__k-dprint", args.len()));
+    };
+    let hov: Option<Vec<Option<Value>>> = match (mask, parts) {
+        (Value::Vector(mask), Value::Vector(parts)) => Some(
+            mask.iter()
+                .zip(parts.iter())
+                .map(|(m, p)| (!m.is_truthy()).then_some(p))
+                .collect(),
+        ),
+        _ => None,
+    };
+    doseq_print_rows(ev, coll.clone(), hov.as_deref()).map_err(crate::ns::signal_to_native)
+}
+
+/// `(__k-trim P V (fn* [] ORIGINAL))` for a suffix trim `(vec
+/// (reverse (drop-while P (reverse V))))` (see
+/// `vm::trim_vector_tail_shape`).
+fn trim_rewrite(eval: &mut Evaluator, call: &crate::expr::DirectCall) -> Option<Expr> {
+    let (pred, input, _) = trim_vector_tail_shape(call)?;
+    let mut out = template_body(
+        eval,
+        "(fn* [] (clojure.core/__k-trim :p :v (fn* [] :orig)))",
+    )?;
+    splice_with(
+        &mut out,
+        &[
+            ("p", pred.clone()),
+            ("v", input.clone()),
+            ("orig", Expr::DirectNative(Box::new(call.clone()))),
+        ],
+    );
+    Some(out)
+}
+
+/// `(__k-trim p v callback)`: a vector `v` trimmed from its end
+/// while `p` holds (`lazy::trim_vector_tail`); anything else runs
+/// the ordinary composition.
+fn native_trim(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let [p, v, callback] = args else {
+        return Err(NativeError::arity("clojure.core/__k-trim", args.len()));
+    };
+    let out = match v {
+        Value::Vector(v) => crate::lazy::trim_vector_tail(ev, p, v).map(Value::Vector),
+        _ => ev.call(callback, &[]),
+    };
+    out.map_err(crate::ns::signal_to_native)
 }
 
 #[cfg(test)]
@@ -3458,6 +3582,71 @@ mod tests {
                 "(hit [[(first {4 5}) 0]] [4 5] 2)",
                 "(hit [[[4 5] 0]] (subvec [4 5 9] 0 2) 2)",
                 "(hit [[[4 5] 0]] (subvec [4 5 9] 0 1) 2)",
+            ],
+        );
+    }
+
+    #[test]
+    fn printable_doseqs_print_alike() {
+        let src = "(defn dp1 [xs] (doseq [x xs] (print x)))
+                   (defn dp2 [xs s] (doseq [x xs] (print (str \"<\" x s \">\"))))
+                   (defn dp3 [xs] (doseq [x xs] (print (str))))";
+        assert!(fires(src, "__k-dprint"));
+        same_answers(
+            src,
+            &[
+                "(with-out-str (dp1 [nil [\"a\"] \"b\" \\c 1.5]))",
+                "(with-out-str (dp1 '(1 (2) \"x\")))",
+                "(with-out-str (dp2 [nil [\"a\"] 1] \"!\"))",
+                "(with-out-str (dp2 (range 3) nil))",
+                "(with-out-str (dp2 {:a 1} 0))",
+                "(with-out-str (dp3 [1 2]))",
+                "(dp1 5)",
+                "(dp2 [1] (Object.))",
+            ],
+        );
+        // A part read per item, an arg that is no `str`, a part the
+        // fn computes: the ordinary road.
+        for body in [
+            "(print (inc x))",
+            "(print [x])",
+            "(print (str (inc x)))",
+            "(let [y x] (print y))",
+        ] {
+            let src = format!("(defn dp4 [xs] (doseq [x xs] {body}))");
+            assert!(!fires(&src, "__k-dprint"), "{body}");
+            same_answers(&src, &["(with-out-str (dp4 [1 2]))"]);
+        }
+    }
+
+    #[test]
+    fn suffix_trims_answer_alike() {
+        let src = "(defn tr [v p] (vec (reverse (drop-while p (reverse v)))))
+                   (defn tr2 [v] (vec (reverse (drop-while #(= % \"#\") (reverse v)))))";
+        assert!(fires(src, "__k-trim"));
+        same_answers(
+            src,
+            &[
+                "(tr2 [\"1\" \"#\" \"2\" \"#\" \"#\"])",
+                "(tr2 [])",
+                "(tr2 '(\"1\" \"#\"))",
+                "(tr2 nil)",
+                "(tr [1 2 nil] nil?)",
+                "(tr [1 2] 5)",
+                "(tr [1 :a] (fn [x] (inc x)))",
+                "(meta (tr (with-meta [1] {:m 1}) nil?))",
+                "(tr 5 nil?)",
+            ],
+        );
+    }
+
+    #[test]
+    fn idiom_natives_check_their_arity() {
+        same_answers(
+            "",
+            &[
+                "(clojure.core/__k-dprint [1])",
+                "(clojure.core/__k-trim nil? [1])",
             ],
         );
     }
