@@ -2061,6 +2061,12 @@ impl Vector {
     pub fn id(&self) -> u64 {
         self.0.id
     }
+
+    /// Whether this handle is the only one (no clone shares it).
+    #[must_use]
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1 && Arc::weak_count(&self.0) == 0
+    }
 }
 
 /// The item count of a vector storage.

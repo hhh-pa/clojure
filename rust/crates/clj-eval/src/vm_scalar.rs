@@ -516,6 +516,11 @@ enum ExitI {
 pub(crate) struct ScalarLoop {
     /// Per loop target: whether its value lives in a slot.
     scalar: Box<[bool]>,
+    /// Per loop target: whether the runner holds it as an owned
+    /// transient (see [`own_vectors`]); whether some `recur` leaf runs
+    /// without such an update.
+    owned: Box<[bool]>,
+    plain: bool,
     /// The slot file at entry: constants in place, zeros elsewhere.
     init: Box<[Sv]>,
     code: Box<[Ins]>,
@@ -1086,6 +1091,11 @@ fn exec<'v, const COUNT: bool, const LOGS: bool>(
 /// iteration that missed, for the boxed tiers to resume.
 #[inline(never)]
 fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]) -> Option<Value> {
+    // A program that recurs only through owned updates runs only when
+    // they may convert (the boxed tiers are cheaper for short loops).
+    if !sc.plain && !own_worth(sc) {
+        return None;
+    }
     let mut buf: SmallVec<[Sv; 16]> = SmallVec::from_slice(&sc.init);
     let s: &mut [Sv] = &mut buf;
     for (p, r) in targets.iter().enumerate() {
@@ -1097,7 +1107,9 @@ fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]
     if !may_enter(ev, sc) {
         return None;
     }
+    let swapped = own_vectors(f, sc, targets)?;
     let out = run_program(ev, f, sc, s);
+    let out = release_vectors(f, &swapped, out);
     if out.is_none() {
         for (p, r) in targets.iter().enumerate() {
             if sc.scalar[p] {
@@ -1106,6 +1118,95 @@ fn run(ev: &mut Evaluator, f: &mut Frame<'_>, sc: &ScalarLoop, targets: &[usize]
         }
     }
     out
+}
+
+/// Hold each owned loop variable (see [`Host::owned_vectors`]) that is
+/// a vector no other place holds (nothing can then observe the swap,
+/// identity included), and short enough for the loop's usual trips to
+/// repay the copy a trie's items take, as a transient over its items,
+/// so its persistent updates run in place. Any other value stays: an
+/// update on it misses, which the boxed road answers. `None` (nothing
+/// changed) when one holds a transient, which a persistent op must
+/// not touch; else the registers swapped.
+fn own_vectors(
+    f: &mut Frame<'_>,
+    sc: &ScalarLoop,
+    targets: &[usize],
+) -> Option<SmallVec<[usize; 4]>> {
+    let owned = sc
+        .owned
+        .iter()
+        .zip(targets)
+        .filter(|(o, _)| **o)
+        .map(|(_, r)| *r);
+    let worth = own_worth(sc);
+    let span = OWN_SPAN + OWN_PER_TRIP * own_trips(sc) as usize;
+    let mut swapped = SmallVec::new();
+    for r in owned {
+        match &f.regs[r] {
+            Value::Transient(_) => return None,
+            Value::Vector(v) if worth && v.is_unique() && v.len() <= span => swapped.push(r),
+            _ => {}
+        }
+    }
+    for r in &swapped {
+        if let Value::Vector(v) = std::mem::replace(&mut f.regs[*r], Value::Nil) {
+            let meta = v.meta().cloned();
+            let tv = clj_value::TransientVector::from_vector_owned(v);
+            let t = clj_value::Transient::with_meta(clj_value::TransientKind::Vector(tv), meta);
+            f.regs[*r] = Value::Transient(t);
+        }
+    }
+    Some(swapped)
+}
+
+/// Vectors an owned loop variable may hold beyond [`OWN_PER_TRIP`] per
+/// usual trip (a trie's items copy in and out once per entry).
+const OWN_SPAN: usize = 1024;
+const OWN_PER_TRIP: usize = 32;
+
+/// The usual trips per entry a loop needs before its owned variables
+/// convert: the conversion and the tier's setup cost about as much as
+/// that many boxed iterations save.
+const OWN_MIN_TRIPS: u32 = 24;
+
+/// The loop's average trips per entry so far (judged entries and the
+/// boxed history, see [`judge`]).
+fn own_trips(sc: &ScalarLoop) -> u32 {
+    sc.iters.load(Ordering::Relaxed) / sc.entries.load(Ordering::Relaxed).max(1)
+}
+
+/// Whether the loop's owned variables may convert: no history yet, or
+/// [`OWN_MIN_TRIPS`] per entry.
+fn own_worth(sc: &ScalarLoop) -> bool {
+    sc.entries.load(Ordering::Relaxed) == 0 || own_trips(sc) >= OWN_MIN_TRIPS
+}
+
+/// Turn the `swapped` registers back into the vectors they stand for
+/// (see [`own_vectors`]), the loop's value included when it is one.
+fn release_vectors(f: &mut Frame<'_>, swapped: &[usize], out: Option<Value>) -> Option<Value> {
+    let mut out = out;
+    for r in swapped {
+        let held = &mut f.regs[*r];
+        if let Value::Transient(t) = held {
+            let t = t.clone();
+            let same = matches!(&out, Some(Value::Transient(x)) if x.same_cell(&t));
+            let v = owned_vector(t);
+            if same {
+                out = Some(v.clone());
+            }
+            *held = v;
+        }
+    }
+    out
+}
+
+/// The vector an owned transient (see [`own_vectors`]) stands for
+/// (nothing else reaches it, so it is live and holds a vector).
+fn owned_vector(t: clj_value::Transient) -> Value {
+    let meta = t.source_meta().cloned();
+    let frozen = vector(&mut t.lock()).and_then(|tv| tv.persistent().ok());
+    frozen.map_or(Value::Transient(t), |v| Value::Vector(v.with_meta(meta)))
 }
 
 /// Run the program over a loaded slot file; a miss undoes the
@@ -1955,6 +2056,8 @@ impl<'a> Lower<'a> {
         let logs = !self.effs.is_empty() && mark_unlogged(&mut self.code);
         Some(ScalarLoop {
             scalar: self.scalar.into(),
+            owned: Box::default(),
+            plain: true,
             init: init.into(),
             code: self.code.into(),
             loads: self.loads.into(),
@@ -2088,6 +2191,13 @@ pub(crate) trait Host {
     fn resolve_global_coll(&mut self, _var: &Var) -> Option<Loc> {
         None
     }
+    /// Whether a loop variable recurring as `(assoc v k x)`, `(conj v
+    /// x)` or `(pop v)` in its own slot may run as an owned transient
+    /// (the VM's runner converts a uniquely held vector at entry and
+    /// back at every exit, see [`own_vectors`]).
+    fn owned_vectors(&self) -> bool {
+        false
+    }
 }
 
 /// A closure whose call a program inlines: the arity a call with
@@ -2188,6 +2298,13 @@ struct Builder<'h> {
     /// Whether any primed operator can execute after an effect in the same iteration.
     primed_after_effect: bool,
     deferred_row_read: bool,
+    /// Per loop variable: updated persistently in its own `recur` slot
+    /// (see [`Host::owned_vectors`]), or by a transient effect.
+    owned: Vec<bool>,
+    banged: Vec<bool>,
+    /// Whether some `recur` leaf runs without an owned update (the
+    /// program is worth entering without converting, see [`run`]).
+    plain: bool,
 }
 
 /// The analyzed scalar AST of a `loop` body (shared by the VM's
@@ -2197,6 +2314,11 @@ pub struct ScalarAst {
     pub nslots: usize,
     pub scalar: Vec<bool>,
     pub boxed: Vec<bool>,
+    /// Loop variables the runner holds as owned transients (see
+    /// [`Host::owned_vectors`]; never set for AOT), and whether some
+    /// `recur` leaf runs without such an update.
+    pub owned: Vec<bool>,
+    pub plain: bool,
     pub primed: bool,
     pub primed_after_effect: bool,
     pub deferred_row_read: bool,
@@ -2215,7 +2337,10 @@ fn build_ast(
     let mut b = Builder::new(host, body_base, targets);
     let node = b.body(body);
     let clash = b.scalar.iter().zip(&b.boxed).any(|(s, x)| *s && *x);
-    if clash || !productive(&node) {
+    // A variable both updated persistently and banged would let a
+    // transient op run on what the source holds as a persistent one.
+    let mixed = b.owned.iter().zip(&b.banged).any(|(o, x)| *o && *x);
+    if clash || mixed || !productive(&node) {
         return None;
     }
     Some(ScalarAst {
@@ -2223,6 +2348,8 @@ fn build_ast(
         nslots: b.nslots,
         scalar: b.scalar,
         boxed: b.boxed,
+        owned: b.owned,
+        plain: b.plain,
         primed: b.primed,
         primed_after_effect: b.primed_after_effect,
         deferred_row_read: b.deferred_row_read,
@@ -2359,7 +2486,10 @@ pub(crate) fn compile(
     let mut lw = Lower::new(ast.nslots, &ast.scalar, targets);
     lw.code.push(Ins::Top);
     lw.node(&ast.node, &Ctx::Outer);
-    lw.finish(ast.sites, ast.roots, ast.max_depth, (entries, trips))
+    let mut prog = lw.finish(ast.sites, ast.roots, ast.max_depth, (entries, trips))?;
+    prog.owned = ast.owned.into();
+    prog.plain = ast.plain;
+    Some(prog)
 }
 
 pub(crate) fn compile_scalar_function(
@@ -2484,6 +2614,9 @@ impl<'h> Builder<'h> {
             seen_effect: false,
             primed_after_effect: false,
             deferred_row_read: false,
+            owned: vec![false; n],
+            banged: vec![false; n],
+            plain: false,
         }
     }
 
@@ -3185,7 +3318,14 @@ impl<'h> Builder<'h> {
     /// `(assoc! t k v)`, `(conj! t v)` or `(pop! t)` over a boxed
     /// local: its target and the effect.
     fn effect_call(&mut self, call: &DirectCall) -> Option<(Loc, Effect)> {
-        let (t, effect) = match (crate::vm_ops::core_name(call)?, call.args.as_slice()) {
+        self.effect_of(call, crate::vm_ops::core_name(call)?, false)
+    }
+
+    /// [`Self::effect_call`] as `name` (a transient op), on an `owned`
+    /// loop variable for its persistent form (see
+    /// [`Host::owned_vectors`]).
+    fn effect_of(&mut self, call: &DirectCall, name: &str, owned: bool) -> Option<(Loc, Effect)> {
+        let (t, effect) = match (name, call.args.as_slice()) {
             ("assoc!", [t, k, v]) => {
                 let t = self.boxed_local(t)?;
                 (t, Effect::Assoc(t, self.expr(k), self.expr(v)))
@@ -3200,6 +3340,16 @@ impl<'h> Builder<'h> {
             }
             _ => return None,
         };
+        if let Loc::Reg(r) = t {
+            if let Some(p) = self.targets.iter().position(|x| *x == r) {
+                let marks = if owned {
+                    &mut self.owned
+                } else {
+                    &mut self.banged
+                };
+                marks[p] = true;
+            }
+        }
         let site = self.host.site(call);
         self.sites.push(site);
         self.seen_effect = true;
@@ -3209,9 +3359,12 @@ impl<'h> Builder<'h> {
     /// The iteration's end: a `recur`, or an exit value.
     fn leaf(&mut self, e: &Expr) -> Node {
         if let Expr::Recur(args) = e {
-            return self
-                .recur(args)
-                .map_or(Node::Deopt, |ops| Node::Leaf(Leaf::Recur(ops.into())));
+            if let Some(node) = self.recur_self_effects(args) {
+                return node;
+            }
+            let ops = self.recur(args);
+            self.plain |= ops.is_some();
+            return ops.map_or(Node::Deopt, |ops| Node::Leaf(Leaf::Recur(ops.into())));
         }
         // `(assoc! t …)`/`(conj! t …)`/`(pop! t)` answers the transient.
         if let Expr::DirectNative(call) = e {
@@ -3221,6 +3374,78 @@ impl<'h> Builder<'h> {
             }
         }
         Node::Leaf(Leaf::Exit(self.exit(e)))
+    }
+
+    /// A `recur` whose operands update their own target's transient
+    /// (`(assoc! v k x)`, `(conj! v x)` or `(pop! v)` in `v`'s slot):
+    /// each runs as an effect and its slot passes through (an
+    /// effect answers its transient). `None` when no operand is one.
+    /// The effects run after the other operands' values, in slot
+    /// order, so the other operands must read no collection (see
+    /// [`sinks`]): otherwise the leaf misses, as the operand would.
+    fn recur_self_effects(&mut self, args: &[Expr]) -> Option<Node> {
+        let mut rest: Vec<Expr> = Vec::new();
+        let mut calls = Vec::new();
+        for (p, a) in args.iter().enumerate() {
+            let Some((t, call, op)) = self.self_effect_target(p, a) else {
+                continue;
+            };
+            if rest.is_empty() {
+                rest = args.to_vec();
+            }
+            rest[p] = Expr::Local(t);
+            calls.push((call, op));
+        }
+        if calls.is_empty() {
+            return None;
+        }
+        let Some(ops) = self.recur(&rest) else {
+            return Some(Node::Deopt);
+        };
+        if ops.iter().flatten().any(reads_coll) {
+            return Some(Node::Deopt);
+        }
+        let mut effects = Vec::with_capacity(calls.len());
+        let mut plain = true;
+        for (call, (name, owned)) in calls {
+            match self.effect_of(call, name, owned) {
+                Some((_, eff)) => effects.push(Stmt::Effect(eff)),
+                None => return Some(Node::Deopt),
+            }
+            plain &= !owned;
+        }
+        self.plain |= plain;
+        let leaf = Node::Leaf(Leaf::Recur(ops.into()));
+        Some(Node::Seq(effects.into(), Box::new(leaf)))
+    }
+
+    /// The lexical index of outer loop target `p` when `a` is an
+    /// `assoc!`, `conj!` or `pop!` on it, with the transient op and
+    /// whether `a` is its persistent form (`assoc`, `conj`, `pop`; see
+    /// [`Host::owned_vectors`]).
+    fn self_effect_target<'e>(
+        &mut self,
+        p: usize,
+        a: &'e Expr,
+    ) -> Option<(usize, &'e DirectCall, (&'static str, bool))> {
+        let Expr::DirectNative(call) = a else {
+            return None;
+        };
+        let owned = self.host.owned_vectors() && self.stack.is_empty();
+        let op = match crate::vm_ops::core_name(call)? {
+            "assoc!" => ("assoc!", false),
+            "conj!" => ("conj!", false),
+            "pop!" => ("pop!", false),
+            "assoc" if owned => ("assoc!", true),
+            "conj" if owned => ("conj!", true),
+            "pop" if owned => ("pop!", true),
+            _ => return None,
+        };
+        let Some(Expr::Local(idx)) = call.args.first() else {
+            return None;
+        };
+        let own = self.inner.is_none() && *idx < self.body_base;
+        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, &**call, op))
     }
 
     /// A `recur`'s operands (`None` for a passthrough variable).
@@ -3537,6 +3762,69 @@ mod tests {
         assert!(ast.primed);
         assert_eq!(ast.scalar, vec![true, true]);
         assert!(compile_aot_loop(&[Expr::Local(1)], &[1], 2, &callees, |_| false).is_none());
+    }
+
+    #[test]
+    fn owned_vector_loops_keep_persistent_semantics() {
+        // A vector loop variable recurring as `(assoc v k x)`, `(conj v
+        // x)` or `(pop v)` runs in place only while nothing else holds
+        // it; every answer, error and untouched shared vector matches
+        // the boxed road.
+        let mut ev = boot();
+        ev.set_eager_tier(true);
+        let src = r#"
+(defn fill [n] (loop [j 1 v (vec (repeat (inc n) false))]
+  (if (> j n) v (recur (inc j) (assoc v j (or (odd? j) (nth v (dec j))))))))
+(defn sq [v n] (loop [i 0 v v] (if (< i n) (recur (inc i) (assoc v i (* i i))) v)))
+(defn grow [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (conj v i)) v)))
+(defn skip [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (assoc v (* 2 i) i)) v)))
+(defn shrink [v n] (loop [i 0 v v] (if (< i n) (recur (inc i) (pop v)) v)))
+(defn wide [n] (loop [i 0 v (vec (range 3000))] (if (< i n) (recur (inc i) (assoc v i 0)) (reduce + v))))
+(defn mixed [n] (loop [i 0 v [0]]
+  (cond (>= i n) v (odd? i) (recur (inc i) (assoc v 0 i)) :else (recur (inc i) (assoc! v 0 i)))))
+(defn banged [n] (loop [i 0 v (transient [0 0])] (if (< i n) (recur (inc i) (assoc! v (mod i 2) i)) (persistent! v))))
+(defn reads [n] (loop [i 1 v [1]] (if (< i n) (recur (inc i) (conj v (+ (nth v (dec i)) i))) v)))
+(defn rc [n] (loop [i 0 v [0 0] s 0] (if (< i n) (recur (inc i) (assoc v (mod i 2) i) (+ s (nth v 1))) [v s])))
+(defn rn [n] (loop [i 0 v []] (if (< i n) (recur (+ i (count (str i))) (conj v i)) v)))
+(defn c1 [n] (loop [i 0 v [1]] (if (< i n) (recur (inc i) (conj v)) v)))
+(defn nl [n] (loop [i 0 v [0]] (if (< i n) (recur (inc i) (assoc (vec v) 0 i)) v)))
+(defn lw [n] (loop [i 0 v [0]] (if (< i n) (let [w v] (recur (inc i) (assoc w 0 i))) v)))
+(defn sw [n] (loop [i 0 a [0] b [1]] (if (< i n) (recur (inc i) (assoc b 0 i) a) [a b])))
+(defn gb [n] (loop [i 0 v (transient [])] (if (< i n) (recur (inc i) (conj! v i)) (persistent! v))))
+(defn pb [n] (loop [i 0 v (transient [1 2 3])] (if (< i n) (recur (inc i) (pop! v)) (persistent! v))))
+(defn cnt [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (conj v i)) (count v))))
+(defn ot [n] (let [t (transient [])] (loop [i 0] (if (< i n) (do (conj! t i) (recur (inc i))) (persistent! t)))))
+(defn ut [n] (loop [i 0 v (transient [0])] (if (< i n) (recur (inc i) (assoc v 0 i)) v)))
+(defn pw [n] (loop [i 0 v [0] s 0]
+  (cond (>= i n) [v s] (odd? i) (recur (inc i) v (+ s i)) :else (recur (inc i) (conj v i) s))))
+(defn bm [n] (loop [j 0 mp {} t (transient [0 0 0])]
+  (if (= j n) [mp (persistent! t)] (if (odd? j) (do (assoc! t 0 j) (recur (inc j) mp t)) (recur (inc j) (assoc mp j j) t)))))
+(let [shared (vec (range 6))]
+  [(fill 6)
+   (sq (vec (range 40)) 40)
+   [shared (sq shared 3)]
+   (meta (sq (with-meta [1 2] {:m 1}) 2))
+   (grow 5)
+   (shrink [1 2 3 4] 2)
+   (try (shrink [1] 2) (catch IllegalStateException _ :empty))
+   (try (skip 3) (catch IndexOutOfBoundsException _ :oob))
+   (wide 2)
+   (sq {} 2)
+   (try (mixed 3) (catch Exception _ :mixed))
+   (banged 5)
+   (reads 5)
+   (with-redefs [assoc (fn [& _] [:r])] (sq [0] 2))
+   [(rc 4) (rn 3) (c1 2) (nl 2) (lw 2) (sw 2) (gb 3) (pb 2) (cnt 4) (ot 3) (try (ut 2) (catch Throwable _ :ut)) (bm 4)]
+   [(grow 3) (grow 3) (pw 4) (pw 4)]])"#;
+        let values = ev.eval_source(src).expect("owned vector loops");
+        assert_eq!(
+            clj_value::pr_to_string(values.last().unwrap(), &clj_value::PrintOpts::pr()),
+            "[[false true true true true true true] \
+             [0 1 4 9 16 25 36 49 64 81 100 121 144 169 196 225 256 289 324 361 400 441 484 529 576 625 676 729 784 841 900 961 1024 1089 1156 1225 1296 1369 1444 1521] \
+             [[0 1 2 3 4 5] [0 1 4 3 4 5]] {:m 1} [0 1 2 3 4] [1 2] :empty :oob 4498499 {0 0, 1 1} :mixed [4 3] [1 2 4 7 11] [:r] \
+             [[[2 3] 2] [0 1 2] [1] [1] [1] [[1] [0]] [0 1 2] [1] 4 [0 1 2] :ut [{0 0, 2 2} [3 0 0]]] \
+             [[0 1 2] [0 1 2] [[0 0 2] 4] [[0 0 2] 4]]]"
+        );
     }
 
     #[test]

@@ -3020,6 +3020,10 @@ impl<F: Fn(usize) -> Option<Loc>> crate::vm_scalar::Host for LateHost<'_, F> {
         crate::vm_ops::Site::new(site_of(call))
     }
 
+    fn owned_vectors(&self) -> bool {
+        true
+    }
+
     fn callee(&self, var: &Var, argc: usize) -> Option<crate::vm_scalar::Callee> {
         inline_callee(&self.roots.root_or_unbound(var.id, &var.sym), argc)
     }
