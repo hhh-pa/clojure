@@ -6657,6 +6657,22 @@ mod tests {
     }
 
     #[test]
+    fn collect_direct_reads_subvector_and_repeated_double_parts() {
+        let mut eval = crate::ns::boot();
+        let sub = eval
+            .eval_source("(subvec [1.0 2.0 3.0] 1)")
+            .expect("subvec")
+            .pop()
+            .expect("a value");
+        let repeat = Value::Extension(Arc::new(RepeatValue::new(Value::Double(1.5), Some(2))));
+        let doubles = concat_thunk(&[sub, repeat]);
+        assert_eq!(
+            collect_direct(&doubles).unwrap().as_flat_doubles(),
+            Some([2.0, 3.0, 1.5, 1.5].as_slice())
+        );
+    }
+
+    #[test]
     fn concat_collection_resumes_at_the_saved_index() {
         let pending = PendingSeq::pending(Thunk::Concat {
             cur: Value::Vector(Vector::from_ints(vec![1])),
