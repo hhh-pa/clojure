@@ -1584,6 +1584,19 @@ fn corpus_in_gaps() {
     );
     // :updatein-vec
     assert_eq!(run_last(&mut eval, "(update-in [1 2] [1] inc)"), "[1 3]");
+    // Paths past four keys and calls with more than one extra arg run
+    // the ordinary call (the literal-path fusion covers the short forms).
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(update-in {:a {:b {:c {:d {:e 1}}}}} [:a :b :c :d :e] inc)"
+        ),
+        "{:a {:b {:c {:d {:e 2}}}}}"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(update-in {:a 1} [:a] + 1 2)"),
+        "{:a 4}"
+    );
     // :update-in-empty
     assert_eq!(
         uncaught(&mut eval, "(update-in {:a 1} [] inc)"),
