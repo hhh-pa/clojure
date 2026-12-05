@@ -1365,18 +1365,29 @@ fn reduce_eduction(
     acc_val: &Value,
     cur: &Value,
 ) -> Option<Result<Value, Signal>> {
-    if crate::xform::Eduction::parts(cur).is_some() {
-        return Some(fun_op.eval(ev, f).and_then(|f_val| {
-            ev.with_native_span(span, |ev| {
-                let mut args: SmallVec<[Value; 4]> = SmallVec::new();
-                args.push(f_val);
-                args.push(acc_val.clone());
-                args.push(cur.clone());
-                crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
-            })
-        }));
-    }
-    None
+    crate::xform::Eduction::parts(cur)
+        .is_some()
+        .then(|| reduce_native(ev, f, span, fun_op, acc_val, cur))
+}
+
+/// `(reduce f acc cur)` through the native on evaluated values.
+fn reduce_native(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    fun_op: &Operand,
+    acc_val: &Value,
+    cur: &Value,
+) -> Result<Value, Signal> {
+    fun_op.eval(ev, f).and_then(|f_val| {
+        ev.with_native_span(span, |ev| {
+            let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+            args.push(f_val);
+            args.push(acc_val.clone());
+            args.push(cur.clone());
+            crate::seqs::native_reduce_owned(ev, args).map_err(|e| ev.throw(e))
+        })
+    })
 }
 
 /// A `try_reduce_inline` long range: the scalar tier when it
@@ -1477,6 +1488,188 @@ fn reduce_walk(
         .map_err(|e| ev.throw(e))?;
         Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
     })
+}
+
+/// A tuple-accumulator inline reduce (see [`tuple_tails`]): the
+/// compiled init (or a literal init's items), coll, fn value (for an
+/// eduction, which completes through the native), the accumulator's
+/// raw register, unpack step and pattern registers, the item's
+/// register and unpack, and the rewritten body.
+struct TupleReduce {
+    site: crate::vm_ops::Site,
+    fallback: Exec,
+    frozen: Vec<(usize, usize, usize)>,
+    init: Operand,
+    items: Option<Vec<Operand>>,
+    coll: Operand,
+    fun: Operand,
+    span: Span,
+    acc: (usize, Option<Exec>, Arc<[usize]>),
+    elem: (usize, Option<Exec>),
+    body: Vec<Exec>,
+}
+
+/// A tuple reduce's starting accumulator: a value to unpack, or a
+/// literal init's items for the pattern's registers.
+enum TupleInit {
+    Value(Value),
+    Items(SmallVec<[Value; 4]>),
+}
+
+impl TupleReduce {
+    fn run(&self, ev: &mut Evaluator, f: &mut Frame<'_>) -> Result<Value, Signal> {
+        if !self.site.valid(ev) {
+            return (self.fallback)(ev, f);
+        }
+        freeze_regs(f, &self.frozen);
+        let init = match &self.items {
+            Some(ops) => {
+                let mut vals = SmallVec::new();
+                for op in ops {
+                    vals.push(op.eval(ev, f)?);
+                }
+                TupleInit::Items(vals)
+            }
+            None => TupleInit::Value(self.init.eval(ev, f)?),
+        };
+        let cur = self.coll.eval(ev, f)?;
+        if crate::xform::Eduction::parts(&cur).is_some() {
+            let acc_val = match init {
+                TupleInit::Value(v) => v,
+                TupleInit::Items(vals) => Value::Vector(Vector::from_vec(vals.into_vec())),
+            };
+            return reduce_native(ev, f, self.span, &self.fun, &acc_val, &cur);
+        }
+        let (acc_raw, acc_bind, regs) = &self.acc;
+        let (elem_raw, elem_bind) = &self.elem;
+        let acc = (*acc_raw, acc_bind, &regs[..]);
+        reduce_walk_tuple(
+            ev, f, self.span, init, cur, acc, *elem_raw, elem_bind, &self.body,
+        )
+    }
+}
+
+/// [`reduce_walk`] over a tuple accumulator (see [`tuple_tails`]): a
+/// tail that builds the next tuple writes the pattern's registers and
+/// signals `recur`, so the next item skips the unpack; any other tail
+/// value (a `reduced` one included) takes the general path and unpacks
+/// before the next item. A walk ending on a written tuple answers it as
+/// the vector the literal would have built.
+#[allow(clippy::too_many_arguments)]
+fn reduce_walk_tuple(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    span: Span,
+    init: TupleInit,
+    cur: Value,
+    (acc_raw, acc_bind, regs): (usize, &Option<Exec>, &[usize]),
+    elem_raw: usize,
+    elem_bind: &Option<Exec>,
+    body: &[Exec],
+) -> Result<Value, Signal> {
+    ev.with_native_span(span, |ev| {
+        use crate::ns::signal_to_native;
+        use crate::seqs::{Walk, walk_seq};
+        let mut written = match init {
+            TupleInit::Value(v) => {
+                set_reg(&mut f.regs[acc_raw], v);
+                false
+            }
+            TupleInit::Items(vals) => {
+                for (r, v) in regs.iter().zip(vals) {
+                    set_reg(&mut f.regs[*r], v);
+                }
+                true
+            }
+        };
+        walk_seq(ev, cur, |ev, head| {
+            if let (false, Some(bind)) = (written, acc_bind) {
+                bind(ev, f).map_err(signal_to_native)?;
+            }
+            set_reg(&mut f.regs[elem_raw], head.clone());
+            if let Some(bind) = elem_bind {
+                bind(ev, f).map_err(signal_to_native)?;
+            }
+            let mut out = Value::Nil;
+            for step in body.iter() {
+                match step(ev, f) {
+                    Ok(v) => out = v,
+                    Err(Signal::Recur(_)) => {
+                        written = true;
+                        return Ok(Walk::Continue);
+                    }
+                    Err(e) => return Err(signal_to_native(e)),
+                }
+            }
+            written = false;
+            let stop = crate::core::as_reduced(&out).map(Value::clone);
+            set_reg(&mut f.regs[acc_raw], stop.clone().unwrap_or(out));
+            Ok(if stop.is_some() {
+                Walk::Stop
+            } else {
+                Walk::Continue
+            })
+        })
+        .map_err(|e| ev.throw(e))?;
+        if written {
+            let items = regs
+                .iter()
+                .map(|r| std::mem::replace(&mut f.regs[*r], Value::Nil));
+            return Ok(Value::Vector(Vector::from_vec(items.collect())));
+        }
+        Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
+    })
+}
+
+/// A reduce fn body over a `[s1 .. sn]` accumulator (plain symbols, no
+/// rest or `:as`) with each tail `n`-item vector literal rewritten as a
+/// `recur` into the pattern's registers: the scalar replacement of the
+/// tuple (no vector built per item, no unpack of it on the next).
+/// `None` when no tail builds such a tuple.
+fn tuple_tails(pat: &Pattern, body: &[Expr]) -> Option<(usize, Vec<Expr>)> {
+    let Pattern::Vec(v) = pat else {
+        return None;
+    };
+    let plain = v.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)));
+    if !plain || v.rest.is_some() || v.as_sym.is_some() {
+        return None;
+    }
+    let n = v.fixed.len();
+    let mut body = body.to_vec();
+    let mut hits = 0;
+    if let Some(last) = body.last_mut() {
+        retail(last, n, &mut hits);
+    }
+    (hits > 0).then_some((n, body))
+}
+
+/// Rewrite `e`'s tail `n`-item vector literals as `recur`s (see
+/// [`tuple_tails`]). Inline reduce bodies never recur themselves
+/// (`mapv_inlineable_strict`), so every `recur` here is a rewrite.
+fn retail(e: &mut Expr, n: usize, hits: &mut usize) {
+    debug_assert!(!matches!(e, Expr::Recur(_)), "inline bodies do not recur");
+    match e {
+        Expr::VecLit(items, None) if items.len() == n => {
+            *e = Expr::Recur(std::mem::take(items));
+            *hits += 1;
+        }
+        Expr::If { then, els, .. } => {
+            retail(then, n, hits);
+            retail(els, n, hits);
+        }
+        Expr::Do(body) | Expr::Let { body, .. } => {
+            if let Some(last) = body.last_mut() {
+                retail(last, n, hits);
+            }
+        }
+        Expr::CaseStar { default, cases, .. } => {
+            retail(default, n, hits);
+            for (_, _, then) in cases.iter_mut() {
+                retail(then, n, hits);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// One `try_doseq_print` part: the row item or a hoisted
@@ -4644,9 +4837,22 @@ impl Compiler {
             scope.base + scope.locals.len()
         };
         let frozen = self.frozen_enclosing(arity_body, &[acc_pat, elem_pat], total, fbase);
+        // A `[s1 .. sn]` accumulator whose tails build the next tuple
+        // keeps it in the pattern's registers (see `tuple_tails`); an
+        // `n`-item literal init writes its items there too.
+        let tuple = tuple_tails(acc_pat, arity_body);
         let om = self.mark();
         let acc_op = self.operand(init, true);
         self.reset(om);
+        let items = match (&tuple, init) {
+            (Some((n, _)), Expr::VecLit(items, None)) if items.len() == *n => {
+                let om = self.mark();
+                let ops: Vec<Operand> = items.iter().map(|x| self.operand(x, true)).collect();
+                self.reset(om);
+                Some(ops)
+            }
+            _ => None,
+        };
         let om = self.mark();
         let coll_op = self.operand(coll, true);
         self.reset(om);
@@ -4664,10 +4870,23 @@ impl Compiler {
         let tier_kit: Option<(Arc<CompiledFun>, Arc<InlineTier>)> =
             tiered.then(|| (fun, Arc::new(InlineTier::default())));
         let acc = self.bind_inline_param(acc_pat);
+        // A `[s1 .. sn]` accumulator whose tails build the next tuple
+        // keeps it in the pattern's registers (see `tuple_tails`).
+        let regs = tuple.as_ref().map(|(n, _)| {
+            let locals = &self.scope().locals;
+            Arc::<[usize]>::from(&locals[locals.len() - n..])
+        });
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
-        self.scope().last = crate::vm_live::last_uses(arity_body, base, base + nlocals);
-        let body = self.compile_all(arity_body);
+        let src: &[Expr] = tuple.as_ref().map_or(arity_body, |(_, b)| b);
+        self.scope().last = crate::vm_live::last_uses(src, base, base + nlocals);
+        let outer_recur = regs
+            .as_ref()
+            .map(|r| std::mem::replace(&mut self.scope().recur, Arc::clone(r)));
+        let body = self.compile_all(src);
+        if let Some(r) = outer_recur {
+            self.scope().recur = r;
+        }
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -4675,6 +4894,22 @@ impl Compiler {
         let acc_bind = acc.bind;
         let elem_raw = elem.raw;
         let elem_bind = elem.bind;
+        if let Some(regs) = regs {
+            let run = TupleReduce {
+                site,
+                fallback,
+                frozen,
+                init: acc_op,
+                items,
+                coll: coll_op,
+                fun: fun_op,
+                span,
+                acc: (acc_raw, acc_bind, regs),
+                elem: (elem_raw, elem_bind),
+                body,
+            };
+            return Some(Box::new(move |ev, f| run.run(ev, f)));
+        }
         Some(Box::new(move |ev, f| {
             if !site.valid(ev) {
                 return fallback(ev, f);
@@ -9152,6 +9387,72 @@ mod tests {
         ] {
             assert_eq!(
                 eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn tuple_accumulators_stay_in_registers() {
+        // A `[a b]` accumulator whose tails build the next tuple keeps
+        // it in registers; every other tail, `reduced`, an empty coll
+        // and a non-vector init answer exactly like the plain reduce.
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(defn t1 [xs] (reduce (fn [[a b] x] [(+ a x) (* b x)]) [0 1] xs))
+             (defn t2 [xs] (reduce (fn [[a b] x] (if (odd? x) [(+ a x) b] (vector a (+ b x)))) [0 0] xs))
+             (defn t3 [xs] (reduce (fn [[a b] x] (if (> x 2) (reduced [a b :stop]) [(+ a x) b])) [0 0] xs))
+             (defn t4 [init xs] (reduce (fn [[a b] x] [b a]) init xs))
+             (defn t5 [xs] (reduce (fn [[a b] x] [a b x]) [0 0] xs))
+             (defn t6 [xs] (reduce (fn [[lo hi] x]
+                                     (let [y (* 2 x)]
+                                       (case (mod x 3) 0 [lo hi] 1 [(min lo y) hi] [lo (max hi y)])))
+                                   [100 -100] xs))
+             (defn t7 [xs] (reduce (fn [[a b] x] [(conj (or a []) x) b]) nil xs))
+             (defn t8 [xs] (reduce (fn [[a b] x] (if (= x 3) {:done a} [(+ a x) b])) [0 0] xs))
+             (defn t9 [xs] (reduce (fn [[a b] x] (if (= x 2) (list (+ a x) b) [(+ a x) b])) [0 0] xs))
+             (defn t10 [xs] (reduce (fn [[q d] w] [(conj q w) (assoc d w 1)]) [[] (vec (repeat 4 0))] xs))
+             (defn t11 [xs] (reduce (fn [[a b] x] [(/ a x) b]) [1 1] xs))
+             (defn t12 [xs] (reduce (fn [[a] x] (cond (neg? x) [a] :else [(+ a x)])) [0] xs))
+             (defn t13 [xs] (reduce (fn [[a b] x] ^:m [b a]) [1 2] xs))
+             (defn t14 [xs] (reduce (fn [[a b] x] (do (identity x) [b a])) [1 2] xs))
+             (defn t15 [xs] (reduce (fn [[a :as all] x] [(+ a x) (count all)]) [0] xs))
+             (defn t16 [xs] (reduce (fn [[a & r] x] [(+ a x)]) [0] xs))
+             (defn t17 [xs] (reduce (fn [[a b] x] [(+ a x) b]) [0 :b] (eduction (map inc) xs)))
+             (defn t18 [i xs] (reduce (fn [[a b] x] [(+ a x) b]) [i (* 2 i)] xs))",
+        )
+        .unwrap();
+        for (src, want) in [
+            ("(t1 [1 2 3])", "[6 6]"),
+            ("(t1 [])", "[0 1]"),
+            ("(t2 (range 5))", "[4 6]"),
+            ("(t3 [1 2 3 4])", "[3 0 :stop]"),
+            ("(let [i [1 2]] (identical? i (t4 i [])))", "true"),
+            ("(t4 [1 2] [:x :y :z])", "[2 1]"),
+            ("(t4 '(1 2) [:x])", "[2 1]"),
+            ("(t5 [1 2])", "[0 0 2]"),
+            ("(t6 (range 10))", "[2 16]"),
+            ("(t7 [1 2])", "[[1 2] nil]"),
+            ("(t8 [1 2 3])", "{:done 3}"),
+            ("(t9 [1 2 3])", "[6 0]"),
+            ("(t10 [0 2])", "[[0 2] [1 0 1 0]]"),
+            (
+                "(try (t11 [1 0]) (catch ArithmeticException _ :div0))",
+                ":div0",
+            ),
+            ("(t12 [1 -5 2])", "[3]"),
+            ("[(t13 [0]) (meta (t13 [0]))]", "[[2 1] {:m true}]"),
+            ("(t14 [0 0 0])", "[2 1]"),
+            ("(t15 [1 2])", "[3 2]"),
+            ("(t16 [1 2])", "[3]"),
+            ("(t17 [1 2])", "[5 :b]"),
+            ("(t18 1 [])", "[1 2]"),
+            ("(t18 1 [5 6])", "[12 2]"),
+        ] {
+            let check = format!("(= {src} (quote {want}))");
+            assert_eq!(
+                eval.eval_source(&check).unwrap().last(),
                 Some(&Value::Bool(true)),
                 "{src}"
             );
