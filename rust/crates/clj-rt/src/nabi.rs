@@ -363,6 +363,30 @@ pub extern "C" fn rt_n_vec_item(out: &mut Value, v: &Value, i: u64) {
     *out = native_abi::vec_item(v, i as usize);
 }
 
+/// `k, v =` the key and value of indexed map `coll`'s entry `i`, for a
+/// loop item unpacked as `[k v]` (no entry built): answers 1. Any other
+/// collection writes item `i` to `item` for the general unpack: 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_vec_item_kv(
+    k: &mut Value,
+    v: &mut Value,
+    item: &mut Value,
+    coll: &Value,
+    i: u64,
+) -> u8 {
+    match native_abi::map_item_kv(coll, i as usize) {
+        Some((key, val)) => {
+            *k = key;
+            *v = val;
+            1
+        }
+        None => {
+            *item = native_abi::vec_item(coll, i as usize);
+            0
+        }
+    }
+}
+
 /// `out =` a fresh accumulator for a compiled `mapv` / `vec` loop (`mode == 0`:
 /// `VecBuilder` pre-reserving `len`; `mode == 1/2`: zero-filled packed `Int`/
 /// `Double` transient vector for unboxed scalar `mapv`).
@@ -1616,6 +1640,7 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_range_plan,
         rt_n_cap_var_meta,
         rt_n_vec_item,
+        rt_n_vec_item_kv,
         rt_n_vec_new,
         rt_n_vec_push,
         rt_n_vec_push_all,

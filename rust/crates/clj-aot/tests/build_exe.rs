@@ -903,14 +903,22 @@ fn native_loops_inline_destructuring_fns() {
                            (count (filter (fn [[c]] (= c \a)) [[\a] [\b] [\a]]))
                            (mapv (fn [[s]] (parse-long s)) [["12"] ["-3"]])
                            (reduce + (map (fn [[a [b]]] (* a b)) rows)))
-                  (println (mapv (fn [[a b]] [(/ a b) (/ a b 2)]) [[12 3] [1 3] [7.0 2]]))"#;
+                  (println (mapv (fn [[a b]] [(/ a b) (/ a b 2)]) [[12 3] [1 3] [7.0 2]]))
+                  (println (some (fn [[k v]] (when (= v 2) k)) {:a 1 :b 2})
+                           (reduce (fn [n [k v]] (+ n k (:pid v))) 100 m)
+                           (count (filter (fn [[k v]] (< k 2)) m))
+                           (try (mapv (fn [[a b]] a) (range 3))
+                                (catch UnsupportedOperationException _ :uoe))
+                           (reduce (fn [[a b] [c d]] [(+ a c) (+ b d)]) [[1 2] [3 4]])
+                           (mapv (fn [[k v] y] (+ k y)) m [10 20]))"#;
     let (stdout, stderr, code, _) = build_mode_and_run("destructuring-loops", source, &[]);
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
         (
             "2 [8 11] [[1 {:s ST, :pid 7}]] 19 [1 2]\n\
              [6 15] [[1 (2 3) 3] [4 nil 1]] [11 5] true 2 [12 -3] 22\n\
-             [[4 2] [1/3 1/6] [3.5 1.75]]\n",
+             [[4 2] [1/3 1/6] [3.5 1.75]]\n\
+             :b 119 1 :uoe [4 6] [11 22]\n",
             "",
             0
         )

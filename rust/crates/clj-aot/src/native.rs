@@ -5274,7 +5274,17 @@ impl<'ctx> Lowerer<'ctx> {
             .expect("br");
         self.builder.position_at_end(body);
         let item = self.slot(f);
-        self.emit_loop_item(f, st, item, i, cur_ptr);
+        let kv = match kv_item(hl) {
+            Some(at) => {
+                let (k, v) = (self.slot(f), self.slot(f));
+                self.emit_loop_item_kv(f, st, item, (k, v), i, cur_ptr);
+                Some((at, k, v))
+            }
+            None => {
+                self.emit_loop_item(f, st, item, i, cur_ptr);
+                None
+            }
+        };
         let mut items = vec![item];
         if let (Some(s2), Some(c2p)) = (st2, cur2_ptr) {
             let item2 = self.slot(f);
@@ -5313,6 +5323,7 @@ impl<'ctx> Lowerer<'ctx> {
             base,
             &params,
             hl.kind != HofKind::FilterCollect,
+            kv,
             res,
         )?;
         let first_sum = (hl.kind == HofKind::Sum && hl.init.is_none()).then_some(i);
@@ -5505,6 +5516,81 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.position_at_end(got);
     }
 
+    /// [`Self::emit_loop_item`] for an item unpacked as `[k v]` (see
+    /// [`kv_item`]): an indexed map's entry writes its key and value
+    /// straight into `k` and `v`, no entry built; any other item (a
+    /// vector's, a range's long) unpacks through `nth` as written.
+    fn emit_loop_item_kv(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        st: &LoopState<'ctx>,
+        item: PointerValue<'ctx>,
+        (k, v): (PointerValue<'ctx>, PointerValue<'ctx>),
+        i: IntValue<'ctx>,
+        cur_ptr: PointerValue<'ctx>,
+    ) {
+        let vec_b = self.ctx.append_basic_block(f.func, "kv_vec_item");
+        let range_b = self.ctx.append_basic_block(f.func, "kv_range_item");
+        let got = self.ctx.append_basic_block(f.func, "kv_item");
+        let unpack = self.ctx.append_basic_block(f.func, "kv_unpack");
+        let done = self.ctx.append_basic_block(f.func, "kv_done");
+        let is_vec = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.kind,
+                self.i8t.const_int(1, false),
+                "is_vec",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_vec, vec_b, range_b)
+            .expect("br");
+        self.builder.position_at_end(vec_b);
+        let direct = self
+            .call(
+                "rt_n_vec_item_kv",
+                Some(self.i8t),
+                &[k.into(), v.into(), item.into(), st.coll.into(), i.into()],
+            )
+            .expect("kv");
+        self.builder.build_unconditional_branch(got).expect("br");
+        self.builder.position_at_end(range_b);
+        let cur = self
+            .builder
+            .build_load(self.i64t, cur_ptr, "cur")
+            .expect("load")
+            .into_int_value();
+        self.write_int(f.func, item, cur);
+        let after = self
+            .builder
+            .build_int_add(cur, st.step, "cur_next")
+            .expect("add");
+        self.builder.build_store(cur_ptr, after).expect("store");
+        self.builder.build_unconditional_branch(got).expect("br");
+        self.builder.position_at_end(got);
+        let phi = self.builder.build_phi(self.i8t, "kv_direct").expect("phi");
+        phi.add_incoming(&[(&direct, vec_b), (&self.i8t.const_zero(), range_b)]);
+        let unpacked = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                phi.as_basic_value().into_int_value(),
+                self.i8t.const_zero(),
+                "kv_unpacked",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(unpacked, done, unpack)
+            .expect("br");
+        self.builder.position_at_end(unpack);
+        self.emit_nth_nil(f, k, item, 0);
+        self.emit_nth_nil(f, v, item, 1);
+        self.drop_and_nil_slots(f.func, &[item]);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+    }
+
     /// Lower a literal `fn` arity's body in place, its params bound to
     /// `params` like a `let` (at env index `base` onward, where the
     /// analyzer placed them) and the body's own last uses as its moves.
@@ -5515,10 +5601,18 @@ impl<'ctx> Lowerer<'ctx> {
         base: usize,
         params: &[PointerValue<'ctx>],
         own_params: bool,
+        kv: Option<(usize, PointerValue<'ctx>, PointerValue<'ctx>)>,
         dest: PointerValue<'ctx>,
     ) -> Result<(), Unsupported> {
         let mut bindings = Vec::new();
-        for (pattern, &param) in arity.fixed.iter().zip(params) {
+        for (at, (pattern, &param)) in arity.fixed.iter().zip(params).enumerate() {
+            // A `[k v]` item already unpacked (see `emit_loop_item_kv`).
+            if let Some((_, k, v)) = kv.filter(|kv| kv.0 == at) {
+                f.env.push(Some(LocalRef::Slot(k)));
+                f.env.push(Some(LocalRef::Slot(v)));
+                bindings.extend([k, v]);
+                continue;
+            }
             // A destructured item or accumulator (`[k v]`, `{:keys …}`)
             // binds out of its slot like a `let`; an owned one is spent
             // there, a filter's item stays for collecting.
@@ -9882,6 +9976,23 @@ fn runtime_traversal(hof: &str, fe: &Expr) -> bool {
             (hof, v.sym.name()),
             ("filter" | "filterv", "seq") | ("some", "nil?") | ("mapv", "parse-long")
         )
+}
+
+/// The item param a loop binds straight from an indexed map's entry: a
+/// `[k v]` of two symbols, unless the loop needs the whole item (a filter
+/// collects it, `(reduce f xs)` seeds from it) or walks two collections.
+fn kv_item(hl: &HofLoop<'_>) -> Option<usize> {
+    let at = match hl.kind {
+        HofKind::FilterCollect => return None,
+        HofKind::Reduce if hl.init.is_none() => return None,
+        HofKind::Reduce => 1,
+        _ => 0,
+    };
+    let Some(Pattern::Vec(v)) = hl.arity.fixed.get(at).filter(|_| hl.coll2.is_none()) else {
+        return None;
+    };
+    let pair = v.fixed.len() == 2 && v.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)));
+    (pair && v.rest.is_none() && v.as_sym.is_none()).then_some(at)
 }
 
 /// A literal `fn` whose one arity takes exactly `params` symbol params

@@ -9823,6 +9823,7 @@ mod tests {
              (defn fc2 [n] (count (for [i (range n) j (map (fn [y] (/ 1 y)) [0])] [i j])))
              (defn fr1 [n] (reduce + 0 (for [i (range n) j (range n)] (* i j))))
              (defn ua [m] (update m :a + 1))
+             (defn uia [m] (update-in m [:a :b] + 1))
              (defn smk [m x] (some (fn [[k v]] (when (= (:id v) x) k)) m))
              (defn rfm [c] (reduce + 0 (map (fn [x] (* x x)) c)))
              (defn ab1 [x] (Math/abs x))",
@@ -9834,6 +9835,8 @@ mod tests {
                 ("(with-redefs [reduce (fn [& _] :r)] (fr1 2))", ":r"),
                 ("(ua {:a 1})", "{:a 2}"),
                 ("(with-redefs [update (fn [& _] :u)] (ua {:a 1}))", ":u"),
+                ("(uia {:a {:b 1}})", "{:a {:b 2}}"),
+                ("(with-redefs [update-in (fn [& _] :u)] (uia {}))", ":u"),
                 ("(smk {:a {:id 1} :b {:id 2}} 2)", ":b"),
                 (
                     "(with-redefs [some (fn [& _] :s)] (smk {:a {:id 1}} 1))",

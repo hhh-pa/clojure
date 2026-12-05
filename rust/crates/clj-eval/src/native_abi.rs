@@ -1582,6 +1582,16 @@ pub fn range_plan(argc: usize, a: [i64; 3]) -> Option<(u8, i64, i64, i64)> {
     Some((2, count, s, st))
 }
 
+/// [`vec_item`] of an indexed map unpacked as `[k v]`: entry `i`'s key
+/// and value, without building the entry (`None` for any other
+/// collection, whose item takes the general unpack).
+pub fn map_item_kv(coll: &Value, i: usize) -> Option<(Value, Value)> {
+    let Value::Map(m) = coll else {
+        return None;
+    };
+    m.entry_at(i).map(|(k, v)| (k.clone(), v.clone()))
+}
+
 /// Item `i` of an indexed vector/subvector/split-vector (an index below
 /// [`iter_plan`]'s count; anything else is nil).
 #[must_use]
@@ -2248,6 +2258,15 @@ mod tests {
         assert_eq!(vec_item(&ascii, 1), Value::Char('b'));
         assert_eq!(vec_item(&ascii, 2), Value::Nil);
         assert_eq!(iter_plan(&Value::Str(Arc::from("é"))), None);
+        // `[k v]` items of an indexed map read without an entry.
+        assert_eq!(
+            map_item_kv(&sorted, 3),
+            Some((Value::Int(4), Value::Int(36)))
+        );
+        assert_eq!(
+            map_item_kv(&Value::Vector(Vector::from_vec(vec![])), 0),
+            None
+        );
     }
 
     #[test]
