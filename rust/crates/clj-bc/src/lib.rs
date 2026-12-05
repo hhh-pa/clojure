@@ -1126,6 +1126,22 @@ mod tests {
         let str_long_utf8 = str_val(&"é".repeat(100));
         assert_eq!(run2(BcOp2::Nth, &v, &Value::Int(0)), Some(Value::Int(10)));
         assert_eq!(run2(BcOp2::Nth, &v, &Value::Int(9)), None);
+        // A map entry reads as its key and value (`[k v]` destructuring);
+        // past the pair the default answers, or the general read throws.
+        let entry = clj_value::map_entry(Value::Int(3), str_ok.clone());
+        assert_eq!(
+            run2(BcOp2::Nth, &entry, &Value::Int(0)),
+            Some(Value::Int(3))
+        );
+        assert_eq!(
+            run2(BcOp2::Nth, &entry, &Value::Int(1)),
+            Some(str_ok.clone())
+        );
+        assert_eq!(
+            run3(BcOp3::Nth3, &entry, &Value::Int(2), &Value::Nil),
+            Some(Value::Nil)
+        );
+        assert_eq!(run2(BcOp2::Nth, &entry, &Value::Int(2)), None);
         assert_eq!(
             run3(BcOp3::Nth3, &v, &Value::Int(9), &Value::Int(99)),
             Some(Value::Int(99))

@@ -1501,6 +1501,7 @@ pub fn repack_own_args(id: u32, args: &mut smallvec::SmallVec<[Value; 4]>) {
 pub fn iter_plan(coll: &Value) -> Option<(u8, i64, i64, i64)> {
     match coll {
         Value::Vector(v) => Some((1, i64::try_from(v.len()).ok()?, 0, 0)),
+        Value::Map(m) if m.indexed() => Some((1, i64::try_from(m.size()).ok()?, 0, 0)),
         Value::Extension(e) => {
             let any = e.as_any();
             if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
@@ -1579,6 +1580,9 @@ pub fn range_plan(argc: usize, a: [i64; 3]) -> Option<(u8, i64, i64, i64)> {
 pub fn vec_item(v: &Value, i: usize) -> Value {
     match v {
         Value::Vector(v) => v.get(i).unwrap_or(Value::Nil),
+        Value::Map(m) => m.entry_at(i).map_or(Value::Nil, |(k, v)| {
+            clj_value::map_entry(k.clone(), v.clone())
+        }),
         Value::Extension(e) => {
             let any = e.as_any();
             if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
@@ -2202,6 +2206,29 @@ mod tests {
             assert_eq!(owned_meta.meta(), Some(&meta));
             assert_eq!(cloned_meta.meta(), Some(&meta));
         }
+    }
+
+    #[test]
+    fn loop_plans_index_shaped_and_sorted_maps() {
+        // Shaped and sorted maps loop by entry index in seq order; a
+        // plain hash trie has no index and keeps the general walk.
+        let mut eval = crate::boot();
+        let mut read = |src: &str| eval.eval_source(src).unwrap().pop().unwrap();
+        let entry = |m: &Value, i: usize| match vec_item(m, i) {
+            Value::MapEntry { key, val, .. } => Some((*key, *val)),
+            _ => None,
+        };
+        let small = read("{:a 1 :b 2}");
+        let sorted = read("(into (sorted-map) (map vector (range 40 0 -1) (range 40)))");
+        let trie = read("(zipmap (range 40) (range 40))");
+        assert_eq!(iter_plan(&small), Some((1, 2, 0, 0)));
+        assert_eq!(entry(&small, 1), Some((read(":b"), Value::Int(2))));
+        assert_eq!(entry(&small, 2), None);
+        assert_eq!(iter_plan(&sorted), Some((1, 40, 0, 0)));
+        assert_eq!(entry(&sorted, 0), Some((Value::Int(1), Value::Int(39))));
+        assert_eq!(entry(&sorted, 40), None);
+        assert_eq!(iter_plan(&trie), None);
+        assert_eq!(entry(&trie, 0), None);
     }
 
     #[test]

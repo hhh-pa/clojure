@@ -2987,6 +2987,28 @@ impl Map {
         }
     }
 
+    /// The `i`th entry in iteration order, read without a walk:
+    /// shaped maps by position, sorted maps through their key order.
+    /// `None` past the end and for plain hash tries (see
+    /// [`Map::indexed`]).
+    #[must_use]
+    pub fn entry_at(&self, i: usize) -> Option<(&Value, &Value)> {
+        match (&self.0.small, &self.0.keys) {
+            (Some(small), _) => small.shape.keys.get(i).zip(small.vals.get(i)),
+            (None, Some(keys)) => keys
+                .get(i)
+                .zip(keys.get(i).and_then(|k| self.trie().get(k))),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether [`Map::entry_at`] reads every entry (shaped and sorted
+    /// maps; plain hash tries iterate only).
+    #[must_use]
+    pub fn indexed(&self) -> bool {
+        self.0.small.is_some() || self.0.keys.is_some()
+    }
+
     /// The metadata map, if any.
     #[must_use]
     pub fn meta(&self) -> Option<&Map> {

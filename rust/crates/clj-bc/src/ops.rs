@@ -719,7 +719,24 @@ fn nth_fast<O: OutSlot>(
         Value::Str(s) => nth_str_slot(out, coll, s, ok, nf, str_ascii),
         Value::Transient(t) => nth_transient(out, t, ok, nf),
         Value::Extension(e) => nth_subvec(out, e.as_ref(), ok, nf),
+        Value::MapEntry { key, val, .. } => nth_entry(out, key, val, ok, nf),
         _ => false,
+    }
+}
+
+/// A map entry's key (0) or value (1), as `[k v]` destructuring reads
+/// it; other indices take `nf` (or the general read's error).
+fn nth_entry<O: OutSlot>(
+    out: &mut O,
+    key: &Value,
+    val: &Value,
+    ok: Option<usize>,
+    nf: Option<&Value>,
+) -> bool {
+    match ok {
+        Some(0) => clone_fast(out, key),
+        Some(1) => clone_fast(out, val),
+        _ => nf.is_some_and(|d| clone_fast(out, d)),
     }
 }
 

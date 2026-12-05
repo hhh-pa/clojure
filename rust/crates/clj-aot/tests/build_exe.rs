@@ -847,6 +847,36 @@ fn native_binary_maps_packed_vectors_and_restarts_on_type_change() {
 }
 
 #[test]
+fn native_loops_walk_small_and_sorted_maps_by_entry() {
+    // Shaped and sorted maps loop by index (entries in seq order);
+    // a hash trie keeps the general walk. `[k v]` reads each entry.
+    let source = "(def small {:a 1 :b 2 :c 3})
+                  (def jobs (sorted-map 3 {:s \"BG\"} 1 {:s \"ST\"} 2 {:s \"FG\"}))
+                  (def big (zipmap (range 40) (range 40)))
+                  (println (some (fn [[k v]] (when (= (:s v) \"FG\") k)) jobs)
+                           (some (fn [[k v]] (when (= v 9) k)) small)
+                           (mapv (fn [[k v]] (str k \"=\" (:s v))) jobs)
+                           (mapv (fn [[k v]] [v k]) small)
+                           (every? (fn [[k v]] (pos? v)) small)
+                           (filterv (fn [[k v]] (odd? v)) small))
+                  (println (reduce + (map (fn [[k v]] (* k v)) big))
+                           (some (fn [[k v]] (when (= v 39) k)) big)
+                           (vec (for [[k v] jobs] k))
+                           (mapv (fn [e] [(key e) (val e)]) (sorted-map))
+                           (mapv (fn [[k v z]] [k v z]) {:x 1}))";
+    let (stdout, stderr, code, _) = build_mode_and_run("map-entries", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "2 nil [1=ST 2=FG 3=BG] [[1 :a] [2 :b] [3 :c]] true [[:a 1] [:c 3]]\n\
+             20540 39 [1 2 3] [] [[:x 1 nil]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
 fn native_packed_character_selection_matches_general_traversal() {
     let source = r#"
         (let [chars (vec "éé.é.as")
