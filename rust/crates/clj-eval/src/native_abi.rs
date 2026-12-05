@@ -1638,13 +1638,13 @@ pub struct VecBuilder {
 }
 
 impl VecBuilder {
-    fn with_capacity(cap: usize) -> Self {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             buf: VecBuf::Empty(cap.min(VEC_BUILDER_CAP_MAX)),
         }
     }
 
-    fn push(&mut self, v: Value) {
+    pub(crate) fn push(&mut self, v: Value) {
         let next = match (&mut self.buf, v) {
             (VecBuf::Empty(cap), Value::Int(n)) => {
                 let mut xs = Vec::with_capacity((*cap).max(1));
@@ -1689,7 +1689,7 @@ impl VecBuilder {
         }
     }
 
-    fn freeze(&mut self) -> Vector {
+    pub(crate) fn freeze(&mut self) -> Vector {
         match std::mem::take(&mut self.buf) {
             VecBuf::Empty(_) => Vector::new_sync(),
             VecBuf::Ints(xs) => Vector::from_flat_ints(xs),
