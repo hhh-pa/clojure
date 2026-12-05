@@ -1570,18 +1570,7 @@ fn reduce_walk_tuple(
     ev.with_native_span(span, |ev| {
         use crate::ns::signal_to_native;
         use crate::seqs::{Walk, walk_seq};
-        let mut written = match init {
-            TupleInit::Value(v) => {
-                set_reg(&mut f.regs[acc_raw], v);
-                false
-            }
-            TupleInit::Items(vals) => {
-                for (r, v) in regs.iter().zip(vals) {
-                    set_reg(&mut f.regs[*r], v);
-                }
-                true
-            }
-        };
+        let mut written = tuple_seed(f, init, acc_raw, regs);
         walk_seq(ev, cur, |ev, head| {
             if let (false, Some(bind)) = (written, acc_bind) {
                 bind(ev, f).map_err(signal_to_native)?;
@@ -1590,25 +1579,12 @@ fn reduce_walk_tuple(
             if let Some(bind) = elem_bind {
                 bind(ev, f).map_err(signal_to_native)?;
             }
-            let mut out = Value::Nil;
-            for step in body.iter() {
-                match step(ev, f) {
-                    Ok(v) => out = v,
-                    Err(Signal::Recur(_)) => {
-                        written = true;
-                        return Ok(Walk::Continue);
-                    }
-                    Err(e) => return Err(signal_to_native(e)),
-                }
-            }
+            let Some(out) = tuple_body(ev, f, body)? else {
+                written = true;
+                return Ok(Walk::Continue);
+            };
             written = false;
-            let stop = crate::core::as_reduced(&out).map(Value::clone);
-            set_reg(&mut f.regs[acc_raw], stop.clone().unwrap_or(out));
-            Ok(if stop.is_some() {
-                Walk::Stop
-            } else {
-                Walk::Continue
-            })
+            Ok(tuple_acc(f, acc_raw, out))
         })
         .map_err(|e| ev.throw(e))?;
         if written {
@@ -1619,6 +1595,56 @@ fn reduce_walk_tuple(
         }
         Ok(std::mem::replace(&mut f.regs[acc_raw], Value::Nil))
     })
+}
+
+/// Seed a tuple reduce (see [`reduce_walk_tuple`]): a value into the
+/// accumulator's raw register, or a literal init's items into the
+/// pattern's registers (`true`: written).
+fn tuple_seed(f: &mut Frame<'_>, init: TupleInit, acc_raw: usize, regs: &[usize]) -> bool {
+    match init {
+        TupleInit::Value(v) => {
+            set_reg(&mut f.regs[acc_raw], v);
+            false
+        }
+        TupleInit::Items(vals) => {
+            for (r, v) in regs.iter().zip(vals) {
+                set_reg(&mut f.regs[*r], v);
+            }
+            true
+        }
+    }
+}
+
+/// Run a tuple reduce's body once: `None` when a tail wrote the
+/// tuple (its `recur`), else the tail's value.
+fn tuple_body(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    body: &[Exec],
+) -> Result<Option<Value>, NativeError> {
+    let mut out = Value::Nil;
+    for step in body {
+        match step(ev, f) {
+            Ok(v) => out = v,
+            Err(Signal::Recur(_)) => return Ok(None),
+            Err(e) => return Err(crate::ns::signal_to_native(e)),
+        }
+    }
+    Ok(Some(out))
+}
+
+/// A tuple reduce's general tail value into the accumulator's raw
+/// register: a `reduced` one stops the walk with its value.
+fn tuple_acc(f: &mut Frame<'_>, acc_raw: usize, out: Value) -> crate::seqs::Walk {
+    use crate::seqs::Walk;
+    let stop = crate::core::as_reduced(&out).cloned();
+    let walk = if stop.is_some() {
+        Walk::Stop
+    } else {
+        Walk::Continue
+    };
+    set_reg(&mut f.regs[acc_raw], stop.unwrap_or(out));
+    walk
 }
 
 /// A reduce fn body over a `[s1 .. sn]` accumulator (plain symbols, no
@@ -4848,15 +4874,7 @@ impl Compiler {
         let om = self.mark();
         let acc_op = self.operand(init, true);
         self.reset(om);
-        let items = match (&tuple, init) {
-            (Some((n, _)), Expr::VecLit(items, None)) if items.len() == *n => {
-                let om = self.mark();
-                let ops: Vec<Operand> = items.iter().map(|x| self.operand(x, true)).collect();
-                self.reset(om);
-                Some(ops)
-            }
-            _ => None,
-        };
+        let items = self.tuple_init_items(tuple.as_ref().map(|(n, _)| *n), init);
         let om = self.mark();
         let coll_op = self.operand(coll, true);
         self.reset(om);
@@ -4876,21 +4894,12 @@ impl Compiler {
         let acc = self.bind_inline_param(acc_pat);
         // A `[s1 .. sn]` accumulator whose tails build the next tuple
         // keeps it in the pattern's registers (see `tuple_tails`).
-        let regs = tuple.as_ref().map(|(n, _)| {
-            let locals = &self.scope().locals;
-            Arc::<[usize]>::from(&locals[locals.len() - n..])
-        });
+        let regs = tuple.as_ref().map(|(n, _)| self.last_locals(*n));
         let elem = self.bind_inline_param(elem_pat);
         let nlocals = self.visible() - base;
         let src: &[Expr] = tuple.as_ref().map_or(arity_body, |(_, b)| b);
         self.scope().last = crate::vm_live::last_uses(src, base, base + nlocals);
-        let outer_recur = regs
-            .as_ref()
-            .map(|r| std::mem::replace(&mut self.scope().recur, Arc::clone(r)));
-        let body = self.compile_all(src);
-        if let Some(r) = outer_recur {
-            self.scope().recur = r;
-        }
+        let body = self.compile_recurring_to(src, regs.as_ref());
         self.unfreeze_enclosing(&frozen);
         self.scope().last = saved;
         self.reset(mark);
@@ -4937,6 +4946,37 @@ impl Compiler {
                 ev, f, span, acc_val, cur, acc_raw, &acc_bind, elem_raw, &elem_bind, &body,
             )
         }))
+    }
+
+    /// A tuple reduce's literal init items (see [`tuple_tails`]): the
+    /// operands of an `n`-item vector literal init, for the pattern's
+    /// registers.
+    fn tuple_init_items(&mut self, n: Option<usize>, init: &Expr) -> Option<Vec<Operand>> {
+        let Expr::VecLit(items, None) = init else {
+            return None;
+        };
+        (Some(items.len()) == n).then_some(())?;
+        let om = self.mark();
+        let ops: Vec<Operand> = items.iter().map(|x| self.operand(x, true)).collect();
+        self.reset(om);
+        Some(ops)
+    }
+
+    /// The registers of the last `n` locals bound.
+    fn last_locals(&mut self, n: usize) -> Arc<[usize]> {
+        let locals = &self.scope().locals;
+        Arc::from(&locals[locals.len() - n..])
+    }
+
+    /// `src` compiled with its `recur`s writing `regs` (when given)
+    /// instead of the enclosing target's.
+    fn compile_recurring_to(&mut self, src: &[Expr], regs: Option<&Arc<[usize]>>) -> Vec<Exec> {
+        let outer = regs.map(|r| std::mem::replace(&mut self.scope().recur, Arc::clone(r)));
+        let body = self.compile_all(src);
+        if let Some(r) = outer {
+            self.scope().recur = r;
+        }
+        body
     }
 
     /// Fuse `(reduce f init (map fn coll))` over a one-arg

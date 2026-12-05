@@ -2114,6 +2114,23 @@ fn mark_unlogged(code: &mut [Ins]) -> bool {
     logs
 }
 
+/// The transient op a self-updating `recur` operand named `name` runs,
+/// and whether it is the persistent form of one (allowed when
+/// `owned`, see [`Host::owned_vectors`]).
+fn self_effect_op(name: &str, owned: bool) -> Option<(&'static str, bool)> {
+    const OPS: [(&str, &str, bool); 6] = [
+        ("assoc!", "assoc!", false),
+        ("conj!", "conj!", false),
+        ("pop!", "pop!", false),
+        ("assoc", "assoc!", true),
+        ("conj", "conj!", true),
+        ("pop", "pop!", true),
+    ];
+    OPS.iter()
+        .find(|(n, _, persistent)| *n == name && (owned || !persistent))
+        .map(|(_, op, persistent)| (*op, *persistent))
+}
+
 /// Whether `n` is a tree of tests and temps over leaves reading no
 /// collection (effects before it may then run at its leaves instead:
 /// nothing in it can observe them).
@@ -3432,15 +3449,7 @@ impl<'h> Builder<'h> {
             return None;
         };
         let owned = self.host.owned_vectors() && self.stack.is_empty();
-        let op = match crate::vm_ops::core_name(call)? {
-            "assoc!" => ("assoc!", false),
-            "conj!" => ("conj!", false),
-            "pop!" => ("pop!", false),
-            "assoc" if owned => ("assoc!", true),
-            "conj" if owned => ("conj!", true),
-            "pop" if owned => ("pop!", true),
-            _ => return None,
-        };
+        let op = self_effect_op(crate::vm_ops::core_name(call)?, owned)?;
         let Some(Expr::Local(idx)) = call.args.first() else {
             return None;
         };
