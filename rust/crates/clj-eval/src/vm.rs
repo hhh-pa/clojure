@@ -2232,6 +2232,42 @@ fn update_arith_apply(
     crate::coll::assoc3(ev, m, k, new).map_err(|e| ev.throw(e))
 }
 
+/// A fused `update-in`'s operands (see `try_update_in_arith`).
+struct UpdateInOps {
+    coll: Operand,
+    keys: Vec<Operand>,
+    f: Operand,
+    x: Option<Operand>,
+}
+
+impl UpdateInOps {
+    /// The call's values in its own order: a computed collection
+    /// first, a local one last (it may move out; see `upd_native`).
+    #[allow(clippy::type_complexity)]
+    fn eval(
+        &self,
+        ev: &mut Evaluator,
+        f: &mut Frame<'_>,
+    ) -> Result<(Value, SmallVec<[Value; 4]>, Value, Option<Value>), Signal> {
+        let computed_first = matches!(self.coll, Operand::Exec(_));
+        let mut m = if computed_first {
+            self.coll.eval(ev, f)?
+        } else {
+            Value::Nil
+        };
+        let mut ks = SmallVec::new();
+        for k in &self.keys {
+            ks.push(k.eval(ev, f)?);
+        }
+        let fv = self.f.eval(ev, f)?;
+        let x = self.x.as_ref().map(|x| x.eval(ev, f)).transpose()?;
+        if !computed_first {
+            m = self.coll.eval(ev, f)?;
+        }
+        Ok((m, ks, fv, x))
+    }
+}
+
 /// Apply one fused `(update-in coll [k ...] f [x])` (see
 /// `try_update_in_arith`): like the native's recursion, each level's
 /// child comes out of its owned parent and goes back by `assoc`; the
@@ -5181,33 +5217,18 @@ impl Compiler {
         let span = call.span;
         let fallback = self.compile_direct_plain(call);
         let mark = self.mark();
-        let m_op = self.operand(coll, true);
-        let k_ops: Vec<Operand> = path.iter().map(|k| self.operand(k, true)).collect();
-        let f_op = self.operand(f, true);
-        let x_op = rest.first().map(|x| self.operand(x, true));
+        let ops = UpdateInOps {
+            coll: self.operand(coll, true),
+            keys: path.iter().map(|k| self.operand(k, true)).collect(),
+            f: self.operand(f, true),
+            x: rest.first().map(|x| self.operand(x, true)),
+        };
         self.reset(mark);
         Some(Box::new(move |ev, f| {
             if !site.valid(ev) {
                 return fallback(ev, f);
             }
-            let computed_first = matches!(m_op, Operand::Exec(_));
-            let mut m = if computed_first {
-                m_op.eval(ev, f)?
-            } else {
-                Value::Nil
-            };
-            let mut ks: SmallVec<[Value; 4]> = SmallVec::new();
-            for k in &k_ops {
-                ks.push(k.eval(ev, f)?);
-            }
-            let fv = f_op.eval(ev, f)?;
-            let x = match &x_op {
-                Some(x) => Some(x.eval(ev, f)?),
-                None => None,
-            };
-            if !computed_first {
-                m = m_op.eval(ev, f)?;
-            }
+            let (m, ks, fv, x) = ops.eval(ev, f)?;
             ev.with_native_span(span, |ev| update_in_arith_apply(ev, m, &ks, &fv, x))
         }))
     }

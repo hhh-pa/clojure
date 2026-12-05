@@ -1501,25 +1501,31 @@ pub fn repack_own_args(id: u32, args: &mut smallvec::SmallVec<[Value; 4]>) {
 #[must_use]
 pub fn iter_plan(coll: &Value) -> Option<(u8, i64, i64, i64)> {
     match coll {
-        Value::Vector(v) => Some((1, i64::try_from(v.len()).ok()?, 0, 0)),
-        Value::Map(m) if m.indexed() => Some((1, i64::try_from(m.size()).ok()?, 0, 0)),
-        Value::Str(s) if s.is_ascii() => Some((1, i64::try_from(s.len()).ok()?, 0, 0)),
-        Value::Extension(e) => {
-            let any = e.as_any();
-            if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
-                return Some((1, i64::try_from(sv.len()).ok()?, 0, 0));
-            }
-            if let Some(sp) = any.downcast_ref::<clj_value::SplitVecValue>() {
-                return Some((1, i64::try_from(sp.len()).ok()?, 0, 0));
-            }
-            let r = any.downcast_ref::<clj_value::RangeValue>()?;
-            match (r.is_long(), r.count(), r.cur(), r.step()) {
-                (true, Some(n), RangeNum::Int(start), RangeNum::Int(step)) => {
-                    Some((2, n, start, step))
-                }
-                _ => None,
-            }
-        }
+        Value::Vector(v) => indexed_plan(v.len()),
+        Value::Map(m) if m.indexed() => indexed_plan(m.size()),
+        Value::Str(s) if s.is_ascii() => indexed_plan(s.len()),
+        Value::Extension(e) => extension_plan(e.as_any()),
+        _ => None,
+    }
+}
+
+/// [`iter_plan`]'s by-index plan over `n` items.
+fn indexed_plan(n: usize) -> Option<(u8, i64, i64, i64)> {
+    Some((1, i64::try_from(n).ok()?, 0, 0))
+}
+
+/// [`iter_plan`] over an extension: windows by index, a counted long
+/// range by arithmetic.
+fn extension_plan(any: &dyn std::any::Any) -> Option<(u8, i64, i64, i64)> {
+    if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
+        return indexed_plan(sv.len());
+    }
+    if let Some(sp) = any.downcast_ref::<clj_value::SplitVecValue>() {
+        return indexed_plan(sp.len());
+    }
+    let r = any.downcast_ref::<clj_value::RangeValue>()?;
+    match (r.is_long(), r.count(), r.cur(), r.step()) {
+        (true, Some(n), RangeNum::Int(start), RangeNum::Int(step)) => Some((2, n, start, step)),
         _ => None,
     }
 }
