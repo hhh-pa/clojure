@@ -1299,56 +1299,6 @@ fn lookup_matrix_cell(coll: &Value, row: &Value, col: &Value) -> Option<Value> {
     cells.get(col)
 }
 
-/// `(nth (nth coll i) j)` (#277): a row of a vector of rows reads in
-/// place instead of being cloned out and dropped per cell. The inner
-/// read runs in place only as a plain in-range vector index, which can
-/// neither throw nor realize anything, so `j` evaluating before it is
-/// unobservable; any other shape (or a redefined `nth`) runs both
-/// calls in order, as written.
-pub(crate) fn nth_nth(
-    outer: Arc<DirectCall>,
-    inner: Arc<DirectCall>,
-    coll: Operand,
-    row: Operand,
-    col: Operand,
-) -> Exec {
-    let (o, n) = (Site::new(outer), Site::new(inner));
-    Box::new(move |ev, f| {
-        let cc = coll.computed(ev, f)?;
-        let cr = row.computed(ev, f)?;
-        let plain = o.valid(ev)
-            && n.valid(ev)
-            && plain_row(coll.read(f, cc.as_ref()), row.read(f, cr.as_ref())).is_some();
-        if !plain {
-            let cells = nth_at(ev, &n, coll.read(f, cc.as_ref()), row.read(f, cr.as_ref()))?;
-            let ccol = col.computed(ev, f)?;
-            return nth_at(ev, &o, &cells, col.read(f, ccol.as_ref()));
-        }
-        let ccol = col.computed(ev, f)?;
-        let cells = plain_row(coll.read(f, cc.as_ref()), row.read(f, cr.as_ref()))
-            .expect("checked before the column evaluated");
-        nth_at(ev, &o, cells, col.read(f, ccol.as_ref()))
-    })
-}
-
-/// `(nth v i)` at site `c`: inline while valid, else the native (or
-/// its redefinition).
-fn nth_at(ev: &mut Evaluator, c: &Site, v: &Value, i: &Value) -> Result<Value, Signal> {
-    match c.valid(ev).then(|| Nth::apply(v, i)).flatten() {
-        Some(x) => Ok(x),
-        None => native2(ev, c, v, i),
-    }
-}
-
-/// Row `i` of a vector, borrowed (`None` for any other shape, typed
-/// storage, or an index out of range).
-fn plain_row<'v>(coll: &'v Value, i: &Value) -> Option<&'v Value> {
-    let (Value::Vector(rows), Value::Int(i)) = (coll, i) else {
-        return None;
-    };
-    rows.get_ref(usize::try_from(*i).ok()?)
-}
-
 /// A two-key lookup whose collection and keys are readable in place.
 /// Only a redefined `get-in` needs the original path vector.
 pub(crate) fn get_in_pair(
