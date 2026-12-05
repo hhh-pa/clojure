@@ -47,10 +47,11 @@ use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
     KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp, RedNames,
-    TsDrain, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit, mat_row_native,
-    mat_row_shape, memo_rec_match, memo_store, nq_backtrack_shape, nq_start, probe_table_shape,
-    pt_bisect_shape, pt_build, pt_build_shape, pt_triangle_shape, redgw_exec, redgw_static_match,
-    table_probe_exact, table_probe_scan, ts_build_run, ts_build_shape, ts_drain, ts_shape,
+    TsDrain, argmin_shape, bfs_shape, kd_exec_regs, kd_find_arity, kd_static_match, kd_visit,
+    mat_row_native, mat_row_shape, memo_rec_match, memo_store, nq_backtrack_shape, nq_start,
+    probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape, pt_triangle_shape, redgw_exec,
+    redgw_static_match, table_probe_exact, table_probe_scan, ts_build_run, ts_build_shape,
+    ts_drain, ts_shape,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -71,6 +72,7 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-ts", native_ts),
     ("__k-tsb", native_tsb),
     ("__k-mrow", native_mrow),
+    ("__k-argmin?", native_argmin_ok),
 ];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
@@ -1338,6 +1340,7 @@ fn loop_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     bfs_rewrite(eval, e, bindings, body, vis)
         .or_else(|| ts_rewrite(eval, e, bindings, body, vis))
         .or_else(|| mrow_rewrite(eval, e, bindings, body, vis))
+        .or_else(|| argmin_rewrite(eval, e, bindings, body, vis))
 }
 
 /// A two-binding loop's ordinary road as a callback: `(fn* [a b]
@@ -1644,6 +1647,139 @@ fn native_mrow(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError>
         Err((j0, seed)) => ev
             .call(callback, &[j0, seed])
             .map_err(crate::ns::signal_to_native),
+    }
+}
+
+/// An argmin element as a literal: `[0 p]`/`[1 p]` a cell of row
+/// vector `p` at `i`/`b`, `2` the counter, `3` the best, `[4 n]` an
+/// int.
+fn argmin_elem_value(e: &crate::vm_ops::ArgminElem) -> Value {
+    use crate::vm_ops::ArgminElem as A;
+    let pair =
+        |tag: i64, n: i64| Value::Vector(Vector::from_vec(vec![Value::Int(tag), Value::Int(n)]));
+    match e {
+        A::NthI(p) => pair(0, *p as i64),
+        A::NthB(p) => pair(1, *p as i64),
+        A::I => Value::Int(2),
+        A::B => Value::Int(3),
+        A::Lit(n) => pair(4, *n),
+    }
+}
+
+fn argmin_elem_of(v: &Value) -> Option<crate::vm_ops::ArgminElem> {
+    use crate::vm_ops::ArgminElem as A;
+    match v {
+        Value::Int(2) => return Some(A::I),
+        Value::Int(3) => return Some(A::B),
+        _ => {}
+    }
+    let Value::Vector(p) = v else {
+        return None;
+    };
+    let (Some(Value::Int(tag)), Some(Value::Int(n)), 2) = (p.get(0), p.get(1), p.len()) else {
+        return None;
+    };
+    let pos = || usize::try_from(n).ok();
+    match tag {
+        0 => Some(A::NthI(pos()?)),
+        1 => Some(A::NthB(pos()?)),
+        4 => Some(A::Lit(n)),
+        _ => None,
+    }
+}
+
+/// `(if (__k-argmin? M [DONE ARRS V…] NOW SHAPE) (__k-memo-hit)
+/// LOOP)` for a best-index loop (see `vm::argmin_shape`); `SHAPE`
+/// is `[i0 b0 [k…] [b…]]`. The loop stays as written for a decline
+/// (the interpreter reruns it whole too).
+fn argmin_rewrite(
+    eval: &mut Evaluator,
+    e: &Expr,
+    bindings: &[(Pattern, Expr)],
+    body: &[Expr],
+    vis: usize,
+) -> Option<Expr> {
+    let shape = argmin_shape(bindings, body, vis)?;
+    let mut row = vec![shape.done.clone(), shape.arrs.clone()];
+    row.extend(shape.elem_vecs.iter().map(|x| (*x).clone()));
+    if !row
+        .iter()
+        .chain([shape.m, shape.now])
+        .all(|x| reads_below(x, vis))
+    {
+        return None;
+    }
+    let elems = |xs: &[crate::vm_ops::ArgminElem]| {
+        Value::Vector(Vector::from_vec(xs.iter().map(argmin_elem_value).collect()))
+    };
+    let lit = Value::Vector(Vector::from_vec(vec![
+        Value::Int(shape.i0),
+        Value::Int(shape.b0),
+        elems(&shape.k),
+        elems(&shape.b_elems),
+    ]));
+    let (m, now) = (shape.m.clone(), shape.now.clone());
+    let row = Expr::VecLit(row, None);
+    let template = analyze(
+        eval,
+        "(fn* [] (if (clojure.core/__k-argmin? :m :row :now :shape) (clojure.core/__k-memo-hit) :loop))",
+    )?;
+    let Expr::Fn(fun) = template else {
+        return None;
+    };
+    let mut out = fun.arities[0].body[0].clone();
+    splice(&mut out, &mut |k| match k {
+        "m" => Some(m.clone()),
+        "row" => Some(row.clone()),
+        "now" => Some(now.clone()),
+        "shape" => Some(Expr::Literal(lit.clone())),
+        "loop" => Some(e.clone()),
+        _ => None,
+    });
+    Some(out)
+}
+
+/// `(__k-argmin? m row now shape)`: whether the native select
+/// (`vm_ops::argmin_select`) answers; its answer waits for
+/// `__k-memo-hit`.
+fn native_argmin_ok(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+    let malformed = || {
+        NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            "__k-argmin?: malformed shape".into(),
+        )
+    };
+    let [m, Value::Vector(row), now, Value::Vector(shape)] = args else {
+        return Err(malformed());
+    };
+    let shape: Vec<Value> = shape.iter().collect();
+    let [
+        Value::Int(i0),
+        Value::Int(b0),
+        Value::Vector(k),
+        Value::Vector(b),
+    ] = shape.as_slice()
+    else {
+        return Err(malformed());
+    };
+    let decode = |v: &Vector| {
+        v.iter()
+            .map(|x| argmin_elem_of(&x))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (Some(k), Some(b), Ok(i0)) = (decode(k), decode(b), usize::try_from(*i0)) else {
+        return Err(malformed());
+    };
+    let Value::Int(m) = m else {
+        return Ok(Value::Bool(false));
+    };
+    let row: Vec<Value> = row.iter().collect();
+    match crate::vm_ops::argmin_select(&row, now, *m, i0, *b0, &k, &b) {
+        Some(best) => {
+            LAST_HIT.with(|h| *h.borrow_mut() = Some(Value::Int(best)));
+            Ok(Value::Bool(true))
+        }
+        None => Ok(Value::Bool(false)),
     }
 }
 
@@ -2514,5 +2650,62 @@ mod tests {
         ] {
             assert!(eval.eval_source(bad).is_err(), "{bad}");
         }
+    }
+
+    const ARGMIN: &str = "(defn pick [m done arrs tags flows now]
+       (loop [i 0 b -1]
+         (if (>= i m)
+           b
+           (if (or (nth done i) (> (nth arrs i) now))
+             (recur (inc i) b)
+             (let [k [(nth tags i) (nth arrs i) (nth flows i) i]]
+               (if (or (neg? b) (neg? (compare k [(nth tags b) (nth arrs b) (nth flows b) b])))
+                 (recur (inc i) i)
+                 (recur (inc i) b)))))))";
+
+    #[test]
+    fn argmin_rewrite_selects_with_the_ordinary_answers() {
+        let (mut eval, sites) = rewritten_eval(ARGMIN);
+        assert_eq!(sites, ["__k-argmin?", "__k-memo-hit"]);
+        let mut plain = boot();
+        plain.eval_source(ARGMIN).expect("plain");
+        for call in [
+            "(pick 3 [false false false] [0 0 0] [5 3 3] [0 1 0] 0)",
+            "(pick 3 [false true false] [0 0 9] [5 3 3] [0 1 0] 0)",
+            "(pick 0 [] [] [] [] 0)",
+            "(pick 2 [false false] [0 0] [1.5 2] [0 1] 0)",
+            "(pick 2.0 [false false] [0 0] [1 2] [0 1] 0)",
+            "(try (pick 3 [false] [0] [1] [0] 0) (catch Exception e (ex-message e)))",
+        ] {
+            assert_eq!(
+                src_str(&mut eval, call),
+                src_str(&mut plain, call),
+                "{call}"
+            );
+        }
+        // An operand reading the loop's own locals stays ordinary.
+        let own = "(defn pick2 [m v] (loop [i 0 b -1] (if (>= i m) b (if (nth v (max i b)) (recur (inc i) b) (if (or (neg? b) (< (nth v i) (nth v b))) (recur (inc i) i) (recur (inc i) b))))))";
+        assert!(!rewritten_eval(own).1.contains(&"__k-argmin?".to_owned()));
+        let mut eval = boot();
+        for bad in [
+            "(clojure.core/__k-argmin? 1)",
+            "(clojure.core/__k-argmin? 1 [] 0 [0 0 [] 1])",
+            "(clojure.core/__k-argmin? 1 [] 0 [-1 0 [] []])",
+            "(clojure.core/__k-argmin? 1 [] 0 [0 0 [9] []])",
+            "(clojure.core/__k-argmin? 1 [] 0 [0 0 [[9 0]] []])",
+            "(clojure.core/__k-argmin? 1 [] 0 [0 0 [[0 -1]] []])",
+            "(clojure.core/__k-argmin? 1 [] 0 [0 0 [[0 1 2]] []])",
+            "(clojure.core/__k-argmin? 1 [] 0 [0 0 [:x] []])",
+        ] {
+            assert!(eval.eval_source(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            src_str(
+                &mut eval,
+                "(clojure.core/__k-argmin? 1 [[false] [0] [4]] 0 [0 -1 [[0 2] [4 7] 2 3] [[1 2] [4 7] 3 3]])"
+            ),
+            "true"
+        );
+        assert_eq!(src_str(&mut eval, "(clojure.core/__k-memo-hit)"), "0");
     }
 }

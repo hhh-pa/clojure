@@ -14664,16 +14664,16 @@ fn fill_row_text<'e>(
 /// A best-index loop's matched parts (see `try_argmin_loop`):
 /// `(loop [i i0 b b0] (if (>= i m) b ...))` keeping the index with
 /// the smallest key. Positions index `[done, arrs, ...elem_vecs]`.
-struct Argmin<'e> {
-    i0: i64,
-    b0: i64,
-    m: &'e Expr,
-    done: &'e Expr,
-    arrs: &'e Expr,
-    now: &'e Expr,
-    elem_vecs: Vec<&'e Expr>,
-    k: Vec<crate::vm_ops::ArgminElem>,
-    b_elems: Vec<crate::vm_ops::ArgminElem>,
+pub(crate) struct Argmin<'e> {
+    pub(crate) i0: i64,
+    pub(crate) b0: i64,
+    pub(crate) m: &'e Expr,
+    pub(crate) done: &'e Expr,
+    pub(crate) arrs: &'e Expr,
+    pub(crate) now: &'e Expr,
+    pub(crate) elem_vecs: Vec<&'e Expr>,
+    pub(crate) k: Vec<crate::vm_ops::ArgminElem>,
+    pub(crate) b_elems: Vec<crate::vm_ops::ArgminElem>,
     sites: Vec<Arc<DirectCall>>,
 }
 
@@ -15145,7 +15145,7 @@ fn argmin_vecs_outer(k_raw: &[ArgminRaw], b_raw: &[ArgminRaw], i: usize) -> Opti
 /// A best-index loop (see `try_argmin_loop`), with the loop counter
 /// at lexical index `i`. Every direct call in the shape joins
 /// `sites`, so a rebound core op falls back.
-fn argmin_shape<'e>(
+pub(crate) fn argmin_shape<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
     i: usize,
