@@ -550,6 +550,7 @@ const NARY: &[RowN] = &[
     ("+'", fold_n::<Add, AsValue>, None),
     ("-'", fold_n::<Sub, AsValue>, None),
     ("*'", fold_n::<Mul, AsValue>, None),
+    ("/", fold_n::<Div, AsValue>, None),
     ("min", fold_n::<Min, AsValue>, None),
     ("max", fold_n::<Max, AsValue>, None),
     ("bit-and", fold_n::<BitAnd, AsValue>, None),
@@ -572,8 +573,8 @@ const NARY: &[RowN] = &[
 /// through the tables — #277). Kept in step with [`NARY`] (pinned
 /// by `specialized_op_names_cover_every_specialized_op`).
 const NARY_NAMES: &[&str] = &[
-    "+", "-", "*", "+'", "-'", "*'", "min", "max", "bit-and", "bit-or", "bit-xor", "<", "<=", ">",
-    ">=", "==",
+    "+", "-", "*", "+'", "-'", "*'", "/", "min", "max", "bit-and", "bit-or", "bit-xor", "<", "<=",
+    ">", ">=", "==",
 ];
 
 type Ctor3<T> = fn(Site, Operand, Operand, Operand) -> Code<T>;
@@ -729,6 +730,7 @@ const BINARY: &[Row2] = &[
     ("+'", shape2::<Add, AsValue>, None),
     ("-'", shape2::<Sub, AsValue>, None),
     ("*'", shape2::<Mul, AsValue>, None),
+    ("/", shape2::<Div, AsValue>, None),
     ("<", shape2::<Lt, AsValue>, Some(shape2::<Lt, AsTest>)),
     ("<=", shape2::<Lte, AsValue>, Some(shape2::<Lte, AsTest>)),
     (">", shape2::<Gt, AsValue>, Some(shape2::<Gt, AsTest>)),
@@ -784,6 +786,7 @@ const BINARY_NAMES: &[&str] = &[
     "+'",
     "-'",
     "*'",
+    "/",
     "<",
     "<=",
     ">",
@@ -2197,6 +2200,9 @@ macro_rules! pred1 {
 op2!(Add, |a, b| arith(a, b, i64::checked_add, |x, y| x + y));
 op2!(Sub, |a, b| arith(a, b, i64::checked_sub, |x, y| x - y));
 op2!(Mul, |a, b| arith(a, b, i64::checked_mul, |x, y| x * y));
+// A `Double` on either side divides as `f64`, like the native; two
+// longs (exact quotient or ratio) take the native.
+op2!(Div, |a, b| arith(a, b, |_, _| None, |x, y| x / y));
 cmp2!(Lt, |a, b| compare(a, b, |x, y| x < y, |x, y| x < y));
 cmp2!(Lte, |a, b| compare(a, b, |x, y| x <= y, |x, y| x <= y));
 cmp2!(Gt, |a, b| compare(a, b, |x, y| x > y, |x, y| x > y));
@@ -3212,6 +3218,37 @@ mod tests {
         assert_eq!(<Get as Op2>::test(&Value::Nil, &Value::Int(0)), Some(false));
         assert_eq!(<Inc as Op1>::test(&Value::Int(1)), Some(true));
         assert_eq!(<Count as Op1>::test(&Value::Bool(true)), None);
+    }
+
+    #[test]
+    fn division_answers_doubles_inline_and_leaves_longs_to_the_native() {
+        let (int, dbl) = (Value::Int, Value::Double);
+        assert_eq!(Div::apply(&dbl(3.0), &int(2)), Some(dbl(1.5)));
+        assert_eq!(Div::apply(&int(3), &dbl(2.0)), Some(dbl(1.5)));
+        assert_eq!(Div::apply(&dbl(1.0), &dbl(0.0)), Some(dbl(f64::INFINITY)));
+        assert_eq!(Div::apply(&int(3), &int(2)), None);
+        assert_eq!(Div::apply(&Value::Nil, &int(2)), None);
+        // Compiled `/` sites answer exactly like the native, longs
+        // (exact quotients, ratios, the zero divisor) included.
+        let mut eval = crate::boot();
+        eval.eval_source("(defn d2 [a b] (/ a b)) (defn d3 [a b c] (/ a b c))")
+            .unwrap();
+        for src in [
+            "(= (d2 3.0 2) 1.5)",
+            "(= (d2 3 2) 3/2)",
+            "(= (d2 4 2) 2)",
+            "(= (d3 12.0 2 3) 2.0)",
+            "(= (d3 12 2 4) 3/2)",
+            "(Double/isInfinite (d2 1.0 0))",
+            "(= (try (d2 1 0) (catch ArithmeticException _ :err)) :err)",
+            "(= (with-redefs [/ (fn [& _] :div)] (d2 1.0 2)) :div)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
     }
 
     #[test]
