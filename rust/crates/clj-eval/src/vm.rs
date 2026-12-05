@@ -641,7 +641,7 @@ fn anon_fn_arity(f: &Expr) -> Option<(&FunExpr, &Arity)> {
 
 /// A one-arg anonymous fn's vector element pattern: the fn body
 /// plus the fixed symbol count (`None` for any other shape).
-pub(crate) fn anon_vec_body(pred: &Expr) -> Option<(&[Expr], usize)> {
+fn anon_vec_body(pred: &Expr) -> Option<(&[Expr], usize)> {
     let arity = fn_arity_shape(pred)?;
     let [elem_pat] = arity.fixed.as_slice() else {
         return None;
@@ -11681,70 +11681,45 @@ impl Compiler {
     }
 
     /// Search `(some (fn [[a ...]] (= (subvec a-part 0 n)
-    /// (subvec v2 0 n))) coll)` without allocating subvectors: the
-    /// destructure reads inline per entry and prefixes compare
-    /// directly, stopping at the first hit. Lengths differing (or
-    /// anything the kernel declines) misses or runs the ordinary
-    /// call.
+    /// (subvec v2 0 n))) coll)` without allocating subvectors (see
+    /// [`some_prefix_shape`]): the destructure reads inline per
+    /// entry and prefixes compare directly, stopping at the first
+    /// hit. Unequal or negative bounds, or anything the kernel
+    /// declines, run the ordinary call over the evaluated `coll`.
     fn try_some_prefix(&mut self, call: &DirectCall) -> Option<Exec> {
-        let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
-        else {
-            return None;
-        };
-        let (body, parts) = anon_vec_body(pred)?;
-        if parts == 0 {
-            return None;
-        }
-        let [eq] = body else {
-            return None;
-        };
-        let base = self.visible();
-        let (part, v2, n1, n2, eq_call, sub1, sub2) = some_prefix_eq(eq, base, parts)?;
-        let sites = [call, eq_call, sub1, sub2].map(|call| crate::vm_ops::Site::new(site_of(call)));
-        let span = call.span;
+        let shape = some_prefix_shape(call, self.visible())?;
+        let sites = shape
+            .sites
+            .map(|call| crate::vm_ops::Site::new(site_of(call)));
         let fallback = self.compile_direct_plain(call);
-        let site = site_of(call);
         let mark = self.mark();
-        let om = self.mark();
-        let pred_op = self.operand(pred, false);
-        self.reset(om);
-        let om = self.mark();
-        let input = self.operand(coll, true);
-        self.reset(om);
-        let om = self.mark();
-        let v2_op = self.operand(v2, false);
-        self.reset(om);
-        let om = self.mark();
-        let n1_op = self.operand(n1, false);
-        self.reset(om);
-        let om = self.mark();
-        let n2_op = self.operand(n2, false);
-        self.reset(om);
+        let ops = SomePrefixOps {
+            pred: self.lone_operand(shape.pred, false),
+            input: self.lone_operand(shape.coll, true),
+            v2: self.lone_operand(shape.v2, false),
+            n1: self.lone_operand(shape.n1, false),
+            n2: self.lone_operand(shape.n2, false),
+            site: site_of(call),
+            span: call.span,
+            parts: shape.parts,
+            part: shape.part,
+        };
         self.reset(mark);
         Some(Box::new(move |ev, f| {
             if !sites_ok(&sites, ev) {
                 return fallback(ev, f);
             }
-            let cur = input.eval(ev, f)?;
-            let v2 = v2_op.eval(ev, f)?;
-            let n = match (n1_op.eval(ev, f)?, n2_op.eval(ev, f)?) {
-                (Value::Int(n1), Value::Int(n2)) if n1 == n2 => usize::try_from(n1).ok(),
-                _ => None,
-            };
-            let pre = std::slice::from_ref(&pred_op);
-            let Some(n) = n else {
-                return call_seeded(ev, f, &site, pre, [cur]);
-            };
-            let out = ev.with_native_span(span, |ev| {
-                crate::coll::some_prefix_search(ev, cur.clone(), parts, part, &v2, n)
-                    .map_err(|e| ev.throw(e))
-            })?;
-            match out {
-                crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
-                crate::coll::PrefixOut::Miss => Ok(Value::Nil),
-                crate::coll::PrefixOut::Decline => call_seeded(ev, f, &site, pre, [cur]),
-            }
+            some_prefix_exec(ev, f, &ops)
         }))
+    }
+
+    /// An operand compiled on its own (its scratch registers free
+    /// again after).
+    fn lone_operand(&mut self, expr: &Expr, may_move: bool) -> Operand {
+        let om = self.mark();
+        let op = self.operand(expr, may_move);
+        self.reset(om);
+        op
     }
 
     /// Search `(some (fn [[k v]] (when (= (:kw v) x) k))
@@ -13762,6 +13737,89 @@ fn some_prefix_in_params(e: &Expr, base: usize, parts: usize) -> bool {
     matches!(e, Expr::Local(idx) if *idx >= base && *idx < base + parts)
 }
 
+/// A some-prefix search's matched parts (see `try_some_prefix`):
+/// the predicate and collection, the destructure's part count and
+/// compared part, the outer row and the two bounds, and the core
+/// sites (`some`, `=`, both `subvec`s).
+pub(crate) struct SomePrefix<'e> {
+    pub(crate) pred: &'e Expr,
+    pub(crate) coll: &'e Expr,
+    pub(crate) parts: usize,
+    pub(crate) part: usize,
+    pub(crate) v2: &'e Expr,
+    pub(crate) n1: &'e Expr,
+    pub(crate) n2: &'e Expr,
+    sites: [&'e DirectCall; 4],
+}
+
+/// Match `(some (fn [[a …]] (= (subvec a 0 n1) (subvec v2 0 n2)))
+/// coll)` at visible count `base` (either `=` side may hold the
+/// part).
+pub(crate) fn some_prefix_shape(call: &DirectCall, base: usize) -> Option<SomePrefix<'_>> {
+    let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
+    else {
+        return None;
+    };
+    let (body, parts) = anon_vec_body(pred)?;
+    let ([eq], true) = (body, parts > 0) else {
+        return None;
+    };
+    let (part, v2, n1, n2, eq_call, sub1, sub2) = some_prefix_eq(eq, base, parts)?;
+    Some(SomePrefix {
+        pred,
+        coll,
+        parts,
+        part,
+        v2,
+        n1,
+        n2,
+        sites: [call, eq_call, sub1, sub2],
+    })
+}
+
+/// A some-prefix search's compiled operands (see `try_some_prefix`).
+struct SomePrefixOps {
+    pred: Operand,
+    input: Operand,
+    v2: Operand,
+    n1: Operand,
+    n2: Operand,
+    site: Arc<DirectCall>,
+    span: Span,
+    parts: usize,
+    part: usize,
+}
+
+/// Run one some-prefix search: equal non-negative int bounds walk
+/// natively (a hit is `true`, a miss `nil`); anything else runs the
+/// ordinary `some` over the evaluated collection.
+fn some_prefix_exec(
+    ev: &mut Evaluator,
+    f: &mut Frame<'_>,
+    ops: &SomePrefixOps,
+) -> Result<Value, Signal> {
+    let cur = ops.input.eval(ev, f)?;
+    let v2 = ops.v2.eval(ev, f)?;
+    let n = match (ops.n1.eval(ev, f)?, ops.n2.eval(ev, f)?) {
+        (Value::Int(n1), Value::Int(n2)) if n1 == n2 => usize::try_from(n1).ok(),
+        _ => None,
+    };
+    let pre = std::slice::from_ref(&ops.pred);
+    let Some(n) = n else {
+        return call_seeded(ev, f, &ops.site, pre, [cur]);
+    };
+    let (parts, part) = (ops.parts, ops.part);
+    let out = ev.with_native_span(ops.span, |ev| {
+        crate::coll::some_prefix_search(ev, cur.clone(), parts, part, &v2, n)
+            .map_err(|e| ev.throw(e))
+    })?;
+    match out {
+        crate::coll::PrefixOut::Hit => Ok(Value::Bool(true)),
+        crate::coll::PrefixOut::Miss => Ok(Value::Nil),
+        crate::coll::PrefixOut::Decline => call_seeded(ev, f, &ops.site, pre, [cur]),
+    }
+}
+
 /// A some-prefix part position: a param part local, else `None`.
 fn some_prefix_part(e: &Expr, base: usize, parts: usize) -> Option<usize> {
     match e {
@@ -13774,7 +13832,7 @@ fn some_prefix_part(e: &Expr, base: usize, parts: usize) -> Option<usize> {
 /// part and one over an outer local, with bounds outside the
 /// params. Returns the part position, the outer form, the bounds
 /// (compared side first), and the calls.
-pub(crate) fn some_prefix_eq(
+fn some_prefix_eq(
     eq: &Expr,
     base: usize,
     parts: usize,

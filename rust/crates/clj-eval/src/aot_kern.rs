@@ -47,12 +47,12 @@ use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
 use crate::vm::{
     BwAccCtx, BwXisCtx, KdArmRt, KdCtx, KdRepRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey,
-    QueenOp, RedNames, TsDrain, anon_vec_body, argmin_shape, bfs_shape, bw_accumulate_run,
-    bw_accumulate_shape, bw_xiprod_shape, bw_xis_run, bw_xis_shape, kd_exec_regs, kd_find_arity,
-    kd_static_match, kd_visit, mat_row_native, mat_row_shape, memo_rec_match, memo_store,
-    nq_backtrack_shape, nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape,
-    pt_triangle_shape, redgw_exec, redgw_static_match, some_prefix_eq, table_probe_exact,
-    table_probe_scan, ts_build_run, ts_build_shape, ts_drain, ts_shape,
+    QueenOp, RedNames, TsDrain, argmin_shape, bfs_shape, bw_accumulate_run, bw_accumulate_shape,
+    bw_xiprod_shape, bw_xis_run, bw_xis_shape, kd_exec_regs, kd_find_arity, kd_static_match,
+    kd_visit, mat_row_native, mat_row_shape, memo_rec_match, memo_store, nq_backtrack_shape,
+    nq_start, probe_table_shape, pt_bisect_shape, pt_build, pt_build_shape, pt_triangle_shape,
+    redgw_exec, redgw_static_match, some_prefix_shape, table_probe_exact, table_probe_scan,
+    ts_build_run, ts_build_shape, ts_drain, ts_shape,
 };
 
 /// The kernel entry points, installed in `clojure.core` (full and
@@ -85,6 +85,17 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
     if rebinds_vars(&front.units[front.lib_units..]) {
         return 0;
     }
+    let (defs, fns) = program_fns(eval, front);
+    rewrite_defs(eval, front, &defs, &fns) + rewrite_sites(eval, front, &fns)
+}
+
+/// A program's own fns defined once, by var id.
+type ProgramFns = HashMap<u64, Arc<[Arity]>>;
+
+/// The def count per var id, and the program's own fns defined once
+/// by var id, as written (call-site kernels match their callees'
+/// bodies).
+fn program_fns(eval: &mut Evaluator, front: &FrontEnd) -> (HashMap<u64, usize>, ProgramFns) {
     let mut defs: HashMap<u64, usize> = HashMap::new();
     for u in &front.units {
         if let Expr::Def { sym, .. } = &u.expr {
@@ -92,50 +103,61 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
             *defs.entry(id).or_default() += 1;
         }
     }
-    // The program's own single-arity fns by var id, as written
-    // (call-site kernels match their callees' bodies).
-    let mut fns: HashMap<u64, Arc<[Arity]>> = HashMap::new();
+    let mut fns: ProgramFns = HashMap::new();
     for u in &front.units[front.lib_units..] {
-        if let Expr::Def {
-            sym,
-            init: Some(init),
-            ..
-        } = &u.expr
-        {
-            let id = eval.registry.intern(sym);
-            if let (Expr::Fn(fun), Some(1)) = (init.as_ref(), defs.get(&id)) {
-                fns.insert(id, Arc::clone(&fun.arities));
-            }
-        }
-    }
-    let mut n = 0;
-    for i in front.lib_units..front.units.len() {
         let Expr::Def {
             sym,
             init: Some(init),
             ..
-        } = &front.units[i].expr
+        } = &u.expr
         else {
             continue;
         };
         let id = eval.registry.intern(sym);
+        if let (Expr::Fn(fun), Some(1)) = (init.as_ref(), defs.get(&id)) {
+            fns.insert(id, Arc::clone(&fun.arities));
+        }
+    }
+    (defs, fns)
+}
+
+/// The fn-level kernels: each program fn defined once gets its
+/// arity rewritten (see [`rewrite_fn`]).
+fn rewrite_defs(
+    eval: &mut Evaluator,
+    front: &mut FrontEnd,
+    defs: &HashMap<u64, usize>,
+    fns: &ProgramFns,
+) -> usize {
+    let mut n = 0;
+    for u in &mut front.units[front.lib_units..] {
+        let Expr::Def {
+            sym,
+            init: Some(init),
+            ..
+        } = &mut u.expr
+        else {
+            continue;
+        };
+        let id = eval.registry.intern(sym);
+        let Expr::Fn(fun) = init.as_mut() else {
+            continue;
+        };
         if defs.get(&id) != Some(&1) {
             continue;
         }
-        let Expr::Fn(fun) = init.as_ref() else {
-            continue;
-        };
-        if let Some(new) = rewrite_fn(eval, fun, id, &fns) {
-            let Expr::Def {
-                init: Some(init), ..
-            } = &mut front.units[i].expr
-            else {
-                unreachable!("matched above");
-            };
-            **init = Expr::Fn(new);
+        if let Some(new) = rewrite_fn(eval, fun, id, fns) {
+            *fun = new;
             n += 1;
         }
     }
+    n
+}
+
+/// The site-level kernels: loops and searches by scope, RED
+/// reduces and probe tables anywhere in the program's units.
+fn rewrite_sites(eval: &mut Evaluator, front: &mut FrontEnd, fns: &ProgramFns) -> usize {
+    let mut n = 0;
     let arity_of = |id: u64| match fns.get(&id).map(|a| &a[..]) {
         Some([one]) => Some(one.clone()),
         _ => None,
@@ -209,6 +231,16 @@ fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
         }
         Expr::DirectNative(call) => all(&mut call.args, f),
         Expr::MapLit(pairs, _) => walk_pairs(pairs, f),
+        _ => walk_mut_forms(e, f),
+    }
+}
+
+/// [`walk_mut`]'s binding and body-carrying forms.
+fn walk_mut_forms(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
+    let all = |xs: &mut [Expr], f: &mut dyn FnMut(&mut Expr) -> bool| {
+        xs.iter_mut().for_each(|x| walk_mut(x, f));
+    };
+    match e {
         Expr::Let { bindings, body } => {
             bindings.iter_mut().for_each(|(_, x)| walk_mut(x, f));
             all(body, f);
@@ -235,6 +267,16 @@ fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
             }
             all(finally_body, f);
         }
+        _ => walk_mut_rest(e, f),
+    }
+}
+
+/// [`walk_mut`]'s remaining forms.
+fn walk_mut_rest(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
+    let all = |xs: &mut [Expr], f: &mut dyn FnMut(&mut Expr) -> bool| {
+        xs.iter_mut().for_each(|x| walk_mut(x, f));
+    };
+    match e {
         Expr::Binding { pairs, body } | Expr::WithRedefs { pairs, body } => {
             pairs.iter_mut().for_each(|(_, x)| walk_mut(x, f));
             all(body, f);
@@ -352,6 +394,14 @@ fn walk_scoped(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usize) -> 
             all(args, f);
         }
         Expr::DirectNative(call) => all(&mut call.args, f),
+        _ => walk_scoped_forms(e, vis, f),
+    }
+}
+
+/// [`walk_scoped`]'s binding forms: lets and loops count their
+/// bindings' slots, fn arities their params.
+fn walk_scoped_forms(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usize) -> bool) {
+    match e {
         Expr::Let { bindings, body } => {
             let v = scoped_bindings(bindings, vis, f);
             body.iter_mut().for_each(|x| walk_scoped(x, v, f));
@@ -380,8 +430,9 @@ fn walk_scoped(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usize) -> 
         Expr::Try {
             body, finally_body, ..
         } => {
-            all(body, f);
-            all(finally_body, f);
+            body.iter_mut()
+                .chain(finally_body.iter_mut())
+                .for_each(|x| walk_scoped(x, vis, f));
         }
         _ => {}
     }
@@ -468,7 +519,7 @@ fn rewrite_fn(
     eval: &mut Evaluator,
     fun: &FunExpr,
     self_id: u64,
-    fns: &HashMap<u64, Arc<[Arity]>>,
+    fns: &ProgramFns,
 ) -> Option<FunExpr> {
     let [arity] = &fun.arities[..] else {
         return None;
@@ -487,6 +538,15 @@ fn rewrite_fn(
             body: vec![body],
         }]),
     })
+}
+
+/// The body of a `(fn* [...] BODY)` template analyzed on the build
+/// evaluator (see [`analyze`]); `None` for any other form.
+fn template_body(eval: &mut Evaluator, text: &str) -> Option<Expr> {
+    match analyze(eval, text)? {
+        Expr::Fn(fun) => fun.arities.first()?.body.first().cloned(),
+        _ => None,
+    }
 }
 
 /// Analyze `text` (one form) on the build evaluator, inlining off
@@ -519,7 +579,7 @@ fn nq_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr>
         )),
         Value::Vector(Vector::from_vec(guards)),
     ]));
-    let template = analyze(
+    let mut out = template_body(
         eval,
         "(fn* [a0 a1 a2 a3 a4 a5]
            (if (clojure.core/__k-nq? a0 a1 a2 a3 a4 a5)
@@ -528,10 +588,6 @@ fn nq_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr>
     )?;
     let mut base = shape.base.clone();
     nq_base_relocal(&mut base);
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| match k {
         "shape" => Some(Expr::Literal(shape_v.clone())),
         "base" => Some(base.clone()),
@@ -565,11 +621,7 @@ fn nq_base_relocal(e: &mut Expr) {
             nq_base_relocal(k);
             nq_base_relocal(v);
         }),
-        Expr::DirectNative(call) => {
-            let mut c = (**call).clone();
-            c.args.iter_mut().for_each(nq_base_relocal);
-            *call = Box::new(c);
-        }
+        Expr::DirectNative(call) => call.args.iter_mut().for_each(nq_base_relocal),
         Expr::Invoke { head, args, .. } => {
             nq_base_relocal(head);
             args.iter_mut().for_each(nq_base_relocal);
@@ -622,30 +674,37 @@ fn queen_key_of(v: &Value) -> Option<QueenKey> {
     match v {
         Value::Int(0) => Some(QueenKey::Col),
         Value::Int(1) => Some(QueenKey::Row),
-        Value::Vector(items) => match (items.get(0)?, items.len()) {
-            (Value::Int(2), 2) => match items.get(1)? {
-                Value::Int(n) => Some(QueenKey::Lit(n)),
-                _ => None,
-            },
-            (Value::Int(3), 4) => {
-                let op = match items.get(1)? {
-                    Value::Int(0) => QueenOp::Add,
-                    Value::Int(1) => QueenOp::Sub,
-                    Value::Int(2) => QueenOp::Mul,
-                    Value::Int(3) => QueenOp::Quot,
-                    Value::Int(4) => QueenOp::Rem,
-                    _ => return None,
-                };
-                Some(QueenKey::Arith(
-                    op,
-                    Box::new(queen_key_of(&items.get(2)?)?),
-                    Box::new(queen_key_of(&items.get(3)?)?),
-                ))
-            }
-            _ => None,
-        },
+        Value::Vector(items) => queen_vec_key(items),
         _ => None,
     }
+}
+
+/// Decode a vector-coded [`queen_key_value`]: `[2 n]` a literal,
+/// `[3 op a b]` an arithmetic node.
+fn queen_vec_key(items: &Vector) -> Option<QueenKey> {
+    match (items.get(0)?, items.len()) {
+        (Value::Int(2), 2) => match items.get(1)? {
+            Value::Int(n) => Some(QueenKey::Lit(n)),
+            _ => None,
+        },
+        (Value::Int(3), 4) => Some(QueenKey::Arith(
+            queen_op_of(&items.get(1)?)?,
+            Box::new(queen_key_of(&items.get(2)?)?),
+            Box::new(queen_key_of(&items.get(3)?)?),
+        )),
+        _ => None,
+    }
+}
+
+fn queen_op_of(v: &Value) -> Option<QueenOp> {
+    Some(match v {
+        Value::Int(0) => QueenOp::Add,
+        Value::Int(1) => QueenOp::Sub,
+        Value::Int(2) => QueenOp::Mul,
+        Value::Int(3) => QueenOp::Quot,
+        Value::Int(4) => QueenOp::Rem,
+        _ => return None,
+    })
 }
 
 /// A decoded n-queens shape literal: guards, the placed keys, and
@@ -732,7 +791,7 @@ fn memo_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Exp
     let id = NEXT_MEMO_SITE.fetch_add(1, Ordering::Relaxed);
     let ps: Vec<String> = (0..arity.fixed.len()).map(|i| format!("a{i}")).collect();
     let ps = ps.join(" ");
-    let template = analyze(
+    let mut out = template_body(
         eval,
         &format!(
             "(fn* [{ps}]
@@ -741,10 +800,6 @@ fn memo_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Exp
                  (clojure.core/__k-memo-put {id} {ps} :body)))"
         ),
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| {
         (k == "body").then(|| match arity.body.as_slice() {
             [one] => one.clone(),
@@ -788,9 +843,12 @@ thread_local! {
     static LAST_HIT: RefCell<Option<Value>> = const { RefCell::new(None) };
 }
 
+/// A memo key: the call's args.
+type MemoKey = SmallVec<[Value; 8]>;
+
 /// A memo call's site id and key (`None`: a transient arg, which
 /// never memoizes, like the interpreter's probe).
-fn memo_key(args: &[Value]) -> Result<(i64, Option<SmallVec<[Value; 8]>>), NativeError> {
+fn memo_key(args: &[Value]) -> Result<(i64, Option<MemoKey>), NativeError> {
     let [Value::Int(id), key @ ..] = args else {
         return Err(NativeError::new(
             ThrowClass::IllegalArgumentException,
@@ -867,14 +925,10 @@ fn redgw_rewrite(
     arity_of: &dyn Fn(u64) -> Option<Arity>,
 ) -> Option<Expr> {
     let (scale, m, names) = redgw_static_match(call, arity_of)?;
-    let template = analyze(
+    let mut out = template_body(
         eval,
         "(fn* [] (clojure.core/__k-redgw :f :init :coll :scale :m :names))",
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     let mut items: Vec<Value> = names.keys.clone();
     items.extend([
         names.drop_s.clone(),
@@ -956,74 +1010,73 @@ fn probe_rewrite(
     let ops = [
         shape.e, shape.q, shape.g, shape.p, shape.c0, shape.j0, shape.k0,
     ];
-    let early = |e: &Expr| match e {
-        Expr::Literal(Value::Int(_)) => true,
-        Expr::Local(i) => *i < tslot,
-        _ => false,
-    };
-    if !ops.iter().all(|e| early(e)) {
+    if !ops.iter().all(|e| probe_early(e, tslot)) {
         return None;
     }
-    let [e, q, g, p, c0, j0, k0] = ops.map(Expr::clone);
-    let guard = analyze(
+    let ops = ops.map(Expr::clone);
+    let mut guard = template_body(
         eval,
         "(fn* [] (if (clojure.core/__k-probe-ok? :e :q :g :p :c0 :j0 :k0) nil :init))",
     )?;
-    let probe = analyze(
+    let probe = template_body(
         eval,
         "(fn* [] (clojure.core/__k-probe-get :t :j0 :q :c0 :g :p :key))",
     )?;
-    let (Expr::Fn(guard), Expr::Fn(probe)) = (guard, probe) else {
-        return None;
-    };
-    let fill = |k: &str| -> Option<Expr> {
-        Some(match k {
-            "e" => e.clone(),
-            "q" => q.clone(),
-            "g" => g.clone(),
-            "p" => p.clone(),
-            "c0" => c0.clone(),
-            "j0" => j0.clone(),
-            "k0" => k0.clone(),
-            "t" => Expr::Local(tslot),
-            _ => return None,
-        })
-    };
-    let mut guard = guard.arities[0].body[0].clone();
     let init = bindings[tpos].1.clone();
-    splice(&mut guard, &mut |k| {
-        if k == "init" {
-            return Some(init.clone());
-        }
-        fill(k)
+    splice(&mut guard, &mut |k| match k {
+        "init" => Some(init.clone()),
+        _ => probe_fill(k, &ops, tslot),
     });
     bindings[tpos].1 = guard;
-    let probe = probe.arities[0].body[0].clone();
     for x in body.iter_mut() {
-        walk_mut(x, &mut |x| {
-            let Expr::DirectNative(get) = x else {
-                return false;
-            };
-            let [Expr::Local(t), key] = get.args.as_slice() else {
-                return false;
-            };
-            if *t != tslot || crate::vm_ops::core_name(get) != Some("get") {
-                return false;
-            }
-            let key = key.clone();
-            let mut new = probe.clone();
-            splice(&mut new, &mut |k| {
-                if k == "key" {
-                    Some(key.clone())
-                } else {
-                    fill(k)
-                }
-            });
-            *x = new;
-            true
-        });
+        walk_mut(x, &mut |x| probe_get_rewrite(x, tslot, &probe, &ops));
     }
     Some(())
+}
+
+/// The probe operands' placeholder names, in `probe_rewrite`'s
+/// operand order.
+const PROBE_NAMES: [&str; 7] = ["e", "q", "g", "p", "c0", "j0", "k0"];
+
+/// Whether a probe operand is an int or a local bound before the
+/// table (slot `tslot`).
+fn probe_early(e: &Expr, tslot: usize) -> bool {
+    match e {
+        Expr::Literal(Value::Int(_)) => true,
+        Expr::Local(i) => *i < tslot,
+        _ => false,
+    }
+}
+
+/// A probe template placeholder: an operand, or `t` the table.
+fn probe_fill(k: &str, ops: &[Expr; 7], tslot: usize) -> Option<Expr> {
+    if k == "t" {
+        return Some(Expr::Local(tslot));
+    }
+    let i = PROBE_NAMES.iter().position(|n| *n == k)?;
+    Some(ops[i].clone())
+}
+
+/// Replace `x` when it is the table's `(get t KEY)` probe with the
+/// filled `probe` template (`true` once replaced).
+fn probe_get_rewrite(x: &mut Expr, tslot: usize, probe: &Expr, ops: &[Expr; 7]) -> bool {
+    let Expr::DirectNative(get) = x else {
+        return false;
+    };
+    let [Expr::Local(t), key] = get.args.as_slice() else {
+        return false;
+    };
+    if *t != tslot || crate::vm_ops::core_name(get) != Some("get") {
+        return false;
+    }
+    let key = key.clone();
+    let mut new = probe.clone();
+    splice(&mut new, &mut |k| match k {
+        "key" => Some(key.clone()),
+        _ => probe_fill(k, ops, tslot),
+    });
+    *x = new;
+    true
 }
 
 /// A probe-table let's `base` slot, from its digit loop's test
@@ -1099,49 +1152,44 @@ fn native_probe_get(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
 /// triangle helpers are the program's own defns of the matched
 /// shapes over core `min`/`max`; `SHAPE` holds the map keys and
 /// flags, the callback runs the ordinary body for exotic nodes.
-fn pt_rewrite(
-    eval: &mut Evaluator,
-    arity: &Arity,
-    self_id: u64,
-    fns: &HashMap<u64, Arc<[Arity]>>,
-) -> Option<Expr> {
+fn pt_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64, fns: &ProgramFns) -> Option<Expr> {
     let shape = pt_build_shape(arity, 0)?;
     if shape.self_var.id != self_id {
         return None;
     }
-    let code = |v: &clj_value::Var| fns.get(&v.id).cloned();
-    pt_bisect_shape(kd_find_arity(&code(&shape.bisect_var), 3)?)?;
-    let tri_code = code(&shape.tri_var);
-    let tri = pt_triangle_shape(kd_find_arity(&tri_code, 2)?)?;
-    let roles = ["min", "max", "min", "max"];
-    if !tri
-        .minmax
-        .iter()
-        .zip(roles)
-        .all(|(v, r)| is_core(v) && v.sym.name() == r)
-    {
-        return None;
-    }
+    pt_helpers_ok(&shape, fns)?;
     let mut items: Vec<Value> = shape.leaf_keys.to_vec();
     items.extend([shape.leaf_flag.clone(), shape.leaf_count.clone()]);
     items.extend(shape.node_keys.iter().cloned());
     items.extend([shape.node_flag.clone(), shape.wleaf_kw.clone()]);
     let lit = Value::Vector(Vector::from_vec(items));
     let body = shifted(&arity.body[0], 2)?;
-    let template = analyze(
+    let mut out = template_body(
         eval,
         "(fn* [a0 a1] (clojure.core/__k-pt a0 a1 :shape (fn* [b0 b1] :body)))",
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| match k {
         "shape" => Some(Expr::Literal(lit.clone())),
         "body" => Some(body.clone()),
         _ => None,
     });
     Some(out)
+}
+
+/// A partition build's helpers, defined once with their shapes: the
+/// bisect, and the triangle over core `min`/`max`/`min`/`max`.
+fn pt_helpers_ok(shape: &crate::vm::PtBuild, fns: &ProgramFns) -> Option<()> {
+    let code = |v: &clj_value::Var| fns.get(&v.id).cloned();
+    pt_bisect_shape(kd_find_arity(&code(&shape.bisect_var), 3)?)?;
+    let tri_code = code(&shape.tri_var);
+    let tri = pt_triangle_shape(kd_find_arity(&tri_code, 2)?)?;
+    let roles = ["min", "max", "min", "max"];
+    let core = tri
+        .minmax
+        .iter()
+        .zip(roles)
+        .all(|(v, r)| is_core(v) && v.sym.name() == r);
+    core.then_some(())
 }
 
 /// `(__k-pt pts idx shape body-fn)`: the native partition build
@@ -1193,12 +1241,7 @@ fn native_pt(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
 /// keywords plus each arm's child key and bound updates (`slot*2 +
 /// inc`), `REP` is the report helper (its exotic nodes' ordinary
 /// road), the callback the visit's own ordinary body.
-fn kd_rewrite(
-    eval: &mut Evaluator,
-    arity: &Arity,
-    self_id: u64,
-    fns: &HashMap<u64, Arc<[Arity]>>,
-) -> Option<Expr> {
+fn kd_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64, fns: &ProgramFns) -> Option<Expr> {
     let (shape, rep) = kd_static_match(arity, &|id| fns.get(&id).cloned())?;
     if shape.self_var.id != self_id {
         return None;
@@ -1223,7 +1266,7 @@ fn kd_rewrite(
     let lit = Value::Vector(Vector::from_vec(items));
     let body = shifted(&arity.body[0], 9)?;
     let a = "a0 a1 a2 a3 a4 a5 a6 a7 a8";
-    let template = analyze(
+    let mut out = template_body(
         eval,
         &format!(
             "(fn* [{a}] (if (clojure.core/__k-kd? {a})
@@ -1231,10 +1274,6 @@ fn kd_rewrite(
                :orig))"
         ),
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| match k {
         "shape" => Some(Expr::Literal(lit.clone())),
         "rep" => Some(Expr::Global(shape.rep_var.clone())),
@@ -1369,11 +1408,7 @@ fn loop_callback(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
         ],
         body: inner.into(),
     };
-    let template = analyze(eval, "(fn* [] (fn* [a b] :loop))")?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
+    let mut out = template_body(eval, "(fn* [] (fn* [a b] :loop))")?;
     splice(&mut out, &mut |k| (k == "loop").then(|| lp.clone()));
     Some(out)
 }
@@ -1394,11 +1429,7 @@ fn bfs_rewrite(
         shape.adj.clone(),
     );
     let callback = loop_callback(eval, e, vis)?;
-    let template = analyze(eval, "(fn* [] (clojure.core/__k-bfs :q0 :d0 :adj :cb))")?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
+    let mut out = template_body(eval, "(fn* [] (clojure.core/__k-bfs :q0 :d0 :adj :cb))")?;
     splice(&mut out, &mut |k| match k {
         "q0" => Some(q0.clone()),
         "d0" => Some(d0.clone()),
@@ -1440,11 +1471,7 @@ fn ts_rewrite(
         shape.tomb.clone(),
     );
     let callback = loop_callback(eval, e, vis)?;
-    let template = analyze(eval, "(fn* [] (clojure.core/__k-ts :q0 :acc0 :tomb :cb))")?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
+    let mut out = template_body(eval, "(fn* [] (clojure.core/__k-ts :q0 :acc0 :tomb :cb))")?;
     splice(&mut out, &mut |k| match k {
         "q0" => Some(q0.clone()),
         "acc0" => Some(acc0.clone()),
@@ -1481,14 +1508,10 @@ fn tsb_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr
     }
     let null = Value::Str(shape.null_tok.to_string().into());
     let body = shifted(&arity.body[0], 2)?;
-    let template = analyze(
+    let mut out = template_body(
         eval,
         "(fn* [a0 a1] (clojure.core/__k-tsb a0 a1 :null (fn* [b0 b1] :body)))",
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| match k {
         "null" => Some(Expr::Literal(null.clone())),
         "body" => Some(body.clone()),
@@ -1599,14 +1622,10 @@ fn mrow_rewrite(
         ("ops", Expr::Literal(ops)),
     ];
     let callback = loop_callback(eval, e, vis)?;
-    let template = analyze(
+    let mut out = template_body(
         eval,
         "(fn* [] (clojure.core/__k-mrow :j0 :seed :m :i :k :f :r1 :r2 :ops :cb))",
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| {
         if k == "cb" {
             return Some(callback.clone());
@@ -1725,14 +1744,10 @@ fn argmin_rewrite(
     ]));
     let (m, now) = (shape.m.clone(), shape.now.clone());
     let row = Expr::VecLit(row, None);
-    let template = analyze(
+    let mut out = template_body(
         eval,
         "(fn* [] (if (clojure.core/__k-argmin? :m :row :now :shape) (clojure.core/__k-memo-hit) :loop))",
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| match k {
         "m" => Some(m.clone()),
         "row" => Some(row.clone()),
@@ -1798,37 +1813,28 @@ fn prefix_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
     let Expr::DirectNative(call) = e else {
         return None;
     };
-    let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
-    else {
-        return None;
-    };
-    let (body, parts) = anon_vec_body(pred)?;
-    let ([eq], true) = (body, parts > 0) else {
-        return None;
-    };
-    let (part, v2, n1, n2, ..) = some_prefix_eq(eq, vis, parts)?;
-    if ![v2, n1, n2].iter().all(|x| reads_below(x, vis)) {
+    let shape = some_prefix_shape(call, vis)?;
+    if ![shape.v2, shape.n1, shape.n2]
+        .iter()
+        .all(|x| reads_below(x, vis))
+    {
         return None;
     }
     let mut again = (**call).clone();
-    again.args = vec![shifted_from(pred, vis, 1)?, Expr::Local(vis)];
+    again.args = vec![shifted_from(shape.pred, vis, 1)?, Expr::Local(vis)];
     let again = Expr::DirectNative(Box::new(again));
-    let template = analyze(
+    let mut out = template_body(
         eval,
         "(fn* [] (clojure.core/__k-prefix :coll :v2 :n1 :n2 :part :parts (fn* [c] :again)))",
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     let int = |n: usize| Some(Expr::Literal(Value::Int(n as i64)));
     splice(&mut out, &mut |k| match k {
-        "coll" => Some(coll.clone()),
-        "v2" => Some(v2.clone()),
-        "n1" => Some(n1.clone()),
-        "n2" => Some(n2.clone()),
-        "part" => int(part),
-        "parts" => int(parts),
+        "coll" => Some(shape.coll.clone()),
+        "v2" => Some(shape.v2.clone()),
+        "n1" => Some(shape.n1.clone()),
+        "n2" => Some(shape.n2.clone()),
+        "part" => int(shape.part),
+        "parts" => int(shape.parts),
         "again" => Some(again.clone()),
         _ => None,
     });
@@ -1875,11 +1881,7 @@ fn native_prefix(ev: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErro
 /// (see `vm::bw_accumulate_shape`), or `(__k-bwxis a… (fn* [b…]
 /// BODY))` for an xis loop (`vm::bw_xis_shape`) whose xi-prod helper
 /// is defined once with the helper shape.
-fn bw_rewrite(
-    eval: &mut Evaluator,
-    arity: &Arity,
-    fns: &HashMap<u64, Arc<[Arity]>>,
-) -> Option<Expr> {
+fn bw_rewrite(eval: &mut Evaluator, arity: &Arity, fns: &ProgramFns) -> Option<Expr> {
     let (name, keys) = if let Some(shape) = bw_accumulate_shape(arity, 0) {
         let keys = Value::Vector(Vector::from_vec(shape.keys.to_vec()));
         ("__k-bwacc", Some(keys))
@@ -1891,16 +1893,12 @@ fn bw_rewrite(
     };
     let body = shifted(&arity.body[0], 5)?;
     let keys_arg = if keys.is_some() { " :keys" } else { "" };
-    let template = analyze(
+    let mut out = template_body(
         eval,
         &format!(
             "(fn* [a0 a1 a2 a3 a4] (clojure.core/{name} a0 a1 a2 a3 a4{keys_arg} (fn* [b0 b1 b2 b3 b4] :body)))"
         ),
     )?;
-    let Expr::Fn(fun) = template else {
-        return None;
-    };
-    let mut out = fun.arities[0].body[0].clone();
     splice(&mut out, &mut |k| match k {
         "keys" => keys.clone().map(Expr::Literal),
         "body" => Some(body.clone()),
@@ -2659,7 +2657,7 @@ mod tests {
             false
         });
         seen.sort();
-        let want = ["m", "n", "o", "q", "r", "s", "t", "u", "v", "w"].map(|k| format!("{k}"));
+        let want = ["m", "n", "o", "q", "r", "s", "t", "u", "v", "w"].map(|k| k.to_string());
         assert!(seen.iter().any(|s| s.starts_with('x')), "{seen:?}");
         for k in want {
             assert!(seen.iter().any(|s| s.starts_with(&k)), "{k} {seen:?}");
@@ -2985,5 +2983,17 @@ mod tests {
         ] {
             assert!(eval.eval_source(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn template_body_takes_fn_templates_only() {
+        let mut eval = boot();
+        assert!(template_body(&mut eval, ":not-a-fn").is_none());
+        assert!(template_body(&mut eval, "(fn* [])").is_none());
+        assert!(template_body(&mut eval, "(fn* [] 1)").is_some());
+        assert_eq!(
+            probe_fill("zz", &std::array::from_fn(|_| Expr::Literal(Value::Nil)), 0).map(|_| ()),
+            None
+        );
     }
 }
