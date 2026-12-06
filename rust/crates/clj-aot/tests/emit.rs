@@ -2197,6 +2197,51 @@ fn native_emit_ir_slice_5s_global_colls_parse_token_and_early_drop_271() {
 }
 
 #[test]
+fn lite_builds_link_kernels_only_when_declared() {
+    let emit = |src: &str, name: &str| {
+        let ir = tmp(name);
+        clj_aot::build_str(
+            src,
+            "k.clj",
+            &tmp("nope"),
+            &EmitOptions {
+                emit_ir: Some(ir.clone()),
+                emit_obj: None,
+            },
+            &no_link(),
+            clj_aot::BuildMode::Mixed,
+        )
+        .expect("build");
+        let text = std::fs::read_to_string(&ir).expect("ir");
+        std::fs::remove_file(&ir).expect("cleanup");
+        text
+    };
+    // Nothing rewritten: no kernel table, so the link drops the kernels.
+    let plain = emit(
+        "(defn f [xs] (mapv inc xs))\n(println (f [1 2]) (count [1 2]) (nth [1 2] 1))",
+        "lite-no-kernels.ll",
+    );
+    assert!(plain.contains("@rt_n_main_lite"), "{plain}");
+    assert!(!plain.contains("@rt_n_cap_kernels"), "{plain}");
+    assert!(!plain.contains("__k-"), "{plain}");
+    // A rewritten idiom declares its kernel var, and with it the table.
+    let fused = emit(
+        "(defn cat2 [a b] (vec (concat a b)))\n(println (cat2 [1] [2]))",
+        "lite-kernels.ll",
+    );
+    assert!(fused.contains("@rt_n_main_lite"), "{fused}");
+    assert!(fused.contains("call void @rt_n_cap_kernels"), "{fused}");
+    assert!(fused.contains("__k-vconcat"), "{fused}");
+    // A rewritten core idiom (doseq print) likewise.
+    let printed = emit(
+        "(defn show [coll] (dorun (map (fn [x] (print x)) coll)))\n(println (show [1 2 3]))",
+        "lite-kernels-dprint.ll",
+    );
+    assert!(printed.contains("call void @rt_n_cap_kernels"), "{printed}");
+    assert!(printed.contains("__k-dprint"), "{printed}");
+}
+
+#[test]
 fn runtime_declarations_carry_their_abi_attributes_271() {
     let ir = tmp("attrs.ll");
     clj_aot::build_str(

@@ -8947,6 +8947,7 @@ impl<'ctx> Lowerer<'ctx> {
                 (clj_eval::aot_boot::LiteCaps::SEQ, "rt_n_cap_seq"),
                 (clj_eval::aot_boot::LiteCaps::RE, "rt_n_cap_re"),
                 (clj_eval::aot_boot::LiteCaps::HOST, "rt_n_cap_host"),
+                (clj_eval::aot_boot::LiteCaps::KERNELS, "rt_n_cap_kernels"),
                 (clj_eval::aot_boot::LiteCaps::STRING, "rt_n_cap_string"),
             ] {
                 if caps.contains(cap) {

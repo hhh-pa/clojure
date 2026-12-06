@@ -1127,6 +1127,16 @@ pub extern "C" fn rt_n_cap_host() {
     native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_HOST, None, false);
 }
 
+/// Register compiler kernels for a Lite program that uses them.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernels() {
+    native::declare_lite_core_cap(
+        clj_eval::aot_boot::LITE_CORE_KERNELS,
+        Some(clj_eval::aot_boot::LITE_OWNED_KERNELS),
+        false,
+    );
+}
+
 /// Register `BootMode::Lite` `clojure.string` capability natives.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_cap_string() {
@@ -1701,6 +1711,7 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_cap_seq,
         rt_n_cap_re,
         rt_n_cap_host,
+        rt_n_cap_kernels,
         rt_n_cap_string,
         rt_n_require_string_lite,
         rt_n_case,

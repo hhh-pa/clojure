@@ -37,6 +37,9 @@ pub const LITE_OWNED_CORE: LiteOwnedSlice = crate::ns::OWNED_CORE_ENTRIES;
 /// `BootMode::Lite` sequence/transducer owned-args entries.
 pub const LITE_OWNED_SEQ: LiteOwnedSlice = crate::ns::OWNED_SEQ_ENTRIES;
 
+/// `BootMode::Lite` compiler kernel owned-args entries.
+pub const LITE_OWNED_KERNELS: LiteOwnedSlice = crate::ns::OWNED_KERNEL_ENTRIES;
+
 /// `BootMode::Lite` `clojure.string` owned-args entries.
 pub const LITE_OWNED_STRING: LiteOwnedSlice = &[("join", crate::stdlib_natives::native_join_owned)];
 
@@ -59,6 +62,8 @@ impl LiteCaps {
     pub const HOST: Self = Self(1 << 4);
     /// `clojure.string` native subset (`STRING_NATIVES`).
     pub const STRING: Self = Self(1 << 5);
+    /// Natives called by the AOT kernel rewrites.
+    pub const KERNELS: Self = Self(1 << 6);
 
     /// Whether all bits in `cap` are enabled in `self`.
     #[must_use]
@@ -89,7 +94,6 @@ pub const LITE_CAP_CORE: &[LiteNativeSlice] = &[
     crate::rng::RNG_NATIVES,
     crate::scalars::SCALAR_NATIVES,
     crate::arrays::ARRAY_NATIVES,
-    crate::aot_kern::KERN_NATIVES,
 ];
 
 /// `BootMode::Lite` lazy-seq, transducer, collection-misc, and JDK-IO natives.
@@ -120,6 +124,9 @@ pub const LITE_CAP_HOST: &[LiteNativeSlice] = &[
 /// `BootMode::Lite` `clojure.string` capability natives.
 pub const LITE_CAP_STRING: &[LiteNativeSlice] = &[crate::stdlib_natives::STRING_NATIVES];
 
+/// Kernels that can be discarded when a Lite binary uses no rewritten calls.
+const LITE_CAP_KERNELS: &[LiteNativeSlice] = &[crate::aot_kern::KERN_NATIVES];
+
 /// Compiler-side mapping from each `clojure.core` Lite capability bit to its
 /// native slices (never referenced by [`boot_lite_with_caps`]).
 const LITE_CAP_CORE_GROUPS: &[(LiteCaps, &[LiteNativeSlice])] = &[
@@ -128,6 +135,7 @@ const LITE_CAP_CORE_GROUPS: &[(LiteCaps, &[LiteNativeSlice])] = &[
     (LiteCaps::SEQ, LITE_CAP_SEQ),
     (LiteCaps::RE, LITE_CAP_RE),
     (LiteCaps::HOST, LITE_CAP_HOST),
+    (LiteCaps::KERNELS, LITE_CAP_KERNELS),
 ];
 
 /// `def`-name metadata keys only var-metadata readers observe (no
@@ -148,6 +156,8 @@ pub const LITE_CORE_SEQ: LiteCoreGroup = (2, LITE_CAP_SEQ);
 pub const LITE_CORE_RE: LiteCoreGroup = (3, LITE_CAP_RE);
 /// See [`LITE_CORE_IO`].
 pub const LITE_CORE_HOST: LiteCoreGroup = (4, LITE_CAP_HOST);
+/// See [`LITE_CORE_IO`].
+pub const LITE_CORE_KERNELS: LiteCoreGroup = (5, LITE_CAP_KERNELS);
 
 /// Pure core helper functions looked up internally by seq/coll/xform/jdkio
 /// natives via `deref_core` (kept resident in Lite even when user code does
@@ -233,10 +243,15 @@ const OWNED_HINT_BIT: u32 = 1 << 15;
 
 /// The owned-args tables [`OWNED_HINT_BIT`] is computed against (every
 /// owned group a binary can register).
-const LITE_OWNED_ALL: [LiteOwnedSlice; 3] = [LITE_OWNED_CORE, LITE_OWNED_SEQ, LITE_OWNED_STRING];
+const LITE_OWNED_ALL: [LiteOwnedSlice; 4] = [
+    LITE_OWNED_CORE,
+    LITE_OWNED_SEQ,
+    LITE_OWNED_STRING,
+    LITE_OWNED_KERNELS,
+];
 
 /// The hint group of `clojure.string`'s natives (after the core groups).
-const STRING_HINT_GROUP: u32 = 5;
+const STRING_HINT_GROUP: u32 = 6;
 
 /// Where the Lite native behind `ns/name` sits — `group << 24 | table <<
 /// 16 | entry`, in the first-match order the runtime scan uses, plus
@@ -379,9 +394,9 @@ pub fn lite_caps_for(vars: &[(&str, &str)]) -> LiteCaps {
             }
         }
     }
-    // `SEQ` natives resolve internal helpers (`conj`, `transient`, `+`, comparisons)
-    // via `deref_core`, which live in `LITE_CAP_CORE`.
-    if caps.contains(LiteCaps::SEQ) {
+    // Keep the core helpers available to sequence natives and to kernels
+    // that previously registered with the core group.
+    if caps.contains(LiteCaps::SEQ) || caps.contains(LiteCaps::KERNELS) {
         caps = caps.union(LiteCaps::CORE);
     }
     caps
@@ -534,8 +549,14 @@ pub fn boot_lite(vars: &[(&str, &str)], need_stdin: bool) -> Evaluator {
             LITE_CORE_SEQ,
             LITE_CORE_RE,
             LITE_CORE_HOST,
+            LITE_CORE_KERNELS,
         ],
-        owned_groups: &[LITE_OWNED_CORE, LITE_OWNED_SEQ, LITE_OWNED_STRING],
+        owned_groups: &[
+            LITE_OWNED_CORE,
+            LITE_OWNED_SEQ,
+            LITE_OWNED_STRING,
+            LITE_OWNED_KERNELS,
+        ],
         lib_tables: &[("clojure.string", LITE_CAP_STRING)],
     };
     boot_lite_impl(
@@ -894,6 +915,7 @@ mod tests {
             LITE_CORE_SEQ,
             LITE_CORE_RE,
             LITE_CORE_HOST,
+            LITE_CORE_KERNELS,
         ];
         // The registered ids are the hint encoding's group positions.
         for (i, (&(id, tables), &(_, compiler))) in all.iter().zip(LITE_CAP_CORE_GROUPS).enumerate()
@@ -1429,6 +1451,10 @@ mod tests {
         assert!(seq_caps.contains(LiteCaps::SEQ));
         assert!(seq_caps.contains(LiteCaps::CORE));
         assert!(!seq_caps.contains(LiteCaps::RE));
+        assert_eq!(
+            lite_caps_for(&[("clojure.core", "__k-vconcat")]),
+            LiteCaps::CORE.union(LiteCaps::KERNELS)
+        );
         assert_eq!(
             lite_caps_for(&[
                 ("clojure.string", "trim"),

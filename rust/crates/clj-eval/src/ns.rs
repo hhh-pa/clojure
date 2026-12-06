@@ -2713,8 +2713,6 @@ pub(crate) type OwnedNativeFnPtr =
 /// binary search; kept separate from sequence/transducer entries so non-seq
 /// AOT binaries dead-strip `seqs`/`xform`).
 pub(crate) const OWNED_CORE_ENTRIES: &[(&str, OwnedNativeFnPtr)] = &[
-    ("__k-conjdisj", crate::aot_kern::native_conjdisj_owned),
-    ("__k-vconcat", crate::coll::vec_concat_owned),
     ("assoc", crate::coll::native_assoc_owned),
     ("assoc-in", crate::coll::native_assoc_in_owned),
     ("conj", crate::coll::native_conj_owned),
@@ -2732,6 +2730,12 @@ pub(crate) const OWNED_CORE_ENTRIES: &[(&str, OwnedNativeFnPtr)] = &[
     ("update", crate::coll::native_update_owned),
     ("update-in", crate::coll::native_update_in_owned),
     ("vec", crate::coll::native_vec_owned),
+];
+
+/// Owned-args entries linked only by Lite binaries that use compiler kernels.
+pub(crate) const OWNED_KERNEL_ENTRIES: &[(&str, OwnedNativeFnPtr)] = &[
+    ("__k-conjdisj", crate::aot_kern::native_conjdisj_owned),
+    ("__k-vconcat", crate::coll::vec_concat_owned),
 ];
 
 /// Owned-args entries for sequence and transducer natives (sorted for binary search).
@@ -2770,7 +2774,9 @@ pub(crate) fn owned_entry_in(
 /// The owned-args entry for a looping native by name (`None`
 /// for borrow-only natives — test doubles install literally with `owned: None`).
 pub(crate) fn owned_entry(name: &str) -> Option<OwnedNativeFnPtr> {
-    owned_entry_in(OWNED_CORE_ENTRIES, name).or_else(|| owned_entry_in(OWNED_SEQ_ENTRIES, name))
+    owned_entry_in(OWNED_CORE_ENTRIES, name)
+        .or_else(|| owned_entry_in(OWNED_SEQ_ENTRIES, name))
+        .or_else(|| owned_entry_in(OWNED_KERNEL_ENTRIES, name))
 }
 
 /// The §N natives installed into `clojure.core` by [`boot`].
@@ -3411,9 +3417,13 @@ mod tests {
 
     #[test]
     fn owned_entries_sorted_and_total() {
-        // Binary search in both split owned tables needs sorted unique names;
+        // Binary search in the owned tables needs sorted unique names;
         // every entry must resolve and unknown names must miss.
-        for table in [super::OWNED_CORE_ENTRIES, super::OWNED_SEQ_ENTRIES] {
+        for table in [
+            super::OWNED_CORE_ENTRIES,
+            super::OWNED_SEQ_ENTRIES,
+            super::OWNED_KERNEL_ENTRIES,
+        ] {
             let names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
             let mut sorted = names.clone();
             sorted.sort_unstable();
