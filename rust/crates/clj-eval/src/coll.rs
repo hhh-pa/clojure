@@ -3876,17 +3876,17 @@ mod tests {
         let doubles = parts("[1.5 2.5] (subvec [0.5 3.5 4.5] 1) (repeat 2 0.0) nil");
         let chars = parts("(vec \"ab\") (repeat 1 \\c)");
         let mut eval = crate::boot();
-        let joined = |eval: &mut Evaluator, parts| match vec_concat_owned(eval, parts) {
-            Ok(Value::Vector(v)) => v,
-            other => panic!("not a vector: {other:?}"),
-        };
-        assert_eq!(
-            joined(&mut eval, doubles).as_flat_doubles(),
-            Some([1.5, 2.5, 3.5, 4.5, 0.0, 0.0].as_slice())
+        let out = vec_concat_owned(&mut eval, doubles).expect("doubles join");
+        let want = [1.5, 2.5, 3.5, 4.5, 0.0, 0.0];
+        assert!(
+            matches!(&out, Value::Vector(v) if v.as_flat_doubles() == Some(want.as_slice())),
+            "{out:?}"
         );
-        assert_eq!(
-            joined(&mut eval, chars).as_flat_chars(),
-            Some(['a', 'b', 'c'].as_slice())
+        let out = vec_concat_owned(&mut eval, chars).expect("chars join");
+        let want = ['a', 'b', 'c'];
+        assert!(
+            matches!(&out, Value::Vector(v) if v.as_flat_chars() == Some(want.as_slice())),
+            "{out:?}"
         );
     }
 
