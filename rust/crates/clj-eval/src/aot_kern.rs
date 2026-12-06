@@ -977,7 +977,14 @@ struct MemoSite {
     table: Mutex<MemoRecTable>,
     depth: AtomicU64,
     disabled: AtomicBool,
+    probes: AtomicU64,
 }
+
+/// Keyable probes a site answers as misses before its table opens: a
+/// recursion of fewer calls cannot repay hashing and storing every
+/// call, and one of more runs at most this many calls unmemoized
+/// (memoizing a pure fn never changes its answers).
+const MEMO_WARMUP: u64 = 64;
 
 impl MemoSite {
     fn new() -> Self {
@@ -985,7 +992,14 @@ impl MemoSite {
             table: Mutex::new(MemoRecTable::new()),
             depth: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
+            probes: AtomicU64::new(0),
         }
+    }
+
+    /// Whether the table answers and records calls: past its warm-up
+    /// and under capacity.
+    fn open(&self) -> bool {
+        self.probes.load(Ordering::Relaxed) >= MEMO_WARMUP && !self.disabled.load(Ordering::Relaxed)
     }
 }
 
@@ -1029,7 +1043,9 @@ fn native_memo_has(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
         return Ok(Value::Bool(false));
     };
     let site = memo_site(id);
-    if !site.disabled.load(Ordering::Relaxed) {
+    if site.probes.fetch_add(1, Ordering::Relaxed) >= MEMO_WARMUP
+        && !site.disabled.load(Ordering::Relaxed)
+    {
         let table = site.table.lock().unwrap_or_else(|e| e.into_inner());
         let hit = table.map.get(key).cloned();
         drop(table);
@@ -1063,7 +1079,7 @@ fn native_memo_put(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
     };
     let site = memo_site(id);
     let outermost = site.depth.fetch_sub(1, Ordering::Relaxed) == 1;
-    if site.disabled.load(Ordering::Relaxed) {
+    if !site.open() {
         return Ok(out.clone());
     }
     let key = key.iter().cloned().collect();
@@ -2691,8 +2707,9 @@ mod tests {
         // Params read as sequences memoize while they are strings.
         let seq = "(defn ms [s k] (if (zero? k) (count s) (+ (ms s (dec k)) (ms s (dec k)))))
                    (defn m2 [s t k] (if (zero? k) (+ (count s) (count t)) (+ (m2 s t (dec k)) (m2 s t (dec k)))))
-                   (defn mv [s k] (let [[c] s] (if (zero? k) (str c) (str (mv s (dec k)) (mv s (dec k))))))";
-        assert_eq!(rewritten(seq), ["__k-memo-has?"; 3]);
+                   (defn mv [s k] (let [[c] s] (if (zero? k) (str c) (str (mv s (dec k)) (mv s (dec k))))))
+                   (defn ml [k] (let [j (dec k)] (if (neg? j) 1 (+ (ml j) (ml j)))))";
+        assert_eq!(rewritten(seq), ["__k-memo-has?"; 4]);
         same_answers(
             seq,
             &[
@@ -2703,6 +2720,7 @@ mod tests {
                 "(m2 [1] \"c\" 12)",
                 "(mv \"xy\" 3)",
                 "(mv [7] 3)",
+                "(ml 20)",
             ],
         );
     }
@@ -2720,6 +2738,16 @@ mod tests {
         let mut eval = boot();
         let t = |eval: &mut Evaluator, src: &str| src_str(eval, src);
         let id = NEXT_MEMO_SITE.fetch_add(2, Ordering::Relaxed);
+        // A cold site answers misses and records nothing.
+        let cold = format!(
+            "[(clojure.core/__k-memo-has? {id} 7) (clojure.core/__k-memo-put {id} 7 :seven)
+              (clojure.core/__k-memo-has? {id} 7) (clojure.core/__k-memo-put {id} 7 :again)]"
+        );
+        assert_eq!(t(&mut eval, &cold), "[false :seven false :again]");
+        let warm = format!(
+            "(dotimes [_ {MEMO_WARMUP}] (clojure.core/__k-memo-has? {id} -1) (clojure.core/__k-memo-put {id} -1 0))"
+        );
+        t(&mut eval, &warm);
         // Nested misses: the inner answer stays, the outermost
         // exit evicts lazy answers (strict ones stay).
         let nested = format!(
@@ -2749,7 +2777,7 @@ mod tests {
         let full = id + 1;
         let fill = format!(
             "(do (clojure.core/__k-memo-has? {full} -1)
-                 (dotimes [i 4100] (clojure.core/__k-memo-has? {full} i) (clojure.core/__k-memo-put {full} i i))
+                 (dotimes [i 4200] (clojure.core/__k-memo-has? {full} i) (clojure.core/__k-memo-put {full} i i))
                  (clojure.core/__k-memo-put {full} -1 0)
                  [(clojure.core/__k-memo-has? {full} 3) (clojure.core/__k-memo-put {full} 3 7)])"
         );
@@ -3384,6 +3412,8 @@ mod tests {
         for call in [
             "(pick 3 [false false false] [0 0 0] [5 3 3] [0 1 0] 0)",
             "(pick 3 [false true false] [0 0 9] [5 3 3] [0 1 0] 0)",
+            "(pick 3 [false false false] [0 0 0 :x] [5 3 3 :y] [0 1 0 :z] 0)",
+            "(pick 3 [false false false] (vec (range 3)) [5 3 3] [0 1 0] 9)",
             "(pick 0 [] [] [] [] 0)",
             "(pick 2 [false false] [0 0] [1.5 2] [0 1] 0)",
             "(pick 2.0 [false false] [0 0] [1 2] [0 1] 0)",

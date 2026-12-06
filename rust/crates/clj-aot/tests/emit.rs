@@ -1888,7 +1888,13 @@ fn native_emit_ir_packed_doubles_and_dtvec_271() {
         .split("\ndefine ")
         .find(|d| d.contains("user_update_dtvec("))
         .expect("update_dtvec");
-    assert!(upd_body.contains("rt_bc_scalar_dtvec_lock"), "{upd_body}");
+    // The double-vector lock: its helper called, or inlined (each
+    // kind's successful lock sets the session's lock flag).
+    let locks = upd_body.matches("store volatile i8 1, ptr %tvlk").count();
+    assert!(
+        upd_body.contains("rt_bc_scalar_dtvec_lock") || locks >= 2,
+        "{upd_body}"
+    );
     assert!(upd_body.contains("sc_assoc_dchk"), "{upd_body}");
     assert!(upd_body.contains("sc_assoc_tryd"), "{upd_body}");
 

@@ -25,6 +25,7 @@
 //! the intrinsics: locals have no effects, and the last-use analysis
 //! never moves them out ([`in_place`]).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use clj_value::{Value, Vector};
@@ -1740,10 +1741,10 @@ fn argmin_elems_ok(k: &[ArgminElem], b_elems: &[ArgminElem], vecs_len: usize) ->
 }
 
 /// `argmin_select` buffers: slot 0 stays empty (the skip flags are
-/// read raw), the rest flatten to `Int` rows. `None` runs the
-/// generic loop.
-fn argmin_flats(vecs: &[Value], m: usize) -> Option<Vec<Vec<i64>>> {
-    let mut flats: Vec<Vec<i64>> = Vec::with_capacity(vecs.len());
+/// read raw), the rest are `Int` rows, borrowed from a flat long
+/// vector and copied out of any other. `None` runs the generic loop.
+fn argmin_flats(vecs: &[Value], m: usize) -> Option<Vec<Cow<'_, [i64]>>> {
+    let mut flats: Vec<Cow<'_, [i64]>> = Vec::with_capacity(vecs.len());
     for (pos, v) in vecs.iter().enumerate() {
         let Value::Vector(vv) = v else {
             return None;
@@ -1752,7 +1753,11 @@ fn argmin_flats(vecs: &[Value], m: usize) -> Option<Vec<Vec<i64>>> {
             return None;
         }
         if pos == 0 {
-            flats.push(Vec::new());
+            flats.push(Cow::Borrowed(&[]));
+            continue;
+        }
+        if let Some(xs) = vv.as_flat_ints() {
+            flats.push(Cow::Borrowed(&xs[..m]));
             continue;
         }
         let mut flat = Vec::with_capacity(m);
@@ -1762,13 +1767,13 @@ fn argmin_flats(vecs: &[Value], m: usize) -> Option<Vec<Vec<i64>>> {
                 _ => return None,
             }
         }
-        flats.push(flat);
+        flats.push(Cow::Owned(flat));
     }
     Some(flats)
 }
 
 /// One `argmin_select` key element over the flat buffers.
-fn argmin_elem(flats: &[Vec<i64>], e: &ArgminElem, i: usize, b: i64) -> i64 {
+fn argmin_elem(flats: &[Cow<'_, [i64]>], e: &ArgminElem, i: usize, b: i64) -> i64 {
     match e {
         ArgminElem::NthI(p) => flats[*p][i],
         ArgminElem::NthB(p) => flats[*p][b as usize],
@@ -1782,7 +1787,7 @@ fn argmin_elem(flats: &[Vec<i64>], e: &ArgminElem, i: usize, b: i64) -> i64 {
 /// over-`now` cells, comparing keys element-wise.
 #[allow(clippy::too_many_arguments)]
 fn argmin_scan(
-    flats: &[Vec<i64>],
+    flats: &[Cow<'_, [i64]>],
     done: &Vector,
     now: i64,
     i0: usize,
