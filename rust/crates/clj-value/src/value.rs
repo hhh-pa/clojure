@@ -4126,16 +4126,47 @@ fn list_vector_eq(a: &List, b: &Vector) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == &y)
 }
 
-/// At least one side is sequential (`seq_items`).
+/// At least one side is sequential (`seq_items`), tested without
+/// collecting either.
 fn either_seq(a: &Value, b: &Value) -> bool {
-    seq_items(a).is_some() || seq_items(b).is_some()
+    is_seq_items(a) || is_seq_items(b)
 }
 
 fn seq_items_eq(a: &Value, b: &Value) -> bool {
+    if let Some(eq) = window_eq(a, b) {
+        return eq;
+    }
     match (seq_items(a), seq_items(b)) {
         (Some(x), Some(y)) => x == y,
         _ => false,
     }
+}
+
+/// A vector or subvector as its backing vector and window.
+fn vector_window(v: &Value) -> Option<(&Vector, usize, usize)> {
+    match v {
+        Value::Vector(v) => Some((v, 0, v.len())),
+        Value::Extension(e) => e
+            .as_any()
+            .downcast_ref::<crate::SubVectorValue>()
+            .map(|w| (w.vec(), w.start(), w.end())),
+        _ => None,
+    }
+}
+
+/// Subvector equality against a vector or another subvector: the
+/// counts first, then the items in place (flat long windows as
+/// slices), where [`seq_items`] would collect both sides.
+fn window_eq(a: &Value, b: &Value) -> Option<bool> {
+    let ((x, xs, xe), (y, ys, ye)) = (vector_window(a)?, vector_window(b)?);
+    let n = xe - xs;
+    if n != ye - ys {
+        return Some(false);
+    }
+    if let (Some(x), Some(y)) = (x.as_flat_ints(), y.as_flat_ints()) {
+        return Some(x[xs..xe] == y[ys..ye]);
+    }
+    Some(x.iter_from(xs).take(n).eq(y.iter_from(ys).take(n)))
 }
 
 /// Maps, sets, reader forms, and identity values. Chained so each
@@ -4819,6 +4850,25 @@ fn set_coll_equiv(s: &Set, x: &Value) -> bool {
 }
 
 /// Port of Java `.equals` (`Util.equals` + the collection
+/// Whether [`seq_items`] answers `v` (the same kinds, uncollected).
+fn is_seq_items(v: &Value) -> bool {
+    match v {
+        Value::List(_) | Value::Vector(_) | Value::MapEntry { .. } | Value::PrimitiveVector(_) => {
+            true
+        }
+        Value::Extension(e) => {
+            let any = e.as_any();
+            any.is::<crate::RealizedSeq>()
+                || any.is::<crate::RangeValue>()
+                || any.is::<crate::RepeatValue>()
+                || any.is::<crate::SubVectorValue>()
+                || any.is::<crate::SplitVecValue>()
+                || any.is::<crate::QueueValue>()
+        }
+        _ => false,
+    }
+}
+
 /// Sequential items for equality: lists, vectors, and realized
 /// seqs (anything else — maps, sets, pending seqs — is not
 /// sequential here).
@@ -4972,6 +5022,42 @@ mod tests {
         new_map, new_set, plain_equals,
     };
     use crate::{HostDef, HostInst, HostKind, HostVal, Keyword, Symbol, Vector};
+
+    #[test]
+    fn subvector_windows_compare_in_place() {
+        use crate::{List, SubVectorValue};
+        use std::sync::Arc;
+        let int = Value::Int;
+        let win =
+            |v: &Vector, a, b| Value::Extension(Arc::new(SubVectorValue::new(v.clone(), a, b)));
+        let longs = Vector::from_vec(vec![int(1), int(2), int(3), int(2), int(3)]);
+        let mixed = Vector::from_vec(vec![
+            int(9),
+            Value::Str("x".into()),
+            int(2),
+            Value::Str("x".into()),
+        ]);
+        let vec_of = |xs: Vec<Value>| Value::Vector(Vector::from_vec(xs));
+        // Flat long windows: against each other and a vector.
+        assert_eq!(win(&longs, 1, 3), win(&longs, 3, 5));
+        assert_eq!(win(&longs, 1, 3), vec_of(vec![int(2), int(3)]));
+        assert_ne!(win(&longs, 0, 2), win(&longs, 1, 3));
+        assert_ne!(win(&longs, 1, 3), win(&longs, 1, 4), "counts differ");
+        // Boxed windows walk the items.
+        assert_eq!(win(&mixed, 1, 2), win(&mixed, 3, 4));
+        assert_eq!(
+            win(&mixed, 2, 4),
+            vec_of(vec![int(2), Value::Str("x".into())])
+        );
+        assert_ne!(win(&mixed, 0, 2), win(&mixed, 2, 4));
+        // Other sequential kinds still compare by items.
+        let list = Value::List(List::from_vec(vec![int(2), int(3)]));
+        assert_eq!(win(&longs, 1, 3), list);
+        assert_eq!(list, win(&longs, 3, 5));
+        assert_eq!(vec_of(vec![int(1), int(2)]), win(&longs, 0, 2));
+        assert_ne!(win(&longs, 1, 3), Value::Nil);
+        assert_ne!(Value::Nil, win(&longs, 1, 3));
+    }
 
     #[test]
     fn replace_nth_mut_swaps_unique_flat_items() {

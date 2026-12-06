@@ -1475,60 +1475,44 @@ fn kd_ctx_of(shape: &Value, rep_root: &Value, body: &Value, q: [i64; 4]) -> Opti
     let Value::Vector(v) = shape else {
         return None;
     };
-    let v: Vec<Value> = v.iter().collect();
-    let [
-        leaf,
-        pt,
-        split,
-        axis,
-        a00,
-        a01,
-        a10,
-        a11,
-        rl,
-        rp,
-        rleft,
-        rright,
-    ] = v.as_slice()
-    else {
-        return None;
-    };
-    let arm = |a: &Value| -> Option<KdArmRt> {
-        let Value::Vector(a) = a else {
-            return None;
-        };
-        let a: Vec<Value> = a.iter().collect();
-        let [kid, ups @ ..] = a.as_slice() else {
-            return None;
-        };
-        let mut updates = Vec::new();
-        for u in ups {
-            let Value::Int(u) = u else {
-                return None;
-            };
-            updates.push((usize::try_from(u / 2).ok()?, u % 2 == 1));
-        }
-        Some(KdArmRt {
-            kid: kid.clone(),
-            updates,
-        })
-    };
+    (v.len() == 12).then_some(())?;
+    let at = |i: usize| v.get(i).unwrap_or(Value::Nil);
     Some(KdCtx {
         q,
-        leaf: leaf.clone(),
-        pt: pt.clone(),
-        split: split.clone(),
-        axis: axis.clone(),
-        arms: [[arm(a00)?, arm(a01)?], [arm(a10)?, arm(a11)?]],
+        leaf: at(0),
+        pt: at(1),
+        split: at(2),
+        axis: at(3),
+        arms: [
+            [kd_arm(&at(4))?, kd_arm(&at(5))?],
+            [kd_arm(&at(6))?, kd_arm(&at(7))?],
+        ],
         rep: KdRepRt {
-            leaf: rl.clone(),
-            pt: rp.clone(),
-            left: rleft.clone(),
-            right: rright.clone(),
+            leaf: at(8),
+            pt: at(9),
+            left: at(10),
+            right: at(11),
             root: rep_root.clone(),
         },
         body: KernBody::Fn(body.clone()),
     })
+}
+
+/// One shape arm `[kid update…]` (each update `2·pos + inc?`), read
+/// in place: the visit decodes four per call.
+fn kd_arm(a: &Value) -> Option<KdArmRt> {
+    let Value::Vector(a) = a else {
+        return None;
+    };
+    let kid = a.get(0)?;
+    let mut updates = crate::vm::KdUpdates::new();
+    for u in a.iter().skip(1) {
+        let Value::Int(u) = u else {
+            return None;
+        };
+        updates.push((usize::try_from(u / 2).ok()?, u % 2 == 1));
+    }
+    Some(KdArmRt { kid, updates })
 }
 
 /// `(__k-kd n q… b… shape rep body-fn)`: the native visit

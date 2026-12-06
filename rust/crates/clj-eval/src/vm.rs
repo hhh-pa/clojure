@@ -4824,8 +4824,11 @@ fn kd_rep_shape(arity: &Arity, rep_id: u64) -> Option<(KdRepKws, Vec<&DirectCall
 #[derive(Clone)]
 pub(crate) struct KdArmRt {
     pub(crate) kid: Value,
-    pub(crate) updates: Vec<(usize, bool)>,
+    pub(crate) updates: KdUpdates,
 }
+
+/// A native arm's bound updates, inline for the usual one or two.
+pub(crate) type KdUpdates = SmallVec<[(usize, bool); 4]>;
 
 /// The native report helper: field keywords plus the ordinary
 /// root for exotic nodes.
@@ -10061,7 +10064,7 @@ impl Compiler {
         let arms = shape.arms.map(|pair| {
             pair.map(|arm| KdArmRt {
                 kid: Value::Keyword(arm.kid_kw),
-                updates: arm.updates,
+                updates: KdUpdates::from_vec(arm.updates),
             })
         });
         let helpers = Mutex::new(KdHelpers {
@@ -22222,7 +22225,7 @@ mod tests {
         let kw = |n: &str| Value::Keyword(clj_value::Keyword::new(None, n));
         let arm = |n: &str| super::KdArmRt {
             kid: kw(n),
-            updates: Vec::new(),
+            updates: super::KdUpdates::new(),
         };
         super::KdCtx {
             q: [0, 10, 0, 10],
