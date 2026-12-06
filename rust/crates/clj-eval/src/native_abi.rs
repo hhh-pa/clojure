@@ -1013,8 +1013,10 @@ impl CoreEntry {
             [a] => self.func.call(eval, std::slice::from_ref(a)),
             [a, b] => self.func.call(eval, &[a.clone(), b.clone()]),
             [a, b, c] => self.func.call(eval, &[a.clone(), b.clone(), c.clone()]),
+            // Inline up to eight (a memo probe passes its site and
+            // every param).
             _ => {
-                let owned: smallvec::SmallVec<[Value; 4]> =
+                let owned: smallvec::SmallVec<[Value; 8]> =
                     args.iter().map(|a| (*a).clone()).collect();
                 self.func.call(eval, &owned)
             }
