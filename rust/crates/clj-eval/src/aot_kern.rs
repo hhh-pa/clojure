@@ -33,7 +33,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use clj_value::{Value, Vector};
 use smallvec::SmallVec;
@@ -804,6 +804,13 @@ fn native_nq(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError>
 /// `(if (__k-memo-has? ID a…) (__k-memo-hit ID) (__k-memo-put ID a…
 /// ORIGINAL))` for a pure self-recursive arity over symbol params
 /// (see `vm::memo_rec_match`); `ID` names the program site's table.
+/// A table keys only scalars and short strings (`vm::memo_keyable`):
+/// an arity using a param as a collection gets no wrapper (no call
+/// could key), and one reading a param as a sequence (`nth`,
+/// `first`, a vector pattern…) memoizes only while each such param
+/// is a string, `(if (string? a…) MEMO ORIGINAL)`: a fn threading a
+/// tree or table through its calls pays an inline type test, not
+/// two probes per call.
 fn memo_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Expr> {
     let shape = memo_rec_match(arity, 0)?;
     if shape.self_var.id != self_id
@@ -813,20 +820,152 @@ fn memo_rewrite(eval: &mut Evaluator, arity: &Arity, self_id: u64) -> Option<Exp
     {
         return None;
     }
+    let seq_params = memo_seq_params(&arity.body, arity.fixed.len())?;
     let id = NEXT_MEMO_SITE.fetch_add(1, Ordering::Relaxed);
     let ps: Vec<String> = (0..arity.fixed.len()).map(|i| format!("a{i}")).collect();
     let ps = ps.join(" ");
-    let mut out = template_body(
-        eval,
-        &format!(
-            "(fn* [{ps}]
-               (if (clojure.core/__k-memo-has? {id} {ps})
-                 (clojure.core/__k-memo-hit {id})
-                 (clojure.core/__k-memo-put {id} {ps} :body)))"
-        ),
-    )?;
+    let memo = format!(
+        "(if (clojure.core/__k-memo-has? {id} {ps})
+           (clojure.core/__k-memo-hit {id})
+           (clojure.core/__k-memo-put {id} {ps} :body))"
+    );
+    let guarded = match strings_test(&seq_params) {
+        Some(test) => format!("(if {test} {memo} :body)"),
+        None => memo,
+    };
+    let mut out = template_body(eval, &format!("(fn* [{ps}] {guarded})"))?;
     splice_with(&mut out, &[("body", arity_body(arity))]);
     Some(out)
+}
+
+/// Core fns whose first arg is a collection that is never a string:
+/// a param passed first to one keys no memo call.
+const COLL_ONLY_FNS: [&str; 18] = [
+    "conj",
+    "assoc",
+    "dissoc",
+    "disj",
+    "update",
+    "update-in",
+    "assoc-in",
+    "merge",
+    "into",
+    "keys",
+    "vals",
+    "peek",
+    "pop",
+    "subvec",
+    "conj!",
+    "assoc!",
+    "transient",
+    "persistent!",
+];
+
+/// Core fns reading their first arg as a sequence or by index, a
+/// string included.
+const SEQ_READ_FNS: [&str; 16] = [
+    "nth",
+    "get",
+    "get-in",
+    "first",
+    "second",
+    "last",
+    "rest",
+    "next",
+    "nthrest",
+    "nthnext",
+    "butlast",
+    "ffirst",
+    "count",
+    "seq",
+    "empty?",
+    "contains?",
+];
+
+/// The params (of `n`) a memo arity's `body` reads as a sequence, in
+/// slot order; `None` when it uses one as a collection only (a map
+/// pattern, or the first arg of a [`COLL_ONLY_FNS`] fn).
+fn memo_seq_params(body: &[Expr], n: usize) -> Option<Vec<usize>> {
+    let mut uses = ParamUses {
+        n,
+        seq: std::collections::BTreeSet::new(),
+        coll: false,
+    };
+    for e in body {
+        walk_ref(e, &mut |x| uses.visit(x));
+    }
+    (!uses.coll).then(|| uses.seq.into_iter().collect())
+}
+
+/// How a memo arity's body uses its `n` params (see
+/// [`memo_seq_params`]).
+struct ParamUses {
+    n: usize,
+    seq: std::collections::BTreeSet<usize>,
+    coll: bool,
+}
+
+impl ParamUses {
+    fn param(&self, e: &Expr) -> Option<usize> {
+        match e {
+            Expr::Local(i) if *i < self.n => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn visit(&mut self, e: &Expr) {
+        match e {
+            Expr::Let { bindings, .. } | Expr::Loop { bindings, .. } => {
+                for (pat, init) in bindings {
+                    self.binding(pat, init);
+                }
+            }
+            Expr::DirectNative(call) => self.call(call),
+            _ => {}
+        }
+    }
+
+    /// A pattern bound straight from a param.
+    fn binding(&mut self, pat: &Pattern, init: &Expr) {
+        match (pat, self.param(init)) {
+            (Pattern::Map(_), Some(_)) => self.coll = true,
+            (Pattern::Vec(_), Some(i)) => {
+                self.seq.insert(i);
+            }
+            _ => {}
+        }
+    }
+
+    /// A core call taking a param first.
+    fn call(&mut self, call: &crate::expr::DirectCall) {
+        let Some(i) = call.args.first().and_then(|a| self.param(a)) else {
+            return;
+        };
+        let name = crate::vm_ops::core_name(call).unwrap_or_default();
+        if COLL_ONLY_FNS.contains(&name) {
+            self.coll = true;
+        } else if SEQ_READ_FNS.contains(&name) {
+            self.seq.insert(i);
+        }
+    }
+}
+
+/// `f` on `e` and each expression under it, parents first.
+fn walk_ref<'a>(e: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
+    f(e);
+    for_each_child(e, &mut |c| walk_ref(c, f));
+}
+
+/// `(string? a…)` of each param in `seq`, joined by nested `if`s
+/// (no `and`: its let would take the slot the body's first local
+/// was analyzed in); `None` for none.
+fn strings_test(seq: &[usize]) -> Option<String> {
+    let (last, rest) = seq.split_last()?;
+    let mut test = format!("(clojure.core/string? a{last})");
+    for i in rest.iter().rev() {
+        test = format!("(if (clojure.core/string? a{i}) {test} false)");
+    }
+    Some(test)
 }
 
 /// Memo site ids handed out by [`memo_rewrite`] (one table each).
@@ -840,21 +979,29 @@ struct MemoSite {
     disabled: AtomicBool,
 }
 
-static MEMO_SITES: Mutex<Option<HashMap<i64, Arc<MemoSite>>>> = Mutex::new(None);
+impl MemoSite {
+    fn new() -> Self {
+        MemoSite {
+            table: Mutex::new(MemoRecTable::new()),
+            depth: AtomicU64::new(0),
+            disabled: AtomicBool::new(false),
+        }
+    }
+}
 
-fn memo_site(id: i64) -> Arc<MemoSite> {
-    let mut sites = MEMO_SITES.lock().unwrap_or_else(|e| e.into_inner());
-    let site = sites
-        .get_or_insert_with(HashMap::new)
+/// Sites by id: a program's own (numbered from 0) in a fixed table,
+/// read without a lock; any other id in a map of leaked sites.
+static MEMO_SLOTS: [OnceLock<MemoSite>; 32] = [const { OnceLock::new() }; 32];
+static MEMO_MORE: Mutex<Option<HashMap<i64, &'static MemoSite>>> = Mutex::new(None);
+
+fn memo_site(id: i64) -> &'static MemoSite {
+    if let Some(slot) = usize::try_from(id).ok().and_then(|i| MEMO_SLOTS.get(i)) {
+        return slot.get_or_init(MemoSite::new);
+    }
+    let mut more = MEMO_MORE.lock().unwrap_or_else(|e| e.into_inner());
+    more.get_or_insert_with(HashMap::new)
         .entry(id)
-        .or_insert_with(|| {
-            Arc::new(MemoSite {
-                table: Mutex::new(MemoRecTable::new()),
-                depth: AtomicU64::new(0),
-                disabled: AtomicBool::new(false),
-            })
-        });
-    Arc::clone(site)
+        .or_insert_with(|| Box::leak(Box::new(MemoSite::new())))
 }
 
 thread_local! {
@@ -863,22 +1010,16 @@ thread_local! {
     static LAST_HIT: RefCell<Option<Value>> = const { RefCell::new(None) };
 }
 
-/// A memo key: the call's args.
-type MemoKey = SmallVec<[Value; 8]>;
-
-/// A memo call's site id and key (`None`: an arg the interpreter's
-/// probe never keys on, see `vm::memo_keyable`).
-fn memo_key(args: &[Value]) -> Result<(i64, Option<MemoKey>), NativeError> {
+/// A memo call's site id and its key args, when the interpreter's
+/// probe would key on every one (see `vm::memo_keyable`).
+fn memo_key(args: &[Value]) -> Result<(i64, Option<&[Value]>), NativeError> {
     let [Value::Int(id), key @ ..] = args else {
         return Err(NativeError::new(
             ThrowClass::IllegalArgumentException,
             "__k-memo: no site id".into(),
         ));
     };
-    if !key.iter().all(crate::vm::memo_keyable) {
-        return Ok((*id, None));
-    }
-    Ok((*id, Some(key.iter().cloned().collect())))
+    Ok((*id, key.iter().all(crate::vm::memo_keyable).then_some(key)))
 }
 
 /// `(__k-memo-has? id a…)`: a hit stashes its answer for
@@ -890,7 +1031,7 @@ fn native_memo_has(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
     let site = memo_site(id);
     if !site.disabled.load(Ordering::Relaxed) {
         let table = site.table.lock().unwrap_or_else(|e| e.into_inner());
-        let hit = table.map.get(key.as_slice()).cloned();
+        let hit = table.map.get(key).cloned();
         drop(table);
         if let Some(v) = hit {
             LAST_HIT.with(|h| *h.borrow_mut() = Some(v));
@@ -925,6 +1066,7 @@ fn native_memo_put(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
     if site.disabled.load(Ordering::Relaxed) {
         return Ok(out.clone());
     }
+    let key = key.iter().cloned().collect();
     memo_store(&site.table, outermost, &site.disabled, key, Ok(out.clone()))
         .map_err(crate::ns::signal_to_native)
 }
@@ -2537,6 +2679,43 @@ mod tests {
     }
 
     #[test]
+    fn memo_wrappers_follow_how_the_params_are_used() {
+        // A param used as a collection keys no call: no wrapper.
+        let coll = [
+            "(defn mc [t k] (if (zero? k) (count t) (+ (mc (assoc t k 1) (dec k)) (mc t (dec k)))))",
+            "(defn mm [t k] (let [{:keys [a]} t] (if (zero? k) a (+ (mm t (dec k)) (mm t (dec k))))))",
+        ];
+        for src in coll {
+            assert!(rewritten(src).is_empty(), "{src}");
+        }
+        // Params read as sequences memoize while they are strings.
+        let seq = "(defn ms [s k] (if (zero? k) (count s) (+ (ms s (dec k)) (ms s (dec k)))))
+                   (defn m2 [s t k] (if (zero? k) (+ (count s) (count t)) (+ (m2 s t (dec k)) (m2 s t (dec k)))))
+                   (defn mv [s k] (let [[c] s] (if (zero? k) (str c) (str (mv s (dec k)) (mv s (dec k))))))";
+        assert_eq!(rewritten(seq), ["__k-memo-has?"; 3]);
+        same_answers(
+            seq,
+            &[
+                "(ms \"abc\" 12)",
+                "(ms [1 2] 12)",
+                "(m2 \"ab\" \"c\" 12)",
+                "(m2 \"ab\" [1] 12)",
+                "(m2 [1] \"c\" 12)",
+                "(mv \"xy\" 3)",
+                "(mv [7] 3)",
+            ],
+        );
+    }
+
+    #[test]
+    fn memo_sites_past_the_fixed_table_share_one_state() {
+        for id in [-1, 32, 1 << 40] {
+            assert!(std::ptr::eq(memo_site(id), memo_site(id)));
+        }
+        assert!(!std::ptr::eq(memo_site(0), memo_site(-1)));
+    }
+
+    #[test]
     fn memo_entry_points_track_depth_and_capacity() {
         let mut eval = boot();
         let t = |eval: &mut Evaluator, src: &str| src_str(eval, src);
@@ -3966,6 +4145,11 @@ mod tests {
                 "(vc0)",
                 "(vc3 [1 2 3] 2 3)",
                 "(meta (vc (with-meta [1] {:m 1}) []))",
+                "(vc [1.5] (repeat 2 0.0))",
+                "(vc (subvec [1.0 2.0 3.0] 1) [4.5])",
+                "(vc (vec \"ab\") (repeat 2 \\c))",
+                "(vc [1 2] [1.5])",
+                "(vc [] [])",
             ],
         );
     }

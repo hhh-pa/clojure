@@ -5169,6 +5169,19 @@ fn collect_concat(p: &PendingSeq) -> Option<Vector> {
     collect_concat_parts(&parts)
 }
 
+/// `parts` joined into one flat vector when each is nil, an empty
+/// list, a flat long, double or char vector (or a window of one) or
+/// a counted repeat of such a scalar, all of one kind (as a lazy
+/// `concat` of them collects, see [`collect_concat`]); `None` leaves
+/// them to the general splice.
+pub(crate) fn flat_concat(parts: &[Value]) -> Option<Vector> {
+    let flat = parts
+        .iter()
+        .map(concat_part)
+        .collect::<Option<SmallVec<[ConcatPart<'_>; 4]>>>()?;
+    collect_concat_parts(&flat)
+}
+
 fn collect_direct(v: &Value) -> Option<Vector> {
     if let Value::Str(s) = v {
         return Some(Vector::from_flat_chars(s.chars().collect()));

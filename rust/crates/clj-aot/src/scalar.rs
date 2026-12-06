@@ -554,6 +554,30 @@ impl<'ctx> Lowerer<'ctx> {
             .into_int_value()
     }
 
+    /// A collection's transient-lock flag, read (see
+    /// [`Self::store_lock_flag`]).
+    fn load_lock_flag(&self, ptr: PointerValue<'ctx>) -> IntValue<'ctx> {
+        let flag = self
+            .builder
+            .build_load(self.i8t, ptr, "tvlk")
+            .expect("load")
+            .into_int_value();
+        let load = flag.as_instruction().expect("a load instruction");
+        load.set_volatile(true).expect("loads take volatile");
+        flag
+    }
+
+    /// A collection's transient-lock flag, written. The flag stays in
+    /// its stack slot (volatile, so never promoted to a register):
+    /// only unlock paths read it, and a loop-carried copy per
+    /// lockable collection would hold a register through every
+    /// iteration of the loop's fast path (#277: three of them pushed
+    /// a Levenshtein row loop past the x86-64 registers).
+    fn store_lock_flag(&self, ptr: PointerValue<'ctx>, v: IntValue<'ctx>) {
+        let store = self.builder.build_store(ptr, v).expect("store");
+        store.set_volatile(true).expect("stores take volatile");
+    }
+
     fn load_i64(&self, ptr: PointerValue<'ctx>) -> IntValue<'ctx> {
         self.builder
             .build_load(self.i64t, ptr, "v")
@@ -824,7 +848,7 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.build_store(gvec_len, z64).expect("store");
         self.builder.build_store(cnt_ok, z8).expect("store");
         if let Some(tl) = tvec_locked {
-            self.builder.build_store(tl, z8).expect("store");
+            self.store_lock_flag(tl, z8);
         }
         if !mutated && (needs_nth || needs_cnt) {
             let probe = self
@@ -989,7 +1013,7 @@ impl<'ctx> Lowerer<'ctx> {
             .expect("br");
         self.builder.position_at_end(ok_bb);
         let one = self.i8t.const_int(1, false);
-        self.builder.build_store(tl, one).expect("st");
+        self.store_lock_flag(tl, one);
         self.builder.build_store(c.cnt_ok, one).expect("st");
         let len = self.load_i64(len_slot);
         self.builder.build_store(c.cnt_val, len).expect("st");
@@ -1026,7 +1050,7 @@ impl<'ctx> Lowerer<'ctx> {
             .builder
             .build_int_compare(
                 IntPredicate::NE,
-                self.load_i8(tl),
+                self.load_lock_flag(tl),
                 self.i8t.const_zero(),
                 "tvlk",
             )
@@ -1040,7 +1064,7 @@ impl<'ctx> Lowerer<'ctx> {
         self.call("rt_bc_scalar_tvec_unlock", None, &[c.slot.into()]);
         let zero = self.i8t.const_zero();
         let z64 = self.i64t.const_zero();
-        self.builder.build_store(tl, zero).expect("st");
+        self.store_lock_flag(tl, zero);
         self.builder.build_store(c.ivec_len, z64).expect("st");
         if let Some((_, dvec_len)) = c.dvec {
             self.builder.build_store(dvec_len, z64).expect("st");

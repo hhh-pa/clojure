@@ -2194,7 +2194,9 @@ pub(crate) fn native_vec_owned(
 }
 
 /// `(vec (concat ...))` without the lazy seq (see
-/// `Compiler::try_vec_concat`): owned vectors splice by move,
+/// `Compiler::try_vec_concat`): parts of one flat kind (long,
+/// double or char vectors, windows and repeats) join into one flat
+/// vector, as the lazy seq's collector keeps them; owned vectors splice by move,
 /// nils vanish like the concat stepper skips them, and every
 /// other part walks through the same collector `vec` uses (same
 /// order, same seq errors, same packed storage).
@@ -2204,6 +2206,9 @@ pub(crate) fn vec_concat_owned(
 ) -> Result<Value, NativeError> {
     if let Some(ints) = concat_long_parts(&parts).filter(|ints| !ints.is_empty()) {
         return Ok(Value::Vector(clj_value::Vector::from_ints(ints)));
+    }
+    if let Some(flat) = crate::lazy::flat_concat(&parts).filter(|v| !v.is_empty()) {
+        return Ok(Value::Vector(flat));
     }
     let mut tv = TransientVector::new();
     for part in parts {
@@ -3859,6 +3864,29 @@ mod tests {
         assert_eq!(
             show(&mut eval, "((zipmap (concat (range 70) [3]) (range)) 3)"),
             "70"
+        );
+    }
+
+    #[test]
+    fn vec_concat_keeps_flat_parts_flat() {
+        let mut eval = crate::boot();
+        let mut parts = |src: &str| -> SmallVec<[Value; 4]> {
+            eval.eval_source(src).expect(src).into_iter().collect()
+        };
+        let doubles = parts("[1.5 2.5] (subvec [0.5 3.5 4.5] 1) (repeat 2 0.0) nil");
+        let chars = parts("(vec \"ab\") (repeat 1 \\c)");
+        let mut eval = crate::boot();
+        let joined = |eval: &mut Evaluator, parts| match vec_concat_owned(eval, parts) {
+            Ok(Value::Vector(v)) => v,
+            other => panic!("not a vector: {other:?}"),
+        };
+        assert_eq!(
+            joined(&mut eval, doubles).as_flat_doubles(),
+            Some([1.5, 2.5, 3.5, 4.5, 0.0, 0.0].as_slice())
+        );
+        assert_eq!(
+            joined(&mut eval, chars).as_flat_chars(),
+            Some(['a', 'b', 'c'].as_slice())
         );
     }
 
