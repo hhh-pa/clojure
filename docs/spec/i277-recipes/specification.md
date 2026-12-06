@@ -198,6 +198,24 @@ Making the idioms shared found two VM bugs, now fixed:
 
 The memoized-recursion kernel keyed each call on all its args. A recursion that threads a whole tree, such as `segment_stabbing`'s `st-insert`, hashed the tree on every call, which cost 27% more instructions than 171c on its tc3. Calls now key only on scalars that hash in constant time: nil, booleans, numbers, chars, keywords, and strings up to 64 bytes (`vm::memo_keyable`). Any other arg runs the ordinary body. This holds in the interpreter and in the AOT memo natives alike.
 
+### Small cases in AOT builds
+
+The `aot-rsrs` gate compares the PR's AOT build with master's, case by case. The kernels pay off on large inputs but carry fixed costs, and on tiny inputs (a few hundred thousand instructions, mostly startup) those costs decided the ratio. Measured on the workstation with perf and calibrated against CI's master Pin counts, about 20 cases sat past 1.15 at 67dab57f. Four generic causes, now fixed:
+
+- **Vector concat lost flat storage.** `__k-vconcat` stored double, char, window and repeat parts boxed, where the lazy `concat` collector keeps them flat, so later double reads left the scalar fast path (`binomial_tree` 1.44x, `poly_roots` 1.19x). `coll::vec_concat_owned` now joins parts of one flat kind through that same collector (`lazy::flat_concat`).
+- **Memo probes that could never key.** Every memoized site in the corpus but one threads a tree, table or vector through its calls, which never keys (`vm::memo_keyable`), yet each call paid two probes (`segment_stabbing` 1.58x). The build now reads how the arity uses its params. A param used only as a collection (the first arg of `assoc`, `conj`, `keys`, ..., or a map pattern) means no wrapper. A param read as a sequence (`nth`, `first`, `count`, a vector pattern, ...) may still be a short string, so the wrapper memoizes only behind an inline `(string? p)` test.
+- **Memo setup on small recursions.** A site's table opens after 64 keyable probes. Until then, probes answer misses and record nothing. A recursion of fewer calls cannot repay hashing and storing every call (`hanoi` tc2 makes 15), and a larger one runs at most 64 calls unmemoized. Sites live in a fixed table read without a lock, and a probe looks up its borrowed args.
+- **Lock flags in registers.** A scalar loop kept each lockable collection's transient-lock flag as a loop-carried value, though only unlock paths read it. In `edit_distance`, three flags pushed the Levenshtein row loop past the x86-64 registers, so the allocator shuffled seven registers around its `min` on every iteration (1.18x master). The flags now stay in their stack slots (volatile accesses). The loop runs at 0.88x master.
+
+The best-index select also borrows a flat long vector's row instead of copying it through `Vector::get` on every call.
+
+At d42a49b1 the same estimate left one case past 1.15 and ten between 1.10 and 1.15, all tiny inputs. Three more per-call costs, fixed since:
+
+- **Subvector equality collected both sides.** `=` between a subvector and a vector (or another subvector) built two fresh `Vec`s, and the sequential test that precedes it collected too, to answer `is_some`. With small sets now scanned linearly up to 16 members, a set of subvectors (`entropy_estimators`' LZ78 phrase dictionary) paid it on each member. The sequential test no longer collects, and windows compare counts first, then items in place, flat long windows as slices. The case went from 1.14x to 0.80x.
+- **Kernel calls collected their arguments.** The AOT kd visit collected its 12-slot shape and each arm on every call, and `__k-argmin?` (once per outer step of a best-index loop) its shape, row and decoded key elements. Each reads in place now, and the small buffers sit inline. On the same estimate, kd_tree tc1 went from 1.13x to 1.11x, wfq tc0 from 1.14x to 1.11x and hanoi tc1 from 1.14x to 1.08x. Borrowed core calls in compiled code also keep up to eight arguments inline, so the five- and six-argument memo probes no longer allocate.
+
+One case near the margin is noise by construction: `quick_sort` picks its pivot with `rand-int`, so its instruction count differs run to run for the same binary and input (1.04x to 1.17x master across three workstation sweeps).
+
 ### Generic replacements for the stripped fusions
 
 The stripped fusions each recognized one program's whole algorithm. Where a common idiom sat under that algorithm, the VM now optimizes the idiom wherever it appears, the way a compiler pass rewrites an AST pattern:
