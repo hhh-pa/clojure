@@ -1983,12 +1983,21 @@ fn pattern_quote() {
     );
 }
 
-/// A unique temp path (parallel-safe; the caller cleans up).
+/// A unique temp path even when a test process's PID has been reused.
 fn io_tmp(prefix: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     static IO_SEQ: AtomicU64 = AtomicU64::new(0);
     let n = IO_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("algo205-{prefix}-{}-{n}", std::process::id()))
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "algo205-{prefix}-{}-{time}-{n}",
+        std::process::id()
+    ))
 }
 
 /// `File` construction, `exists`, `length`.
@@ -4585,6 +4594,7 @@ fn matcher_io_topup() {
         ),
         "true"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
     // A cause-only throwable reports the cause's rendering.
     assert_eq!(
         run(&mut eval, "(.getMessage (Exception. (Exception.)))"),
@@ -4716,4 +4726,5 @@ fn jio_stream_topup() {
             "nil"
         );
     }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
