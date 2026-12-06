@@ -1743,8 +1743,8 @@ fn argmin_elems_ok(k: &[ArgminElem], b_elems: &[ArgminElem], vecs_len: usize) ->
 /// `argmin_select` buffers: slot 0 stays empty (the skip flags are
 /// read raw), the rest are `Int` rows, borrowed from a flat long
 /// vector and copied out of any other. `None` runs the generic loop.
-fn argmin_flats(vecs: &[Value], m: usize) -> Option<Vec<Cow<'_, [i64]>>> {
-    let mut flats: Vec<Cow<'_, [i64]>> = Vec::with_capacity(vecs.len());
+fn argmin_flats(vecs: &[Value], m: usize) -> Option<SmallVec<[Cow<'_, [i64]>; 8]>> {
+    let mut flats: SmallVec<[Cow<'_, [i64]>; 8]> = SmallVec::new();
     for (pos, v) in vecs.iter().enumerate() {
         let Value::Vector(vv) = v else {
             return None;

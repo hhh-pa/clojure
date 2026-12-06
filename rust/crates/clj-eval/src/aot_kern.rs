@@ -1914,29 +1914,37 @@ fn native_argmin_ok(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeEr
     let [m, Value::Vector(row), now, Value::Vector(shape)] = args else {
         return Err(malformed());
     };
-    let shape: Vec<Value> = shape.iter().collect();
-    let [
-        Value::Int(i0),
-        Value::Int(b0),
-        Value::Vector(k),
-        Value::Vector(b),
-    ] = shape.as_slice()
+    // Read in place and decoded inline: the select runs once per
+    // outer step.
+    let (
+        Some(Value::Int(i0)),
+        Some(Value::Int(b0)),
+        Some(Value::Vector(k)),
+        Some(Value::Vector(b)),
+        4,
+    ) = (
+        shape.get(0),
+        shape.get(1),
+        shape.get(2),
+        shape.get(3),
+        shape.len(),
+    )
     else {
         return Err(malformed());
     };
     let decode = |v: &Vector| {
         v.iter()
             .map(|x| argmin_elem_of(&x))
-            .collect::<Option<Vec<_>>>()
+            .collect::<Option<SmallVec<[_; 4]>>>()
     };
-    let (Some(k), Some(b), Ok(i0)) = (decode(k), decode(b), usize::try_from(*i0)) else {
+    let (Some(k), Some(b), Ok(i0)) = (decode(&k), decode(&b), usize::try_from(i0)) else {
         return Err(malformed());
     };
     let Value::Int(m) = m else {
         return Ok(Value::Bool(false));
     };
-    let row: Vec<Value> = row.iter().collect();
-    match crate::vm_ops::argmin_select(&row, now, *m, i0, *b0, &k, &b) {
+    let row: SmallVec<[Value; 8]> = row.iter().collect();
+    match crate::vm_ops::argmin_select(&row, now, *m, i0, b0, &k, &b) {
         Some(best) => {
             LAST_HIT.with(|h| *h.borrow_mut() = Some(Value::Int(best)));
             Ok(Value::Bool(true))
