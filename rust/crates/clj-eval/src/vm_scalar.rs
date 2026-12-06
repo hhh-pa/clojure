@@ -624,6 +624,7 @@ enum Coll<'v> {
     Ascii(&'v [u8]),
     Str(&'v std::sync::Arc<str>),
     Vec(&'v clj_value::Vector),
+    Window(&'v clj_value::SubVectorValue),
     Trans(&'v clj_value::Transient),
     Array(&'v clj_value::Array),
     Other,
@@ -636,7 +637,7 @@ fn coll_of(v: &Value) -> Coll<'_> {
         Value::Vector(v) => Coll::Vec(v),
         Value::Transient(t) => Coll::Trans(t),
         Value::Array(a) => Coll::Array(a),
-        _ => Coll::Other,
+        _ => crate::lazy::as_subvector(v).map_or(Coll::Other, Coll::Window),
     }
 }
 
@@ -654,6 +655,12 @@ fn nth(coll: &Coll<'_>, i: Sv) -> Option<Sv> {
             v: i64::from(u32::from(c)),
         }),
         Coll::Vec(v) => v.read_at(idx, Sv::of),
+        Coll::Window(v) => {
+            if idx >= v.len() {
+                return None;
+            }
+            v.vec().read_at(v.start() + idx, Sv::of)
+        }
         Coll::Trans(t) => match &*t.lock() {
             TransientKind::Vector(tv) => tv.read_at(idx, Sv::of),
             _ => None,
@@ -686,12 +693,13 @@ fn nth2(coll: &Coll<'_>, i: Sv, j: Sv) -> Option<Sv> {
     }
 }
 
-/// `count` of a string or (transient) vector.
+/// `count` of a string, vector, subvector, or transient vector.
 fn count(coll: &Coll<'_>) -> Option<Sv> {
     let n = match coll {
         Coll::Ascii(b) => b.len(),
         Coll::Str(s) => crate::coll::str_utf16_len(s),
         Coll::Vec(v) => v.len(),
+        Coll::Window(v) => v.len(),
         Coll::Trans(t) => match &*t.lock() {
             TransientKind::Vector(tv) => tv.len().ok()?,
             _ => return None,
@@ -1391,9 +1399,12 @@ pub(crate) fn run_scalar_value(
 }
 
 fn immutable_reads(colls: &[Coll<'_>]) -> bool {
-    colls
-        .iter()
-        .all(|c| matches!(c, Coll::Ascii(_) | Coll::Str(_) | Coll::Vec(_)))
+    colls.iter().all(|c| {
+        matches!(
+            c,
+            Coll::Ascii(_) | Coll::Str(_) | Coll::Vec(_) | Coll::Window(_)
+        )
+    })
 }
 
 /// Attempt a pure range fold. On a miss, the caller can restart the
@@ -3799,6 +3810,27 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(v.last(), Some(&clj_value::Value::Bool(true)));
+    }
+
+    #[test]
+    fn scalar_loops_read_only_the_subvector_window() {
+        let mut ev = boot();
+        ev.set_eager_tier(true);
+        let values = ev
+            .eval_source(
+                "(defn fold-window [v limit]
+                   (loop [i 0 acc 0]
+                     (if (< i limit)
+                       (recur (inc i) (+ acc (nth v i)))
+                       (+ acc (count v)))))
+                 (let [v (subvec [100 2 3 5 200] 1 4)]
+                   (and (= 13 (fold-window v 3))
+                        (= 3 (fold-window v 0))
+                        (= :bounds (try (fold-window v 4)
+                                        (catch IndexOutOfBoundsException _ :bounds)))))",
+            )
+            .expect("eval");
+        assert_eq!(values.last(), Some(&clj_value::Value::Bool(true)));
     }
 
     #[test]
