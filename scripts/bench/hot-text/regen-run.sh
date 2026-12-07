@@ -8,9 +8,12 @@
 # regenerates it for every build it ships or measures (rust-release.yml,
 # the `hot-text` job of h2h-cpu-mem.yml).
 #
-# Training set: this directory's workloads/*.clj (27 generic programs,
-# empty stdin) run under `clojure-rs run` with callgrind, never the
-# benchmark snippets or their inputs.
+# Training set: this directory's workloads/*.clj (shared generic
+# programs) and run-workloads/*.clj (interpreter-only generic programs),
+# all with empty stdin, run under `clojure-rs run` with callgrind. Never
+# the benchmark snippets or their inputs. Shared profiles keep their
+# existing order; functions unique to interpreter-only profiles follow
+# the functions shared by every generic profile.
 #
 # Needs Linux, valgrind and python3 (no LLVM: builds
 # `--no-default-features`).
@@ -40,8 +43,21 @@ bin=$ws/target/release/clojure-rs
 
 echo "== profile the workloads"
 mkdir -p "$work/cg"
-for w in "$here"/workloads/*.clj; do
-  name=$(basename "$w" .clj)
+shopt -s nullglob
+shared_workloads=("$here"/workloads/*.clj)
+extra_workloads=("$here"/run-workloads/*.clj)
+for w in "${shared_workloads[@]}"; do
+  name=shared-$(basename "$w" .clj)
+  valgrind --tool=callgrind --demangle=no --dump-instr=no \
+    --callgrind-out-file="$work/cg/$name.cg" "$bin" run "$w" < /dev/null > /dev/null 2> "$work/$name.err" || {
+    tail -n 5 "$work/$name.err" >&2
+    echo "regen-run: workload $name failed" >&2
+    exit 1
+  }
+  echo "   $name"
+done
+for w in "${extra_workloads[@]}"; do
+  name=extra-$(basename "$w" .clj)
   valgrind --tool=callgrind --demangle=no --dump-instr=no \
     --callgrind-out-file="$work/cg/$name.cg" "$bin" run "$w" < /dev/null > /dev/null 2> "$work/$name.err" || {
     tail -n 5 "$work/$name.err" >&2
@@ -52,7 +68,16 @@ for w in "$here"/workloads/*.clj; do
 done
 
 echo "== order"
-python3 "$here/hot_text.py" "$bin" "$work/new.ld" "$work"/cg/*.cg
+shared_profiles=("$work"/cg/shared-*.cg)
+extra_profiles=("$work"/cg/extra-*.cg)
+python3 "$here/hot_text.py" "$bin" "$work/shared.ld" "${shared_profiles[@]}"
+if ((${#extra_profiles[@]})); then
+  python3 "$here/hot_text.py" "$bin" "$work/extra.ld" "${extra_profiles[@]}"
+  python3 "$here/merge_run_layout.py" "$bin" "$work/shared.ld" \
+    "$work/extra.ld" "$work/new.ld" "${shared_profiles[@]}"
+else
+  cp "$work/shared.ld" "$work/new.ld"
+fi
 # Restore the revision's order, then write OUT (which may be that
 # order itself), and drop the restoring trap.
 cp "$work/previous.ld" "$order"
