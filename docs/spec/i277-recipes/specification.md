@@ -153,6 +153,9 @@ The other fusions each match a single core idiom with the same meaning in any pr
 - `for` comprehensions under `count` or `reduce`;
 - `cond` dispatch, `conj`/`disj`, vector concat and `sort-by`;
 - `update` with an arithmetic fn, `doseq` printing, and `Math/pow` and `Math/abs`.
+- `(pos? (compare ...))` in test position borrows `nth` items from vectors; `(> (nth coll (peek stack)) rhs)` reads integer items in place from vectors and subvector windows. Both validate their core call sites and use the ordinary calls for unsupported values, invalid indexes or redefinitions.
+
+On the T1263 Pin measurements, the latter reduced `histogram` test 9 from 1.170× to 1.086× CPython; the comparison fusion reduced `abd_register` test 6 from 1.155× to 1.066×.
 
 ### The same kernels in AOT builds
 
@@ -228,9 +231,9 @@ The other stripped kernels (n-queens, kd-tree, partition tree, tree serializer, 
 
 ### Size-class allocator on Linux
 
-The Linux `clojure-rs` binary allocates through `clj_value::alloc::ClassAlloc` instead of glibc malloc. Blocks of 1 to 1024 bytes with alignment up to 16 come from per-thread free lists in 20 size classes (16 to 1024 bytes), bumped out of 64 KiB slabs from the system allocator. `GlobalAlloc` passes the size back on free, so blocks carry no header. Larger or over-aligned blocks, and large zeroed blocks, go to the system allocator. Other platforms keep the system allocator.
+The Linux `clojure-rs` binary allocates through `clj_value::alloc::ClassAlloc` instead of glibc malloc. Blocks of 1 to 1024 bytes with alignment up to 16 come from per-thread free lists in 20 size classes (16 to 1024 bytes), bumped out of size-scaled slabs from the system allocator (4 KiB minimum, up to 16 KiB, 16 times the triggering block size above the floor). `GlobalAlloc` passes the size back on free, so blocks carry no header. Larger or over-aligned blocks, and large zeroed blocks, go to the system allocator. Other platforms keep the system allocator.
 
-Any thread may free any block; the block joins the freeing thread's list. After a thread frees 256 KiB of one class since its last exchange, it donates that list to a global pool. A thread whose list runs dry adopts a donated chain before bumping new memory. When a thread exits, it donates all its lists and the unused rest of its slab. Slabs are never returned to the system.
+Any thread may free any block; the block joins the freeing thread's list. After a thread frees 256 KiB of one class since its last exchange, it donates that list to a global pool. A thread whose list runs dry adopts a donated chain before bumping new memory. When a thread exits, it donates all its lists and the unused rest of its slab; a tail too short for the requested class is skipped. Slabs are never returned to the system.
 
 The allocator's fast paths stay out of line. Inlined into every allocation site they added 1.1 MB of text, and resident text counts in peak RSS.
 
@@ -245,3 +248,11 @@ The analyzer inlines a call to a small single-arity fn (`InlineCall`). The VM us
 - **Bind.** Everything else, as before. A last-use local still moves into its own register, so a body that updates it can still do so in place.
 
 Which parameters the body reads comes from the same liveness walk that finds its last uses, so the check adds no extra pass. On the workstation, a loop that calls an 8-parameter helper with six vector arguments dropped from 511M to 222M instructions. `double_hashing`'s largest case dropped 6.8%, and the `math/optimization` programs 1% to 3%. No `recipes` loser moved, and compile time rose up to 0.4% on programs with many inline sites.
+
+### Per-program AOT text layout on Linux
+
+The AOT link's fixed text order also scattered a program's executed functions across many 64 KiB windows. `clj-aot` now builds a linker script from the source being compiled: it scores the functions run by generic training programs from the source's list-head tokens, keeps the C archive-member entries first, lays out positive-adjusted-score function globs next, and leaves any remaining default globs afterward. The table (`rust/aot-layout.dat`) records only generic workload and compiler-corpus profiles, their source tokens, the functions they ran, and function sizes; it never includes benchmark snippets or inputs. A missing or renamed function still falls through to the default order. Only Linux AOT links use the per-program script; the linked program's behavior is unchanged.
+
+The predictor is a ridge fit over token overlap: tokens rare in the training set count more, the kernel relates every pair of training programs, and the fitted signed weights estimate which functions the source will run. A function's score is discounted by the share of a 64 KiB window that a possibly unused function of its size could occupy. The highest positive adjusted scores lead. `regen-aot.sh` regenerates the table alongside the generic hot-text order; it blanks and restores both embedded inputs while collecting profiles, so a previous table cannot bias the training profiles.
+
+In a Linux script-only A/B, the same object and runtime archive were linked with the default and predicted orders for 29 programs and 189 cases (three RSS samples per case). Outputs matched in every case. The predicted order lowered the median RSS for 26 program medians, raised it for two, and left one unchanged; mean savings across the program medians were 203 KiB. Per case, it lowered RSS in 152 cases, raised it in 16, and tied in 21; the median predicted/default RSS ratio was 0.942 and the worst ratio was 1.099. The largest program-median regressions were 222 KiB (`entropy_estimators`) and 128 KiB (`alu`). This measures layout against the prior AOT order, not against CPython; the `aot-rsrs` and h2h CI gates remain authoritative.

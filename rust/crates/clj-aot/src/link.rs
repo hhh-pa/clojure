@@ -169,13 +169,21 @@ pub fn layout_args(script: Option<&Path>, linux: bool) -> Vec<String> {
     args
 }
 
-/// Write [`HOT_TEXT_AOT`] to `path` for a Linux link, returning the
-/// script to pass to [`layout_args`]; `None` (nothing written) elsewhere.
-pub fn write_layout_script(path: &Path, linux: bool) -> std::io::Result<Option<&Path>> {
+/// Write the program's text order to `path` for a Linux link, returning
+/// the script to pass to [`layout_args`]; `None` (nothing written)
+/// elsewhere. The order is [`HOT_TEXT_AOT`] with the functions that
+/// `source`'s tokens score from what the generic training programs run
+/// laid out first (`layout::order_script`).
+pub fn write_layout_script<'a>(
+    path: &'a Path,
+    linux: bool,
+    source: &str,
+) -> std::io::Result<Option<&'a Path>> {
     if !linux {
         return Ok(None);
     }
-    std::fs::write(path, HOT_TEXT_AOT)?;
+    let script = crate::layout::order_script(source, HOT_TEXT_AOT, crate::layout::LAYOUT_DB);
+    std::fs::write(path, script)?;
     Ok(Some(path))
 }
 
@@ -410,20 +418,34 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("prog.ld");
         assert_eq!(
-            super::write_layout_script(&path, false).expect("no-op"),
+            super::write_layout_script(&path, false, "(println 1)").expect("no-op"),
             None
         );
         assert!(!path.exists());
         assert_eq!(
-            super::write_layout_script(&path, true).expect("written"),
+            super::write_layout_script(&path, true, "(println 1)").expect("written"),
             Some(path.as_path())
         );
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
-            super::HOT_TEXT_AOT
+            crate::layout::order_script(
+                "(println 1)",
+                super::HOT_TEXT_AOT,
+                crate::layout::LAYOUT_DB
+            )
+        );
+        // The order follows the program: another source, another script.
+        super::write_layout_script(&path, true, "(str/split \"a b\" #\" \")").expect("written");
+        assert_ne!(
+            std::fs::read_to_string(&path).expect("read"),
+            crate::layout::order_script(
+                "(println 1)",
+                super::HOT_TEXT_AOT,
+                crate::layout::LAYOUT_DB
+            )
         );
         let missing = dir.join("no-such-dir").join("prog.ld");
-        assert!(super::write_layout_script(&missing, true).is_err());
+        assert!(super::write_layout_script(&missing, true, "").is_err());
         std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 

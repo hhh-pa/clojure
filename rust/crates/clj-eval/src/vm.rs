@@ -8986,6 +8986,12 @@ impl Compiler {
             return test;
         }
         if let Expr::DirectNative(call) = expr {
+            if let Some(test) = self.try_vector_nth_peek_gt_test(expr, call) {
+                return test;
+            }
+            if let Some(test) = self.try_compare_nth_test(expr, call) {
+                return test;
+            }
             if let Some(ctor) = crate::vm_ops::test_ctor(call) {
                 let ops = self.in_place_operands(call);
                 return ctor.code(site_of(call), ops);
@@ -8993,6 +8999,100 @@ impl Compiler {
         }
         let e = self.compile(expr);
         Box::new(move |ev, f| Ok(e(ev, f)?.is_truthy()))
+    }
+
+    /// Evaluate `>(nth vector (peek stack)) rhs` without boxing integer
+    /// items. Persistent vectors and subvector windows share this path.
+    fn try_vector_nth_peek_gt_test(&mut self, expr: &Expr, call: &DirectCall) -> Option<Test> {
+        if crate::vm_ops::core_name(call) != Some(">") {
+            return None;
+        }
+        let [index_expr, rhs_expr] = call.args.as_slice() else {
+            return None;
+        };
+        let nth = core_call(index_expr, "nth", 2)?;
+        let [coll, peek_expr] = call_args::<2>(nth)?;
+        let peek = core_call(peek_expr, "peek", 1)?;
+        let [stack] = call_args::<1>(peek)?;
+        let target = self.in_place(coll)?;
+        let stack = self.in_place(stack)?;
+        let rhs = self.in_place(rhs_expr)?;
+        let site = next_site();
+        let sites = [call, nth, peek].map(|call| crate::vm_ops::Site::new(site_of(call)));
+        let fallback = self.compile(expr);
+        Some(Box::new(move |ev, frame| {
+            let fast = if ev.group_valid(site, |ev| sites_ok(&sites, ev)) {
+                match (target.get(frame), stack.get(frame), rhs.get(frame)) {
+                    (target, stack, Value::Int(rhs)) => vector_int_len(stack)
+                        .and_then(|len| len.checked_sub(1))
+                        .and_then(|last| vector_int_at(stack, last))
+                        .filter(|&index| (0..=i32::MAX as i64).contains(&index))
+                        .and_then(|index| vector_int_at(target, index as usize))
+                        .map(|lhs| lhs > *rhs),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(result) = fast {
+                return Ok(result);
+            }
+            Ok(fallback(ev, frame)?.is_truthy())
+        }))
+    }
+
+    /// Fuse `pos?(compare(...))` when a comparison operand is a vector
+    /// `nth`. The comparison can inspect that item in place rather than
+    /// cloning it into a temporary `Value`.
+    fn try_compare_nth_test(&mut self, expr: &Expr, call: &DirectCall) -> Option<Test> {
+        if crate::vm_ops::core_name(call) != Some("pos?") {
+            return None;
+        }
+        let [Expr::DirectNative(compare)] = call.args.as_slice() else {
+            return None;
+        };
+        if crate::vm_ops::core_name(compare) != Some("compare") {
+            return None;
+        }
+        let [left, right] = call_args::<2>(compare)?;
+        let (left, left_nth) = self.compare_read(left)?;
+        let (right, right_nth) = self.compare_read(right)?;
+        if left_nth.is_none() && right_nth.is_none() {
+            return None;
+        }
+        let mut sites = vec![
+            crate::vm_ops::Site::new(site_of(call)),
+            crate::vm_ops::Site::new(site_of(compare)),
+        ];
+        sites.extend(left_nth);
+        sites.extend(right_nth);
+        let site = next_site();
+        let span = compare.span;
+        let fallback = self.compile(expr);
+        Some(Box::new(move |ev, frame| {
+            if !ev.group_valid(site, |ev| sites_ok(&sites, ev)) {
+                return Ok(fallback(ev, frame)?.is_truthy());
+            }
+            let Some(ordering) = compare_reads(&left, &right, frame) else {
+                return Ok(fallback(ev, frame)?.is_truthy());
+            };
+            let ordering = ordering.map_err(|err| ev.with_native_span(span, |ev| ev.throw(err)))?;
+            Ok(ordering == std::cmp::Ordering::Greater)
+        }))
+    }
+
+    /// A comparison operand available without evaluating an arbitrary
+    /// expression: either a local/literal or `(nth vector index)`.
+    fn compare_read(&mut self, expr: &Expr) -> Option<(CompareRead, Option<crate::vm_ops::Site>)> {
+        if let Some(nth) = core_call(expr, "nth", 2) {
+            let [coll, index] = call_args::<2>(nth)?;
+            Some((
+                CompareRead::Nth(self.in_place(coll)?, self.in_place(index)?),
+                Some(crate::vm_ops::Site::new(site_of(nth))),
+            ))
+        } else {
+            Some((CompareRead::Value(self.in_place(expr)?), None))
+        }
     }
 
     /// An `and`/`or` step in test position (#226): `(let* [g a] (if
@@ -17126,6 +17226,93 @@ fn core_call<'e>(e: &'e Expr, name: &str, argc: usize) -> Option<&'e DirectCall>
     }
 }
 
+fn vector_int_len(value: &Value) -> Option<usize> {
+    match value {
+        Value::Vector(vector) => Some(vector.len()),
+        Value::Extension(ext) => ext
+            .as_any()
+            .downcast_ref::<clj_value::SubVectorValue>()
+            .map(clj_value::SubVectorValue::len),
+        _ => None,
+    }
+}
+
+fn vector_int_at(value: &Value, index: usize) -> Option<i64> {
+    match value {
+        Value::Vector(vector) => vector.get_int(index),
+        Value::Extension(ext) => {
+            let subvec = ext.as_any().downcast_ref::<clj_value::SubVectorValue>()?;
+            if index < subvec.len() {
+                subvec.vec().get_int(subvec.start().checked_add(index)?)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+enum CompareRead {
+    Value(crate::vm_ops::InPlace),
+    Nth(crate::vm_ops::InPlace, crate::vm_ops::InPlace),
+}
+
+fn compare_nth_index(value: &Value) -> Option<usize> {
+    match value {
+        Value::Int(index) if (0..=i32::MAX as i64).contains(index) => Some(*index as usize),
+        _ => None,
+    }
+}
+
+/// Compare in-place operands, borrowing vector items for `nth` reads.
+/// `None` declines shapes whose ordinary `nth` path may differ (for
+/// example a non-vector source or an invalid index).
+fn compare_reads(
+    left: &CompareRead,
+    right: &CompareRead,
+    frame: &Frame<'_>,
+) -> Option<Result<std::cmp::Ordering, NativeError>> {
+    use CompareRead::{Nth, Value as Direct};
+    match (left, right) {
+        (Direct(left), Direct(right)) => {
+            Some(crate::core::jvm_compare(left.get(frame), right.get(frame)))
+        }
+        (Nth(coll, index), Direct(right)) => {
+            let Value::Vector(vector) = coll.get(frame) else {
+                return None;
+            };
+            let index = compare_nth_index(index.get(frame))?;
+            vector.read_at(index, |left| {
+                Some(crate::core::jvm_compare(left, right.get(frame)))
+            })
+        }
+        (Direct(left), Nth(coll, index)) => {
+            let Value::Vector(vector) = coll.get(frame) else {
+                return None;
+            };
+            let index = compare_nth_index(index.get(frame))?;
+            vector.read_at(index, |right| {
+                Some(crate::core::jvm_compare(left.get(frame), right))
+            })
+        }
+        (Nth(left_coll, left_index), Nth(right_coll, right_index)) => {
+            let Value::Vector(left_vector) = left_coll.get(frame) else {
+                return None;
+            };
+            let Value::Vector(right_vector) = right_coll.get(frame) else {
+                return None;
+            };
+            let left_index = compare_nth_index(left_index.get(frame))?;
+            let right_index = compare_nth_index(right_index.get(frame))?;
+            left_vector.read_at(left_index, |left| {
+                right_vector.read_at(right_index, |right| {
+                    Some(crate::core::jvm_compare(left, right))
+                })
+            })
+        }
+    }
+}
+
 fn deque_method_shape<'a>(
     head: &'a Expr,
     args: &'a [Expr],
@@ -18564,6 +18751,114 @@ mod tests {
             let out = eval.eval_source(&format!("(pr-str {src})")).expect(src);
             let got = crate::ns::str_of(out.last().expect(src));
             assert_eq!(got, want, "{src}");
+        }
+    }
+
+    #[test]
+    fn compare_nth_vector_test_matches_fallback() {
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(do (defn compare-nth-left [target i other] \
+                        (if (pos? (compare (nth target i) other)) :yes :no)) \
+                 (defn compare-nth-right [other target i] \
+                        (if (pos? (compare other (nth target i))) :yes :no)) \
+                 (defn compare-nth-both [left i right j] \
+                        (if (pos? (compare (nth left i) (nth right j))) :yes :no)) \
+                 (def compare-nth-old-pos pos?) \
+                 (def compare-nth-old-compare compare) \
+                 (def compare-nth-old-nth nth))",
+        )
+        .unwrap();
+        for src in [
+            "(= (compare-nth-left [[1 2] [2 3]] 1 [2 2]) :yes)",
+            "(= (compare-nth-left [[1 2] [2 3]] 1 [2 3]) :no)",
+            "(= (compare-nth-right [2 2] [[1 2] [2 3]] 1) :no)",
+            "(= (compare-nth-both [[1] [3]] 1 [[2] [4]] 0) :yes)",
+            "(= (compare-nth-right [0] (list [1]) 0) :no)",
+            "(= (compare-nth-both (list [2]) 0 [[1]] 0) :yes)",
+            "(= (compare-nth-both [[2]] 0 (list [1]) 0) :yes)",
+            "(= (try (compare-nth-left [[1]] 3 [2]) \
+                     (catch Exception _ :error)) \
+               (try (with-redefs [nth (fn [coll index] (compare-nth-old-nth coll index))] \
+                      (compare-nth-left [[1]] 3 [2])) \
+                    (catch Exception _ :error)))",
+            "(= (compare-nth-left (list [1]) 0 [0]) :yes)",
+            "(= (with-redefs [compare (fn [_ _] -1)] \
+                   (compare-nth-left [[1]] 0 [0])) :no)",
+            "(= (with-redefs [pos? (fn [_] false)] \
+                   (compare-nth-left [[1]] 0 [0])) :no)",
+            "(= (with-redefs [nth (fn [_ _] [0])] \
+                   (compare-nth-left [[1]] 0 [0])) :no)",
+            "(= (try (compare-nth-left [[1]] :bad [2]) \
+                     (catch Exception _ :error)) \
+               (try (with-redefs [nth (fn [coll index] (compare-nth-old-nth coll index))] \
+                      (compare-nth-left [[1]] :bad [2])) \
+                    (catch Exception _ :error)))",
+            "(= (try (compare-nth-left [[1]] 0 :bad) \
+                     (catch Exception _ :error)) \
+               (try (with-redefs [compare (fn [a b] (compare-nth-old-compare a b))] \
+                      (compare-nth-left [[1]] 0 :bad)) \
+                    (catch Exception _ :error)))",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn compare_reads_accepts_two_direct_values() {
+        let mut regs = [Value::Int(1), Value::Int(2)];
+        let frame = super::Frame {
+            regs: &mut regs,
+            up: &[],
+            rec: &[],
+        };
+        let left = super::CompareRead::Value(crate::vm_ops::InPlace::Reg(0));
+        let right = super::CompareRead::Value(crate::vm_ops::InPlace::Reg(1));
+        assert_eq!(
+            super::compare_reads(&left, &right, &frame)
+                .expect("direct values")
+                .expect("numeric compare"),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    #[test]
+    fn vector_nth_peek_gt_test_matches_fallback() {
+        let mut eval = crate::boot();
+        eval.eval_source(
+            "(do (defn vector-nth-peek-gt [target stack rhs] \
+                        (if (> (nth target (peek stack)) rhs) :yes :no)))",
+        )
+        .unwrap();
+        for src in [
+            "(= (vector-nth-peek-gt [1 3 2] [0 1] 2) :yes)",
+            "(= (vector-nth-peek-gt (subvec [1 3 2] 0 3) [0 1] 2) :yes)",
+            "(= (vector-nth-peek-gt [1 3 2] (subvec [0 1] 0 2) 2) :yes)",
+            "(= (vector-nth-peek-gt [1 3 2] [0 1] 4) :no)",
+            "(= (vector-nth-peek-gt [1 3] (list 1) 2) :yes)",
+            "(= (vector-nth-peek-gt [1 3] [1] 2.0) :yes)",
+            "(= (vector-nth-peek-gt (list 3) [0] 2) :yes)",
+            "(= (vector-nth-peek-gt [1.5] [0] 1) :yes)",
+            "(= (try (vector-nth-peek-gt [1] [] 0) (catch Exception _ :error)) :error)",
+            "(= (try (vector-nth-peek-gt [1] [8] 0) (catch Exception _ :error)) :error)",
+            "(= (try (vector-nth-peek-gt (subvec [1] 0 1) [8] 0) \
+                    (catch Exception _ :error)) :error)",
+            "(= (with-redefs [> (fn [_ _] false)] \
+                   (vector-nth-peek-gt [1 3] [1] 2)) :no)",
+            "(= (with-redefs [nth (fn [_ _] 0)] \
+                   (vector-nth-peek-gt [1 3] [1] 2)) :no)",
+            "(= (with-redefs [peek (fn [_] 0)] \
+                   (vector-nth-peek-gt [1 3] [1] 2)) :no)",
+        ] {
+            assert_eq!(
+                eval.eval_source(src).unwrap().last(),
+                Some(&Value::Bool(true)),
+                "{src}"
+            );
         }
     }
 

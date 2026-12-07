@@ -10,11 +10,12 @@
 //!
 //! Small blocks (1 to 1024 bytes, alignment at most 16) come from
 //! per-thread free lists, one per size class, else are bumped out of
-//! 64 KiB slabs taken from the system allocator. `GlobalAlloc` passes
-//! the size back on free, so a block carries no header. Larger or
-//! over-aligned blocks go to the system allocator, which is also the
-//! one `alloc_zeroed` asks for large zeroed blocks (fresh pages stay
-//! untouched).
+//! size-scaled slabs taken from the system allocator (4 KiB minimum,
+//! up to 16 KiB, 16 times the triggering block size above the floor).
+//! `GlobalAlloc` passes the size back on free, so a block carries no
+//! header. Larger or over-aligned blocks go to the system allocator,
+//! which is also the one `alloc_zeroed` asks for large zeroed blocks
+//! (fresh pages stay untouched).
 //!
 //! Blocks are plain memory, so any thread may free any block: it joins
 //! the freeing thread's list. Once a thread has freed
@@ -36,7 +37,8 @@ const CLASS_SIZES: [usize; CLASSES] = [
     16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
 ];
 const MAX_SMALL: usize = 1024;
-const SLAB: usize = 64 * 1024;
+const MIN_SLAB: usize = 4 * 1024;
+const BLOCKS_PER_SLAB: usize = 16;
 /// Bytes of one class a thread frees between donations.
 const DONATE_BYTES: usize = 256 * 1024;
 /// [`POOL_MASK`] bit for donated slab tails.
@@ -270,17 +272,17 @@ fn refill(heap: &Heap, c: usize) -> usize {
 }
 
 /// A new slab's address (0 when the system is out of memory).
-fn system_slab() -> usize {
+fn system_slab(len: usize) -> usize {
     // SAFETY: a valid non-zero layout.
-    unsafe { System.alloc(Layout::from_size_align(SLAB, 16).unwrap()) as usize }
+    unsafe { System.alloc(Layout::from_size_align(len, 16).unwrap()) as usize }
 }
 
 /// `size` bytes from the current span, starting a new one (from
 /// `slab` when no tail is pooled) when it runs out; the old span's
 /// last few bytes go unused. 0 when out of memory.
-fn bump(heap: &Heap, size: usize, slab: fn() -> usize) -> usize {
+fn bump(heap: &Heap, size: usize, slab: fn(usize) -> usize) -> usize {
     if heap.end.get() - heap.bump.get() < size {
-        let Some((start, end)) = new_span(heap, slab) else {
+        let Some((start, end)) = new_span(heap, slab, size) else {
             return 0;
         };
         heap.bump.set(start);
@@ -293,18 +295,19 @@ fn bump(heap: &Heap, size: usize, slab: fn() -> usize) -> usize {
 
 /// A fresh span: a donated tail, else a new slab. The first one arms
 /// the exit guard.
-fn new_span(heap: &Heap, slab: fn() -> usize) -> Option<(usize, usize)> {
+fn new_span(heap: &Heap, slab: fn(usize) -> usize, block_size: usize) -> Option<(usize, usize)> {
     if !heap.guarded.replace(true) {
         // A thread already tearing down its locals cannot arm it.
         let _ = EXIT.try_with(|_| ());
     }
     if POOL_MASK.load(Ordering::Relaxed) & TAILS_BIT != 0 {
-        if let Some(span) = adopt_tail() {
+        if let Some(span) = adopt_tail(block_size) {
             return Some(span);
         }
     }
-    let start = slab();
-    (start != 0).then_some((start, start + SLAB))
+    let len = (block_size * BLOCKS_PER_SLAB).max(MIN_SLAB);
+    let start = slab(len);
+    (start != 0).then_some((start, start + len))
 }
 
 /// Move this thread's class-`c` list to the pool.
@@ -349,20 +352,24 @@ fn donate_tail(heap: &Heap) {
     }
 }
 
-/// Take a donated slab tail as `(start, end)`.
-fn adopt_tail() -> Option<(usize, usize)> {
+fn adopt_tail(block_size: usize) -> Option<(usize, usize)> {
     let mut pool = lock();
-    let at = pool.tails;
-    let span = (at != 0).then(|| {
-        // SAFETY: a pooled tail holds its end and the next tail.
-        unsafe { (at, word(at, 0), word(at, 1)) }
-    });
-    if let Some((_, _, next)) = span {
-        pool.tails = next;
+    let mut link = &mut pool.tails as *mut usize;
+    let mut at = pool.tails;
+    while at != 0 {
+        let (end, next) = unsafe { (word(at, 0), word(at, 1)) }; // SAFETY: pooled tails hold both words.
+        if end - at >= block_size {
+            unsafe { *link = next }; // SAFETY: `link` points to this chain's head or predecessor link.
+            let empty = u32::from(pool.tails == 0);
+            POOL_MASK.fetch_and(!(empty << CLASSES), Ordering::Relaxed);
+            return Some((at, end));
+        }
+        link = unsafe { (at as *mut usize).add(1) }; // SAFETY: pooled tails store their next link in word 1.
+        at = next;
     }
     let empty = u32::from(pool.tails == 0);
     POOL_MASK.fetch_and(!(empty << CLASSES), Ordering::Relaxed);
-    span.map(|(at, end, _)| (at, end))
+    None
 }
 
 #[cfg(test)]
@@ -528,7 +535,26 @@ mod tests {
         }
         free(p, layout(40));
         assert_eq!(adopt_chain(19), 0);
-        assert_eq!(adopt_tail(), None);
+        assert_eq!(adopt_tail(16), None);
+        // A donated tail too short for this block class stays pooled,
+        // while a later larger tail can be removed from behind it.
+        let small = system_slab(MIN_SLAB);
+        let large = system_slab(MIN_SLAB);
+        // SAFETY: both system slabs are live and 16-byte aligned; the
+        // stored links describe 32- and 128-byte spans inside them.
+        unsafe {
+            set_word(small, 0, small + 32);
+            set_word(small, 1, large);
+            set_word(large, 0, large + 128);
+            set_word(large, 1, 0);
+        }
+        lock().tails = small;
+        POOL_MASK.store(TAILS_BIT, Ordering::Relaxed);
+        assert_eq!(adopt_tail(64), Some((large, large + 128)));
+        assert_eq!(lock().tails, small);
+        assert_ne!(POOL_MASK.load(Ordering::Relaxed) & TAILS_BIT, 0);
+        assert_eq!(adopt_tail(16), Some((small, small + 32)));
+        assert_eq!(POOL_MASK.load(Ordering::Relaxed) & TAILS_BIT, 0);
         // A mask bit can outlive its chain (another thread adopted
         // it): the refill falls through to a new slab.
         POOL_MASK.store((1 << 19) | TAILS_BIT, Ordering::Relaxed);
@@ -539,7 +565,7 @@ mod tests {
             // A failed slab is no block, and the span stays as it was.
             heap.end.set(heap.bump.get());
             let before = heap.bump.get();
-            assert_eq!(bump(heap, 16, || 0), 0);
+            assert_eq!(bump(heap, 16, |_| 0), 0);
             assert_eq!((heap.bump.get(), heap.end.get()), (before, before));
         });
     }

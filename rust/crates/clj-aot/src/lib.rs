@@ -24,6 +24,7 @@ compile_error!("clj-aot requires a 64-bit host (usize FFI widths)");
 
 pub mod driver;
 pub mod jit;
+pub mod layout;
 pub mod link;
 pub mod lower;
 pub mod native;
@@ -196,7 +197,7 @@ pub fn build_str(
             }
         },
     };
-    finish(&module, out, emit, link)?;
+    finish(&module, out, emit, link, source)?;
     Ok(report)
 }
 
@@ -386,12 +387,14 @@ pub fn compile_str(
 }
 
 /// Emit the requested artifacts, or link the binary when none was
-/// requested (a temporary object, removed after linking).
+/// requested (a temporary object, removed after linking). `source` is
+/// the program's text: the Linux link orders the text by it.
 fn finish(
     module: &inkwell::module::Module<'_>,
     out: &Path,
     emit: &EmitOptions,
     link: &LinkOptions,
+    source: &str,
 ) -> Result<(), CompileError> {
     if let Some(ir_path) = &emit.emit_ir {
         std::fs::write(ir_path, module.print_to_string().to_string())
@@ -418,8 +421,7 @@ fn finish(
     .map_err(CompileError::Link)?;
     let linux = cfg!(target_os = "linux");
     let script_path = tmp.with_extension("ld");
-    let script =
-        link::write_layout_script(&script_path, linux).map_err(|e| io_err(&script_path, e))?;
+    let script = write_layout_script(&script_path, linux, source)?;
     let mut cmd = link_command(platform, &tmp, &archive, out, link.linker.as_deref());
     cmd.args.extend(link::layout_args(script, linux));
     cmd.args.extend(link::gc_section_args(
@@ -440,6 +442,16 @@ fn finish(
     let _removed = std::fs::remove_file(&tmp);
     let _removed = script.map(std::fs::remove_file);
     linked
+}
+
+/// Turn a linker-script write error into the AOT path error used by
+/// [`finish`].
+fn write_layout_script<'a>(
+    path: &'a Path,
+    linux: bool,
+    source: &str,
+) -> Result<Option<&'a Path>, CompileError> {
+    link::write_layout_script(path, linux, source).map_err(|e| io_err(path, e))
 }
 
 /// Compile the file at `path` to the `out` binary.
@@ -465,7 +477,7 @@ mod tests {
 
     use super::{
         helper_bc, helper_report, helpers_summary, link_helpers, mark_internal_inline,
-        native_module_with_helpers, target, temp_obj_path,
+        native_module_with_helpers, target, temp_obj_path, write_layout_script,
     };
 
     #[test]
@@ -478,6 +490,16 @@ mod tests {
         });
         let uniq: HashSet<_> = paths.iter().collect();
         assert_eq!(paths.len(), uniq.len(), "duplicate temp paths: {paths:?}");
+    }
+
+    #[test]
+    fn layout_script_write_errors_keep_the_path() {
+        let missing = temp_obj_path().with_extension("missing").join("program.ld");
+        let error = write_layout_script(&missing, true, "").expect_err("missing parent");
+        assert!(matches!(
+            error,
+            super::CompileError::Io { path, .. } if path == missing
+        ));
     }
 
     #[test]

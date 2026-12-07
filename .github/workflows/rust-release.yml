@@ -100,7 +100,9 @@ jobs:
       # rust/hot-text-aot.ld (embedded in the binary for AOT links):
       # regenerate both for this revision from the generic training
       # workloads before the build, so the shipped orders are never
-      # stale (#226, #271). A failure keeps the committed order.
+      # stale (#226, #271). regen-aot.sh also rewrites the per-program
+      # layout table rust/aot-layout.dat from the same profiles (#277).
+      # A failure keeps the committed files.
       - name: Regenerate the hot-text orders
         if: runner.os == 'Linux'
         continue-on-error: true
