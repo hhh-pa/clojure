@@ -9,14 +9,15 @@
 # job of h2h-cpu-mem.yml).
 #
 # Training set: this directory's workloads/*.clj (empty stdin) and
-# aot-workloads/*.clj (stdin from NAME.in), plus the native compiler's
-# test corpus, docs/spec/i259-native-compiler/corpus/*.clj (empty stdin;
-# programs that do not build or that fail are skipped). These are generic
-# programs, never the benchmark snippets or their inputs, so the order
-# follows the runtime's own hot paths, whatever program links it. The
-# corpus widens what the order covers: held out of training, half of it
-# measured 508 KB lower median peak RSS with an order trained on the
-# workloads and the other half than with the workloads alone (#271).
+# aot-workloads/*.clj (stdin from NAME.in when present), plus the native
+# compiler's test corpus, docs/spec/i259-native-compiler/corpus/*.clj
+# (empty stdin; programs that do not build or that fail are skipped).
+# Interpreter-only run-workloads are excluded. These are generic programs,
+# never the benchmark snippets or their inputs, so the order follows the
+# runtime's own hot paths, whatever program links it. The corpus widens
+# what the order covers: held out of training, half of it measured 508 KB
+# lower median peak RSS with an order trained on the workloads and the
+# other half than with the workloads alone (#271).
 #
 # Profiles: callgrind of each workload compiled against the revision's
 # runtime, linked with an empty order (callgrind attributes the

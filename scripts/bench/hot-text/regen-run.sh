@@ -8,9 +8,10 @@
 # regenerates it for every build it ships or measures (rust-release.yml,
 # the `hot-text` job of h2h-cpu-mem.yml).
 #
-# Training set: this directory's workloads/*.clj (27 generic programs,
-# empty stdin) run under `clojure-rs run` with callgrind, never the
-# benchmark snippets or their inputs.
+# Training set: this directory's workloads/*.clj (27 shared generic
+# programs) and run-workloads/*.clj (interpreter-only generic programs),
+# all with empty stdin, run under `clojure-rs run` with callgrind. Never
+# the benchmark snippets or their inputs.
 #
 # Needs Linux, valgrind and python3 (no LLVM: builds
 # `--no-default-features`).
@@ -40,7 +41,7 @@ bin=$ws/target/release/clojure-rs
 
 echo "== profile the workloads"
 mkdir -p "$work/cg"
-for w in "$here"/workloads/*.clj; do
+for w in "$here"/workloads/*.clj "$here"/run-workloads/*.clj; do
   name=$(basename "$w" .clj)
   valgrind --tool=callgrind --demangle=no --dump-instr=no \
     --callgrind-out-file="$work/cg/$name.cg" "$bin" run "$w" < /dev/null > /dev/null 2> "$work/$name.err" || {

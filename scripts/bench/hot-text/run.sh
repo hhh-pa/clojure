@@ -11,12 +11,12 @@
 # usage: scripts/bench/hot-text/run.sh [--aot] [OUT.ld]
 #
 # --aot regenerates rust/hot-text-aot.ld instead (#271), through
-# regen-aot.sh: the same workloads plus aot-workloads/ (stdin from each
+# regen-aot.sh: the shared workloads plus aot-workloads/ (stdin from each
 # NAME.in) and the compiler corpus compiled with `clojure-rs build`,
-# profiled as native binaries, laid out by hot_text.py. Without --aot,
-# delegates to regen-run.sh for the interpreter's rust/hot-text.ld. CI
-# regenerates both orders for every build it ships or measures, so the
-# committed copies only serve local builds.
+# profiled as native binaries, laid out by hot_text.py. Interpreter-only
+# run-workloads/ are excluded. Without --aot, delegates to regen-run.sh
+# for rust/hot-text.ld. CI regenerates both orders for every build it
+# ships or measures, so the committed copies only serve local builds.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
