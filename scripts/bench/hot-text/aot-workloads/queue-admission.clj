@@ -1,7 +1,10 @@
 ;; A generic active queue-management simulation for AOT layout training.
-;; Keep input parsing out of this profile; shared stdin workloads cover it.
+(require '[clojure.string :as str])
 (def SCALE 100)
 (def MODULUS (bit-shift-left 1 24))
+
+(defn- parse-ticks [text]
+  (mapv #(Long/parseLong %) (str/split (str/trim text) #"\s+")))
 
 (defn- red-advance [{:keys [num den] :as state} tick]
   (loop [queue (:queue state) mean (:mean state) clock (:clock state)]
@@ -39,5 +42,9 @@
 
 (def initial-state {:num 2 :den 16 :low 5 :high 50 :pnum 3 :pden 7 :limit 4
                     :queue 1 :mean 100 :drops 0 :seed 7 :clock 0})
-(let [[state events] (redrun initial-state (take 500 (drop 10 (range 0 2000 3))))]
-  (println (count events) (:queue state)))
+(let [input (slurp *in*)
+      text (if (str/blank? input) (str/join " " (range 0 2000 3)) input)]
+  (when-not (str/blank? text)
+    (let [ticks (parse-ticks text)
+          [state events] (redrun initial-state (take 500 (drop 10 ticks)))]
+      (println (str/join " " (conj events (str "FINAL " (:queue state) " " (nth ticks 0))))))))

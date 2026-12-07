@@ -25,9 +25,9 @@ under an unknown object the rest of the file names no object. Here the
 symbol itself decides: every named function with self cost belongs to
 the static binary.
 
-Training set: the same generic programs as regen-aot.sh (the shared
-hot-text workloads, the AOT workloads and the i259 corpus), never the
-interpreter-only workloads or the benchmark snippets and their inputs.
+Training set: the same generic programs as regen-aot.sh (the hot-text
+workloads, the AOT workloads and the i259 corpus), never the benchmark
+snippets or their inputs.
 
 The file holds one `G` line per distinct function glob, then one `P`
 record per training program:
