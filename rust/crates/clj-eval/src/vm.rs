@@ -9004,6 +9004,30 @@ impl Compiler {
     /// Evaluate `>(nth vector (peek stack)) rhs` without boxing integer
     /// items. Persistent vectors and subvector windows share this path.
     fn try_vector_nth_peek_gt_test(&mut self, expr: &Expr, call: &DirectCall) -> Option<Test> {
+        let (target, stack, rhs, sites) = self.vector_nth_peek_gt_operands(call)?;
+        let site = next_site();
+        let fallback = self.compile(expr);
+        Some(Box::new(move |ev, frame| {
+            if ev.group_valid(site, |ev| sites_ok(&sites, ev)) {
+                if let Some(result) =
+                    vector_nth_peek_gt_fast(target.get(frame), stack.get(frame), rhs.get(frame))
+                {
+                    return Ok(result);
+                }
+            }
+            Ok(fallback(ev, frame)?.is_truthy())
+        }))
+    }
+
+    fn vector_nth_peek_gt_operands(
+        &mut self,
+        call: &DirectCall,
+    ) -> Option<(
+        crate::vm_ops::InPlace,
+        crate::vm_ops::InPlace,
+        crate::vm_ops::InPlace,
+        [crate::vm_ops::Site; 3],
+    )> {
         if crate::vm_ops::core_name(call) != Some(">") {
             return None;
         }
@@ -9014,46 +9038,19 @@ impl Compiler {
         let [coll, peek_expr] = call_args::<2>(nth)?;
         let peek = core_call(peek_expr, "peek", 1)?;
         let [stack] = call_args::<1>(peek)?;
-        let target = self.in_place(coll)?;
-        let stack = self.in_place(stack)?;
-        let rhs = self.in_place(rhs_expr)?;
-        let site = next_site();
-        let sites = [call, nth, peek].map(|call| crate::vm_ops::Site::new(site_of(call)));
-        let fallback = self.compile(expr);
-        Some(Box::new(move |ev, frame| {
-            let fast = if ev.group_valid(site, |ev| sites_ok(&sites, ev)) {
-                match (target.get(frame), stack.get(frame), rhs.get(frame)) {
-                    (target, stack, Value::Int(rhs)) => vector_int_len(stack)
-                        .and_then(|len| len.checked_sub(1))
-                        .and_then(|last| vector_int_at(stack, last))
-                        .filter(|&index| (0..=i32::MAX as i64).contains(&index))
-                        .and_then(|index| vector_int_at(target, index as usize))
-                        .map(|lhs| lhs > *rhs),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(result) = fast {
-                return Ok(result);
-            }
-            Ok(fallback(ev, frame)?.is_truthy())
-        }))
+        Some((
+            self.in_place(coll)?,
+            self.in_place(stack)?,
+            self.in_place(rhs_expr)?,
+            [call, nth, peek].map(|call| crate::vm_ops::Site::new(site_of(call))),
+        ))
     }
 
     /// Fuse `pos?(compare(...))` when a comparison operand is a vector
     /// `nth`. The comparison can inspect that item in place rather than
     /// cloning it into a temporary `Value`.
     fn try_compare_nth_test(&mut self, expr: &Expr, call: &DirectCall) -> Option<Test> {
-        if crate::vm_ops::core_name(call) != Some("pos?") {
-            return None;
-        }
-        let [Expr::DirectNative(compare)] = call.args.as_slice() else {
-            return None;
-        };
-        if crate::vm_ops::core_name(compare) != Some("compare") {
-            return None;
-        }
+        let compare = compare_pos_call(call)?;
         let [left, right] = call_args::<2>(compare)?;
         let (left, left_nth) = self.compare_read(left)?;
         let (right, right_nth) = self.compare_read(right)?;
@@ -17250,6 +17247,28 @@ fn vector_int_at(value: &Value, index: usize) -> Option<i64> {
         }
         _ => None,
     }
+}
+
+fn vector_nth_peek_gt_fast(target: &Value, stack: &Value, rhs: &Value) -> Option<bool> {
+    let Value::Int(rhs) = rhs else {
+        return None;
+    };
+    let last = vector_int_len(stack)?.checked_sub(1)?;
+    let index = vector_int_at(stack, last)?;
+    if !(0..=i32::MAX as i64).contains(&index) {
+        return None;
+    }
+    vector_int_at(target, index as usize).map(|lhs| lhs > *rhs)
+}
+
+fn compare_pos_call(call: &DirectCall) -> Option<&DirectCall> {
+    if crate::vm_ops::core_name(call) != Some("pos?") {
+        return None;
+    }
+    let [Expr::DirectNative(compare)] = call.args.as_slice() else {
+        return None;
+    };
+    (crate::vm_ops::core_name(compare) == Some("compare")).then_some(compare)
 }
 
 enum CompareRead {
