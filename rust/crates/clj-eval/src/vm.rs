@@ -18864,6 +18864,8 @@ mod tests {
             "(= (vector-nth-peek-gt [1.5] [0] 1) :yes)",
             "(= (try (vector-nth-peek-gt [1] [] 0) (catch Exception _ :error)) :error)",
             "(= (try (vector-nth-peek-gt [1] [8] 0) (catch Exception _ :error)) :error)",
+            "(= (try (vector-nth-peek-gt [1] [2147483648] 0) \
+                    (catch Exception _ :error)) :error)",
             "(= (try (vector-nth-peek-gt (subvec [1] 0 1) [8] 0) \
                     (catch Exception _ :error)) :error)",
             "(= (with-redefs [> (fn [_ _] false)] \
