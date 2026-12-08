@@ -59,8 +59,9 @@ use crate::vm::{
     some_map_kv_shape, trim_vector_tail_shape,
 };
 
-/// The kernel entry points, installed in `clojure.core` (full and
-/// Lite boots alike).
+/// Legacy kernel entry points, installed in `clojure.core` by full and
+/// Lite boots. New core-idiom kernels have separate Lite capability tables
+/// below so an AOT binary retains only the rewrite it uses.
 pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-nq?", native_nq_ok),
     ("__k-nq", native_nq),
@@ -83,11 +84,20 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-bwxis", native_bwxis),
     ("__k-dprint", native_dprint),
     ("__k-trim", native_trim),
-    ("__k-conjdisj", native_conjdisj),
-    ("__k-vconcat", native_vconcat),
-    ("__k-mapvstr", native_mapvstr),
-    ("__k-somekv", native_somekv),
 ];
+
+/// Map/set rewrites are separate Lite capabilities: programs using one
+/// idiom must not retain unrelated kernel code in their AOT binary.
+pub(crate) const KERN_CONJDISJ: &[(&str, crate::ns::NativeFnPtr)] =
+    &[("__k-conjdisj", native_conjdisj)];
+
+pub(crate) const KERN_VCONCAT: &[(&str, crate::ns::NativeFnPtr)] =
+    &[("__k-vconcat", native_vconcat)];
+
+pub(crate) const KERN_MAPVSTR: &[(&str, crate::ns::NativeFnPtr)] =
+    &[("__k-mapvstr", native_mapvstr)];
+
+pub(crate) const KERN_SOMEKV: &[(&str, crate::ns::NativeFnPtr)] = &[("__k-somekv", native_somekv)];
 
 /// Rewrite every matching arity of the program's own `defn`s (see
 /// the module docs); returns how many arities now call a kernel.
@@ -95,8 +105,20 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
     if rebinds_vars(&front.units[front.lib_units..]) {
         return 0;
     }
+    install_idiom_natives(eval);
     let (defs, fns) = program_fns(eval, front);
     rewrite_defs(eval, front, &defs, &fns) + rewrite_sites(eval, front, &fns)
+}
+
+/// Make the AOT-only core idioms available to rewrite templates. They are
+/// deliberately absent from full interpreter boot; Lite binaries register
+/// only the individual tables their generated program needs.
+fn install_idiom_natives(eval: &mut Evaluator) {
+    for table in [KERN_CONJDISJ, KERN_VCONCAT, KERN_MAPVSTR, KERN_SOMEKV] {
+        for &(name, native) in table {
+            eval.install_native_ptr("clojure.core", name, native);
+        }
+    }
 }
 
 /// A program's own fns defined once, by var id.
@@ -2440,7 +2462,15 @@ mod tests {
     use super::*;
     use crate::aot_front::front_end;
     use crate::env::Env;
-    use crate::ns::boot;
+    use crate::ns::boot as boot_full;
+
+    /// Full boot omits AOT-only idiom vars; these tests exercise their
+    /// native semantics directly as well as through the build-time rewrite.
+    fn boot() -> Evaluator {
+        let mut eval = boot_full();
+        install_idiom_natives(&mut eval);
+        eval
+    }
 
     const PLACE: &str = "(defn place [n r path cols up down]
       (if (= r n)

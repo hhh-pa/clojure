@@ -1137,6 +1137,38 @@ pub extern "C" fn rt_n_cap_kernels() {
     );
 }
 
+/// Register the conj/disj AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_conjdisj() {
+    native::declare_lite_core_cap(
+        clj_eval::aot_boot::LITE_CORE_KERNEL_CONJDISJ,
+        Some(clj_eval::aot_boot::LITE_OWNED_CONJDISJ),
+        false,
+    );
+}
+
+/// Register the vec-concat AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_vconcat() {
+    native::declare_lite_core_cap(
+        clj_eval::aot_boot::LITE_CORE_KERNEL_VCONCAT,
+        Some(clj_eval::aot_boot::LITE_OWNED_VCONCAT),
+        false,
+    );
+}
+
+/// Register the map-entry stringification AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_mapvstr() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_MAPVSTR, None, false);
+}
+
+/// Register the map-entry lookup AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_somekv() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_SOMEKV, None, false);
+}
+
 /// Register `BootMode::Lite` `clojure.string` capability natives.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_cap_string() {
@@ -1712,6 +1744,10 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_cap_re,
         rt_n_cap_host,
         rt_n_cap_kernels,
+        rt_n_cap_kernel_conjdisj,
+        rt_n_cap_kernel_vconcat,
+        rt_n_cap_kernel_mapvstr,
+        rt_n_cap_kernel_somekv,
         rt_n_cap_string,
         rt_n_require_string_lite,
         rt_n_case,

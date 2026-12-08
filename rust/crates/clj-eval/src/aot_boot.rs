@@ -40,14 +40,20 @@ pub const LITE_OWNED_SEQ: LiteOwnedSlice = crate::ns::OWNED_SEQ_ENTRIES;
 /// `BootMode::Lite` compiler kernel owned-args entries.
 pub const LITE_OWNED_KERNELS: LiteOwnedSlice = crate::ns::OWNED_KERNEL_ENTRIES;
 
+/// `BootMode::Lite` conj/disj rewrite owned-args entries.
+pub const LITE_OWNED_CONJDISJ: LiteOwnedSlice = crate::ns::OWNED_CONJDISJ_ENTRIES;
+
+/// `BootMode::Lite` vec-concat rewrite owned-args entries.
+pub const LITE_OWNED_VCONCAT: LiteOwnedSlice = crate::ns::OWNED_VCONCAT_ENTRIES;
+
 /// `BootMode::Lite` `clojure.string` owned-args entries.
 pub const LITE_OWNED_STRING: LiteOwnedSlice = &[("join", crate::stdlib_natives::native_join_owned)];
 
 /// Bitmask of runtime native capability groups required by a `BootMode::Lite`
 /// program so link-time GC strips unreferenced subsystems (`re`, `num_bigint`,
-/// `classemu`, `seqs`/`lazy`, `clojure.string`).
+/// `classemu`, `seqs`/`lazy`, `clojure.string`, compiler kernels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LiteCaps(u8);
+pub struct LiteCaps(u16);
 
 impl LiteCaps {
     /// Core I/O (`print`, `println`, `pr`, `prn`, `newline`, `flush`, `slurp`, `spit`, `read-line`).
@@ -64,6 +70,14 @@ impl LiteCaps {
     pub const STRING: Self = Self(1 << 5);
     /// Natives called by the AOT kernel rewrites.
     pub const KERNELS: Self = Self(1 << 6);
+    /// Conj/disj AOT rewrite.
+    pub const KERNEL_CONJDISJ: Self = Self(1 << 7);
+    /// Vec-concat AOT rewrite.
+    pub const KERNEL_VCONCAT: Self = Self(1 << 8);
+    /// Map-entry stringification AOT rewrite.
+    pub const KERNEL_MAPVSTR: Self = Self(1 << 9);
+    /// Map-entry lookup AOT rewrite.
+    pub const KERNEL_SOMEKV: Self = Self(1 << 10);
 
     /// Whether all bits in `cap` are enabled in `self`.
     #[must_use]
@@ -127,6 +141,12 @@ pub const LITE_CAP_STRING: &[LiteNativeSlice] = &[crate::stdlib_natives::STRING_
 /// Kernels that can be discarded when a Lite binary uses no rewritten calls.
 const LITE_CAP_KERNELS: &[LiteNativeSlice] = &[crate::aot_kern::KERN_NATIVES];
 
+/// Separate idiom tables let the linker drop every unused new AOT kernel.
+const LITE_CAP_KERNEL_CONJDISJ: &[LiteNativeSlice] = &[crate::aot_kern::KERN_CONJDISJ];
+const LITE_CAP_KERNEL_VCONCAT: &[LiteNativeSlice] = &[crate::aot_kern::KERN_VCONCAT];
+const LITE_CAP_KERNEL_MAPVSTR: &[LiteNativeSlice] = &[crate::aot_kern::KERN_MAPVSTR];
+const LITE_CAP_KERNEL_SOMEKV: &[LiteNativeSlice] = &[crate::aot_kern::KERN_SOMEKV];
+
 /// Compiler-side mapping from each `clojure.core` Lite capability bit to its
 /// native slices (never referenced by [`boot_lite_with_caps`]).
 const LITE_CAP_CORE_GROUPS: &[(LiteCaps, &[LiteNativeSlice])] = &[
@@ -136,6 +156,10 @@ const LITE_CAP_CORE_GROUPS: &[(LiteCaps, &[LiteNativeSlice])] = &[
     (LiteCaps::RE, LITE_CAP_RE),
     (LiteCaps::HOST, LITE_CAP_HOST),
     (LiteCaps::KERNELS, LITE_CAP_KERNELS),
+    (LiteCaps::KERNEL_CONJDISJ, LITE_CAP_KERNEL_CONJDISJ),
+    (LiteCaps::KERNEL_VCONCAT, LITE_CAP_KERNEL_VCONCAT),
+    (LiteCaps::KERNEL_MAPVSTR, LITE_CAP_KERNEL_MAPVSTR),
+    (LiteCaps::KERNEL_SOMEKV, LITE_CAP_KERNEL_SOMEKV),
 ];
 
 /// `def`-name metadata keys only var-metadata readers observe (no
@@ -158,6 +182,14 @@ pub const LITE_CORE_RE: LiteCoreGroup = (3, LITE_CAP_RE);
 pub const LITE_CORE_HOST: LiteCoreGroup = (4, LITE_CAP_HOST);
 /// See [`LITE_CORE_IO`].
 pub const LITE_CORE_KERNELS: LiteCoreGroup = (5, LITE_CAP_KERNELS);
+/// See [`LITE_CORE_KERNELS`].
+pub const LITE_CORE_KERNEL_CONJDISJ: LiteCoreGroup = (6, LITE_CAP_KERNEL_CONJDISJ);
+/// See [`LITE_CORE_KERNELS`].
+pub const LITE_CORE_KERNEL_VCONCAT: LiteCoreGroup = (7, LITE_CAP_KERNEL_VCONCAT);
+/// See [`LITE_CORE_KERNELS`].
+pub const LITE_CORE_KERNEL_MAPVSTR: LiteCoreGroup = (8, LITE_CAP_KERNEL_MAPVSTR);
+/// See [`LITE_CORE_KERNELS`].
+pub const LITE_CORE_KERNEL_SOMEKV: LiteCoreGroup = (9, LITE_CAP_KERNEL_SOMEKV);
 
 /// Pure core helper functions looked up internally by seq/coll/xform/jdkio
 /// natives via `deref_core` (kept resident in Lite even when user code does
@@ -243,15 +275,17 @@ const OWNED_HINT_BIT: u32 = 1 << 15;
 
 /// The owned-args tables [`OWNED_HINT_BIT`] is computed against (every
 /// owned group a binary can register).
-const LITE_OWNED_ALL: [LiteOwnedSlice; 4] = [
+const LITE_OWNED_ALL: [LiteOwnedSlice; 6] = [
     LITE_OWNED_CORE,
     LITE_OWNED_SEQ,
     LITE_OWNED_STRING,
     LITE_OWNED_KERNELS,
+    LITE_OWNED_CONJDISJ,
+    LITE_OWNED_VCONCAT,
 ];
 
 /// The hint group of `clojure.string`'s natives (after the core groups).
-const STRING_HINT_GROUP: u32 = 6;
+const STRING_HINT_GROUP: u32 = 10;
 
 /// Where the Lite native behind `ns/name` sits — `group << 24 | table <<
 /// 16 | entry`, in the first-match order the runtime scan uses, plus
@@ -396,7 +430,13 @@ pub fn lite_caps_for(vars: &[(&str, &str)]) -> LiteCaps {
     }
     // Keep the core helpers available to sequence natives and to kernels
     // that previously registered with the core group.
-    if caps.contains(LiteCaps::SEQ) || caps.contains(LiteCaps::KERNELS) {
+    if caps.contains(LiteCaps::SEQ)
+        || caps.contains(LiteCaps::KERNELS)
+        || caps.contains(LiteCaps::KERNEL_CONJDISJ)
+        || caps.contains(LiteCaps::KERNEL_VCONCAT)
+        || caps.contains(LiteCaps::KERNEL_MAPVSTR)
+        || caps.contains(LiteCaps::KERNEL_SOMEKV)
+    {
         caps = caps.union(LiteCaps::CORE);
     }
     caps
@@ -550,12 +590,18 @@ pub fn boot_lite(vars: &[(&str, &str)], need_stdin: bool) -> Evaluator {
             LITE_CORE_RE,
             LITE_CORE_HOST,
             LITE_CORE_KERNELS,
+            LITE_CORE_KERNEL_CONJDISJ,
+            LITE_CORE_KERNEL_VCONCAT,
+            LITE_CORE_KERNEL_MAPVSTR,
+            LITE_CORE_KERNEL_SOMEKV,
         ],
         owned_groups: &[
             LITE_OWNED_CORE,
             LITE_OWNED_SEQ,
             LITE_OWNED_STRING,
             LITE_OWNED_KERNELS,
+            LITE_OWNED_CONJDISJ,
+            LITE_OWNED_VCONCAT,
         ],
         lib_tables: &[("clojure.string", LITE_CAP_STRING)],
     };
@@ -916,6 +962,10 @@ mod tests {
             LITE_CORE_RE,
             LITE_CORE_HOST,
             LITE_CORE_KERNELS,
+            LITE_CORE_KERNEL_CONJDISJ,
+            LITE_CORE_KERNEL_VCONCAT,
+            LITE_CORE_KERNEL_MAPVSTR,
+            LITE_CORE_KERNEL_SOMEKV,
         ];
         // The registered ids are the hint encoding's group positions.
         for (i, (&(id, tables), &(_, compiler))) in all.iter().zip(LITE_CAP_CORE_GROUPS).enumerate()
@@ -929,6 +979,20 @@ mod tests {
             addr(hinted_native(inc, "inc", &all, None)),
             addr(find_native_in_groups(&all, "inc"))
         );
+        for (name, group) in [
+            ("__k-conjdisj", 6),
+            ("__k-vconcat", 7),
+            ("__k-mapvstr", 8),
+            ("__k-somekv", 9),
+        ] {
+            let hint = lite_native_hint("clojure.core", name);
+            assert_eq!(hint >> 24, group, "{name}");
+            assert_eq!(
+                addr(hinted_native(hint, name, &all, None)),
+                addr(find_native_in_groups(&all, name)),
+                "{name}"
+            );
+        }
         let trim = lite_native_hint("clojure.string", "trim");
         assert_eq!(trim >> 24, STRING_HINT_GROUP);
         assert_eq!(
@@ -1068,6 +1132,10 @@ mod tests {
         for (ns, name, owned) in [
             ("clojure.core", "assoc", true),
             ("clojure.core", "inc", false),
+            ("clojure.core", "__k-conjdisj", true),
+            ("clojure.core", "__k-vconcat", true),
+            ("clojure.core", "__k-mapvstr", false),
+            ("clojure.core", "__k-somekv", false),
             ("clojure.string", "join", true),
             ("clojure.string", "trim", false),
         ] {
@@ -1078,12 +1146,29 @@ mod tests {
             ("clojure.core", "assoc"),
             ("clojure.core", "inc"),
             ("clojure.core", "conj"),
+            ("clojure.core", "__k-conjdisj"),
+            ("clojure.core", "__k-vconcat"),
+            ("clojure.core", "__k-mapvstr"),
+            ("clojure.core", "__k-somekv"),
             ("clojure.string", "join"),
             ("clojure.core", "*out*"),
         ];
         let tables = LiteTables {
-            core_groups: &[LITE_CORE_CORE, LITE_CORE_SEQ],
-            owned_groups: &[LITE_OWNED_CORE, LITE_OWNED_SEQ, LITE_OWNED_STRING],
+            core_groups: &[
+                LITE_CORE_CORE,
+                LITE_CORE_SEQ,
+                LITE_CORE_KERNEL_CONJDISJ,
+                LITE_CORE_KERNEL_VCONCAT,
+                LITE_CORE_KERNEL_MAPVSTR,
+                LITE_CORE_KERNEL_SOMEKV,
+            ],
+            owned_groups: &[
+                LITE_OWNED_CORE,
+                LITE_OWNED_SEQ,
+                LITE_OWNED_STRING,
+                LITE_OWNED_CONJDISJ,
+                LITE_OWNED_VCONCAT,
+            ],
             lib_tables: &[("clojure.string", LITE_CAP_STRING)],
         };
         let hints: Vec<u32> = vars
@@ -1109,6 +1194,10 @@ mod tests {
             resolve_all(&mut eval, &vars, hints, tables);
             assert!(!installed_owned(&eval, "clojure.core", "inc"));
             assert!(installed_owned(&eval, "clojure.core", "conj"));
+            assert!(installed_owned(&eval, "clojure.core", "__k-conjdisj"));
+            assert!(installed_owned(&eval, "clojure.core", "__k-vconcat"));
+            assert!(!installed_owned(&eval, "clojure.core", "__k-mapvstr"));
+            assert!(!installed_owned(&eval, "clojure.core", "__k-somekv"));
             assert!(installed_owned(&eval, "clojure.string", "join"));
             // Reading a helper lazily installs it; unknown/star names stay nil.
             assert_eq!(deref_core(&eval, "*print-length*"), Value::Nil);
@@ -1451,10 +1540,18 @@ mod tests {
         assert!(seq_caps.contains(LiteCaps::SEQ));
         assert!(seq_caps.contains(LiteCaps::CORE));
         assert!(!seq_caps.contains(LiteCaps::RE));
-        assert_eq!(
-            lite_caps_for(&[("clojure.core", "__k-vconcat")]),
-            LiteCaps::CORE.union(LiteCaps::KERNELS)
-        );
+        for (name, kernel_cap) in [
+            ("__k-conjdisj", LiteCaps::KERNEL_CONJDISJ),
+            ("__k-vconcat", LiteCaps::KERNEL_VCONCAT),
+            ("__k-mapvstr", LiteCaps::KERNEL_MAPVSTR),
+            ("__k-somekv", LiteCaps::KERNEL_SOMEKV),
+        ] {
+            assert_eq!(
+                lite_caps_for(&[("clojure.core", name)]),
+                LiteCaps::CORE.union(kernel_cap),
+                "{name}"
+            );
+        }
         assert_eq!(
             lite_caps_for(&[
                 ("clojure.string", "trim"),

@@ -2224,13 +2224,17 @@ fn lite_builds_link_kernels_only_when_declared() {
     assert!(plain.contains("@rt_n_main_lite"), "{plain}");
     assert!(!plain.contains("@rt_n_cap_kernels"), "{plain}");
     assert!(!plain.contains("__k-"), "{plain}");
-    // A rewritten idiom declares its kernel var, and with it the table.
+    // A rewritten idiom declares only its own kernel capability.
     let fused = emit(
         "(defn cat2 [a b] (vec (concat a b)))\n(println (cat2 [1] [2]))",
         "lite-kernels.ll",
     );
     assert!(fused.contains("@rt_n_main_lite"), "{fused}");
-    assert!(fused.contains("call void @rt_n_cap_kernels"), "{fused}");
+    assert!(
+        fused.contains("call void @rt_n_cap_kernel_vconcat"),
+        "{fused}"
+    );
+    assert!(!fused.contains("@rt_n_cap_kernel_mapvstr"), "{fused}");
     assert!(fused.contains("__k-vconcat"), "{fused}");
     // A rewritten core idiom (doseq print) likewise.
     let printed = emit(
