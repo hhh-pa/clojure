@@ -103,6 +103,10 @@ on:
         description: 'Native-vs-native base: 40-char SHA or branch/tag (empty = PR base, or master on dispatch)'
         required: false
         default: ''
+      hot_text_run_id:
+        description: 'Reuse the per-side hot-text artifacts from this completed H2H run (empty = regenerate)'
+        required: false
+        default: ''
       report_only:
         description: 'Triage mode: print verdicts but keep the gate green'
         required: false
@@ -316,8 +320,25 @@ jobs:
           key: hot-text-${{ matrix.side }}
           save-if: 'true'
 
+      # For a reproducible bisection, dispatch may reuse the exact
+      # per-side orders and AOT layout table from an earlier H2H run.
+      # The normal PR path and empty-input dispatch still regenerate.
+      - name: Fetch pinned hot-text artifacts
+        if: ${{ inputs.hot_text_run_id }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOT_TEXT_RUN_ID: ${{ inputs.hot_text_run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/hot-text-out"
+          gh run download "$HOT_TEXT_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "hot-text-${{ matrix.side }}" \
+            --dir "$RUNNER_TEMP/hot-text-out"
+          echo "${{ matrix.side }}: reusing hot-text artifacts from H2H run $HOT_TEXT_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Regenerate the interpreter hot-text order
         continue-on-error: true
+        if: ${{ !inputs.hot_text_run_id }}
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
           if [ ! -f rev/rust/hot-text.ld ]; then
@@ -333,6 +354,7 @@ jobs:
       # none: nothing to regenerate, nothing to upload.
       - name: Regenerate the AOT hot-text order
         continue-on-error: true
+        if: ${{ !inputs.hot_text_run_id }}
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
           if [ ! -f rev/rust/hot-text-aot.ld ]; then
