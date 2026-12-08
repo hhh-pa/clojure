@@ -3358,6 +3358,119 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kd_aot_declines_malformed_shapes_and_fields() {
+        let kw = |name| Value::Keyword(clj_value::Keyword::new(None, name));
+        let map = |entries| Value::Map(clj_value::Map::from_kvs_last_wins(entries));
+        let arm = |kid| KdArmRt {
+            kid,
+            updates: SmallVec::new(),
+        };
+        let ctx = || KdAotCtx {
+            q: [0, 20, 0, 20],
+            leaf: kw("leaf"),
+            pt: kw("pt"),
+            split: kw("split"),
+            axis: kw("axis"),
+            arms: [
+                [arm(kw("left")), arm(kw("right"))],
+                [arm(kw("left")), arm(kw("right"))],
+            ],
+            rep_leaf: kw("leaf"),
+            rep_pt: kw("pt"),
+            rep_left: kw("left"),
+            rep_right: kw("right"),
+        };
+
+        assert!(
+            kd_arm(&Value::Vector(Vector::from_vec(vec![
+                kw("left"),
+                Value::Int(8),
+            ])))
+            .is_none()
+        );
+
+        let mut eval = boot();
+        let extension_key = eval
+            .eval_source("(subvec [0] 0 1)")
+            .expect("extension key")
+            .pop()
+            .expect("one value");
+        let empty_map = map(vec![]);
+        let mut native_ctx = ctx();
+        native_ctx.rep_leaf = extension_key.clone();
+        assert!(!kd_aot_report(&native_ctx, &empty_map, &mut Vec::new()));
+
+        let leaf_without_point = map(vec![(kw("leaf"), Value::Bool(true))]);
+        native_ctx = ctx();
+        native_ctx.rep_pt = extension_key.clone();
+        assert!(!kd_aot_report(
+            &native_ctx,
+            &leaf_without_point,
+            &mut Vec::new()
+        ));
+
+        let branch_without_children = map(vec![(kw("leaf"), Value::Bool(false))]);
+        native_ctx = ctx();
+        native_ctx.rep_left = extension_key.clone();
+        assert!(!kd_aot_report(
+            &native_ctx,
+            &branch_without_children,
+            &mut Vec::new()
+        ));
+
+        native_ctx = ctx();
+        native_ctx.q = [i64::MIN, i64::MAX, i64::MIN, i64::MAX];
+        let overflowing_point = map(vec![
+            (kw("leaf"), Value::Bool(true)),
+            (
+                kw("pt"),
+                Value::Vector(Vector::from_vec(vec![Value::Int(i64::MAX), Value::Int(0)])),
+            ),
+        ]);
+        assert!(!kd_aot_visit(
+            &native_ctx,
+            &overflowing_point,
+            [None; 4],
+            &mut Vec::new()
+        ));
+
+        let overflowing_split = map(vec![
+            (kw("leaf"), Value::Bool(false)),
+            (kw("split"), Value::Int(i64::MAX)),
+            (kw("axis"), Value::Int(0)),
+        ]);
+        assert!(!kd_aot_visit(
+            &ctx(),
+            &overflowing_split,
+            [None; 4],
+            &mut Vec::new()
+        ));
+
+        let split_node = map(vec![
+            (kw("leaf"), Value::Bool(false)),
+            (kw("split"), Value::Int(1)),
+            (kw("axis"), Value::Int(0)),
+        ]);
+        native_ctx = ctx();
+        native_ctx.arms[0][0].kid = extension_key.clone();
+        assert!(!kd_aot_visit(
+            &native_ctx,
+            &split_node,
+            [None; 4],
+            &mut Vec::new()
+        ));
+
+        native_ctx = ctx();
+        native_ctx.arms[0][0].updates = smallvec::smallvec![(4, false)];
+        assert!(!kd_aot_visit(
+            &native_ctx,
+            &split_node,
+            [None; 4],
+            &mut Vec::new()
+        ));
+    }
+
     const BFS: &str = "(defn bfs [adj q0 d0] (let [k 1] (loop [q q0 d d0] (if (empty? q) d (let [u (peek q) [q2 d2] (reduce (fn [[rq rd] w] (if (neg? (nth rd w)) [(conj rq w) (assoc rd w (+ k (nth rd u)))] [rq rd])) [(pop q) d] (nth adj u))] (recur q2 d2))))))";
 
     #[test]
