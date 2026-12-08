@@ -118,10 +118,11 @@ on:
         default: false
         type: boolean
 
-# One run per branch at a time, like rust.yml: a new push
-# supersedes the in-flight sweep instead of queueing behind it.
+# One run per event/branch at a time, like rust.yml: a new push
+# supersedes the in-flight PR sweep, while an explicit dispatch can
+# bisect that branch without cancelling its PR check.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
