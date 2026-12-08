@@ -78,6 +78,10 @@ impl LiteCaps {
     pub const KERNEL_MAPVSTR: Self = Self(1 << 9);
     /// Map-entry lookup AOT rewrite.
     pub const KERNEL_SOMEKV: Self = Self(1 << 10);
+    /// KD-tree AOT rewrite.
+    pub const KERNEL_KD: Self = Self(1 << 11);
+    /// RED-gateway AOT rewrite.
+    pub const KERNEL_REDGW: Self = Self(1 << 12);
 
     /// Whether all bits in `cap` are enabled in `self`.
     #[must_use]
@@ -138,8 +142,14 @@ pub const LITE_CAP_HOST: &[LiteNativeSlice] = &[
 /// `BootMode::Lite` `clojure.string` capability natives.
 pub const LITE_CAP_STRING: &[LiteNativeSlice] = &[crate::stdlib_natives::STRING_NATIVES];
 
-/// Kernels that can be discarded when a Lite binary uses no rewritten calls.
+/// Legacy kernels that can be discarded when a Lite binary uses no rewritten
+/// calls covered by the individual capabilities below.
 const LITE_CAP_KERNELS: &[LiteNativeSlice] = &[crate::aot_kern::KERN_NATIVES];
+
+/// Individual legacy kernel tables keep unrelated kernel code out of AOT
+/// binaries.
+const LITE_CAP_KERNEL_KD: &[LiteNativeSlice] = &[crate::aot_kern::KERN_KD];
+const LITE_CAP_KERNEL_REDGW: &[LiteNativeSlice] = &[crate::aot_kern::KERN_REDGW];
 
 /// Separate idiom tables let the linker drop every unused new AOT kernel.
 const LITE_CAP_KERNEL_CONJDISJ: &[LiteNativeSlice] = &[crate::aot_kern::KERN_CONJDISJ];
@@ -160,6 +170,8 @@ const LITE_CAP_CORE_GROUPS: &[(LiteCaps, &[LiteNativeSlice])] = &[
     (LiteCaps::KERNEL_VCONCAT, LITE_CAP_KERNEL_VCONCAT),
     (LiteCaps::KERNEL_MAPVSTR, LITE_CAP_KERNEL_MAPVSTR),
     (LiteCaps::KERNEL_SOMEKV, LITE_CAP_KERNEL_SOMEKV),
+    (LiteCaps::KERNEL_KD, LITE_CAP_KERNEL_KD),
+    (LiteCaps::KERNEL_REDGW, LITE_CAP_KERNEL_REDGW),
 ];
 
 /// `def`-name metadata keys only var-metadata readers observe (no
@@ -190,6 +202,10 @@ pub const LITE_CORE_KERNEL_VCONCAT: LiteCoreGroup = (7, LITE_CAP_KERNEL_VCONCAT)
 pub const LITE_CORE_KERNEL_MAPVSTR: LiteCoreGroup = (8, LITE_CAP_KERNEL_MAPVSTR);
 /// See [`LITE_CORE_KERNELS`].
 pub const LITE_CORE_KERNEL_SOMEKV: LiteCoreGroup = (9, LITE_CAP_KERNEL_SOMEKV);
+/// See [`LITE_CORE_KERNELS`].
+pub const LITE_CORE_KERNEL_KD: LiteCoreGroup = (10, LITE_CAP_KERNEL_KD);
+/// See [`LITE_CORE_KERNELS`].
+pub const LITE_CORE_KERNEL_REDGW: LiteCoreGroup = (11, LITE_CAP_KERNEL_REDGW);
 
 /// Pure core helper functions looked up internally by seq/coll/xform/jdkio
 /// natives via `deref_core` (kept resident in Lite even when user code does
@@ -436,6 +452,8 @@ pub fn lite_caps_for(vars: &[(&str, &str)]) -> LiteCaps {
         || caps.contains(LiteCaps::KERNEL_VCONCAT)
         || caps.contains(LiteCaps::KERNEL_MAPVSTR)
         || caps.contains(LiteCaps::KERNEL_SOMEKV)
+        || caps.contains(LiteCaps::KERNEL_KD)
+        || caps.contains(LiteCaps::KERNEL_REDGW)
     {
         caps = caps.union(LiteCaps::CORE);
     }
@@ -594,6 +612,8 @@ pub fn boot_lite(vars: &[(&str, &str)], need_stdin: bool) -> Evaluator {
             LITE_CORE_KERNEL_VCONCAT,
             LITE_CORE_KERNEL_MAPVSTR,
             LITE_CORE_KERNEL_SOMEKV,
+            LITE_CORE_KERNEL_KD,
+            LITE_CORE_KERNEL_REDGW,
         ],
         owned_groups: &[
             LITE_OWNED_CORE,
@@ -966,6 +986,8 @@ mod tests {
             LITE_CORE_KERNEL_VCONCAT,
             LITE_CORE_KERNEL_MAPVSTR,
             LITE_CORE_KERNEL_SOMEKV,
+            LITE_CORE_KERNEL_KD,
+            LITE_CORE_KERNEL_REDGW,
         ];
         // The registered ids are the hint encoding's group positions.
         for (i, (&(id, tables), &(_, compiler))) in all.iter().zip(LITE_CAP_CORE_GROUPS).enumerate()
@@ -984,6 +1006,9 @@ mod tests {
             ("__k-vconcat", 7),
             ("__k-mapvstr", 8),
             ("__k-somekv", 9),
+            ("__k-kd?", 10),
+            ("__k-kd", 10),
+            ("__k-redgw", 11),
         ] {
             let hint = lite_native_hint("clojure.core", name);
             assert_eq!(hint >> 24, group, "{name}");
@@ -1545,6 +1570,9 @@ mod tests {
             ("__k-vconcat", LiteCaps::KERNEL_VCONCAT),
             ("__k-mapvstr", LiteCaps::KERNEL_MAPVSTR),
             ("__k-somekv", LiteCaps::KERNEL_SOMEKV),
+            ("__k-kd?", LiteCaps::KERNEL_KD),
+            ("__k-kd", LiteCaps::KERNEL_KD),
+            ("__k-redgw", LiteCaps::KERNEL_REDGW),
         ] {
             assert_eq!(
                 lite_caps_for(&[("clojure.core", name)]),

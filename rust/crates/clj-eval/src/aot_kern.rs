@@ -59,21 +59,17 @@ use crate::vm::{
     some_map_kv_shape, trim_vector_tail_shape,
 };
 
-/// Legacy kernel entry points, installed in `clojure.core` by full and
-/// Lite boots. New core-idiom kernels have separate Lite capability tables
-/// below so an AOT binary retains only the rewrite it uses.
+/// Legacy kernel entry points not yet split into their own Lite capabilities.
+/// Newer core-idiom kernels have separate tables below.
 pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-nq?", native_nq_ok),
     ("__k-nq", native_nq),
     ("__k-memo-has?", native_memo_has),
     ("__k-memo-hit", native_memo_hit),
     ("__k-memo-put", native_memo_put),
-    ("__k-redgw", native_redgw),
     ("__k-probe-ok?", native_probe_ok),
     ("__k-probe-get", native_probe_get),
     ("__k-pt", native_pt),
-    ("__k-kd?", native_kd_ok),
-    ("__k-kd", native_kd),
     ("__k-bfs", native_bfs),
     ("__k-ts", native_ts),
     ("__k-tsb", native_tsb),
@@ -85,6 +81,15 @@ pub(crate) const KERN_NATIVES: &[(&str, crate::ns::NativeFnPtr)] = &[
     ("__k-dprint", native_dprint),
     ("__k-trim", native_trim),
 ];
+
+/// KD-tree traversal kernels are separate so a KD-tree AOT binary does not
+/// retain unrelated legacy kernels.
+pub(crate) const KERN_KD: &[(&str, crate::ns::NativeFnPtr)] =
+    &[("__k-kd?", native_kd_ok), ("__k-kd", native_kd)];
+
+/// RED-gateway kernels are separate so a RED-gateway AOT binary does not
+/// retain unrelated legacy kernels.
+pub(crate) const KERN_REDGW: &[(&str, crate::ns::NativeFnPtr)] = &[("__k-redgw", native_redgw)];
 
 /// Map/set rewrites are separate Lite capabilities: programs using one
 /// idiom must not retain unrelated kernel code in their AOT binary.
@@ -105,15 +110,18 @@ pub fn rewrite(eval: &mut Evaluator, front: &mut FrontEnd) -> usize {
     if rebinds_vars(&front.units[front.lib_units..]) {
         return 0;
     }
-    install_idiom_natives(eval);
+    install_kernel_natives(eval);
     let (defs, fns) = program_fns(eval, front);
     rewrite_defs(eval, front, &defs, &fns) + rewrite_sites(eval, front, &fns)
 }
 
-/// Make the AOT-only core idioms available to rewrite templates. They are
+/// Make the AOT-only kernels available to rewrite templates. They are
 /// deliberately absent from full interpreter boot; Lite binaries register
 /// only the individual tables their generated program needs.
-fn install_idiom_natives(eval: &mut Evaluator) {
+fn install_kernel_natives(eval: &mut Evaluator) {
+    for &(name, native) in KERN_NATIVES.iter().chain(KERN_KD).chain(KERN_REDGW) {
+        eval.install_native_ptr("clojure.core", name, native);
+    }
     for table in [KERN_CONJDISJ, KERN_VCONCAT, KERN_MAPVSTR, KERN_SOMEKV] {
         for &(name, native) in table {
             eval.install_native_ptr("clojure.core", name, native);
@@ -2468,7 +2476,7 @@ mod tests {
     /// native semantics directly as well as through the build-time rewrite.
     fn boot() -> Evaluator {
         let mut eval = boot_full();
-        install_idiom_natives(&mut eval);
+        install_kernel_natives(&mut eval);
         eval
     }
 

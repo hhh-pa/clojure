@@ -256,6 +256,8 @@ fn lite_kernel_capability_shims_register() {
     nabi::rt_n_cap_kernel_vconcat();
     nabi::rt_n_cap_kernel_mapvstr();
     nabi::rt_n_cap_kernel_somekv();
+    nabi::rt_n_cap_kernel_kd();
+    nabi::rt_n_cap_kernel_redgw();
 }
 
 #[test]

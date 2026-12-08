@@ -1169,6 +1169,18 @@ pub extern "C" fn rt_n_cap_kernel_somekv() {
     native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_SOMEKV, None, false);
 }
 
+/// Register the KD-tree AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_kd() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_KD, None, false);
+}
+
+/// Register the RED-gateway AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_redgw() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_REDGW, None, false);
+}
+
 /// Register `BootMode::Lite` `clojure.string` capability natives.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_cap_string() {
@@ -1748,6 +1760,8 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_cap_kernel_vconcat,
         rt_n_cap_kernel_mapvstr,
         rt_n_cap_kernel_somekv,
+        rt_n_cap_kernel_kd,
+        rt_n_cap_kernel_redgw,
         rt_n_cap_string,
         rt_n_require_string_lite,
         rt_n_case,

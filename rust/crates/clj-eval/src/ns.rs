@@ -3090,9 +3090,8 @@ fn boot_install_natives(eval: &mut Evaluator) {
         .chain(crate::printsys::PRINTSYS_NATIVES.iter())
         .chain(crate::scalars::SCALAR_NATIVES.iter())
         .chain(crate::arrays::ARRAY_NATIVES.iter())
-        // Full interpreter fusions use VM opcodes; AOT-only idiom kernels
-        // are registered by Lite capability groups, not interpreter boot.
-        .chain(crate::aot_kern::KERN_NATIVES.iter())
+        // Full interpreter fusions use VM opcodes. AOT-only kernel natives
+        // are installed by the AOT rewrite and by Lite capability groups.
         .chain(crate::classemu::CLASS_EMU_NATIVES.iter())
         .chain(crate::classemu::CLASS_EMU_HIDDEN.iter())
         .chain(crate::reflect::REFLECT_HIDDEN.iter())
@@ -3458,9 +3457,35 @@ mod tests {
     }
 
     #[test]
-    fn interpreter_boot_omits_aot_only_idiom_natives() {
+    fn interpreter_boot_omits_aot_only_kernel_natives() {
         let eval = super::boot();
-        for name in ["__k-conjdisj", "__k-vconcat", "__k-mapvstr", "__k-somekv"] {
+        for name in [
+            "__k-nq?",
+            "__k-nq",
+            "__k-memo-has?",
+            "__k-memo-hit",
+            "__k-memo-put",
+            "__k-redgw",
+            "__k-probe-ok?",
+            "__k-probe-get",
+            "__k-pt",
+            "__k-kd?",
+            "__k-kd",
+            "__k-bfs",
+            "__k-ts",
+            "__k-tsb",
+            "__k-mrow",
+            "__k-argmin?",
+            "__k-prefix",
+            "__k-bwacc",
+            "__k-bwxis",
+            "__k-dprint",
+            "__k-trim",
+            "__k-conjdisj",
+            "__k-vconcat",
+            "__k-mapvstr",
+            "__k-somekv",
+        ] {
             assert!(super::core_var(&eval, name).is_none(), "{name}");
         }
     }
