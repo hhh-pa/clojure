@@ -250,6 +250,15 @@ fn nabi_assoc_conj_fallbacks() {
 }
 
 #[test]
+fn lite_kernel_capability_shims_register() {
+    // These shims are linked through the rlib, not the libtest build.
+    nabi::rt_n_cap_kernel_conjdisj();
+    nabi::rt_n_cap_kernel_vconcat();
+    nabi::rt_n_cap_kernel_mapvstr();
+    nabi::rt_n_cap_kernel_somekv();
+}
+
+#[test]
 fn parse_and_math_shims_cover_hits_and_misses() {
     // `nabi` compiles only outside the lib's own test build, so its
     // shims are pinned here, through the linked rlib.
