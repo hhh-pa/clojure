@@ -4047,22 +4047,7 @@ mod tests {
     }
 
     #[test]
-    fn aot_scalar_loop_compiles_scalar_array_reads() {
-        let src = "(def xs (int-array [3 4 5]))
-                   (loop [i 0 sum 0]
-                     (if (< i 3) (recur (inc i) (+ sum (aget xs i))) sum))";
-        let mut ev = boot();
-        let front = front_end(&mut ev, src, "array-loop.clj").expect("plan");
-        let body = front
-            .units
-            .iter()
-            .find_map(|unit| match &unit.expr {
-                Expr::Loop { body, .. } => Some(body),
-                _ => None,
-            })
-            .expect("array loop");
-        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_some());
-
+    fn aot_scalar_loop_compiles_array_argument_reads() {
         let src = "(identity 1)
                     (def not-fn 1)
                     (defn not-loop [] 1)
@@ -4090,40 +4075,44 @@ mod tests {
         let ast = compile_aot_loop(body, &[2, 3], 4, &HashMap::new(), |_| true)
             .expect("array argument loop should scalarize");
 
-        fn is_scalar_aget(node: &Node) -> bool {
-            matches!(
-                node,
-                Node::If(
-                    _,
-                    then_node,
-                    _
-                ) if matches!(
-                    then_node.as_ref(),
-                    Node::Leaf(super::Leaf::Recur(args))
-                        if matches!(
-                            args.get(1),
-                            Some(Some(super::IExpr::Calc(add)))
-                                if matches!(
-                                    add.as_ref(),
-                                    super::Calc::Op2(
+        assert!(is_scalar_aget(&ast.node), "expected scalar Aget AST");
+    }
+
+    fn is_scalar_aget(node: &Node) -> bool {
+        matches!(
+            node,
+            Node::If(
+                _,
+                then_node,
+                _
+            ) if matches!(
+                then_node.as_ref(),
+                Node::Leaf(super::Leaf::Recur(args))
+                    if matches!(
+                        args.get(1),
+                        Some(Some(super::IExpr::Calc(add)))
+                            if matches!(
+                                add.as_ref(),
+                                super::Calc::Op2(
+                                    _,
+                                    _,
+                                    super::IExpr::Calc(read)
+                                ) if matches!(
+                                    read.as_ref(),
+                                    super::Calc::Index(
                                         _,
                                         _,
-                                        super::IExpr::Calc(read)
-                                    ) if matches!(
-                                        read.as_ref(),
-                                        super::Calc::Index(
-                                            _,
-                                            _,
-                                            super::IndexRead::Aget
-                                        )
+                                        super::IndexRead::Aget
                                     )
                                 )
-                        )
-                )
+                            )
+                    )
             )
-        }
+        )
+    }
 
-        assert!(is_scalar_aget(&ast.node), "expected scalar Aget AST");
+    #[test]
+    fn aot_scalar_loop_keeps_non_aget_reads_boxed() {
         let nth_read = super::Calc::Index(
             super::Loc::Reg(0),
             super::IExpr::Kst(super::Sv::int(0)),
@@ -4145,6 +4134,24 @@ mod tests {
             Box::new(Node::Deopt),
         );
         assert!(!is_scalar_aget(&non_aget_ast));
+    }
+
+    #[test]
+    fn aot_scalar_loop_compiles_global_array_reads() {
+        let src = "(def xs (int-array [3 4 5]))
+                   (loop [i 0 sum 0]
+                     (if (< i 3) (recur (inc i) (+ sum (aget xs i))) sum))";
+        let mut ev = boot();
+        let front = front_end(&mut ev, src, "array-loop.clj").expect("plan");
+        let body = front
+            .units
+            .iter()
+            .find_map(|unit| match &unit.expr {
+                Expr::Loop { body, .. } => Some(body),
+                _ => None,
+            })
+            .expect("array loop");
+        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_some());
     }
 
     #[test]
