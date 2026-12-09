@@ -1515,6 +1515,19 @@ struct KdAotCtx {
     rep_right: Value,
 }
 
+/// Read a statically matched KD keyword from an ordinary map. AOT KD
+/// shapes contain only keyword keys, so avoid the general `get_of` dispatch
+/// (which also links transient and lazy collection lookups into the binary).
+fn kd_aot_get(node: &Value, key: &Value) -> Option<Value> {
+    let Value::Map(map) = node else {
+        return None;
+    };
+    if map.is_sorted() || !crate::vm_intrinsics::is_lookup_key(key) {
+        return None;
+    }
+    Some(map.get(key).cloned().unwrap_or(Value::Nil))
+}
+
 /// `(__k-kd? n q… b…)`: int query bounds and int-or-nil box
 /// bounds (`vm::kd_exec_regs`).
 fn native_kd_ok(_: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -1580,21 +1593,18 @@ fn kd_aot_inside(lo: Option<i64>, hi: Option<i64>, rl: i64, rh: i64) -> bool {
 /// Collect a fully covered subtree using the report fields in the matched
 /// shape. Return false for any value that needs the ordinary Clojure path.
 fn kd_aot_report(ctx: &KdAotCtx, node: &Value, out: &mut Vec<Value>) -> bool {
-    let Value::Map(_) = node else {
-        return false;
-    };
-    let Some(leaf) = crate::vm_intrinsics::get_of(node, &ctx.rep_leaf, None) else {
+    let Some(leaf) = kd_aot_get(node, &ctx.rep_leaf) else {
         return false;
     };
     if !matches!(leaf, Value::Nil | Value::Bool(false)) {
-        let Some(pt) = crate::vm_intrinsics::get_of(node, &ctx.rep_pt, None) else {
+        let Some(pt) = kd_aot_get(node, &ctx.rep_pt) else {
             return false;
         };
         out.push(pt);
         return true;
     }
     for key in [&ctx.rep_left, &ctx.rep_right] {
-        let Some(child) = crate::vm_intrinsics::get_of(node, key, None) else {
+        let Some(child) = kd_aot_get(node, key) else {
             return false;
         };
         if !kd_aot_report(ctx, &child, out) {
@@ -1622,16 +1632,13 @@ fn kd_aot_visit(
     {
         return kd_aot_report(ctx, node, out);
     }
-    let Value::Map(_) = node else {
-        return false;
-    };
-    let Some(leaf) = crate::vm_intrinsics::get_of(node, &ctx.leaf, None) else {
+    let Some(leaf) = kd_aot_get(node, &ctx.leaf) else {
         return false;
     };
     if matches!(leaf, Value::Nil | Value::Bool(false)) {
         return kd_aot_visit_split(ctx, node, bounds, out);
     }
-    let Some(Value::Vector(point)) = crate::vm_intrinsics::get_of(node, &ctx.pt, None) else {
+    let Some(Value::Vector(point)) = kd_aot_get(node, &ctx.pt) else {
         return false;
     };
     let (Some(x), Some(y)) = (point.get_int(0), point.get_int(1)) else {
@@ -1655,10 +1662,9 @@ fn kd_aot_visit_split(
     bounds: [Option<i64>; 4],
     out: &mut Vec<Value>,
 ) -> bool {
-    let (Some(Value::Int(split)), Some(Value::Int(axis))) = (
-        crate::vm_intrinsics::get_of(node, &ctx.split, None),
-        crate::vm_intrinsics::get_of(node, &ctx.axis, None),
-    ) else {
+    let (Some(Value::Int(split)), Some(Value::Int(axis))) =
+        (kd_aot_get(node, &ctx.split), kd_aot_get(node, &ctx.axis))
+    else {
         return false;
     };
     let Some(split2) = split.checked_mul(2) else {
@@ -1666,7 +1672,7 @@ fn kd_aot_visit_split(
     };
     let arm = usize::from(axis != 0);
     for child in &ctx.arms[arm] {
-        let Some(child_node) = crate::vm_intrinsics::get_of(node, &child.kid, None) else {
+        let Some(child_node) = kd_aot_get(node, &child.kid) else {
             return false;
         };
         let mut next_bounds = bounds;
@@ -3396,6 +3402,19 @@ mod tests {
             .expect("extension key")
             .pop()
             .expect("one value");
+        let ordinary_map = map(vec![(kw("leaf"), Value::Bool(true))]);
+        assert_eq!(
+            kd_aot_get(&ordinary_map, &kw("leaf")),
+            Some(Value::Bool(true))
+        );
+        let sorted_map = eval
+            .eval_source("(sorted-map :leaf true)")
+            .expect("sorted map")
+            .pop()
+            .expect("one value");
+        assert!(kd_aot_get(&sorted_map, &kw("leaf")).is_none());
+        assert!(kd_aot_get(&ordinary_map, &extension_key).is_none());
+
         let empty_map = map(vec![]);
         let mut native_ctx = ctx();
         native_ctx.rep_leaf = extension_key.clone();
