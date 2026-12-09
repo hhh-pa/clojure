@@ -362,6 +362,36 @@ func TestAllowExtraChallengerDirect(t *testing.T) {
 	}
 }
 
+func TestMargin16PercentBoundary(t *testing.T) {
+	work := t.TempDir()
+	base := filepath.Join(work, "base.json")
+	chal := filepath.Join(work, "challenger.json")
+	writeLegReport(t, base, [][4]any{{"sort/quick", "case_0", 10000, 1000000}})
+	bin := cmdtest.Build(t, ".")
+	args := []string{
+		"--label", "recipes",
+		"--base-name", "python", "--challenger-name", "rs",
+		"--jvm", base, "--rs", chal,
+		"--metrics", "mem,ins", "--margin", "0.16",
+	}
+
+	writeLegReport(t, chal, [][4]any{{"sort/quick", "case_0", 11600, 1160000}})
+	stdout, code := cmdtest.Run(t, bin, ".", args...)
+	if code != 0 ||
+		!strings.Contains(stdout, "MEM (median): rs wins 0, losses 0, ties 1") ||
+		!strings.Contains(stdout, "INS (median): rs wins 0, losses 0, ties 1") {
+		t.Fatalf("exactly 16%% over threshold should pass as ties, code=%d:\n%s", code, stdout)
+	}
+
+	writeLegReport(t, chal, [][4]any{{"sort/quick", "case_0", 11601, 1160001}})
+	stdout, code = cmdtest.Run(t, bin, ".", args...)
+	if code != 1 ||
+		!strings.Contains(stdout, "MEM (median): rs wins 0, losses 1, ties 0") ||
+		!strings.Contains(stdout, "INS (median): rs wins 0, losses 1, ties 0") {
+		t.Fatalf("over 16%% threshold should fail, code=%d:\n%s", code, stdout)
+	}
+}
+
 // writePinReport writes one leg whose cases carry a Pin count, or, for a
 // nil count, the measure harness's Pin skip (null pin_instructions plus a
 // pin_skipped reason, unless reason is "" for malformed data) (#277).

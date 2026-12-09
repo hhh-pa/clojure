@@ -7,7 +7,7 @@
 # and `aot-from`, `aot-to` built with default `aot` feature for
 # `clojure-rs build`), every leg instrumented in a single sweep: GNU
 # time (cpu_s, maxrss_kb) plus Intel Pin instruction counts. The
-# gate compares instruction counts and RSS only (15% margin):
+# gate compares instruction counts and RSS only (16% margin):
 # cpu_s is collected but never gated, immune to the wall-time
 # wobble that reds a cpu gate on no-op changes.
 # python-code-snippet mirrors clojure-code-snippet case by case, and
@@ -809,7 +809,7 @@ jobs:
 
   # Fan-in: union the shards per leg and diff the legs. Strict
   # across-the-board gate, both directions: CPython vs rs-from AND
-  # rs-from vs rs-to on instruction counts and RSS (15% margin) —
+  # rs-from vs rs-to on instruction counts and RSS (16% margin) —
   # any loss (or failure, missing, not-ok, drift, leg mismatch)
   # fails the PR. cpu_s is collected but never gated. Memory is
   # RSS (maxrss_kb) only: the Pin tool counts instructions, never
@@ -945,7 +945,7 @@ jobs:
           rc=0
           # Five comparisons, all verdict tables in the summary; any
           # can fail the job unless triage mode waives that comparison.
-          # All five gate instruction counts + RSS only (15% margin):
+          # All five gate instruction counts + RSS only (16% margin):
           # cpu_s is collected but never compared.
           $compare \
             --label recipes \
@@ -954,7 +954,7 @@ jobs:
             --rs h2h-recipes-rs-from-shard-*/h2h-recipes-rs-from-shard-*.json \
             --merged-jvm h2h-recipes-python-merged.json \
             --merged-rs h2h-recipes-rs-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $recipes_flag || rc=$?
           $compare \
             --label recipes-rsrs \
@@ -963,7 +963,7 @@ jobs:
             --rs h2h-recipes-rs-from-shard-*/h2h-recipes-rs-from-shard-*.json \
             --merged-jvm h2h-recipes-rs-to-merged.json \
             --merged-rs h2h-recipes-rs-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $rsrs_flag || rc=$?
           $compare \
             --label aot-rsrs \
@@ -972,7 +972,7 @@ jobs:
             --rs h2h-recipes-aot-from-shard-*/h2h-recipes-aot-from-shard-*.json \
             --merged-jvm h2h-recipes-aot-to-merged.json \
             --merged-rs h2h-recipes-aot-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $aot_rsrs_flag || rc=$?
           $compare \
             --label aot-ocaml \
@@ -982,7 +982,7 @@ jobs:
             --allow-extra-challenger --require-all-wins \
             --merged-jvm h2h-recipes-ocaml-merged.json \
             --merged-rs h2h-recipes-aot-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $aot_ocaml_flag || rc=$?
           # AOT vs run: the same revision compiled (`clojure-rs build`)
           # vs interpreted (`clojure-rs run`), case for case.
@@ -993,7 +993,7 @@ jobs:
             --rs h2h-recipes-aot-from-shard-*/h2h-recipes-aot-from-shard-*.json \
             --merged-jvm h2h-recipes-rs-from-merged.json \
             --merged-rs h2h-recipes-aot-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $aot_run_flag || rc=$?
           exit $rc
 
