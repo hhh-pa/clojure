@@ -12,6 +12,7 @@
 //! [`value`](crate::value)); printing lives in [`print`](crate::print).
 
 mod agent;
+pub mod alloc;
 mod array;
 mod atom;
 mod channel;
@@ -83,7 +84,7 @@ pub use pvec::{Elem8, PrimitiveVector};
 pub use ref_kind::{Ref, RefState};
 pub use scalar::{Instant, Uri, UriError, Uuid};
 pub use seq::{
-    CHUNK_SIZE, ConsValue, CycleValue, IterateValue, KeySeqValue, RangeNum, RangeValue,
+    CHUNK_SIZE, ConsValue, CycleValue, IterateValue, KeySeqValue, QueueValue, RangeNum, RangeValue,
     RealizedSeq, RepeatValue, Seq, SeqKind, SplitVecValue, SubVectorValue, ValSeqValue,
     piece_value, seq_vec,
 };

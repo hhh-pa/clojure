@@ -29,20 +29,45 @@
 #
 # Needs Linux, valgrind, python3, and LLVM for `clojure-rs build`.
 #
-# usage: regen-aot.sh RUST_WORKSPACE [OUT.ld]
-#   OUT.ld defaults to RUST_WORKSPACE/hot-text-aot.ld (in place).
+# The same profiles also give the per-program table (#277,
+# rust/aot-layout.dat, layout_db.py): what each training program runs
+# and how large each function is. A program's text order then scores
+# those runs by its own tokens, so CI keeps the table as fresh as the
+# order.
+#
+# usage: regen-aot.sh RUST_WORKSPACE [OUT.ld [OUT.dat]]
+#   OUT.ld defaults to RUST_WORKSPACE/hot-text-aot.ld (in place);
+#   OUT.dat, the per-program table, to RUST_WORKSPACE/aot-layout.dat.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 ws=$(cd "$1" && pwd)
 out=${2:-$ws/hot-text-aot.ld}
 order=$ws/hot-text-aot.ld
+layout=$ws/aot-layout.dat
 work=$(mktemp -d)
 cp "$order" "$work/previous.ld"
-# Restore the revision's order on any exit (the build below links with
-# a blank one).
-trap 'cp "$work/previous.ld" "$order"; rm -rf "$work"' EXIT
+# Restore the revision's order and table on any exit. The compiler embeds
+# both, so blank both while building and profiling: otherwise the old
+# per-program table would put functions in `.text.hot` and hide them from
+# callgrind's profile parser.
+had_layout=false
+if [ -f "$layout" ]; then
+  cp "$layout" "$work/previous.dat"
+  had_layout=true
+fi
+restore() {
+  cp "$work/previous.ld" "$order"
+  if [ "$had_layout" = true ]; then
+    cp "$work/previous.dat" "$layout"
+  else
+    rm -f "$layout"
+  fi
+  rm -rf "$work"
+}
+trap restore EXIT
 printf '%s\n' '/* Placeholder while scripts/bench/hot-text/regen-aot.sh profiles. */' \
   'SECTIONS' '{' '  .text.hot :' '  {' '  }' '}' 'INSERT BEFORE .text;' > "$order"
+: > "$layout"
 
 echo "== build $ws (blank order)"
 (cd "$ws" && cargo build --release --locked -p clojure-rs \
@@ -82,7 +107,8 @@ for c in "$corpus"/*.clj; do
   name=corpus-$(basename "$c" .clj)
   "$compiler" build "${keep[@]}" "$c" -o "$work/prog" > /dev/null 2>&1 || continue
   valgrind --tool=callgrind --demangle=no --dump-instr=no \
-    --callgrind-out-file="$work/cg/$name.cg" "$work/prog" < /dev/null > /dev/null 2>&1 || true
+    --callgrind-out-file="$work/cg/$name.cg" "$work/prog" < /dev/null > /dev/null 2>&1 \
+    && touch "$work/cg/$name.ran"
 done
 echo "   $(ls "$work"/cg/corpus-*.cg 2> /dev/null | wc -l) corpus profiles"
 
@@ -98,5 +124,24 @@ python3 "$here/hot_text.py" "${archives[@]}" "$work/prog" "$work/new.ld" "$work"
 # Restore the revision's order, then write OUT (which may be that
 # order itself), and drop the restoring trap.
 cp "$work/previous.ld" "$order"
+if [ "$had_layout" = true ]; then
+  cp "$work/previous.dat" "$layout"
+else
+  rm -f "$layout"
+fi
 cp "$work/new.ld" "$out"
+# The per-program table: the profiles of the workloads and of the corpus
+# programs that ran to the end, each with its source, and the bytes of
+# each function (the last program built kept its symbols and links the
+# revision's runtime).
+pairs=()
+for w in "$here"/workloads/*.clj "$here"/aot-workloads/*.clj; do
+  name=$(basename "$w" .clj)
+  [ -s "$work/cg/$name.cg" ] && pairs+=("$w=$work/cg/$name.cg")
+done
+for c in "$corpus"/*.clj; do
+  name=corpus-$(basename "$c" .clj)
+  [ -s "$work/cg/$name.cg" ] && [ -f "$work/cg/$name.ran" ] && pairs+=("$c=$work/cg/$name.cg")
+done
+python3 "$here/layout_db.py" --sizes "$work/prog" "${3:-$ws/aot-layout.dat}" "${pairs[@]}"
 trap 'rm -rf "$work"' EXIT

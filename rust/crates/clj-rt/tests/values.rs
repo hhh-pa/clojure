@@ -20,6 +20,75 @@ use cljrt::{
 use support::{inbox, render};
 
 #[test]
+fn deque_member_probe_preserves_the_fallback_result_slot() {
+    use clj_eval::native_abi::deque_member_id;
+
+    let mut eval = clj_eval::boot();
+    let mut values = eval.eval_source("(java.util.ArrayDeque.)").unwrap();
+    let deque = values.pop().unwrap();
+    let add = deque_member_id("addLast", 1).unwrap();
+    let pop = deque_member_id("pollFirst", 0).unwrap();
+    let mut out = Value::Bool(false);
+
+    assert_eq!(nabi::rt_n_try_deque(&mut out, add, &deque, &Value::Nil), 0);
+    assert_eq!(
+        nabi::rt_n_try_deque(&mut out, pop, &Value::Nil, &Value::Nil),
+        0
+    );
+    assert_eq!(
+        nabi::rt_n_try_deque(&mut out, u8::MAX, &deque, &Value::Nil),
+        0
+    );
+    assert_eq!(out, Value::Bool(false));
+    assert_eq!(
+        nabi::rt_n_try_deque(&mut out, add, &deque, &Value::Int(7)),
+        1
+    );
+    assert_eq!(out, Value::Bool(true));
+    assert_eq!(nabi::rt_n_try_deque(&mut out, pop, &deque, &Value::Nil), 1);
+    assert_eq!(out, Value::Int(7));
+}
+
+#[test]
+fn cached_sort_by_is_mapped_for_the_native_jit_277() {
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_cached_sort_by")
+    );
+}
+
+#[test]
+fn reversed_scale_add_preserves_order_and_accepts_only_packed_doubles() {
+    let coefficients = Value::Vector(clj_value::Vector::from_flat_doubles(vec![1.0, 2.0, 3.0]));
+    let integers = Value::Vector(clj_value::Vector::from_ints(vec![1, 2, 3]));
+    let mut out = Value::Nil;
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Nil, &coefficients),
+        0
+    );
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Int(2), &Value::Nil),
+        0
+    );
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Int(2), &integers),
+        0
+    );
+    assert_eq!(out, Value::Nil);
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Int(2), &coefficients),
+        1
+    );
+    assert_eq!(out, Value::Double(17.0));
+    assert_eq!(
+        nabi::rt_n_reverse_scale_add(&mut out, 0.0, &Value::Double(-2.0), &coefficients),
+        1
+    );
+    assert_eq!(out, Value::Double(9.0));
+}
+
+#[test]
 fn scalar_boxes_render() {
     assert_eq!(render(rt_nil()), "nil");
     assert_eq!(render(rt_bool(0)), "false");
@@ -178,6 +247,17 @@ fn nabi_assoc_conj_fallbacks() {
     cljrt::nabi::rt_n_cell_set(&Value::Nil, &Value::Int(1));
     cljrt::nabi::rt_n_cell_get(&mut cell_out, &Value::Nil);
     assert_eq!(cell_out, Value::Int(99));
+}
+
+#[test]
+fn lite_kernel_capability_shims_register() {
+    // These shims are linked through the rlib, not the libtest build.
+    nabi::rt_n_cap_kernel_conjdisj();
+    nabi::rt_n_cap_kernel_vconcat();
+    nabi::rt_n_cap_kernel_mapvstr();
+    nabi::rt_n_cap_kernel_somekv();
+    nabi::rt_n_cap_kernel_kd();
+    nabi::rt_n_cap_kernel_redgw();
 }
 
 #[test]

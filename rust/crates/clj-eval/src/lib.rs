@@ -28,6 +28,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 pub mod aot_boot;
 pub mod aot_front;
+pub mod aot_kern;
 pub mod aot_subset;
 pub mod arrays;
 #[path = "async.rs"]
@@ -58,6 +59,7 @@ pub mod fx4_host;
 pub mod hierarchy;
 pub mod io;
 pub mod jdkio;
+pub(crate) mod jdkmatch;
 pub mod jio;
 pub mod lazy;
 pub mod macros;

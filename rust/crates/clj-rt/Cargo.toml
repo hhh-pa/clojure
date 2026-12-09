@@ -13,6 +13,9 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 clj-eval = { path = "../clj-eval" }
 clj-value = { path = "../clj-value" }
+# Same pure-Rust math as the interpreter (#273 aot-rsrs): the
+# `rt_n_math_*` shims must agree with it bitwise.
+libm = "0.2"
 
 [lints]
 workspace = true

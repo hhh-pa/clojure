@@ -995,7 +995,14 @@ fn throwable_ctors() {
 #[test]
 fn static_field_calls() {
     let mut eval = boot();
-    assert_eq!(run(&mut eval, "(clojure.lang.PersistentQueue/EMPTY)"), "[]");
+    // #277: the JVM's queue prints its `#object` form (the identity
+    // hash is arbitrary; `@1` is the empty queue's `hashCode`).
+    let empty_queue = run(&mut eval, "(clojure.lang.PersistentQueue/EMPTY)");
+    assert!(
+        empty_queue.starts_with("#object[clojure.lang.PersistentQueue 0x")
+            && empty_queue.ends_with(" \"clojure.lang.PersistentQueue@1\"]"),
+        "{empty_queue}"
+    );
     assert_eq!(run(&mut eval, "(Math/PI)"), "3.141592653589793");
     assert_eq!(run(&mut eval, "(Long/MAX_VALUE)"), "9223372036854775807");
     // Methods still win over the field path.
@@ -1976,12 +1983,21 @@ fn pattern_quote() {
     );
 }
 
-/// A unique temp path (parallel-safe; the caller cleans up).
+/// A unique temp path even when a test process's PID has been reused.
 fn io_tmp(prefix: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     static IO_SEQ: AtomicU64 = AtomicU64::new(0);
     let n = IO_SEQ.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("algo205-{prefix}-{}-{n}", std::process::id()))
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "algo205-{prefix}-{}-{time}-{n}",
+        std::process::id()
+    ))
 }
 
 /// `File` construction, `exists`, `length`.
@@ -2312,6 +2328,27 @@ fn io_resource_shapes() {
     );
     std::fs::remove_dir_all(&sub).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn deque_member_sites_keep_live_dispatch_and_argument_order() {
+    let mut eval = boot();
+    assert_eq!(
+        run(
+            &mut eval,
+            r#"(let [dq (java.util.ArrayDeque. [1])
+                     peek (fn [d] (.peekFirst d))
+                     add (fn [d x] (.addLast d x))]
+                 [(peek dq) (add dq 2)
+                  (with-redefs [clojure.core/__meth* (fn [name _] name)] (peek dq))
+                  (peek dq) (.pollLast dq)
+                  (clojure.core/__meth* (str "peekFirst") dq)
+                  (try (peek nil) (catch NullPointerException _ :nil-target))
+                  (try (add dq nil) (catch NullPointerException _ :nil-item))
+                  (.addLast dq (do (.pollFirst dq) 3)) (.pollFirst dq)])"#
+        ),
+        r#"[1 true "peekFirst" 1 2 1 :nil-target :nil-item true 3]"#
+    );
 }
 
 /// `ArrayDeque`: ends add/poll/peek, collection ctors, nils.
@@ -4557,6 +4594,7 @@ fn matcher_io_topup() {
         ),
         "true"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
     // A cause-only throwable reports the cause's rendering.
     assert_eq!(
         run(&mut eval, "(.getMessage (Exception. (Exception.)))"),
@@ -4688,4 +4726,5 @@ fn jio_stream_topup() {
             "nil"
         );
     }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

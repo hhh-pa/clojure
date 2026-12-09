@@ -719,7 +719,24 @@ fn nth_fast<O: OutSlot>(
         Value::Str(s) => nth_str_slot(out, coll, s, ok, nf, str_ascii),
         Value::Transient(t) => nth_transient(out, t, ok, nf),
         Value::Extension(e) => nth_subvec(out, e.as_ref(), ok, nf),
+        Value::MapEntry { key, val, .. } => nth_entry(out, key, val, ok, nf),
         _ => false,
+    }
+}
+
+/// A map entry's key (0) or value (1), as `[k v]` destructuring reads
+/// it; other indices take `nf` (or the general read's error).
+fn nth_entry<O: OutSlot>(
+    out: &mut O,
+    key: &Value,
+    val: &Value,
+    ok: Option<usize>,
+    nf: Option<&Value>,
+) -> bool {
+    match ok {
+        Some(0) => clone_fast(out, key),
+        Some(1) => clone_fast(out, val),
+        _ => nf.is_some_and(|d| clone_fast(out, d)),
     }
 }
 
@@ -745,6 +762,33 @@ pub(crate) fn nth_flat<O: OutSlot>(out: &mut O, coll: &Value, idx: &Value) -> bo
 #[inline(never)]
 fn clone_item<O: OutSlot>(out: &mut O, item: &Value) -> bool {
     clone_fast(out, item)
+}
+
+/// `(get-in m [i j])` over two flat vector levels, the front compiled
+/// code calls before the general read (#277): longs and doubles are
+/// written in place, generic items cloned; `false` (non-vector levels,
+/// non-long keys, indices out of range) leaves `out` untouched. The
+/// 1-tuple keeps the inlined read's construction attributed to the
+/// match header (llvm-cov DA:0 otherwise).
+#[inline(always)]
+pub(crate) fn get_in2_flat<O: OutSlot>(out: &mut O, m: &Value, k1: &Value, k2: &Value) -> bool {
+    let (Value::Vector(outer), Value::Int(i), Value::Int(j)) = (m, k1, k2) else {
+        return false;
+    };
+    let (Ok(i), Ok(j)) = (usize::try_from(*i), usize::try_from(*j)) else {
+        return false;
+    };
+    let row = if let Some(ValueRef::Ref(Value::Vector(row))) = outer.flat_val_ref(i) {
+        row
+    } else {
+        return false;
+    };
+    match (row.flat_val_ref(j),) {
+        (Some(ValueRef::Int(n)),) => write_val(out, Value::Int(n)),
+        (Some(ValueRef::Double(d)),) => write_val(out, Value::Double(d)),
+        (Some(ValueRef::Ref(item)),) => clone_item(out, item),
+        _ => false,
+    }
 }
 
 #[cold]
@@ -1122,7 +1166,7 @@ fn vec_or_subvec_ref(coll: &Value, idx: usize) -> Option<ValueRef<'_>> {
     }
 }
 
-/// Unboxed nested `nth` (`coll[idx][item]`) for destructured tuple vectors.
+/// Unboxed two-level vector lookup at indexes shared by `nth` and `get-in`.
 #[inline]
 pub(crate) fn scalar_nth2(
     coll: &Value,
@@ -1135,7 +1179,7 @@ pub(crate) fn scalar_nth2(
     let Ok(i) = i32::try_from(idx).and_then(usize::try_from) else {
         return false;
     };
-    let Ok(j) = usize::try_from(item) else {
+    let Ok(j) = i32::try_from(item).and_then(usize::try_from) else {
         return false;
     };
     let Some(ValueRef::Ref(inner)) = vec_or_subvec_ref(coll, i) else {

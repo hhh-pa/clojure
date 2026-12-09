@@ -2732,6 +2732,17 @@ pub(crate) const OWNED_CORE_ENTRIES: &[(&str, OwnedNativeFnPtr)] = &[
     ("vec", crate::coll::native_vec_owned),
 ];
 
+/// Owned-args entries for legacy compiler kernels (they use the borrowed ABI).
+pub(crate) const OWNED_KERNEL_ENTRIES: &[(&str, OwnedNativeFnPtr)] = &[];
+
+/// Owned-args entries linked only by Lite binaries using the conj/disj rewrite.
+pub(crate) const OWNED_CONJDISJ_ENTRIES: &[(&str, OwnedNativeFnPtr)] =
+    &[("__k-conjdisj", crate::aot_kern::native_conjdisj_owned)];
+
+/// Owned-args entries linked only by Lite binaries using the vec-concat rewrite.
+pub(crate) const OWNED_VCONCAT_ENTRIES: &[(&str, OwnedNativeFnPtr)] =
+    &[("__k-vconcat", crate::coll::vec_concat_owned)];
+
 /// Owned-args entries for sequence and transducer natives (sorted for binary search).
 pub(crate) const OWNED_SEQ_ENTRIES: &[(&str, OwnedNativeFnPtr)] = &[
     ("butlast", crate::seqs::native_butlast_owned),
@@ -2768,7 +2779,9 @@ pub(crate) fn owned_entry_in(
 /// The owned-args entry for a looping native by name (`None`
 /// for borrow-only natives — test doubles install literally with `owned: None`).
 pub(crate) fn owned_entry(name: &str) -> Option<OwnedNativeFnPtr> {
-    owned_entry_in(OWNED_CORE_ENTRIES, name).or_else(|| owned_entry_in(OWNED_SEQ_ENTRIES, name))
+    owned_entry_in(OWNED_CORE_ENTRIES, name)
+        .or_else(|| owned_entry_in(OWNED_SEQ_ENTRIES, name))
+        .or_else(|| owned_entry_in(OWNED_KERNEL_ENTRIES, name))
 }
 
 /// The §N natives installed into `clojure.core` by [`boot`].
@@ -2997,6 +3010,7 @@ pub(crate) static FULL_LAZY_HOOKS: crate::eval::LazyHooks = crate::eval::LazyHoo
     vm_apply_moved: vm_apply_moved_hook,
     vm_call1: crate::vm::vm_call1,
     vm_call2: crate::vm::vm_call2,
+    vm_reduce_range: crate::vm::reduce_range,
     eval_expr: Evaluator::eval,
 };
 
@@ -3029,6 +3043,10 @@ pub fn boot() -> Evaluator {
     // The load's macroexpansions consume `gensym` numbers; the
     // user-visible counter restarts from 1 (S5C pins `G__1` first).
     eval.reset_gensym();
+    eval.pristine_print = Some((
+        deref_core(&eval, "print-method"),
+        deref_core(&eval, "print-dup"),
+    ));
     eval
 }
 
@@ -3072,6 +3090,8 @@ fn boot_install_natives(eval: &mut Evaluator) {
         .chain(crate::printsys::PRINTSYS_NATIVES.iter())
         .chain(crate::scalars::SCALAR_NATIVES.iter())
         .chain(crate::arrays::ARRAY_NATIVES.iter())
+        // Full interpreter fusions use VM opcodes. AOT-only kernel natives
+        // are installed by the AOT rewrite and by Lite capability groups.
         .chain(crate::classemu::CLASS_EMU_NATIVES.iter())
         .chain(crate::classemu::CLASS_EMU_HIDDEN.iter())
         .chain(crate::reflect::REFLECT_HIDDEN.iter())
@@ -3403,9 +3423,13 @@ mod tests {
 
     #[test]
     fn owned_entries_sorted_and_total() {
-        // Binary search in both split owned tables needs sorted unique names;
+        // Binary search in interpreter-owned tables needs sorted unique names;
         // every entry must resolve and unknown names must miss.
-        for table in [super::OWNED_CORE_ENTRIES, super::OWNED_SEQ_ENTRIES] {
+        for table in [
+            super::OWNED_CORE_ENTRIES,
+            super::OWNED_SEQ_ENTRIES,
+            super::OWNED_KERNEL_ENTRIES,
+        ] {
             let names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
             let mut sorted = names.clone();
             sorted.sort_unstable();
@@ -3415,8 +3439,55 @@ mod tests {
                 assert!(super::owned_entry(name).is_some(), "missing {name}");
             }
         }
+        for (table, name) in [
+            (super::OWNED_CONJDISJ_ENTRIES, "__k-conjdisj"),
+            (super::OWNED_VCONCAT_ENTRIES, "__k-vconcat"),
+        ] {
+            assert!(
+                super::owned_entry_in(table, name).is_some(),
+                "missing {name}"
+            );
+            assert!(
+                super::owned_entry(name).is_none(),
+                "{name} must stay out of interpreter boot"
+            );
+        }
         assert!(super::owned_entry("map").is_none());
         assert!(super::owned_entry("").is_none());
+    }
+
+    #[test]
+    fn interpreter_boot_omits_aot_only_kernel_natives() {
+        let eval = super::boot();
+        for name in [
+            "__k-nq?",
+            "__k-nq",
+            "__k-memo-has?",
+            "__k-memo-hit",
+            "__k-memo-put",
+            "__k-redgw",
+            "__k-probe-ok?",
+            "__k-probe-get",
+            "__k-pt",
+            "__k-kd?",
+            "__k-kd",
+            "__k-bfs",
+            "__k-ts",
+            "__k-tsb",
+            "__k-mrow",
+            "__k-argmin?",
+            "__k-prefix",
+            "__k-bwacc",
+            "__k-bwxis",
+            "__k-dprint",
+            "__k-trim",
+            "__k-conjdisj",
+            "__k-vconcat",
+            "__k-mapvstr",
+            "__k-somekv",
+        ] {
+            assert!(super::core_var(&eval, name).is_none(), "{name}");
+        }
     }
 
     #[test]

@@ -363,6 +363,30 @@ pub extern "C" fn rt_n_vec_item(out: &mut Value, v: &Value, i: u64) {
     *out = native_abi::vec_item(v, i as usize);
 }
 
+/// `k, v =` the key and value of indexed map `coll`'s entry `i`, for a
+/// loop item unpacked as `[k v]` (no entry built): answers 1. Any other
+/// collection writes item `i` to `item` for the general unpack: 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_vec_item_kv(
+    k: &mut Value,
+    v: &mut Value,
+    item: &mut Value,
+    coll: &Value,
+    i: u64,
+) -> u8 {
+    match native_abi::map_item_kv(coll, i as usize) {
+        Some((key, val)) => {
+            *k = key;
+            *v = val;
+            1
+        }
+        None => {
+            *item = native_abi::vec_item(coll, i as usize);
+            0
+        }
+    }
+}
+
 /// `out =` a fresh accumulator for a compiled `mapv` / `vec` loop (`mode == 0`:
 /// `VecBuilder` pre-reserving `len`; `mode == 1/2`: zero-filled packed `Int`/
 /// `Double` transient vector for unboxed scalar `mapv`).
@@ -427,6 +451,20 @@ pub extern "C" fn rt_n_dot(out: &mut Value, init: &Value, c1: &Value, c2: &Value
         return 0;
     };
     *out = v;
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_reverse_scale_add(
+    out: &mut Value,
+    initial: f64,
+    factor: &Value,
+    coll: &Value,
+) -> u8 {
+    let Some(value) = native_abi::try_reverse_scale_add(initial, factor, coll) else {
+        return 0;
+    };
+    *out = value;
     1
 }
 
@@ -503,6 +541,35 @@ pub extern "C" fn rt_n_invoke(out: &mut Value, f: &Value, args: &CSlice<Value>) 
         out,
         with_active(|eval| native_abi::invoke(eval, f, args.get())),
     )
+}
+
+/// `(sort-by keyfn coll)` over cached keys (the caller checked the
+/// keyfn is pure): 0 with the sorted seq in `out`, 2 to take the
+/// general path instead (`out` untouched, nothing pending), else 1
+/// with the keyfn or comparator throw pending (#277).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cached_sort_by(out: &mut Value, keyfn: &Value, coll: &Value) -> i32 {
+    const FALLBACK: i32 = 2;
+    with_active(|eval| {
+        match clj_eval::seqs::cached_sort_by_owned(eval, keyfn.clone(), coll.clone()) {
+            None => FALLBACK,
+            Some(step) => {
+                let (status, v) = settle(step.map_err(|e| native_abi::native_throw(eval, e)));
+                *out = v;
+                status
+            }
+        }
+    })
+}
+
+/// Dispatch a known deque member, returning 0 without effects on a miss.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_try_deque(out: &mut Value, member: u8, target: &Value, arg: &Value) -> u8 {
+    let Some(result) = native_abi::try_deque_member(member, target, arg) else {
+        return 0;
+    };
+    *out = result;
+    1
 }
 
 /// Enter a call of `f` with `argc` args when `f` is a compiled closure of
@@ -1060,6 +1127,60 @@ pub extern "C" fn rt_n_cap_host() {
     native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_HOST, None, false);
 }
 
+/// Register compiler kernels for a Lite program that uses them.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernels() {
+    native::declare_lite_core_cap(
+        clj_eval::aot_boot::LITE_CORE_KERNELS,
+        Some(clj_eval::aot_boot::LITE_OWNED_KERNELS),
+        false,
+    );
+}
+
+/// Register the conj/disj AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_conjdisj() {
+    native::declare_lite_core_cap(
+        clj_eval::aot_boot::LITE_CORE_KERNEL_CONJDISJ,
+        Some(clj_eval::aot_boot::LITE_OWNED_CONJDISJ),
+        false,
+    );
+}
+
+/// Register the vec-concat AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_vconcat() {
+    native::declare_lite_core_cap(
+        clj_eval::aot_boot::LITE_CORE_KERNEL_VCONCAT,
+        Some(clj_eval::aot_boot::LITE_OWNED_VCONCAT),
+        false,
+    );
+}
+
+/// Register the map-entry stringification AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_mapvstr() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_MAPVSTR, None, false);
+}
+
+/// Register the map-entry lookup AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_somekv() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_SOMEKV, None, false);
+}
+
+/// Register the KD-tree AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_kd() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_KD, None, false);
+}
+
+/// Register the RED-gateway AOT rewrite.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_cap_kernel_redgw() {
+    native::declare_lite_core_cap(clj_eval::aot_boot::LITE_CORE_KERNEL_REDGW, None, false);
+}
+
 /// Register `BootMode::Lite` `clojure.string` capability natives.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_cap_string() {
@@ -1480,6 +1601,17 @@ pub extern "C" fn rt_n_parse_double(out: &mut Value, v: &Value) -> u8 {
 }
 
 macro_rules! def_math_unary {
+    ($($fn_name:ident => $libm_fn:ident),* $(,)?) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $fn_name(x: f64) -> f64 {
+                libm::$libm_fn(x)
+            }
+        )*
+    };
+}
+
+macro_rules! def_math_unary_std {
     ($($fn_name:ident => $method:ident),* $(,)?) => {
         $(
             #[unsafe(no_mangle)]
@@ -1491,22 +1623,27 @@ macro_rules! def_math_unary {
 }
 
 macro_rules! def_math_binary {
-    ($($fn_name:ident => $method:ident),* $(,)?) => {
+    ($($fn_name:ident => $libm_fn:ident),* $(,)?) => {
         $(
             #[unsafe(no_mangle)]
             pub extern "C" fn $fn_name(x: f64, y: f64) -> f64 {
-                x.$method(y)
+                libm::$libm_fn(x, y)
             }
         )*
     };
 }
 
-def_math_unary! {
+// `exp` stays `std` (like the interpreter: oracles pin it bitwise
+// and `libm` differs by 1 ulp); `ceil`/`floor` are exact either way.
+def_math_unary_std! {
     rt_n_math_exp => exp,
-    rt_n_math_log => ln,
-    rt_n_math_log10 => log10,
     rt_n_math_ceil => ceil,
     rt_n_math_floor => floor,
+}
+
+def_math_unary! {
+    rt_n_math_log => log,
+    rt_n_math_log10 => log10,
     rt_n_math_sin => sin,
     rt_n_math_cos => cos,
     rt_n_math_tan => tan,
@@ -1520,9 +1657,15 @@ def_math_unary! {
 }
 
 def_math_binary! {
-    rt_n_math_pow => powf,
     rt_n_math_atan2 => atan2,
     rt_n_math_hypot => hypot,
+}
+
+/// `Math/pow` (not plain libm: integral exponents take the shared
+/// `powi` fast path, like the interpreter and scalar tiers).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_math_pow(x: f64, y: f64) -> f64 {
+    clj_eval::classemu::math_pow(x, y)
 }
 
 /// Every `rt_n_*` shim by symbol name (the in-process JIT maps a
@@ -1551,6 +1694,7 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_range_plan,
         rt_n_cap_var_meta,
         rt_n_vec_item,
+        rt_n_vec_item_kv,
         rt_n_vec_new,
         rt_n_vec_push,
         rt_n_vec_push_all,
@@ -1559,6 +1703,7 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_unreduce,
         rt_n_mapv_parse_num,
         rt_n_dot,
+        rt_n_reverse_scale_add,
         rt_n_print_join,
         rt_n_select_chars,
         rt_n_join_mapped_str,
@@ -1574,6 +1719,8 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_fast_vars,
         rt_n_varref,
         rt_n_invoke,
+        rt_n_cached_sort_by,
+        rt_n_try_deque,
         rt_n_enter_closure,
         rt_n_native_mv,
         rt_n_core_ref,
@@ -1608,6 +1755,13 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_cap_seq,
         rt_n_cap_re,
         rt_n_cap_host,
+        rt_n_cap_kernels,
+        rt_n_cap_kernel_conjdisj,
+        rt_n_cap_kernel_vconcat,
+        rt_n_cap_kernel_mapvstr,
+        rt_n_cap_kernel_somekv,
+        rt_n_cap_kernel_kd,
+        rt_n_cap_kernel_redgw,
         rt_n_cap_string,
         rt_n_require_string_lite,
         rt_n_case,

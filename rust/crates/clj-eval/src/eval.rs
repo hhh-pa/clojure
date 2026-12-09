@@ -27,7 +27,8 @@ use crate::coll::native_nth;
 use crate::env::{Bindings, Env, FxHashMap, SharedRegistry};
 use crate::error::{CompileError, NativeError, Signal, jvm_class_of, span_of};
 use crate::expr::{
-    Analyzer, CaseTest, Catch, DirectCall, Expr, MapPattern, NsClause, Pattern, pattern_names,
+    Analyzer, CaseTest, Catch, DirectCall, Expr, InlineCall, MapPattern, NsClause, Pattern,
+    pattern_names,
 };
 use crate::ext::{
     Closure, DisplayName, FastArith, NativeFn, NativeTarget, NsHandle, OwnedTarget, as_closure,
@@ -195,6 +196,8 @@ pub(crate) struct LazyHooks {
         Value,
         Value,
     ) -> Result<Value, Signal>,
+    pub(crate) vm_reduce_range:
+        fn(&mut Evaluator, &Value, &Value, i64, i64, usize) -> Option<Value>,
     pub(crate) eval_expr: fn(&mut Evaluator, &Expr, &crate::env::Env) -> Result<Value, Signal>,
 }
 
@@ -211,6 +214,9 @@ pub(crate) struct PrintSnap {
     pub(crate) dup: bool,
     pub(crate) out: Value,
     pub(crate) flush: bool,
+    /// Whether the print multis are the booted defaults (`BootMode::Lite`,
+    /// or the full boot's [`Evaluator::pristine_print`] still in place).
+    pub(crate) defaults_only: bool,
 }
 
 /// [`Evaluator::core_read`]'s cache: `(name, var id or none, root once
@@ -297,6 +303,11 @@ pub struct Evaluator {
     /// (user table entries bypassed) while set — `print-simple`'s
     /// object half. Save/restore around the region, never nested.
     pub(crate) print_defaults_only: bool,
+    /// The full boot's own `print-method` / `print-dup` roots (#277):
+    /// while both vars still hold them, the print snapshot renders
+    /// scalars through the booted defaults like `BootMode::Lite` does
+    /// (a `defmethod` installs a new multi, so it no longer matches).
+    pub(crate) pristine_print: Option<(Value, Value)>,
     /// The `*load-path*` value at the last `data_readers.clj`
     /// autoload scan (`None` before the first read): an unchanged
     /// value skips the scan outright (upstream scans once at
@@ -311,6 +322,13 @@ pub struct Evaluator {
     /// reference, so a replaced canonical skips read-side
     /// validation (`None` before boot installs the root).
     pub(crate) canonical_default_readers: Option<(Value, Value)>,
+    /// The boot `clojure.core/__static*` native's fn pointer
+    /// (`None` = not installed): identity checks compare the live
+    /// root's pointer against this snapshot instead of naming
+    /// `native_static`, whose address would root its whole class
+    /// dispatch (every Math/regex/libm leaf) in every AOT binary
+    /// (#273 aot-rsrs).
+    pub(crate) static_fp: Option<crate::ns::NativeFnPtr>,
     /// Var-root cache (see [`deref_var_cached`](Self::deref_var_cached)):
     /// var id → root snapshot. Valid only while `root_epoch` equals
     /// the lineage [`epoch`](SharedRegistry::epoch) — every root
@@ -445,9 +463,11 @@ impl Evaluator {
             analyze_depth_limit: None,
             flush_count: 0,
             print_defaults_only: false,
+            pristine_print: None,
             data_reader_scan_path: None,
             loaded_data_reader_files: HashSet::new(),
             canonical_default_readers: None,
+            static_fp: None,
             root_cache: FxHashMap::default(),
             vm_sites: Vec::new(),
             vm_direct: Vec::new(),
@@ -498,6 +518,10 @@ impl Evaluator {
             // defaults-only mode never crosses threads either.
             flush_count: 0,
             print_defaults_only: false,
+            // The print multis are registry-global roots, so their
+            // pristine baseline crosses with the fork too (the guard
+            // re-reads the live roots on every refresh).
+            pristine_print: self.pristine_print.clone(),
             // The registry (hence the merged `*data-readers*` root)
             // is shared, so the merge history crosses with it —
             // otherwise a fork would re-merge (and re-fail on) the
@@ -507,6 +531,8 @@ impl Evaluator {
             // The pristine natives are registry-global values, so
             // the baseline crosses with the fork.
             canonical_default_readers: self.canonical_default_readers.clone(),
+            // Same process, same addresses: the snapshot crosses too.
+            static_fp: self.static_fp,
             // A fork starts with an empty root cache at the current
             // lineage epoch (sibling writes end its generation like
             // any other evaluator's).
@@ -620,6 +646,17 @@ impl Evaluator {
         self.native_call_span
     }
 
+    pub(crate) fn with_native_span<T>(
+        &mut self,
+        span: Span,
+        call: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = self.native_call_span.replace(span);
+        let result = call(self);
+        self.native_call_span = saved;
+        result
+    }
+
     /// The next `fn` display sequence number (the analyzer
     /// numbers every `fn` it analyzes; lineage-shared, so forked
     /// evaluators never collide).
@@ -710,9 +747,22 @@ impl Evaluator {
     /// Analyze one form against the current namespace (tests use
     /// this for contract errors without evaluating).
     pub fn analyze(&mut self, form: &Value) -> Result<Expr, CompileError> {
+        self.analyze_with(form, true)
+    }
+
+    /// Analyze one form without inlining calls: AOT planning keeps
+    /// ordinary `Invoke`s for its own static callee inliner (which
+    /// resolves and budgets from source, and never sees an
+    /// analyzer-shifted body).
+    pub(crate) fn analyze_no_inline(&mut self, form: &Value) -> Result<Expr, CompileError> {
+        self.analyze_with(form, false)
+    }
+
+    fn analyze_with(&mut self, form: &Value, inline_calls: bool) -> Result<Expr, CompileError> {
         let source = Arc::clone(&self.source);
         let seq = self.registry.eval_seq();
         let mut analyzer = Analyzer::new(&source, self, seq);
+        analyzer.inline_calls = inline_calls;
         // `Compiler.eval` wraps every form but `def…`-headed ones
         // in an `eval{N}` fn, which names the fns inside it.
         analyzer.top_wrapped = !is_def_headed(form);
@@ -1181,6 +1231,7 @@ impl Evaluator {
         let home: Arc<str> = Arc::from(ns);
         let mut roots = Vec::with_capacity(rows.len());
         for (name, f, owned) in rows {
+            self.note_static_fp(ns, name, f);
             let native = make_native_ptr_value(self.next_id(), ns, name, f, owned);
             let sym = Symbol::from_shared(Some(Arc::clone(&home)), Arc::from(name));
             roots.push((sym, native));
@@ -1206,6 +1257,14 @@ impl Evaluator {
         )
     }
 
+    /// Snapshot `__static*`'s fn pointer at install (see
+    /// [`static_fp`](Self::static_fp)).
+    fn note_static_fp(&mut self, ns: &str, name: &str, f: crate::ns::NativeFnPtr) {
+        if ns == "clojure.core" && name == "__static*" {
+            self.static_fp = Some(f);
+        }
+    }
+
     /// Install one native root (shared by the `Arc` and
     /// fn-pointer entries).
     fn install_native_inner(
@@ -1216,6 +1275,9 @@ impl Evaluator {
         fast: FastArith,
         owned: Option<OwnedTarget>,
     ) -> Value {
+        if let NativeTarget::Ptr(f) = &func {
+            self.note_static_fp(ns, name, *f);
+        }
         let id = self.next_id();
         let home = match self.install_home.take() {
             Some(home) if *home == *ns => home,
@@ -1351,6 +1413,16 @@ impl Evaluator {
             opts,
             out: self.core_read("*out*"),
             flush: self.core_read("*flush-on-newline*").is_truthy(),
+            defaults_only: self.print_defaults_only || self.print_multis_pristine(),
+        })
+    }
+
+    /// Whether `print-method` and `print-dup` still hold the full boot's
+    /// multis (identity: `defmethod`/`remove-method` install new ones).
+    fn print_multis_pristine(&self) -> bool {
+        let same = |a: &Value, b: &Value| matches!((a, b), (Value::MultiFn(x), Value::MultiFn(y)) if Arc::ptr_eq(x, y));
+        self.pristine_print.as_ref().is_some_and(|(pm, pd)| {
+            same(&self.core_read("print-method"), pm) && same(&self.core_read("print-dup"), pd)
         })
     }
 
@@ -1583,6 +1655,7 @@ impl Evaluator {
             Expr::Recur(args) => self.eval_recur_expr(args, env),
             Expr::Invoke { head, args, span } => self.eval_invoke_expr(head, args, *span, env),
             Expr::DirectNative(call) => self.eval_direct_native(call, env),
+            Expr::InlineCall(inlined) => self.eval_inline(inlined, env),
             other => self.eval_non_hot(other, env),
         }
     }
@@ -2844,25 +2917,57 @@ impl Evaluator {
     /// the validated fast road calls the snapshot entries, any
     /// validation miss takes the ordinary `Invoke` road.
     fn eval_direct_native(&mut self, call: &DirectCall, env: &Env) -> Result<Value, Signal> {
-        if self.direct_valid(call) {
+        if self.direct_valid(&call.var, &call.expect) {
             self.invoke_direct(call, env)
         } else {
             self.invoke_direct_slow(call, env)
         }
     }
 
+    /// An inlined closure call (see [`Expr::InlineCall`]): the
+    /// validated fast road binds the args and runs the shifted
+    /// body, any validation miss takes the ordinary `Invoke` road.
+    fn eval_inline(&mut self, inlined: &InlineCall, env: &Env) -> Result<Value, Signal> {
+        if !self.direct_valid(&inlined.var, &inlined.expect) {
+            return self.invoke_inline_slow(inlined, env);
+        }
+        let mut values = Vec::with_capacity(inlined.args.len());
+        for arg in &inlined.args {
+            values.push(self.eval(arg, env)?);
+        }
+        // Fresh env over the callee's own numbering (padded to its
+        // base): the raw body never sees caller slots.
+        let site = Env::new().extend(vec![Value::Nil; inlined.base]);
+        self.eval_body(&inlined.body, &site.extend(values))
+    }
+
+    /// The slow road: re-resolve the head and invoke generally
+    /// (the `Invoke` arm over a `Global` head, step for step).
+    fn invoke_inline_slow(&mut self, inlined: &InlineCall, env: &Env) -> Result<Value, Signal> {
+        let callee = self.deref_var_cached(inlined.var.id, &inlined.var.sym);
+        let mut values: SmallVec<[Value; 4]> = SmallVec::new();
+        for arg in &inlined.args {
+            values.push(self.eval(arg, env)?);
+        }
+        self.invoke_args(&callee, values, inlined.span)
+    }
+
     /// Direct-call validation: no thread binding shadows the var,
     /// the lineage epoch still matches (no root write since the
-    /// cache generation), and the cached root is still the
-    /// analyzed native by identity.
-    pub(crate) fn direct_valid(&self, call: &DirectCall) -> bool {
-        if self.bindings.get(call.var.id).is_some() {
+    /// cache generation), and the cached root is still the analyzed
+    /// one by identity (a native's entries, an inlined closure).
+    pub(crate) fn direct_valid(
+        &self,
+        var: &Var,
+        expect: &Arc<dyn clj_value::ExtensionValue>,
+    ) -> bool {
+        if self.bindings.get(var.id).is_some() {
             return false;
         }
         if self.registry.epoch() != self.root_epoch {
             return false;
         }
-        matches!(self.root_cache.get(&call.var.id), Some(Value::Extension(e)) if Arc::ptr_eq(e, &call.expect))
+        matches!(self.root_cache.get(&var.id), Some(Value::Extension(e)) if Arc::ptr_eq(e, expect))
     }
 
     /// The slow road: re-resolve the head and invoke generally

@@ -53,6 +53,22 @@ struct CollCache<'ctx> {
     cnt_val: PointerValue<'ctx>,
 }
 
+/// Result slots and continuation shared by the scalar index read paths.
+#[derive(Clone, Copy)]
+struct ScalarReadTarget<'ctx> {
+    kind_slot: PointerValue<'ctx>,
+    value_slot: PointerValue<'ctx>,
+    done: BasicBlock<'ctx>,
+}
+
+/// Preheader slots describing a packed 64-bit vector.
+struct PackedScalarSource<'ctx> {
+    ptr_slot: PointerValue<'ctx>,
+    len_slot: PointerValue<'ctx>,
+    kind: K,
+    hit_block_name: &'static str,
+}
+
 /// Active loop target (outer loop vs nested `Inner` loop).
 enum LoopTarget<'a, 'ctx> {
     Outer {
@@ -181,9 +197,9 @@ impl AstScan {
     fn scan_effect(&mut self, eff: &Effect) {
         self.has_effects = true;
         match eff {
-            Effect::Assoc(loc, k, v) => {
+            Effect::Assoc(loc, path, v) => {
                 self.record_coll(*loc, true, false);
-                self.scan_expr(k);
+                path.exprs().for_each(|k| self.scan_expr(k));
                 self.scan_expr(v);
             }
             Effect::Conj(loc, v) => {
@@ -240,7 +256,7 @@ impl AstScan {
                 self.record_coll(*loc, false, false);
                 Self::push_unique(&mut self.read_count, *loc);
             }
-            Calc::Nth(loc, a) => {
+            Calc::Index(loc, a, _) => {
                 self.record_coll(*loc, false, false);
                 Self::push_unique(&mut self.read_nth, *loc);
                 self.scan_expr(a);
@@ -538,6 +554,30 @@ impl<'ctx> Lowerer<'ctx> {
             .into_int_value()
     }
 
+    /// A collection's transient-lock flag, read (see
+    /// [`Self::store_lock_flag`]).
+    fn load_lock_flag(&self, ptr: PointerValue<'ctx>) -> IntValue<'ctx> {
+        let flag = self
+            .builder
+            .build_load(self.i8t, ptr, "tvlk")
+            .expect("load")
+            .into_int_value();
+        let load = flag.as_instruction().expect("a load instruction");
+        load.set_volatile(true).expect("loads take volatile");
+        flag
+    }
+
+    /// A collection's transient-lock flag, written. The flag stays in
+    /// its stack slot (volatile, so never promoted to a register):
+    /// only unlock paths read it, and a loop-carried copy per
+    /// lockable collection would hold a register through every
+    /// iteration of the loop's fast path (#277: three of them pushed
+    /// a Levenshtein row loop past the x86-64 registers).
+    fn store_lock_flag(&self, ptr: PointerValue<'ctx>, v: IntValue<'ctx>) {
+        let store = self.builder.build_store(ptr, v).expect("store");
+        store.set_volatile(true).expect("stores take volatile");
+    }
+
     fn load_i64(&self, ptr: PointerValue<'ctx>) -> IntValue<'ctx> {
         self.builder
             .build_load(self.i64t, ptr, "v")
@@ -808,7 +848,7 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.build_store(gvec_len, z64).expect("store");
         self.builder.build_store(cnt_ok, z8).expect("store");
         if let Some(tl) = tvec_locked {
-            self.builder.build_store(tl, z8).expect("store");
+            self.store_lock_flag(tl, z8);
         }
         if !mutated && (needs_nth || needs_cnt) {
             let probe = self
@@ -973,7 +1013,7 @@ impl<'ctx> Lowerer<'ctx> {
             .expect("br");
         self.builder.position_at_end(ok_bb);
         let one = self.i8t.const_int(1, false);
-        self.builder.build_store(tl, one).expect("st");
+        self.store_lock_flag(tl, one);
         self.builder.build_store(c.cnt_ok, one).expect("st");
         let len = self.load_i64(len_slot);
         self.builder.build_store(c.cnt_val, len).expect("st");
@@ -1010,7 +1050,7 @@ impl<'ctx> Lowerer<'ctx> {
             .builder
             .build_int_compare(
                 IntPredicate::NE,
-                self.load_i8(tl),
+                self.load_lock_flag(tl),
                 self.i8t.const_zero(),
                 "tvlk",
             )
@@ -1024,7 +1064,7 @@ impl<'ctx> Lowerer<'ctx> {
         self.call("rt_bc_scalar_tvec_unlock", None, &[c.slot.into()]);
         let zero = self.i8t.const_zero();
         let z64 = self.i64t.const_zero();
-        self.builder.build_store(tl, zero).expect("st");
+        self.store_lock_flag(tl, zero);
         self.builder.build_store(c.ivec_len, z64).expect("st");
         if let Some((_, dvec_len)) = c.dvec {
             self.builder.build_store(dvec_len, z64).expect("st");
@@ -1309,7 +1349,11 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         match eff {
             Effect::Conj(loc, val_e) => self.lower_sc_conj(f, s, *loc, val_e),
-            Effect::Assoc(loc, idx_e, val_e) => self.lower_sc_assoc(f, s, *loc, idx_e, val_e),
+            // A row path is the interpreter's owned `assoc-in` only.
+            Effect::Assoc(loc, path, val_e) => {
+                let idx_e = path.flat().ok_or(Unsupported(String::new()))?;
+                self.lower_sc_assoc(f, s, *loc, idx_e, val_e)
+            }
             Effect::Pop(loc) => self.lower_sc_pop(f, s, *loc),
         }
     }
@@ -2065,7 +2109,8 @@ impl<'ctx> Lowerer<'ctx> {
             }
             Calc::Fp(fp) => self.lower_sc_calc_fp(f, s, fp),
             Calc::Count(loc) => Ok(self.lower_sc_count(f, s, *loc)),
-            Calc::Nth(loc, idx) => self.lower_sc_nth(f, s, *loc, idx),
+            // The AOT host only emits nth for scalar collection reads.
+            Calc::Index(loc, idx, _) => self.lower_sc_nth(f, s, *loc, idx),
             Calc::Nth2(loc, idx, item) => self.lower_sc_nth2(f, s, *loc, idx, item),
         }
     }
@@ -2740,12 +2785,17 @@ impl<'ctx> Lowerer<'ctx> {
         let bc_ok_bb = self.ctx.append_basic_block(f.func, "sc_nth_bcok");
         let slow_bb = self.ctx.append_basic_block(f.func, "sc_nth_slow");
         let done_bb = self.ctx.append_basic_block(f.func, "sc_nth_done");
+        let target = ScalarReadTarget {
+            kind_slot: res_k,
+            value_slot: res_v,
+            done: done_bb,
+        };
         if c.mutated {
             self.builder
                 .build_unconditional_branch(ivec_chk_bb)
                 .expect("br");
         } else {
-            self.emit_sc_nth_str(f, c, iv, res_k, res_v, ivec_chk_bb, done_bb);
+            self.emit_sc_nth_str(f, c, iv, target, ivec_chk_bb);
         }
         let after_ivec = if c.dvec.is_some() {
             self.ctx.append_basic_block(f.func, "sc_nth_dchk")
@@ -2754,16 +2804,16 @@ impl<'ctx> Lowerer<'ctx> {
         };
         self.emit_sc_nth_packed64(
             f,
-            c.ivec_ptr,
-            c.ivec_len,
-            0,
-            "sc_nth_ivec",
+            PackedScalarSource {
+                ptr_slot: c.ivec_ptr,
+                len_slot: c.ivec_len,
+                kind: K::Int,
+                hit_block_name: "sc_nth_ivec",
+            },
             iv,
-            res_k,
-            res_v,
+            target,
             ivec_chk_bb,
             after_ivec,
-            done_bb,
         );
         if let Some((dvec_ptr, dvec_len)) = c.dvec {
             let after_dvec = if !c.mutated {
@@ -2773,19 +2823,19 @@ impl<'ctx> Lowerer<'ctx> {
             };
             self.emit_sc_nth_packed64(
                 f,
-                dvec_ptr,
-                dvec_len,
-                3,
-                "sc_nth_dvec",
+                PackedScalarSource {
+                    ptr_slot: dvec_ptr,
+                    len_slot: dvec_len,
+                    kind: K::Double,
+                    hit_block_name: "sc_nth_dvec",
+                },
                 iv,
-                res_k,
-                res_v,
+                target,
                 after_ivec,
                 after_dvec,
-                done_bb,
             );
             if !c.mutated {
-                self.emit_sc_nth_gvec(f, c, iv, res_k, res_v, after_dvec, bc_bb, done_bb);
+                self.emit_sc_nth_gvec(f, c, iv, target, after_dvec, bc_bb);
             }
         }
         self.builder.position_at_end(bc_bb);
@@ -2825,21 +2875,18 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder
             .build_unconditional_branch(done_bb)
             .expect("br");
-        self.emit_sc_nth_slow(f, s, c_slot, iv, res_k, res_v, slow_bb, done_bb);
+        self.emit_sc_nth_slow(f, s, c_slot, iv, target, slow_bb);
         self.builder.position_at_end(done_bb);
         Ok((self.load_i8(res_k), self.load_i64(res_v)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_sc_nth_str(
         &self,
         f: &FnCtx<'ctx>,
         c: &CollCache<'ctx>,
         iv: IntValue<'ctx>,
-        res_k: PointerValue<'ctx>,
-        res_v: PointerValue<'ctx>,
+        target: ScalarReadTarget<'ctx>,
         miss_bb: BasicBlock<'ctx>,
-        done_bb: BasicBlock<'ctx>,
     ) {
         let fast_str = self
             .builder
@@ -2874,61 +2921,62 @@ impl<'ctx> Lowerer<'ctx> {
             .build_int_z_extend(self.load_i8(bp), self.i64t, "ch64")
             .expect("zext");
         self.builder
-            .build_store(res_k, self.i8t.const_int(1, false))
+            .build_store(target.kind_slot, self.i8t.const_int(1, false))
             .expect("st");
-        self.builder.build_store(res_v, ch).expect("st");
+        self.builder.build_store(target.value_slot, ch).expect("st");
         self.builder
-            .build_unconditional_branch(done_bb)
+            .build_unconditional_branch(target.done)
             .expect("br");
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_sc_nth_packed64(
         &self,
         f: &FnCtx<'ctx>,
-        ptr_slot: PointerValue<'ctx>,
-        len_slot: PointerValue<'ctx>,
-        kind: u64,
-        bb_name: &str,
+        source: PackedScalarSource<'ctx>,
         iv: IntValue<'ctx>,
-        res_k: PointerValue<'ctx>,
-        res_v: PointerValue<'ctx>,
+        target: ScalarReadTarget<'ctx>,
         chk_bb: BasicBlock<'ctx>,
         miss_bb: BasicBlock<'ctx>,
-        done_bb: BasicBlock<'ctx>,
     ) {
         self.builder.position_at_end(chk_bb);
         let fast = self
             .builder
-            .build_int_compare(IntPredicate::ULT, iv, self.load_i64(len_slot), "fp64")
+            .build_int_compare(
+                IntPredicate::ULT,
+                iv,
+                self.load_i64(source.len_slot),
+                "fp64",
+            )
             .expect("cmp");
-        let hit_bb = self.ctx.append_basic_block(f.func, bb_name);
+        let hit_bb = self.ctx.append_basic_block(f.func, source.hit_block_name);
         self.builder
             .build_conditional_branch(fast, hit_bb, miss_bb)
             .expect("br");
         self.builder.position_at_end(hit_bb);
-        let ep = self.ivec_elem_ptr(ptr_slot, iv);
+        let ep = self.ivec_elem_ptr(source.ptr_slot, iv);
         let val = self.load_i64(ep);
         self.builder
-            .build_store(res_k, self.i8t.const_int(kind, false))
+            .build_store(
+                target.kind_slot,
+                self.i8t.const_int(source.kind as u64, false),
+            )
             .expect("st");
-        self.builder.build_store(res_v, val).expect("st");
         self.builder
-            .build_unconditional_branch(done_bb)
+            .build_store(target.value_slot, val)
+            .expect("st");
+        self.builder
+            .build_unconditional_branch(target.done)
             .expect("br");
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_sc_nth_gvec(
         &self,
         f: &FnCtx<'ctx>,
         c: &CollCache<'ctx>,
         iv: IntValue<'ctx>,
-        res_k: PointerValue<'ctx>,
-        res_v: PointerValue<'ctx>,
+        target: ScalarReadTarget<'ctx>,
         chk_bb: BasicBlock<'ctx>,
         miss_bb: BasicBlock<'ctx>,
-        done_bb: BasicBlock<'ctx>,
     ) {
         self.builder.position_at_end(chk_bb);
         let fast = self
@@ -2947,24 +2995,21 @@ impl<'ctx> Lowerer<'ctx> {
             .build_conditional_branch(ok, hit_bb, miss_bb)
             .expect("br");
         self.builder.position_at_end(hit_bb);
-        self.builder.build_store(res_k, uk).expect("st");
-        self.builder.build_store(res_v, uv).expect("st");
+        self.builder.build_store(target.kind_slot, uk).expect("st");
+        self.builder.build_store(target.value_slot, uv).expect("st");
         self.builder
-            .build_unconditional_branch(done_bb)
+            .build_unconditional_branch(target.done)
             .expect("br");
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_sc_nth_slow(
         &mut self,
         f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         c_slot: PointerValue<'ctx>,
         iv: IntValue<'ctx>,
-        res_k: PointerValue<'ctx>,
-        res_v: PointerValue<'ctx>,
+        target: ScalarReadTarget<'ctx>,
         slow_bb: BasicBlock<'ctx>,
-        done_bb: BasicBlock<'ctx>,
     ) {
         self.builder.position_at_end(slow_bb);
         self.unlock_all_tvecs(f, s);
@@ -2989,10 +3034,10 @@ impl<'ctx> Lowerer<'ctx> {
         );
         let (u_ok, uk, uv) = self.unbox_scalar(tmp_out, s.allow_fp);
         self.drop_and_nil_slots(f.func, &[tmp_out]);
-        self.builder.build_store(res_k, uk).expect("st");
-        self.builder.build_store(res_v, uv).expect("st");
+        self.builder.build_store(target.kind_slot, uk).expect("st");
+        self.builder.build_store(target.value_slot, uv).expect("st");
         self.builder
-            .build_conditional_branch(u_ok, done_bb, s.deopt_bb)
+            .build_conditional_branch(u_ok, target.done, s.deopt_bb)
             .expect("br");
     }
 
@@ -3200,7 +3245,14 @@ impl<'ctx> Lowerer<'ctx> {
         hl: &HofLoop<'_>,
         base: usize,
     ) -> Option<(clj_eval::aot_scalar::ScalarFnAst, AstScan)> {
-        if !self.inline_arith || !self.use_bitcode {
+        if !self.inline_arith
+            || !self.use_bitcode
+            || hl
+                .arity
+                .fixed
+                .iter()
+                .any(|pat| !matches!(pat, Pattern::Symbol(_)))
+        {
             return None;
         }
         let n_params = if hl.kind == HofKind::Reduce || hl.coll2.is_some() {

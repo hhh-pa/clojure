@@ -357,6 +357,246 @@ fn mixed_binary_native_failure_exits_like_run_256() {
 }
 
 #[test]
+fn native_binary_resolves_persistent_queue_empty() {
+    let source = "\
+(defn queue [] clojure.lang.PersistentQueue/EMPTY)
+(let [q (conj (queue) 1 2)]
+  (println [(identical? (queue) clojure.lang.PersistentQueue/EMPTY)
+            (vector? q) (peek q) (peek (pop q)) (count (queue))
+            (= '(1 2) (seq q))]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("queue-empty", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[true false 1 2 0 true]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_assoc_reads_the_collection_before_consuming_it() {
+    let source = "\
+(defn fill [v]
+  (loop [i 1 out v]
+    (if (= i (count out)) out
+        (recur (inc i)
+               (assoc out i (if (nth out (dec i)) false true))))))
+(let [base [true true true true]]
+  (println [(fill base) base]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("assoc-last-read", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[[true false true false] [true true true true]]\n", "", 0)
+    );
+
+    let rebound = source.replace(
+        "(fill base)",
+        "(with-redefs [assoc (fn [v _ _] v)] (fill base))",
+    );
+    let (stdout, stderr, code, report) = build_mode_and_run("assoc-redefined", &rebound, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[[true true true true] [true true true true]]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_assoc_still_fuses_an_indexed_increment() {
+    let source = "\
+(defn bump [v]
+  (loop [i 0 out v]
+    (if (= i (count out)) out
+        (recur (inc i) (assoc out i (inc (nth out i)))))))
+(let [base [0 5 7]]
+  (println [(bump base) base]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("assoc-indexed-inc", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}",
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[[1 6 8] [0 5 7]]\n", "", 0),
+    );
+}
+
+#[test]
+fn native_assoc_in_reads_and_then_moves_the_matrix() {
+    let source = "\
+(defn bump [m]
+  (loop [i 0 out m]
+    (if (= i (count out)) out
+        (recur (inc i) (assoc-in out [i 0] (inc (get-in out [i 0])))))))
+(let [base [[2.0 3.0] [4.0 5.0]]]
+  (println [(bump [[2.0]]) (bump base) base
+            (with-redefs [assoc-in (fn [m _ _] m)] (bump base))]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("assoc-in-last-read", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[3.0]] [[3.0 3.0] [5.0 5.0]] [[2.0 3.0] [4.0 5.0]] [[2.0 3.0] [4.0 5.0]]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_sum_reads_two_key_paths_and_preserves_get_in_fallbacks() {
+    let source = "\
+(defn sum-column [m row col]
+  (loop [i 0 total 0]
+    (if (< i 2)
+      (recur (inc i) (+ total (get-in m [(+ row i) col])))
+      total)))
+(defn count-column [m]
+  (loop [i 0 n 0]
+    (if (< i 2)
+      (recur (inc i) (if (get-in m [i 1]) (inc n) n))
+      n)))
+(println [(sum-column [[2 3] [4 5]] 0 1)
+          (sum-column [[2 3] [4 5]] 4294967296 4294967297)
+          (sum-column {0 {:x 3} 1 {:x 5}} 0 :x)
+          (sum-column (subvec [[0] [2 3] [4 5]] 1) 0 1)
+          (count-column [[1] [nil nil]])
+          (count-column [\"ab\" nil])
+          (with-redefs [get-in (fn [_ _] 10)] (sum-column nil 0 1))])
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("two-key-scalar-read", source, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[8 8 8 8 0 1 20]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_deque_members_preserve_other_receivers_and_errors() {
+    let source = "\
+(defn empty-member [x] (.isEmpty x))
+(defn add-member [x v] (.addLast x v))
+(let [q (java.util.ArrayDeque.) name (str \"peekLast\")]
+  (println [(empty-member q) (empty-member [1])
+            (add-member q 7) (.peekLast q)
+            (clojure.core/__meth* name q) (.peekLast (identity q))
+            (letfn [(f [] 0)] (if (empty-member q) (.peekLast f) :kept))
+            (try (add-member q nil) (catch NullPointerException _ :nil))
+            (.pollLast q) (empty-member q)]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("deque-members", source, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[true false true 7 7 7 :kept :nil 7 true]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_reversed_double_fold_keeps_order_and_generic_reducers() {
+    let source = "\
+(defn polynomial [factor xs]
+  (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs)))
+(let [xs [1.0 2.0 3.0] factor 2.0 calls (atom [])]
+  (println [(polynomial factor xs)
+            (polynomial -2 xs) (polynomial 2 [1 2 3])
+            (polynomial 2 '(1.0 2.0 3.0)) (polynomial nil [])
+            (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs))
+            (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse (identity xs)))
+            (let [ys []]
+              (letfn [(scale [] 2)]
+                (reduce (fn [acc item] (+ (* acc scale) item)) 0.0 (reverse ys))))
+            (reduce (fn [acc item] (+ acc item)) 0.0 xs)
+            (reduce (fn [acc item] (- acc item)) 0.0 (reverse xs))
+            (reduce (fn [acc item] (+ acc item)) 0.0 (reverse xs))
+            (reduce (fn [acc item] (swap! calls conj item) (+ acc item)) 0.0 (reverse xs))
+            @calls
+            (reduce (fn ([acc item] (+ acc item)) ([acc] acc)) 0.0 (reverse xs))
+            (reduce (fn [acc item & _] (+ acc item)) 0.0 (reverse xs))]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("reversed-double-fold", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[17.0 9.0 17.0 17.0 0.0 17.0 17.0 0.0 6.0 -6.0 6.0 6.0 [3.0 2.0 1.0] 6.0 6.0]\n",
+            "",
+            0
+        )
+    );
+
+    let source = "\
+(defn polynomial [factor xs]
+  (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs)))
+(println (with-redefs [reverse identity] (polynomial 2 [1.0 2.0 3.0])))
+";
+    let (stdout, stderr, code, _) =
+        build_mode_and_run("reversed-double-fold-redefined", source, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("11.0\n", "", 0));
+
+    let source = "\
+(require 'clojure.java.io)
+(defn polynomial [factor xs]
+  (reduce (fn [acc item] (+ (* acc factor) item)) 0.0 (reverse xs)))
+(println (polynomial 2 [1.0 2.0 3.0]))
+";
+    let (stdout, stderr, code, _) = build_mode_and_run("reversed-double-fold-full", source, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("17.0\n", "", 0));
+}
+
+#[test]
+fn native_reduce_inlines_a_destructured_accumulator() {
+    let source = "\
+(defn fold-items [items start]
+  (reduce (fn [[out total] x]
+            (if (= x 4) (reduced [out total]) [(conj out x) (+ total x)]))
+          start items))
+(let [start [[0] 0]]
+  (println [(fold-items [1 2 4 9] start)
+            (fold-items '(1 2 4 9) start)
+            (with-redefs [reduce (fn [_ init _] init)]
+              (fold-items [1 2 4 9] start))
+            start]))
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("reduce-destructured-accumulator", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[[[0 1 2] 3] [[0 1 2] 3] [[0] 0] [[0] 0]]\n", "", 0)
+    );
+}
+
+#[test]
 fn native_binary_runs_assoc_conj_and_fx_259() {
     let source = "\
 (let [t (transient [[1] [2]])
@@ -600,6 +840,85 @@ fn native_binary_maps_packed_vectors_and_restarts_on_type_change() {
         (stdout.as_str(), stderr.as_str(), code),
         (
             "[5 6 7] [0.5 2.5] [0 false true]\n[9 10 11] []\n8 true 0\n[4 5]\n[3 5]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_loops_walk_small_and_sorted_maps_by_entry() {
+    // Shaped and sorted maps loop by index (entries in seq order);
+    // a hash trie keeps the general walk. `[k v]` reads each entry.
+    let source = "(def small {:a 1 :b 2 :c 3})
+                  (def jobs (sorted-map 3 {:s \"BG\"} 1 {:s \"ST\"} 2 {:s \"FG\"}))
+                  (def big (zipmap (range 40) (range 40)))
+                  (println (some (fn [[k v]] (when (= (:s v) \"FG\") k)) jobs)
+                           (some (fn [[k v]] (when (= v 9) k)) small)
+                           (mapv (fn [[k v]] (str k \"=\" (:s v))) jobs)
+                           (mapv (fn [[k v]] [v k]) small)
+                           (every? (fn [[k v]] (pos? v)) small)
+                           (filterv (fn [[k v]] (odd? v)) small))
+                  (println (reduce + (map (fn [[k v]] (* k v)) big))
+                           (some (fn [[k v]] (when (= v 39) k)) big)
+                           (vec (for [[k v] jobs] k))
+                           (mapv (fn [e] [(key e) (val e)]) (sorted-map))
+                           (mapv (fn [[k v z]] [k v z]) {:x 1}))
+                  (println (count (filter (fn [c] (= c \\a)) \"banana\"))
+                           (mapv (fn [c] (int c)) \"AZ\")
+                           (count (filter (fn [c] (= c \\é)) \"éaé\"))
+                           (some (fn [c] (when (Character/isDigit c) c)) \"ab7c\")
+                           (vec (for [c \"xy\"] (str c c))))";
+    let (stdout, stderr, code, _) = build_mode_and_run("map-entries", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "2 nil [1=ST 2=FG 3=BG] [[1 :a] [2 :b] [3 :c]] true [[:a 1] [:c 3]]\n\
+             20540 39 [1 2 3] [] [[:x 1 nil]]\n\
+             3 [65 90] 2 7 [xx yy]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_loops_inline_destructuring_fns() {
+    // Loop bodies bind a destructured item (or accumulator) per item
+    // like a `let`: vectors with rest and `:as`, nested vectors, and map
+    // patterns with defaults; a filter keeps the whole item it tested.
+    // The parse and character probes need a symbol param, so `[s]` and
+    // `[c]` items take the plain loop.
+    let source = r#"(def m (sorted-map 1 {:s "ST" :pid 7} 2 {:s "FG" :pid 9}))
+                  (def rows [[1 [2 3]] [4 [5 6]]])
+                  (println (some (fn [[k j]] (when (= (:s j) "FG") k)) m)
+                           (mapv (fn [[k {:keys [pid]}]] (+ k pid)) m)
+                           (filterv (fn [[k _]] (odd? k)) m)
+                           (reduce (fn [acc [k j]] (+ acc k (:pid j))) 0 m)
+                           (reduce (fn [[lo hi] [k _]] [(min lo k) (max hi k)]) [9 0] m))
+                  (println (mapv (fn [[a [b c]]] (+ a b c)) rows)
+                           (mapv (fn [[a & more :as all]] [a more (count all)]) [[1 2 3] [4]])
+                           (mapv (fn [{:keys [x y] :or {y 10}}] (+ x y)) [{:x 1} {:x 2 :y 3}])
+                           (every? (fn [[_ [b]]] (pos? b)) rows)
+                           (count (filter (fn [[c]] (= c \a)) [[\a] [\b] [\a]]))
+                           (mapv (fn [[s]] (parse-long s)) [["12"] ["-3"]])
+                           (reduce + (map (fn [[a [b]]] (* a b)) rows)))
+                  (println (mapv (fn [[a b]] [(/ a b) (/ a b 2)]) [[12 3] [1 3] [7.0 2]]))
+                  (println (some (fn [[k v]] (when (= v 2) k)) {:a 1 :b 2})
+                           (reduce (fn [n [k v]] (+ n k (:pid v))) 100 m)
+                           (count (filter (fn [[k v]] (< k 2)) m))
+                           (try (mapv (fn [[a b]] a) (range 3))
+                                (catch UnsupportedOperationException _ :uoe))
+                           (reduce (fn [[a b] [c d]] [(+ a c) (+ b d)]) [[1 2] [3 4]])
+                           (mapv (fn [[k v] y] (+ k y)) m [10 20]))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("destructuring-loops", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "2 [8 11] [[1 {:s ST, :pid 7}]] 19 [1 2]\n\
+             [6 15] [[1 (2 3) 3] [4 nil 1]] [11 5] true 2 [12 -3] 22\n\
+             [[4 2] [1/3 1/6] [3.5 1.75]]\n\
+             :b 119 1 :uoe [4 6] [11 22]\n",
             "",
             0
         )
@@ -876,5 +1195,34 @@ fn native_owned_arguments_follow_destructured_parameters() {
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
         ("[4 6] [1 2] [4]\n[4 6]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_cached_sort_matches_general_sort_277() {
+    let source = "(let [xs (vec (range 100 0 -1))
+                    values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101)))
+                    keyfn (fn [i] [(nth (nth values i) 0) (nth (nth values i) 1) i i i])
+                    slow (fn [f c] (sort-by f (fn [a b] (compare a b)) c))]
+                (println (= (sort-by keyfn xs) (slow keyfn xs))
+                         (= (sort-by keyfn (take 10 xs)) (slow keyfn (take 10 xs)))
+                         (take 3 (sort-by keyfn xs))))";
+    let (stdout, stderr, code, _) = build_mode_and_run("cached-sort", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("true true (7 14 21)\n", "", 0)
+    );
+}
+
+#[test]
+fn native_key_pair_reads_hit_and_miss_277() {
+    let source = "(let [m [[1 2] [3 4]]]
+                    (println (get-in m [0 1]) (get-in m [1 0]) (get-in m [2 0])
+                             (get-in m [0 2]) (get-in nil [0 0])
+                             (get-in {:a {:b 7}} [:a :b])))";
+    let (stdout, stderr, code, _) = build_mode_and_run("key-pair-reads", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2 3 nil nil nil 7\n", "", 0)
     );
 }

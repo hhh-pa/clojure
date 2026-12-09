@@ -1428,20 +1428,35 @@ impl<'ctx> Lowerer<'ctx> {
         let n_param = f.func.get_nth_param(2).expect("n").into_int_value();
         let mut targets = Vec::with_capacity(pats.len());
         let mut sym_params = Vec::new();
+        let mut destructured = Vec::new();
         for (i, pat) in pats.iter().enumerate() {
             let arg = self.elem(args, i);
             let env_idx = f.env.len();
             let slots = self.bind_param(&mut f, pat, arg, n_param, i, owned)?;
-            if !owned && matches!(pat, Pattern::Symbol(_)) {
-                sym_params.push((env_idx, i));
+            if matches!(pat, Pattern::Symbol(_)) {
+                sym_params.extend((!owned).then_some((env_idx, i)));
+            } else {
+                destructured.extend(env_idx..f.env.len());
             }
             targets.push(((*pat).clone(), slots));
         }
         let min_slot = if owned { captures_end } else { f.env.len() };
+        // A destructured param's locals are the fn's own slots (bound out
+        // of the argument, which then drops when handed over), so their
+        // last uses move like a `let`'s: a `[acc xs]` reduce step's
+        // `(conj xs x)` then updates in place.
         let taken = if owned {
             (captures_end..f.env.len()).collect()
         } else {
-            self.own_consumed_params(&mut f, &arity.body, captures_end, &sym_params, &mut targets)
+            let mut taken = self.own_consumed_params(
+                &mut f,
+                &arity.body,
+                captures_end,
+                &sym_params,
+                &mut targets,
+            );
+            taken.extend(destructured);
+            taken
         };
         let min_slot = if taken.is_empty() {
             min_slot
@@ -2035,6 +2050,13 @@ impl<'ctx> Lowerer<'ctx> {
             self.clone_v(f.func, dest, p);
         }
         Ok(())
+    }
+
+    fn moved_local_slot(&self, f: &FnCtx<'ctx>, expr: &Expr) -> Option<PointerValue<'ctx>> {
+        match expr {
+            Expr::Local(i) if is_move(f, expr) => self.slot_of(f, *i),
+            _ => None,
+        }
     }
 
     /// The raw slot holding local `idx` (a cell local yields the cell).
@@ -3072,10 +3094,72 @@ impl<'ctx> Lowerer<'ctx> {
         if self.try_lower_static(f, head, args, dest)?
             || self.try_lower_kw_invoke(f, head, args, dest)?
             || self.try_lower_stable_lookup(f, head, args, dest)?
+            || self.try_lower_deque_member(f, head, args, dest)?
         {
             return Ok(());
         }
         self.lower_value_invoke(f, head, args, dest)
+    }
+
+    /// A literal deque member over local operands, in a Lite program
+    /// where the core method dispatcher cannot be rebound.
+    fn try_lower_deque_member(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        head: &Expr,
+        args: &[Expr],
+        dest: PointerValue<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        if !self.lite {
+            return Ok(false);
+        }
+        let Some((member, operands)) = deque_member_call(head, args) else {
+            return Ok(false);
+        };
+        let refs: Option<Vec<_>> = operands
+            .iter()
+            .map(|(local, _)| self.slot_of(f, *local).filter(|p| *p != dest))
+            .collect();
+        let Some(refs) = refs else {
+            return Ok(false);
+        };
+        let target = refs[0];
+        let arg = refs.get(1).copied().unwrap_or(target);
+        let hit = self
+            .call(
+                "rt_n_try_deque",
+                Some(self.i8t),
+                &[
+                    dest.into(),
+                    self.i8t.const_int(u64::from(member), false).into(),
+                    target.into(),
+                    arg.into(),
+                ],
+            )
+            .expect("deque hit");
+        let ok = self
+            .builder
+            .build_int_compare(IntPredicate::NE, hit, self.i8t.const_zero(), "deque_hit")
+            .expect("cmp");
+        let fast = self.ctx.append_basic_block(f.func, "deque_fast");
+        let fallback = self.ctx.append_basic_block(f.func, "deque_fallback");
+        let done = self.ctx.append_basic_block(f.func, "deque_done");
+        self.builder
+            .build_conditional_branch(ok, fast, fallback)
+            .expect("br");
+        self.builder.position_at_end(fast);
+        let moved: Vec<_> = refs
+            .into_iter()
+            .zip(operands)
+            .filter_map(|(p, (_, expr))| is_move(f, expr).then_some(p))
+            .collect();
+        self.drop_and_nil_slots(f.func, &moved);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(fallback);
+        self.lower_value_invoke(f, head, args, dest)?;
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        Ok(true)
     }
 
     /// `dest = (head args…)` through [`emit_value_call`](Self::emit_value_call).
@@ -3878,6 +3962,72 @@ impl<'ctx> Lowerer<'ctx> {
         self.lower_direct_with(f, call, None, dest)
     }
 
+    fn try_lower_reverse_scale_add(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        call: &clj_eval::expr::DirectCall,
+        dest: PointerValue<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        if !self.lite {
+            return Ok(false);
+        }
+        let Some((initial, factor, source)) = reverse_scale_add_call(&call.args, f.env.len())
+        else {
+            return Ok(false);
+        };
+        let Expr::Local(index) = source else {
+            return Ok(false);
+        };
+        let factor = self.slot_of(f, factor).filter(|slot| *slot != dest);
+        let coll = self.slot_of(f, *index).filter(|slot| *slot != dest);
+        let (Some(factor), Some(coll)) = (factor, coll) else {
+            return Ok(false);
+        };
+        let hit = self
+            .call(
+                "rt_n_reverse_scale_add",
+                Some(self.i8t),
+                &[
+                    dest.into(),
+                    self.ctx.f64_type().const_float(initial).into(),
+                    factor.into(),
+                    coll.into(),
+                ],
+            )
+            .expect("fold hit");
+        let ok = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                hit,
+                self.i8t.const_zero(),
+                "reverse_scale_add_hit",
+            )
+            .expect("cmp");
+        let fast = self
+            .ctx
+            .append_basic_block(f.func, "reverse_scale_add_fast");
+        let slow = self
+            .ctx
+            .append_basic_block(f.func, "reverse_scale_add_slow");
+        let done = self
+            .ctx
+            .append_basic_block(f.func, "reverse_scale_add_done");
+        self.builder
+            .build_conditional_branch(ok, fast, slow)
+            .expect("br");
+        self.builder.position_at_end(fast);
+        if is_move(f, source) {
+            self.drop_and_nil_slots(f.func, &[coll]);
+        }
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(slow);
+        self.lower_direct_with(f, call, None, dest)?;
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        Ok(true)
+    }
+
     /// A specialized `assoc` or `conj`: their variadic chains, and the
     /// indexed vector step.
     fn try_lower_update_call(
@@ -4242,7 +4392,7 @@ impl<'ctx> Lowerer<'ctx> {
             "first" => self.try_lower_first_mapped(f, call, dest),
             "into" => self.try_lower_into_mapcat(f, call, dest),
             "vec" => self.try_lower_sort_vec(f, call, dest),
-            "reduce" => self.try_lower_dot_product(f, call, dest),
+            "reduce" => self.try_lower_numeric_fold(f, call, dest),
             "print" | "println" => self.try_lower_print_join(f, call, dest),
             "mapv" => self.try_lower_mapv_global_parse(f, call, dest),
             "nth" => self.try_lower_nested_nth(f, call, dest),
@@ -4617,12 +4767,15 @@ impl<'ctx> Lowerer<'ctx> {
         Ok(true)
     }
 
-    fn try_lower_dot_product(
+    fn try_lower_numeric_fold(
         &mut self,
         f: &mut FnCtx<'ctx>,
         call: &clj_eval::expr::DirectCall,
         dest: PointerValue<'ctx>,
     ) -> Result<bool, Unsupported> {
+        if self.try_lower_reverse_scale_add(f, call, dest)? {
+            return Ok(true);
+        }
         let Some((plus, init, m, star, c1, c2)) = dot_product_call(call) else {
             return Ok(false);
         };
@@ -5040,7 +5193,7 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.position_at_end(general);
         let range_args =
             self.materialize_range_srcs(f, rsrc1.as_ref(), rsrc2.as_ref(), coll, coll2);
-        self.emit_hof_general(f, hl, base, acc, coll, coll2, dest)?;
+        self.emit_hof_general(f, hl, base, &state, state2.as_ref(), dest)?;
         self.builder.build_unconditional_branch(done).expect("br");
         self.builder.position_at_end(done);
         self.free_slots(f, &[coll, acc]);
@@ -5136,7 +5289,17 @@ impl<'ctx> Lowerer<'ctx> {
             .expect("br");
         self.builder.position_at_end(body);
         let item = self.slot(f);
-        self.emit_loop_item(f, st, item, i, cur_ptr);
+        let kv = match kv_item(hl) {
+            Some(at) => {
+                let (k, v) = (self.slot(f), self.slot(f));
+                self.emit_loop_item_kv(f, st, item, (k, v), i, cur_ptr);
+                Some((at, k, v))
+            }
+            None => {
+                self.emit_loop_item(f, st, item, i, cur_ptr);
+                None
+            }
+        };
         let mut items = vec![item];
         if let (Some(s2), Some(c2p)) = (st2, cur2_ptr) {
             let item2 = self.slot(f);
@@ -5172,9 +5335,9 @@ impl<'ctx> Lowerer<'ctx> {
         self.lower_inline_body(
             f,
             hl.arity,
-            base,
-            &params,
+            (base, &params),
             hl.kind != HofKind::FilterCollect,
+            kv,
             res,
         )?;
         let first_sum = (hl.kind == HofKind::Sum && hl.init.is_none()).then_some(i);
@@ -5367,6 +5530,85 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.position_at_end(got);
     }
 
+    /// [`Self::emit_loop_item`] for an item unpacked as `[k v]` (see
+    /// [`kv_item`]): an indexed map's entry writes its key and value
+    /// straight into `k` and `v`, no entry built; any other item (a
+    /// vector's, a range's long) unpacks through `nth` as written.
+    fn emit_loop_item_kv(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        st: &LoopState<'ctx>,
+        item: PointerValue<'ctx>,
+        (k, v): (PointerValue<'ctx>, PointerValue<'ctx>),
+        i: IntValue<'ctx>,
+        cur_ptr: PointerValue<'ctx>,
+    ) {
+        let vec_b = self.ctx.append_basic_block(f.func, "kv_vec_item");
+        let range_b = self.ctx.append_basic_block(f.func, "kv_range_item");
+        let got = self.ctx.append_basic_block(f.func, "kv_item");
+        let unpack = self.ctx.append_basic_block(f.func, "kv_unpack");
+        let done = self.ctx.append_basic_block(f.func, "kv_done");
+        let is_vec = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.kind,
+                self.i8t.const_int(1, false),
+                "is_vec",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_vec, vec_b, range_b)
+            .expect("br");
+        self.builder.position_at_end(vec_b);
+        let direct = self
+            .call(
+                "rt_n_vec_item_kv",
+                Some(self.i8t),
+                &[k.into(), v.into(), item.into(), st.coll.into(), i.into()],
+            )
+            .expect("kv");
+        let from_vec = self.builder.get_insert_block().expect("block");
+        self.builder.build_unconditional_branch(got).expect("br");
+        self.builder.position_at_end(range_b);
+        let cur = self
+            .builder
+            .build_load(self.i64t, cur_ptr, "cur")
+            .expect("load")
+            .into_int_value();
+        self.write_int(f.func, item, cur);
+        let after = self
+            .builder
+            .build_int_add(cur, st.step, "cur_next")
+            .expect("add");
+        self.builder.build_store(cur_ptr, after).expect("store");
+        // `write_int` may end in a block of its own: the phi names the
+        // blocks that actually branch here.
+        let from_range = self.builder.get_insert_block().expect("block");
+        self.builder.build_unconditional_branch(got).expect("br");
+        self.builder.position_at_end(got);
+        let phi = self.builder.build_phi(self.i8t, "kv_direct").expect("phi");
+        phi.add_incoming(&[(&direct, from_vec), (&self.i8t.const_zero(), from_range)]);
+        let unpacked = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                phi.as_basic_value().into_int_value(),
+                self.i8t.const_zero(),
+                "kv_unpacked",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(unpacked, done, unpack)
+            .expect("br");
+        self.builder.position_at_end(unpack);
+        self.emit_nth_nil(f, k, item, 0);
+        self.emit_nth_nil(f, v, item, 1);
+        self.drop_and_nil_slots(f.func, &[item]);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+    }
+
     /// Lower a literal `fn` arity's body in place, its params bound to
     /// `params` like a `let` (at env index `base` onward, where the
     /// analyzer placed them) and the body's own last uses as its moves.
@@ -5374,16 +5616,38 @@ impl<'ctx> Lowerer<'ctx> {
         &mut self,
         f: &mut FnCtx<'ctx>,
         arity: &Arity,
-        base: usize,
-        params: &[PointerValue<'ctx>],
+        (base, params): (usize, &[PointerValue<'ctx>]),
         own_params: bool,
+        kv: Option<(usize, PointerValue<'ctx>, PointerValue<'ctx>)>,
         dest: PointerValue<'ctx>,
     ) -> Result<(), Unsupported> {
-        for p in params {
-            f.env.push(Some(LocalRef::Slot(*p)));
+        let mut bindings = Vec::new();
+        for (at, (pattern, &param)) in arity.fixed.iter().zip(params).enumerate() {
+            // A `[k v]` item already unpacked (see `emit_loop_item_kv`).
+            if let Some((_, k, v)) = kv.filter(|kv| kv.0 == at) {
+                f.env.push(Some(LocalRef::Slot(k)));
+                f.env.push(Some(LocalRef::Slot(v)));
+                bindings.extend([k, v]);
+                continue;
+            }
+            // A destructured item or accumulator (`[k v]`, `{:keys …}`)
+            // binds out of its slot like a `let`; an owned one is spent
+            // there, a filter's item stays for collecting.
+            let bound = match pattern {
+                Pattern::Symbol(_) => {
+                    f.env.push(Some(LocalRef::Slot(param)));
+                    continue;
+                }
+                Pattern::Vec(v) => self.bind_vec(f, v, param)?,
+                Pattern::Map(m) => self.bind_map(f, m, pattern, param)?,
+            };
+            bindings.extend(bound);
+            if own_params {
+                self.drop_and_nil_slots(f.func, &[param]);
+            }
         }
         let owned: Vec<usize> = if own_params {
-            (base..base + params.len()).collect()
+            (base..f.env.len()).collect()
         } else {
             Vec::new()
         };
@@ -5392,21 +5656,20 @@ impl<'ctx> Lowerer<'ctx> {
         let lowered = self.lower_body(f, &arity.body, dest);
         f.moves = saved;
         f.env.truncate(base);
+        self.free_slots(f, &bindings);
         lowered
     }
 
     /// The general path of [`try_lower_collection_call`]: the `fn` as a closure,
     /// then the original core calls (`map` then `dorun` / `vec` / `into`,
     /// or `mapv` / `reduce`) over the evaluated collection.
-    #[allow(clippy::too_many_arguments)]
     fn emit_hof_general(
         &mut self,
         f: &mut FnCtx<'ctx>,
         hl: &HofLoop<'_>,
         base: usize,
-        acc: PointerValue<'ctx>,
-        coll: PointerValue<'ctx>,
-        coll2: Option<PointerValue<'ctx>>,
+        state: &LoopState<'ctx>,
+        state2: Option<&LoopState<'ctx>>,
         dest: PointerValue<'ctx>,
     ) -> Result<(), Unsupported> {
         let closure = self.slot(f);
@@ -5418,11 +5681,11 @@ impl<'ctx> Lowerer<'ctx> {
         let folds_items =
             hl.kind == HofKind::Reduce || (hl.kind == HofKind::Sum && hl.outer.is_none());
         if folds_items && hl.init.is_some() {
-            args.push(acc);
+            args.push(state.acc);
         }
-        args.push(coll);
-        if let Some(c2) = coll2 {
-            args.push(c2);
+        args.push(state.coll);
+        if let Some(second) = state2 {
+            args.push(second.coll);
         }
         let Some((outer, prefix)) = hl.outer else {
             self.core_call_owned(f, hl.inner, &args, dest);
@@ -5437,7 +5700,7 @@ impl<'ctx> Lowerer<'ctx> {
             outer_args.push(s);
         }
         if hl.kind == HofKind::Sum && hl.init.is_some() {
-            outer_args.push(acc);
+            outer_args.push(state.acc);
         }
         outer_args.push(seq);
         self.core_call_owned(f, outer, &outer_args, dest);
@@ -5521,8 +5784,14 @@ impl<'ctx> Lowerer<'ctx> {
                 .then(|| clj_bc::bc_ns_op_symbol(ns, name, n))
                 .flatten()
         });
+        if self.try_lower_cached_sort(f, call, k, core_name.as_deref(), bc_sym, fast, dest)? {
+            return Ok(());
+        }
         if bc_sym.is_none() && fast.is_none() && is_direct_moving(f, call, core_name.as_deref()) {
             return self.lower_direct_moving(f, call, k, core_name.as_deref(), dest);
+        }
+        if self.try_lower_get_in2_call(f, call, k, core_name.as_deref(), dest)? {
+            return Ok(());
         }
         let (refs, temps, moved, borrowed) =
             self.direct_arg_refs(f, core_name.as_deref(), &call.args, dest)?;
@@ -5538,17 +5807,50 @@ impl<'ctx> Lowerer<'ctx> {
             slow,
             done,
         );
-        // The owned `count` slow path takes its arg: never a read chain's
-        // pointer into another collection's storage.
-        let owned_count = core_name.as_deref() == Some("count") && n == 1 && !borrowed;
-        if owned_count && (temps.len() + moved.len() == 1) {
-            self.emit_owned_slow1(f, refs[0], k, dest, slow, done);
-        } else {
-            self.emit_direct_slow(f, &refs, k, n, core_name.as_deref(), dest, slow, done);
-        }
+        self.emit_direct_with_slow(
+            f,
+            core_name.as_deref(),
+            n,
+            borrowed,
+            &refs,
+            &temps,
+            &moved,
+            k,
+            dest,
+            slow,
+            done,
+        );
         self.free_slots(f, &temps);
         self.drop_and_nil_slots(f.func, &moved);
         Ok(())
+    }
+
+    /// The slow path of [`lower_direct_with`](Self::lower_direct_with):
+    /// the owned `count` path takes its single argument, anything else
+    /// the direct slow path over the borrowed arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_direct_with_slow(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        core_name: Option<&str>,
+        n: usize,
+        borrowed: bool,
+        refs: &[PointerValue<'ctx>],
+        temps: &[PointerValue<'ctx>],
+        moved: &[PointerValue<'ctx>],
+        k: u64,
+        dest: PointerValue<'ctx>,
+        slow: BasicBlock<'ctx>,
+        done: BasicBlock<'ctx>,
+    ) {
+        // The owned `count` slow path takes its arg: never a read chain's
+        // pointer into another collection's storage.
+        let owned_count = core_name == Some("count") && n == 1 && !borrowed;
+        if owned_count && (temps.len() + moved.len() == 1) {
+            self.emit_owned_slow1(f, refs[0], k, dest, slow, done);
+        } else {
+            self.emit_direct_slow(f, refs, k, n, core_name, dest, slow, done);
+        }
     }
 
     fn emit_owned_slow1(
@@ -5697,6 +5999,196 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.position_at_end(general);
     }
 
+    /// A `(sort-by keyfn coll)` call with a literal pure keyfn through
+    /// [`lower_cached_sort_by`](Self::lower_cached_sort_by) (`true`),
+    /// else `false` to keep the general call lowering (#277). Runs
+    /// before the moving-call path (a fn literal is a temporary, so
+    /// that path would claim the call first). Needs no bitcode (the
+    /// helper is a plain runtime call), so unlike the pair fronts it
+    /// also fires for out-of-line builds and the JIT.
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_cached_sort(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        call: &clj_eval::expr::DirectCall,
+        k: u64,
+        core_name: Option<&str>,
+        bc_sym: Option<&'static str>,
+        fast: Option<clj_eval::ext::FastArith>,
+        dest: PointerValue<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        if bc_sym.is_some() || fast.is_some() {
+            return Ok(false);
+        }
+        let (Some("sort-by"), [fexpr @ Expr::Fn(fun), coll]) = (core_name, call.args.as_slice())
+        else {
+            return Ok(false);
+        };
+        if !sort_keyfn_pure(fun) {
+            return Ok(false);
+        }
+        self.lower_cached_sort_by(f, k, fexpr, coll, dest)?;
+        Ok(true)
+    }
+
+    /// A `(get-in m [k1 k2])` literal-pair call through
+    /// [`lower_get_in2`](Self::lower_get_in2) (`true`), else `false` to
+    /// keep the general call lowering (#277).
+    fn try_lower_get_in2_call(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        call: &clj_eval::expr::DirectCall,
+        k: u64,
+        core_name: Option<&str>,
+        dest: PointerValue<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        let (Some("get-in"), [m, Expr::VecLit(ks, None)]) = (core_name, call.args.as_slice())
+        else {
+            return Ok(false);
+        };
+        let [k1, k2] = ks.as_slice() else {
+            return Ok(false);
+        };
+        if !self.use_bitcode {
+            return Ok(false);
+        }
+        self.lower_get_in2(f, k, m, k1, k2, dest)?;
+        Ok(true)
+    }
+
+    /// A `(sort-by keyfn coll)` call over cached keys (#277): the
+    /// closure is built once, then `rt_n_cached_sort_by` projects one
+    /// key per item and index-sorts (status 0). Status 2 (small inputs
+    /// or a rebound comparator) falls back to the general call over
+    /// the same slots; any other status raises.
+    fn lower_cached_sort_by(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        k: u64,
+        fexpr: &Expr,
+        coll: &Expr,
+        dest: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let func = f.func;
+        let keyslot = self.slot(f);
+        self.lower(f, fexpr, keyslot)?;
+        let (crefs, ctemps, cmoved) = self.arg_refs(f, [coll].into_iter(), dest)?;
+        let slow = self.ctx.append_basic_block(func, "sort_cached_slow");
+        let slow_done = self.ctx.append_basic_block(func, "sort_cached_done");
+        let done = self.ctx.append_basic_block(func, "native_done");
+        self.drop_v(func, dest);
+        let st = self
+            .call(
+                "rt_n_cached_sort_by",
+                Some(self.i32t),
+                &[dest.into(), keyslot.into(), crefs[0].into()],
+            )
+            .expect("st");
+        let is_ok = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, st, self.i32t.const_zero(), "cached_ok")
+            .expect("cmp");
+        let check = self.ctx.append_basic_block(func, "sort_cached_check");
+        self.builder
+            .build_conditional_branch(is_ok, done, check)
+            .expect("br");
+        self.builder.position_at_end(check);
+        let is_fallback = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st,
+                self.i32t.const_int(2, false),
+                "cached_fb",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_fallback, slow, f.fail)
+            .expect("br");
+        let slow_refs = vec![keyslot, crefs[0]];
+        self.emit_direct_slow(f, &slow_refs, k, 2, Some("sort-by"), dest, slow, slow_done);
+        self.builder.position_at_end(slow_done);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        self.free_slots(f, &[keyslot]);
+        self.free_slots(f, &ctemps);
+        self.drop_and_nil_slots(func, &cmoved);
+        Ok(())
+    }
+
+    /// `(get-in m [k1 k2])` with a literal key pair (#277): the keys stay
+    /// borrowed (no key vector is built) while a flat vector of flat
+    /// vectors answers through `rt_bc_get_in2_flat`; anything else falls
+    /// to the general read over a key vector built from the borrowed keys.
+    fn lower_get_in2(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        k: u64,
+        m: &Expr,
+        k1: &Expr,
+        k2: &Expr,
+        dest: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let parts = [m, k1, k2];
+        let (refs, temps, moved) = self.arg_refs(f, parts.into_iter(), dest)?;
+        let func = f.func;
+        let flat = self.ctx.append_basic_block(func, "get_in2_flat");
+        let general = self.ctx.append_basic_block(func, "get_in2_general");
+        let slow = self.ctx.append_basic_block(func, "native_slow");
+        let slow_done = self.ctx.append_basic_block(func, "get_in2_slow_done");
+        let done = self.ctx.append_basic_block(func, "native_done");
+        self.drop_v(func, dest);
+        let is_vec = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                self.tag(refs[0]),
+                self.i8t.const_int(TAG_VECTOR, false),
+                "is_vec",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_vec, flat, general)
+            .expect("br");
+        self.builder.position_at_end(flat);
+        let ok = self
+            .call(
+                "rt_bc_get_in2_flat",
+                Some(self.i8t),
+                &[dest.into(), refs[0].into(), refs[1].into(), refs[2].into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "flat")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(hit, done, general)
+            .expect("br");
+        self.builder.position_at_end(general);
+        let keyslot = self.slot(f);
+        let (arr, elems) = self.slot_array(f, 2);
+        self.clone_v(func, elems[0], refs[1]);
+        self.clone_v(func, elems[1], refs[2]);
+        let aref = self.slots_ref(f, arr, 2);
+        let mk = self.meta_const(None)?;
+        self.call(
+            "rt_n_vec_lit",
+            None,
+            &[keyslot.into(), aref.into(), self.u64c(mk)],
+        );
+        self.builder.build_unconditional_branch(slow).expect("br");
+        let key_refs = vec![refs[0], keyslot];
+        self.emit_direct_slow(f, &key_refs, k, 2, Some("get-in"), dest, slow, slow_done);
+        self.builder.position_at_end(slow_done);
+        self.free_slots(f, &[keyslot]);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        self.free_slots(f, &temps);
+        self.drop_and_nil_slots(func, &moved);
+        Ok(())
+    }
+
     /// The slow path of a direct-native call: the VM's inline op over the
     /// borrowed args, else the native (args cloned only there). 1-3 args
     /// go as direct operands; more through a slice.
@@ -5795,16 +6287,24 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         let n = arg_ptrs.len();
         let (arr, elems) = self.slot_array(f, n);
-        for (&a, e) in arg_ptrs.iter().zip(&elems) {
-            let moved = match a {
-                Expr::Local(i) if is_move(f, a) => self.slot_of(f, *i),
-                _ => None,
-            };
-            if let Some(src) = moved {
+        let deferred = if matches!(
+            (op_name, n),
+            (Some("assoc" | "assoc-in"), 3) | (Some("assoc-in2"), 4)
+        ) {
+            self.moved_local_slot(f, arg_ptrs[0])
+        } else {
+            None
+        };
+        let skip = usize::from(deferred.is_some());
+        for (&a, e) in arg_ptrs.iter().zip(&elems).skip(skip) {
+            if let Some(src) = self.moved_local_slot(f, a) {
                 self.move_v(f.func, *e, src);
             } else {
                 self.lower(f, a, *e)?;
             }
+        }
+        if let Some(src) = deferred {
+            self.move_v(f.func, elems[0], src);
         }
         let lean_done = self.try_lean_own(f, op_name, n, dest, arr, &elems);
         let st = if op_name == Some("assoc") && n == 3 {
@@ -5893,7 +6393,17 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         let k = self.var_of(&call.var);
         let n = call.args.len();
-        let arr = self.lower_args(f, &call.args)?;
+        let arr = match assoc_local(call).and_then(|a| self.moved_local_slot(f, a)) {
+            Some(src) => {
+                let (arr, elems) = self.slot_array(f, n);
+                for (arg, &slot) in call.args.iter().zip(&elems).skip(1) {
+                    self.lower(f, arg, slot)?;
+                }
+                self.move_v(f.func, elems[0], src);
+                arr
+            }
+            None => self.lower_args(f, &call.args)?,
+        };
         let aref = self.slots_ref(f, arr, n);
         let st = self
             .call(
@@ -8437,6 +8947,31 @@ impl<'ctx> Lowerer<'ctx> {
                 (clj_eval::aot_boot::LiteCaps::SEQ, "rt_n_cap_seq"),
                 (clj_eval::aot_boot::LiteCaps::RE, "rt_n_cap_re"),
                 (clj_eval::aot_boot::LiteCaps::HOST, "rt_n_cap_host"),
+                (clj_eval::aot_boot::LiteCaps::KERNELS, "rt_n_cap_kernels"),
+                (
+                    clj_eval::aot_boot::LiteCaps::KERNEL_CONJDISJ,
+                    "rt_n_cap_kernel_conjdisj",
+                ),
+                (
+                    clj_eval::aot_boot::LiteCaps::KERNEL_VCONCAT,
+                    "rt_n_cap_kernel_vconcat",
+                ),
+                (
+                    clj_eval::aot_boot::LiteCaps::KERNEL_MAPVSTR,
+                    "rt_n_cap_kernel_mapvstr",
+                ),
+                (
+                    clj_eval::aot_boot::LiteCaps::KERNEL_SOMEKV,
+                    "rt_n_cap_kernel_somekv",
+                ),
+                (
+                    clj_eval::aot_boot::LiteCaps::KERNEL_KD,
+                    "rt_n_cap_kernel_kd",
+                ),
+                (
+                    clj_eval::aot_boot::LiteCaps::KERNEL_REDGW,
+                    "rt_n_cap_kernel_redgw",
+                ),
                 (clj_eval::aot_boot::LiteCaps::STRING, "rt_n_cap_string"),
             ] {
                 if caps.contains(cap) {
@@ -8870,12 +9405,58 @@ fn range_plan_call(e: &Expr) -> Option<&clj_eval::expr::DirectCall> {
     .then_some(c)
 }
 
+fn reverse_scale_add_call(args: &[Expr], base: usize) -> Option<(f64, usize, &Expr)> {
+    let [
+        Expr::Fn(fun),
+        Expr::Literal(Value::Double(initial)),
+        reversed,
+    ] = args
+    else {
+        return None;
+    };
+    let Some(("reverse", [source])) = core_call(reversed) else {
+        return None;
+    };
+    let [arity] = fun.arities.as_ref() else {
+        return None;
+    };
+    if arity.rest.is_some()
+        || !matches!(
+            arity.fixed.as_slice(),
+            [Pattern::Symbol(_), Pattern::Symbol(_)]
+        )
+    {
+        return None;
+    }
+    let [body] = arity.body.as_slice() else {
+        return None;
+    };
+    let Some(("+", [product, Expr::Local(item)])) = core_call(body) else {
+        return None;
+    };
+    let Some(("*", [Expr::Local(acc), Expr::Local(factor)])) = core_call(product) else {
+        return None;
+    };
+    (*acc == base && *item == base + 1 && *factor < base).then_some((*initial, *factor, source))
+}
+
 /// A fused-loop collection that came from a [`range_plan_call`]: the
 /// lowered argument slots (classification reads them in place; the
 /// general path moves them into the range call).
 struct RangeSrc<'a, 'ctx> {
     call: &'a clj_eval::expr::DirectCall,
     args: Vec<PointerValue<'ctx>>,
+}
+
+/// Whether a sort-by keyfn literal is safe to call once per item
+/// instead of per comparison: a single-symbol-param arity whose body
+/// is observably pure (#277; mirrors the interpreter fallback, which
+/// finds the same arity through `fixed_target`).
+fn sort_keyfn_pure(fun: &FunExpr) -> bool {
+    fun.arities
+        .iter()
+        .find(|a| matches!(a.fixed.as_slice(), [Pattern::Symbol(_)]) && a.rest.is_none())
+        .is_some_and(|a| clj_eval::seqs::is_pure_sort_key(&a.body))
 }
 
 fn is_direct_moving(
@@ -9064,7 +9645,8 @@ fn parse_static_num_arity(body: &Expr, base: usize) -> Option<u8> {
 }
 
 fn parse_num_arity(arity: &Arity, base: usize) -> Option<u8> {
-    let [body] = arity.body.as_slice() else {
+    // The probe reads local `base` as the whole item: a symbol param.
+    let ([Pattern::Symbol(_)], [body]) = (&arity.fixed[..], arity.body.as_slice()) else {
         return None;
     };
     if let Expr::If { test, then, els } = body
@@ -9170,7 +9752,8 @@ impl LoopFns<'_, '_> {
     /// `fe` taking `params` args per item: a literal `fn`, or a fn by name
     /// ([`Lowerer::named_fn`]).
     fn of<'a>(&self, fe: &'a Expr, params: usize) -> Option<LoopFn<'a>> {
-        if let Some((fun, arity)) = inline_fn(fe, params) {
+        // Params may destructure: each binds per item like a `let`.
+        if let Some((fun, arity)) = fixed_inline_fn(fe, params) {
             return Some(LoopFn {
                 fun,
                 arity,
@@ -9437,21 +10020,44 @@ fn runtime_traversal(hof: &str, fe: &Expr) -> bool {
         )
 }
 
+/// The item param a loop binds straight from an indexed map's entry: a
+/// `[k v]` of two symbols, unless the loop needs the whole item (a filter
+/// collects it, `(reduce f xs)` seeds from it) or walks two collections.
+fn kv_item(hl: &HofLoop<'_>) -> Option<usize> {
+    let at = match hl.kind {
+        HofKind::FilterCollect => return None,
+        HofKind::Reduce if hl.init.is_none() => return None,
+        HofKind::Reduce => 1,
+        _ => 0,
+    };
+    let Some(Pattern::Vec(v)) = hl.arity.fixed.get(at).filter(|_| hl.coll2.is_none()) else {
+        return None;
+    };
+    let pair = v.fixed.len() == 2 && v.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)));
+    (pair && v.rest.is_none() && v.as_sym.is_none()).then_some(at)
+}
+
 /// A literal `fn` whose one arity takes exactly `params` symbol params
 /// and never `recur`s to itself: its body can run inline per item (a
 /// named `fn` arrives as a `letfn`, so it never refers to itself here).
 fn inline_fn(e: &Expr, params: usize) -> Option<(&FunExpr, &Arity)> {
+    let (fun, arity) = fixed_inline_fn(e, params)?;
+    arity
+        .fixed
+        .iter()
+        .all(|p| matches!(p, Pattern::Symbol(_)))
+        .then_some((fun, arity))
+}
+
+fn fixed_inline_fn(e: &Expr, params: usize) -> Option<(&FunExpr, &Arity)> {
     let Expr::Fn(fun) = e else {
         return None;
     };
     let [arity] = &fun.arities[..] else {
         return None;
     };
-    (arity.rest.is_none()
-        && arity.fixed.len() == params
-        && arity.fixed.iter().all(|p| matches!(p, Pattern::Symbol(_)))
-        && !self_recurs(&arity.body))
-    .then_some((fun, arity))
+    (arity.rest.is_none() && arity.fixed.len() == params && !self_recurs(&arity.body))
+        .then_some((fun, arity))
 }
 
 /// Whether every use of local `i` in `body` is a read-only call operand
@@ -9533,7 +10139,8 @@ fn is_owned_move_op(ns: Option<&str>, name: &str, argc: usize) -> bool {
         (Some("clojure.core"), "assoc") => argc >= 3 && argc % 2 == 1,
         (Some("clojure.core"), "conj" | "into" | "merge" | "dissoc" | "disj") => argc >= 2,
         (Some("clojure.core"), "pop" | "next" | "rest" | "transient" | "persistent!") => argc == 1,
-        (Some("clojure.core"), "assoc-in") => argc == 3,
+        (Some("clojure.core"), "assoc-in" | "__k-conjdisj") => argc == 3,
+        (Some("clojure.core"), "__k-vconcat") => argc >= 1,
         (Some("clojure.core"), "update" | "update-in") => argc >= 3,
         (
             Some("clojure.core"),
@@ -9929,11 +10536,30 @@ fn walk_children_moves(
     later: &mut BTreeSet<usize>,
     out: &mut Vec<(usize, usize)>,
 ) {
+    if let Expr::DirectNative(call) = e
+        && let Some(coll) = assoc_local(call)
+    {
+        // The RHS can still read the collection before the update takes it.
+        walk_moves(coll, slots, min_slot, later, out);
+        for arg in call.args[1..].iter().rev() {
+            walk_moves(arg, slots, min_slot, later, out);
+        }
+        return;
+    }
     let mut kids = Vec::new();
     for_each_child(e, &mut |c| kids.push(c));
     for c in kids.into_iter().rev() {
         walk_moves(c, slots, min_slot, later, out);
     }
+}
+
+fn assoc_local(call: &clj_eval::expr::DirectCall) -> Option<&Expr> {
+    let [coll @ Expr::Local(_), _, _] = call.args.as_slice() else {
+        return None;
+    };
+    (call.var.sym.namespace() == Some("clojure.core")
+        && matches!(call.var.sym.name(), "assoc" | "assoc-in"))
+    .then_some(coll)
 }
 
 fn walk_case_moves(
@@ -10439,7 +11065,8 @@ fn char_selection(
 }
 
 fn char_predicate(arity: &Arity, local: usize) -> Option<u32> {
-    let [body] = arity.body.as_slice() else {
+    // Local `local` must be the whole item: a symbol param.
+    let ([Pattern::Symbol(_)], [body]) = (&arity.fixed[..], arity.body.as_slice()) else {
         return None;
     };
     let ("=", [a, b]) = core_call(body)? else {
@@ -10474,13 +11101,13 @@ fn mapped_str_join(call: &clj_eval::expr::DirectCall) -> Option<(&str, &Expr)> {
         .then_some((sep.as_ref(), input))
 }
 
-/// Match a vector update and indexed read of the same locals. The read
-/// must be the collection's last use so the update can take its slot.
+/// Match a vector update and indexed read of the same locals. The update
+/// can take the slot when the collection is dead after the call.
 fn assoc_nth_step_args(
     call: &clj_eval::expr::DirectCall,
     f: &FnCtx<'_>,
 ) -> Option<(usize, usize, i64)> {
-    let [Expr::Local(coll), Expr::Local(idx), op] = call.args.as_slice() else {
+    let [owner @ Expr::Local(coll), Expr::Local(idx), op] = call.args.as_slice() else {
         return None;
     };
     let (name, [item]) = core_call(op)? else {
@@ -10494,7 +11121,8 @@ fn assoc_nth_step_args(
     let ("nth", [source @ Expr::Local(c), Expr::Local(i)]) = core_call(item)? else {
         return None;
     };
-    (*coll == *c && *idx == *i && is_move(f, source)).then_some((*coll, *idx, step))
+    (*coll == *c && *idx == *i && (is_move(f, owner) || is_move(f, source)))
+        .then_some((*coll, *idx, step))
 }
 
 fn scaled_long_args(call: &clj_eval::expr::DirectCall) -> Option<[&Expr; 3]> {
@@ -10687,6 +11315,31 @@ fn mentions_rebinding(e: &Expr) -> bool {
         for_each_child(e, &mut |c| found = found || mentions_rebinding(c));
     }
     found
+}
+
+fn deque_member_call<'a>(head: &Expr, args: &'a [Expr]) -> Option<(u8, Vec<(usize, &'a Expr)>)> {
+    let Expr::Global(var) = head else {
+        return None;
+    };
+    if var.sym.namespace() != Some("clojure.core") || var.sym.name() != "__meth*" {
+        return None;
+    }
+    let [
+        Expr::Quote(Value::Str(name)) | Expr::Literal(Value::Str(name)),
+        operands @ ..,
+    ] = args
+    else {
+        return None;
+    };
+    let member = native_abi::deque_member_id(name, operands.len().checked_sub(1)?)?;
+    let locals = operands
+        .iter()
+        .map(|expr| match expr {
+            Expr::Local(index) => Some((*index, expr)),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    Some((member, locals))
 }
 
 /// The `ns` constant descriptor (see `clj_rt::native::run_ns`).
@@ -11033,6 +11686,15 @@ fn expr_lite_ok(e: &Expr, scope: &LiteScope<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deque_shape_leaves_computed_method_names_to_general_lowering() {
+        let head = Expr::Global(clj_value::Var {
+            id: 0,
+            sym: clj_value::Symbol::new(Some("clojure.core"), "__meth*"),
+        });
+        assert!(deque_member_call(&head, &[Expr::Local(0), Expr::Local(1)]).is_none());
+    }
 
     #[test]
     fn runtime_abi_params_follow_their_rust_types_271() {

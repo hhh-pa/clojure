@@ -825,6 +825,7 @@ mod tests {
         assert!(!ix.test(4) && !ix.test(6) && !ix.test(71) && !ix.test(1000));
         ix.clear(7);
         ix.clear(3);
+        ix.clear(1000);
         assert!(!ix.test(7) && ix.test(70));
         let empty = LazyIndex::new(&[]);
         assert!(!empty.test(0));

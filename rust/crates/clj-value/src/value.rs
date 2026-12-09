@@ -1281,10 +1281,19 @@ pub enum SortSpec {
 /// every `Value` (#221 R1). `sort` is the FT6 sorted-set
 /// order (same contract as [`Map`]'s): `members` stays in
 /// comparator order and compare-0 duplicates collapse.
-/// Maximum member count kept inline in [`SetStorage::Small`] (mirrors
-/// [`SMALL_MAP_MAX`]): avoids `rpds` trie + sidecar allocations and
-/// `compact()` churn on small sets (#271 Slice 5q).
-const SMALL_SET_MAX: usize = 8;
+/// Maximum member count kept flat in [`SetStorage::Small`], avoiding
+/// trie and sidecar allocations while copying small sets (#277).
+const SMALL_SET_MAX: usize = 16;
+
+/// Maximum member count a SORTED set keeps in [`SetStorage::Small`]
+/// (#277): sorted sets find positions by comparator binary search, never
+/// through the hash index, so the flat sorted slice serves them better
+/// than [`LargeSet`], whose insert re-clones every member into a new
+/// sidecar and updates the `rpds` index (a 64-member priority queue
+/// paid both on every `conj`/`disj`). A uniquely held set inserts with
+/// one `memmove`. Bounded because the generic hash paths
+/// ([`Set::contains`], set equality) scan small storage linearly.
+const SORTED_SMALL_SET_MAX: usize = 512;
 
 /// Hash-indexed persistent storage for sets past [`SMALL_SET_MAX`].
 #[derive(Clone, Debug)]
@@ -1647,6 +1656,11 @@ impl Vector {
     /// Append a value.
     #[must_use]
     pub fn push_back(mut self, v: Value) -> Self {
+        self.push_back_mut(v);
+        self
+    }
+
+    pub(crate) fn push_back_mut(&mut self, v: Value) {
         // Through `&mut`, so uniquely-owned `conj` chains mutate in
         // place while versions shared with other handles path-copy;
         // a foreign value converts typed storage once (to generic,
@@ -1658,7 +1672,6 @@ impl Vector {
             data.inner = VectorInner::Generic(g);
         }
         data.id = next_vector_id();
-        self
     }
 
     /// Replace the item at `index` (`None` when out of bounds).
@@ -1714,6 +1727,38 @@ impl Vector {
         }
     }
 
+    /// Update an existing cell of a uniquely held vector of vectors.
+    /// A shared row is copied out from under the outer (which still
+    /// updates in place) instead of path-copying the matrix; anything
+    /// the in-place update cannot cover takes the normal assoc path.
+    #[inline]
+    pub fn assoc_nested_unique(&mut self, row: usize, column: usize, value: &mut Value) -> bool {
+        let Some(data) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        let VectorInner::Generic(rows) = &mut data.inner else {
+            return false;
+        };
+        let Some(Value::Vector(row)) = rows.unique_flat_mut().and_then(|rows| rows.get_mut(row))
+        else {
+            return false;
+        };
+        if !row.assoc_unique(column, value) {
+            // Shared row under a uniquely held outer (#277): copy it
+            // out and update the copy in place. The retry runs the
+            // same covered shapes, so anything it cannot cover either
+            // (out of range, an incompatible row) still reports false
+            // for the normal assoc path.
+            row.data_mut();
+            if !row.assoc_unique(column, value) {
+                return false;
+            }
+        }
+        row.data_mut().id = next_vector_id();
+        data.id = next_vector_id();
+        true
+    }
+
     /// `conj` in place on a uniquely held, non-empty flat vector below
     /// [`FLAT_MAX`](crate::trie::FLAT_MAX) items, within its capacity (#271 lean owned path),
     /// under [`assoc_unique`](Self::assoc_unique)'s rules: `false`
@@ -1735,6 +1780,25 @@ impl Vector {
             },
             _ => false,
         }
+    }
+
+    /// Replace the item at `index` copy-on-write, returning the old item
+    /// (`None` out of bounds: nothing changes). A uniquely held flat
+    /// vector swaps the slot in place, keeping its identity like
+    /// [`assoc_unique`](Self::assoc_unique) (no other handle can see the
+    /// old version); anything else takes [`set_nth_mut`](Self::set_nth_mut).
+    #[inline]
+    pub fn replace_nth_mut(&mut self, index: usize, v: Value) -> Option<Value> {
+        let v = match Arc::get_mut(&mut self.0) {
+            Some(data) => match swap_flat(&mut data.inner, index, v) {
+                Ok(old) => return Some(old),
+                Err(v) => v,
+            },
+            None => v,
+        };
+        let old = self.get(index)?;
+        self.set_nth_mut(index, v);
+        Some(old)
     }
 
     /// Replace the item at `index` in place (`false` when out of bounds).
@@ -1893,6 +1957,22 @@ impl Vector {
         }
     }
 
+    /// The item at `index` as an `Int` (`None` past the end or
+    /// for a non-`Int` item): the clone-free read for
+    /// integer-scanning callers.
+    #[inline]
+    #[must_use]
+    pub fn get_int(&self, index: usize) -> Option<i64> {
+        match &self.0.inner {
+            VectorInner::Generic(t) => match t.get(index)? {
+                Value::Int(n) => Some(*n),
+                _ => None,
+            },
+            VectorInner::Ints(t) => t.get(index).copied(),
+            _ => None,
+        }
+    }
+
     /// The items from `index` to the end of its 32-item chunk (the
     /// JVM `ChunkedSeq` chunk; empty past the end): borrowed from
     /// generic storage, boxed from typed.
@@ -1999,6 +2079,12 @@ impl Vector {
     #[must_use]
     pub fn id(&self) -> u64 {
         self.0.id
+    }
+
+    /// Whether this handle is the only one (no clone shares it).
+    #[must_use]
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.0) == 1 && Arc::weak_count(&self.0) == 0
     }
 }
 
@@ -2113,6 +2199,34 @@ fn push_inner(inner: &mut VectorInner, v: Value) -> Option<crate::trie::Packed<V
             Some(g)
         }
     }
+}
+
+/// [`Vector::replace_nth_mut`]'s in-place swap on flat storage of the
+/// item's own kind: the old item, or `v` back (nothing changed).
+#[inline(always)]
+fn swap_flat(inner: &mut VectorInner, index: usize, v: Value) -> Result<Value, Value> {
+    let slot = match (inner, &v) {
+        (VectorInner::Doubles(p), Value::Double(d)) => {
+            let d = *d;
+            p.unique_flat_mut()
+                .and_then(|xs| xs.get_mut(index))
+                .map(|x| Value::Double(std::mem::replace(x, d)))
+        }
+        (VectorInner::Ints(p), Value::Int(n)) => {
+            let n = *n;
+            p.unique_flat_mut()
+                .and_then(|xs| xs.get_mut(index))
+                .map(|x| Value::Int(std::mem::replace(x, n)))
+        }
+        (VectorInner::Generic(p), _) => {
+            return match p.unique_flat_mut().and_then(|xs| xs.get_mut(index)) {
+                Some(x) => Ok(std::mem::replace(x, v)),
+                None => Err(v),
+            };
+        }
+        _ => None,
+    };
+    slot.ok_or(v)
 }
 
 fn set_inner(
@@ -2926,6 +3040,28 @@ impl Map {
         }
     }
 
+    /// The `i`th entry in iteration order, read without a walk:
+    /// shaped maps by position, sorted maps through their key order.
+    /// `None` past the end and for plain hash tries (see
+    /// [`Map::indexed`]).
+    #[must_use]
+    pub fn entry_at(&self, i: usize) -> Option<(&Value, &Value)> {
+        match (&self.0.small, &self.0.keys) {
+            (Some(small), _) => small.shape.keys.get(i).zip(small.vals.get(i)),
+            (None, Some(keys)) => keys
+                .get(i)
+                .zip(keys.get(i).and_then(|k| self.trie().get(k))),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether [`Map::entry_at`] reads every entry (shaped and sorted
+    /// maps; plain hash tries iterate only).
+    #[must_use]
+    pub fn indexed(&self) -> bool {
+        self.0.small.is_some() || self.0.keys.is_some()
+    }
+
     /// The metadata map, if any.
     #[must_use]
     pub fn meta(&self) -> Option<&Map> {
@@ -3191,7 +3327,7 @@ impl Set {
     pub fn insert_sorted_at(mut self, pos: usize, v: Value) -> Self {
         let data = Arc::make_mut(&mut self.0);
         match &mut data.storage {
-            SetStorage::Small(items) if items.len() < SMALL_SET_MAX => {
+            SetStorage::Small(items) if items.len() < SORTED_SMALL_SET_MAX => {
                 items.insert(pos, v);
             }
             SetStorage::Small(items) => {
@@ -3199,16 +3335,31 @@ impl Set {
                 all.insert(pos, v);
                 data.storage = SetStorage::large_from_vec(all);
             }
+            SetStorage::Large(ls) => ls.insert_sorted_at(pos, v),
+        }
+        data.id = next_set_id();
+        self
+    }
+
+    /// Remove sorted position `r` and insert `v` at post-removal `p`
+    /// (the fused `(conj (disj s k) v)`): small sets shuffle once in
+    /// place (a pure overwrite when `p == r`); large sets remove
+    /// then insert.
+    #[must_use]
+    pub fn replace_sorted_at(mut self, r: usize, p: usize, v: Value) -> Self {
+        let data = Arc::make_mut(&mut self.0);
+        match &mut data.storage {
+            SetStorage::Small(items) => {
+                if p <= r {
+                    items[p..=r].rotate_right(1);
+                } else {
+                    items[r..=p].rotate_left(1);
+                }
+                items[p] = v;
+            }
             SetStorage::Large(ls) => {
-                let start = ls.head;
-                let mut members = Vec::with_capacity(ls.members.len() - start + 1);
-                members.extend(ls.members.iter_from(start).take(pos).cloned());
-                members.push(Some(v.clone()));
-                members.extend(ls.members.iter_from(start + pos).cloned());
-                ls.members = Arc::new(SetSlots::from_vec(members));
-                ls.inner.insert_mut(v, 0);
-                ls.holes = 0;
-                ls.head = 0;
+                ls.remove_sorted_at(r);
+                ls.insert_sorted_at(p, v);
             }
         }
         data.id = next_set_id();
@@ -3235,7 +3386,12 @@ impl Set {
     /// and the sort order.
     #[must_use]
     pub fn with_ordered_members(self, members: Vec<Value>) -> Self {
-        let storage = if members.len() <= SMALL_SET_MAX {
+        let small_max = if self.0.sort.is_some() {
+            SORTED_SMALL_SET_MAX
+        } else {
+            SMALL_SET_MAX
+        };
+        let storage = if members.len() <= small_max {
             SetStorage::Small(members)
         } else {
             SetStorage::large_from_vec(members)
@@ -3425,6 +3581,18 @@ impl LargeSet {
         if self.holes * 2 > members.len() {
             self.compact(false);
         }
+    }
+
+    fn insert_sorted_at(&mut self, pos: usize, v: Value) {
+        let start = self.head;
+        let mut members = Vec::with_capacity(self.members.len() - start + 1);
+        members.extend(self.members.iter_from(start).take(pos).cloned());
+        members.push(Some(v.clone()));
+        members.extend(self.members.iter_from(start + pos).cloned());
+        self.members = Arc::new(SetSlots::from_vec(members));
+        self.inner.insert_mut(v, 0);
+        self.holes = 0;
+        self.head = 0;
     }
 
     fn remove_sorted_at(&mut self, pos: usize) {
@@ -3684,6 +3852,10 @@ fn seq_ext_meta(e: &Arc<dyn ExtensionValue>) -> Option<&Map> {
             any.downcast_ref::<crate::SplitVecValue>()
                 .and_then(crate::SplitVecValue::meta)
         })
+        .or_else(|| {
+            any.downcast_ref::<crate::QueueValue>()
+                .and_then(crate::QueueValue::meta)
+        })
 }
 
 /// Rebuild a sequence extension value with new metadata (`None`
@@ -3711,6 +3883,7 @@ fn seq_ext_with_meta(
     retag!(crate::ValSeqValue);
     retag!(crate::SubVectorValue);
     retag!(crate::SplitVecValue);
+    retag!(crate::QueueValue);
     None
 }
 
@@ -3953,16 +4126,47 @@ fn list_vector_eq(a: &List, b: &Vector) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x == &y)
 }
 
-/// At least one side is sequential (`seq_items`).
+/// At least one side is sequential (`seq_items`), tested without
+/// collecting either.
 fn either_seq(a: &Value, b: &Value) -> bool {
-    seq_items(a).is_some() || seq_items(b).is_some()
+    is_seq_items(a) || is_seq_items(b)
 }
 
 fn seq_items_eq(a: &Value, b: &Value) -> bool {
+    if let Some(eq) = window_eq(a, b) {
+        return eq;
+    }
     match (seq_items(a), seq_items(b)) {
         (Some(x), Some(y)) => x == y,
         _ => false,
     }
+}
+
+/// A vector or subvector as its backing vector and window.
+fn vector_window(v: &Value) -> Option<(&Vector, usize, usize)> {
+    match v {
+        Value::Vector(v) => Some((v, 0, v.len())),
+        Value::Extension(e) => e
+            .as_any()
+            .downcast_ref::<crate::SubVectorValue>()
+            .map(|w| (w.vec(), w.start(), w.end())),
+        _ => None,
+    }
+}
+
+/// Subvector equality against a vector or another subvector: the
+/// counts first, then the items in place (flat long windows as
+/// slices), where [`seq_items`] would collect both sides.
+fn window_eq(a: &Value, b: &Value) -> Option<bool> {
+    let ((x, xs, xe), (y, ys, ye)) = (vector_window(a)?, vector_window(b)?);
+    let n = xe - xs;
+    if n != ye - ys {
+        return Some(false);
+    }
+    if let (Some(x), Some(y)) = (x.as_flat_ints(), y.as_flat_ints()) {
+        return Some(x[xs..xe] == y[ys..ye]);
+    }
+    Some(x.iter_from(xs).take(n).eq(y.iter_from(ys).take(n)))
 }
 
 /// Maps, sets, reader forms, and identity values. Chained so each
@@ -4400,6 +4604,12 @@ fn hash_extension<H: Hasher>(e: &Arc<dyn ExtensionValue>, state: &mut H) {
         for item in sv.iter() {
             item.hash(state);
         }
+    } else if let Some(q) = e.as_any().downcast_ref::<crate::QueueValue>() {
+        state.write_u8(8);
+        q.len().hash(state);
+        for item in q.iter() {
+            item.hash(state);
+        }
     } else if let Some(sp) = e.as_any().downcast_ref::<crate::SplitVecValue>() {
         state.write_u8(8);
         sp.len().hash(state);
@@ -4640,6 +4850,25 @@ fn set_coll_equiv(s: &Set, x: &Value) -> bool {
 }
 
 /// Port of Java `.equals` (`Util.equals` + the collection
+/// Whether [`seq_items`] answers `v` (the same kinds, uncollected).
+fn is_seq_items(v: &Value) -> bool {
+    match v {
+        Value::List(_) | Value::Vector(_) | Value::MapEntry { .. } | Value::PrimitiveVector(_) => {
+            true
+        }
+        Value::Extension(e) => {
+            let any = e.as_any();
+            any.is::<crate::RealizedSeq>()
+                || any.is::<crate::RangeValue>()
+                || any.is::<crate::RepeatValue>()
+                || any.is::<crate::SubVectorValue>()
+                || any.is::<crate::SplitVecValue>()
+                || any.is::<crate::QueueValue>()
+        }
+        _ => false,
+    }
+}
+
 /// Sequential items for equality: lists, vectors, and realized
 /// seqs (anything else — maps, sets, pending seqs — is not
 /// sequential here).
@@ -4674,6 +4903,9 @@ fn seq_items(v: &Value) -> Option<Vec<Value>> {
             }
             if let Some(sp) = e.as_any().downcast_ref::<crate::SplitVecValue>() {
                 return Some(sp.items());
+            }
+            if let Some(q) = e.as_any().downcast_ref::<crate::QueueValue>() {
+                return Some(q.items());
             }
             None
         }
@@ -4790,6 +5022,93 @@ mod tests {
         new_map, new_set, plain_equals,
     };
     use crate::{HostDef, HostInst, HostKind, HostVal, Keyword, Symbol, Vector};
+
+    #[test]
+    fn subvector_windows_compare_in_place() {
+        use crate::{List, SubVectorValue};
+        use std::sync::Arc;
+        let int = Value::Int;
+        let win =
+            |v: &Vector, a, b| Value::Extension(Arc::new(SubVectorValue::new(v.clone(), a, b)));
+        let longs = Vector::from_vec(vec![int(1), int(2), int(3), int(2), int(3)]);
+        let mixed = Vector::from_vec(vec![
+            int(9),
+            Value::Str("x".into()),
+            int(2),
+            Value::Str("x".into()),
+        ]);
+        let vec_of = |xs: Vec<Value>| Value::Vector(Vector::from_vec(xs));
+        // Flat long windows: against each other and a vector.
+        assert_eq!(win(&longs, 1, 3), win(&longs, 3, 5));
+        assert_eq!(win(&longs, 1, 3), vec_of(vec![int(2), int(3)]));
+        assert_ne!(win(&longs, 0, 2), win(&longs, 1, 3));
+        assert_ne!(win(&longs, 1, 3), win(&longs, 1, 4), "counts differ");
+        // Boxed windows walk the items.
+        assert_eq!(win(&mixed, 1, 2), win(&mixed, 3, 4));
+        assert_eq!(
+            win(&mixed, 2, 4),
+            vec_of(vec![int(2), Value::Str("x".into())])
+        );
+        assert_ne!(win(&mixed, 0, 2), win(&mixed, 2, 4));
+        // Other sequential kinds still compare by items.
+        let list = Value::List(List::from_vec(vec![int(2), int(3)]));
+        assert_eq!(win(&longs, 1, 3), list);
+        assert_eq!(list, win(&longs, 3, 5));
+        assert_eq!(vec_of(vec![int(1), int(2)]), win(&longs, 0, 2));
+        assert_ne!(win(&longs, 1, 3), Value::Nil);
+        assert_ne!(Value::Nil, win(&longs, 1, 3));
+    }
+
+    #[test]
+    fn replace_nth_mut_swaps_unique_flat_items() {
+        let mut d = super::Vector::from_doubles(vec![1.0, 2.0]);
+        let id = d.id();
+        assert_eq!(
+            d.replace_nth_mut(1, Value::Double(5.0)),
+            Some(Value::Double(2.0))
+        );
+        assert_eq!(d.id(), id, "an in-place swap keeps the identity");
+        assert_eq!(
+            d.replace_nth_mut(9, Value::Double(0.0)),
+            None,
+            "past the end"
+        );
+        // Another kind retypes the storage on the general path.
+        assert_eq!(
+            d.replace_nth_mut(0, Value::Int(3)),
+            Some(Value::Double(1.0))
+        );
+        assert_eq!(
+            (d.get(0), d.get(1)),
+            (Some(Value::Int(3)), Some(Value::Double(5.0)))
+        );
+        let mut i = super::Vector::from_ints(vec![1, 2]);
+        assert_eq!(i.replace_nth_mut(0, Value::Int(7)), Some(Value::Int(1)));
+        // A shared vector copies: the other handle keeps the old item.
+        let shared = i.clone();
+        assert_eq!(i.replace_nth_mut(1, Value::Int(9)), Some(Value::Int(2)));
+        assert_eq!(
+            (shared.get(1), i.get(1)),
+            (Some(Value::Int(2)), Some(Value::Int(9)))
+        );
+        let mut g = super::Vector::from_vec(vec![Value::Nil, Value::Int(1)]);
+        assert_eq!(g.replace_nth_mut(0, Value::Bool(true)), Some(Value::Nil));
+        assert_eq!(g.replace_nth_mut(2, Value::Nil), None, "past the end");
+        assert_eq!(g.get(0), Some(Value::Bool(true)));
+    }
+
+    #[test]
+    fn vector_get_int_reads_int_packs_only() {
+        assert_eq!(super::Vector::from_ints(vec![1, 2]).get_int(1), Some(2));
+        assert_eq!(super::Vector::from_doubles(vec![1.0]).get_int(0), None);
+        assert_eq!(super::Vector::from_chars(vec!['a']).get_int(0), None);
+        // Generic storage reads `Int` items only, and nothing past the end.
+        let mixed = super::Vector::from_vec(vec![Value::Int(3), Value::Nil]);
+        assert_eq!(
+            (mixed.get_int(0), mixed.get_int(1), mixed.get_int(2)),
+            (Some(3), None, None)
+        );
+    }
 
     #[test]
     fn vector_iter_nth_skips_flat_and_trie_vectors() {
@@ -5642,6 +5961,22 @@ mod tests {
             (small.sorted_len(), small.sorted_key(1)),
             (2, Some(&Value::Int(2)))
         );
+    }
+
+    #[test]
+    fn large_sorted_set_compacts_front_removals() {
+        let n = super::SORTED_SMALL_SET_MAX + 1;
+        let mut set = super::new_set()
+            .with_sort(Some(super::SortSpec::Natural))
+            .with_ordered_members((0..n as i64).map(Value::Int).collect());
+        let original = set.clone();
+        let removed = n / 2 + 1;
+        for _ in 0..removed {
+            set = set.without_sorted_at(0);
+        }
+        assert_eq!(original.size(), n);
+        assert_eq!(set.size(), n - removed);
+        assert_eq!(set.sorted_member(0), Some(&Value::Int(removed as i64)));
     }
 
     #[test]
@@ -6826,8 +7161,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_assoc_copies_shared_rows() {
+        let row = Vector::from_flat_doubles(vec![1.0, 2.0]);
+        let row_id = row.id();
+        let mut matrix = Vector::from_vec(vec![Value::Vector(row)]);
+        let matrix_id = matrix.id();
+        assert!(matrix.assoc_nested_unique(0, 1, &mut Value::Double(3.0)));
+        assert_ne!(matrix.id(), matrix_id);
+        let row = matrix.get(0).expect("first row");
+        assert!(matches!(&row, Value::Vector(v) if v.id() != row_id));
+        assert_eq!(
+            row,
+            Value::Vector(Vector::from_flat_doubles(vec![1.0, 3.0]))
+        );
+
+        // The extracted row pins the matrix's row: the update copies
+        // just it into place, leaving the pin behind.
+        let mut new = Value::Double(4.0);
+        assert!(matrix.assoc_nested_unique(0, 1, &mut new));
+        assert_eq!(new, Value::Double(4.0));
+        assert_eq!(
+            matrix.get(0),
+            Some(Value::Vector(Vector::from_flat_doubles(vec![1.0, 4.0])))
+        );
+        assert_eq!(
+            row,
+            Value::Vector(Vector::from_flat_doubles(vec![1.0, 3.0]))
+        );
+        assert!(!matrix.assoc_nested_unique(0, 99, &mut new));
+        assert!(!matrix.assoc_nested_unique(1, 0, &mut new));
+        assert!(!matrix.clone().assoc_nested_unique(0, 0, &mut new));
+        assert!(!Vector::from_flat_doubles(vec![1.0]).assoc_nested_unique(0, 0, &mut new));
+    }
+
+    #[test]
     fn small_and_large_set_storage_paths_271() {
-        use super::{PackedStrings, Set, SortSpec, Vector};
+        use super::{
+            PackedStrings, SMALL_SET_MAX, SORTED_SMALL_SET_MAX, Set, SetStorage, SortSpec, Vector,
+        };
         // Small set: from_items_checked, insert, dup insert, get, contains, without, iter
         let s = Set::from_items_checked(vec![Value::Int(1), Value::Int(2)]).unwrap();
         assert_eq!(s.size(), 2);
@@ -6844,29 +7215,48 @@ mod tests {
         assert!(Set::from_items_checked(vec![Value::Int(1), Value::Int(1)]).is_err());
 
         // Promotion > SMALL_SET_MAX via insert and via from_items_checked
+        let limit = SMALL_SET_MAX as i64;
         let mut big = new_set();
-        for i in 0..10 {
+        for i in 0..limit {
             big = big.insert(Value::Int(i));
         }
-        assert_eq!(big.size(), 10);
-        assert_eq!(big.get(&Value::Int(9)), Some(&Value::Int(9)));
-        assert_eq!(big.iter().count(), 10);
+        assert!(matches!(big.0.storage, SetStorage::Small(_)));
+        big = big.insert(Value::Int(limit));
+        assert!(matches!(big.0.storage, SetStorage::Large(_)));
+        assert_eq!(big.size(), SMALL_SET_MAX + 1);
+        assert_eq!(big.get(&Value::Int(limit)), Some(&Value::Int(limit)));
+        assert_eq!(
+            big.iter().cloned().collect::<Vec<_>>(),
+            (0..=limit).map(Value::Int).collect::<Vec<_>>()
+        );
         assert_eq!(big.clone().without(&Value::Int(99)).id(), big.id());
         let mut shrunk = big.clone();
-        for i in 0..7 {
+        for i in 0..(limit - 2) {
             shrunk = shrunk.without(&Value::Int(i));
         }
         assert_eq!(shrunk.size(), 3);
-        let big2 = Set::from_items_checked((0..10).map(Value::Int).collect()).unwrap();
+        let big2 = Set::from_items_checked((0..=limit).map(Value::Int).collect()).unwrap();
+        assert!(matches!(big2.0.storage, SetStorage::Large(_)));
         assert_eq!(big, big2);
 
-        // Small & promoted sorted sets
+        // Small & promoted sorted sets: sorted sets stay flat up to
+        // SORTED_SMALL_SET_MAX (#277), promote past it, and insert into
+        // the promoted storage after.
+        let n = SORTED_SMALL_SET_MAX + 8;
         let mut ss = new_set().with_sort(Some(SortSpec::Natural));
-        for i in 0..10 {
+        for i in 0..n {
             ss = ss.insert_sorted_at(i, Value::Int(i as i64));
+            let flat = matches!(ss.0.storage, SetStorage::Small(_));
+            assert_eq!(flat, i < SORTED_SMALL_SET_MAX, "size {}", i + 1);
         }
-        assert_eq!(ss.sorted_len(), 10);
+        assert_eq!(ss.sorted_len(), n);
         assert_eq!(ss.sorted_member(0), Some(&Value::Int(0)));
+        assert_eq!(ss.sorted_member(n - 1), Some(&Value::Int((n - 1) as i64)));
+        let rebuilt = new_set()
+            .with_sort(Some(SortSpec::Natural))
+            .with_ordered_members((0..n).map(|i| Value::Int(i as i64)).collect());
+        assert!(matches!(rebuilt.0.storage, SetStorage::Large(_)));
+        assert_eq!(rebuilt, ss);
         let ss_sm = new_set()
             .with_sort(Some(SortSpec::Natural))
             .with_ordered_members(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
@@ -6879,7 +7269,7 @@ mod tests {
             ss_lg = ss_lg.without(&Value::Int(i));
         }
         ss_lg = ss_lg.without(&Value::Int(8));
-        assert_eq!(ss_lg.sorted_len(), 2);
+        assert_eq!(ss_lg.sorted_len(), n - 8);
         let ss_rebuilt = new_set().with_ordered_members((0..10).map(Value::Int).collect());
         assert_eq!(ss_rebuilt.size(), 10);
 

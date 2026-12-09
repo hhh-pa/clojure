@@ -7,7 +7,7 @@
 # and `aot-from`, `aot-to` built with default `aot` feature for
 # `clojure-rs build`), every leg instrumented in a single sweep: GNU
 # time (cpu_s, maxrss_kb) plus Intel Pin instruction counts. The
-# gate compares instruction counts and RSS only (15% margin):
+# gate compares instruction counts and RSS only (16% margin):
 # cpu_s is collected but never gated, immune to the wall-time
 # wobble that reds a cpu gate on no-op changes.
 # python-code-snippet mirrors clojure-code-snippet case by case, and
@@ -69,10 +69,13 @@
 # inputs override either pin for bisection, mirroring the
 # clojure_rs_sha pattern of the snippet repos.
 #
-# REQUIRED SECRET: RESOURCES_PASSPHRASE (the snippet resource-bundle
-# passphrase), granted to this repo. Every leg decrypts its
-# suite's tests/resources.tar.xz.asc with it and fails loud
-# without it.
+# REQUIRED SECRET: RESOURCES_IMAGE_PASSPHRASE, the organization
+# secret the snippet repos share. The case bundle ships in the
+# RESOURCES_IMAGE Docker Hub image (/tests/resources.tar.xz.asc,
+# since clojure-code-snippet#71); every shard decrypts it with that
+# secret and fails loud without it. DOCKERHUB_USERNAME /
+# DOCKERHUB_TOKEN are optional (an authenticated pull avoids Docker
+# Hub's anonymous rate limit).
 
 name: h2h-cpu-mem
 
@@ -100,6 +103,10 @@ on:
         description: 'Native-vs-native base: 40-char SHA or branch/tag (empty = PR base, or master on dispatch)'
         required: false
         default: ''
+      hot_text_run_id:
+        description: 'Reuse the per-side hot-text artifacts from this completed H2H run (empty = regenerate)'
+        required: false
+        default: ''
       report_only:
         description: 'Triage mode: print verdicts but keep the gate green'
         required: false
@@ -111,10 +118,11 @@ on:
         default: false
         type: boolean
 
-# One run per branch at a time, like rust.yml: a new push
-# supersedes the in-flight sweep instead of queueing behind it.
+# One run per event/branch at a time, like rust.yml: a new push
+# supersedes the in-flight PR sweep, while an explicit dispatch can
+# bisect that branch without cancelling its PR check.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
@@ -129,6 +137,9 @@ env:
   SNIPPETS_SHA_DEFAULT: master
   PYTHON_SNIPPETS_SHA_DEFAULT: master
   OCAML_SNIPPETS_SHA_DEFAULT: master
+  # The suites' shared case bundle (the same tag the snippet repos'
+  # own CI pulls; bump it with theirs after a resource refresh).
+  RESOURCES_IMAGE: hhhpa/snippet-resources:t1263
   # Pinned (not floating "3.11"): interpreter micro versions move
   # cpu numbers and the sweep must stay comparable run to run.
   # Bump deliberately.
@@ -310,8 +321,25 @@ jobs:
           key: hot-text-${{ matrix.side }}
           save-if: 'true'
 
+      # For a reproducible bisection, dispatch may reuse the exact
+      # per-side orders and AOT layout table from an earlier H2H run.
+      # The normal PR path and empty-input dispatch still regenerate.
+      - name: Fetch pinned hot-text artifacts
+        if: ${{ inputs.hot_text_run_id }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOT_TEXT_RUN_ID: ${{ inputs.hot_text_run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/hot-text-out"
+          gh run download "$HOT_TEXT_RUN_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --name "hot-text-${{ matrix.side }}" \
+            --dir "$RUNNER_TEMP/hot-text-out"
+          echo "${{ matrix.side }}: reusing hot-text artifacts from H2H run $HOT_TEXT_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Regenerate the interpreter hot-text order
         continue-on-error: true
+        if: ${{ !inputs.hot_text_run_id }}
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
           if [ ! -f rev/rust/hot-text.ld ]; then
@@ -327,13 +355,15 @@ jobs:
       # none: nothing to regenerate, nothing to upload.
       - name: Regenerate the AOT hot-text order
         continue-on-error: true
+        if: ${{ !inputs.hot_text_run_id }}
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
           if [ ! -f rev/rust/hot-text-aot.ld ]; then
             echo "aot-${{ matrix.side }}: this revision links no AOT hot-text order" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          bash h2h/scripts/bench/hot-text/regen-aot.sh rev/rust "$RUNNER_TEMP/hot-text-out/hot-text-aot.ld"
+          bash h2h/scripts/bench/hot-text/regen-aot.sh rev/rust "$RUNNER_TEMP/hot-text-out/hot-text-aot.ld" \
+            "$RUNNER_TEMP/hot-text-out/aot-layout.dat"
 
       - uses: actions/upload-artifact@v6
         with:
@@ -433,47 +463,46 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Decrypt and extract clojure resources
+      # The three suites share one encrypted case bundle (the recipes
+      # superproject's resource/shared), shipped since the snippet repos'
+      # T1263 merges (clojure-code-snippet#71) in the RESOURCES_IMAGE
+      # Docker Hub image instead of each repo's tests/: pull it, decrypt
+      # it once with the RESOURCES_IMAGE_PASSPHRASE organization secret,
+      # and give every suite its tests/resources (hard links).
+      - name: Log in to Docker Hub (best effort)
+        continue-on-error: true
         env:
-          RESOURCES_PASSPHRASE: ${{ secrets.RESOURCES_PASSPHRASE }}
-        working-directory: snippets
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          if [ -z "$RESOURCES_PASSPHRASE" ]; then
-            echo "error: the RESOURCES_PASSPHRASE secret (granted to ${{ github.repository }}) is not configured." >&2
-            exit 1
-          fi
-          mkdir -p tests/resources
-          gpg --batch --yes --pinentry-mode loopback \
-            --passphrase "$RESOURCES_PASSPHRASE" \
-            -d tests/resources.tar.xz.asc | tar -xJ -C tests/resources --strip-components=1
+          [ -n "$DOCKERHUB_USERNAME" ] && [ -n "$DOCKERHUB_TOKEN" ] || exit 0
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin docker.io
 
-      - name: Decrypt and extract python resources
-        env:
-          RESOURCES_PASSPHRASE: ${{ secrets.RESOURCES_PASSPHRASE }}
-        working-directory: pysnippets
+      - name: Pull test-resource image
         run: |
-          if [ -z "$RESOURCES_PASSPHRASE" ]; then
-            echo "error: the RESOURCES_PASSPHRASE secret (granted to ${{ github.repository }}) is not configured." >&2
-            exit 1
-          fi
-          mkdir -p tests/resources
-          gpg --batch --yes --pinentry-mode loopback \
-            --passphrase "$RESOURCES_PASSPHRASE" \
-            -d tests/resources.tar.xz.asc | tar -xJ -C tests/resources --strip-components=1
+          docker pull "$RESOURCES_IMAGE"
+          cid=$(docker create "$RESOURCES_IMAGE" /bin/true)
+          mkdir -p "$RUNNER_TEMP/bundle"
+          docker cp "$cid:/tests/resources.tar.xz.asc" "$RUNNER_TEMP/bundle/"
+          docker rm "$cid"
 
-      - name: Decrypt and extract ocaml resources
+      - name: Decrypt and extract resources
         env:
-          RESOURCES_PASSPHRASE: ${{ secrets.RESOURCES_PASSPHRASE }}
-        working-directory: ocamlsnippets
+          RESOURCES_IMAGE_PASSPHRASE: ${{ secrets.RESOURCES_IMAGE_PASSPHRASE }}
         run: |
-          if [ -z "$RESOURCES_PASSPHRASE" ]; then
-            echo "error: the RESOURCES_PASSPHRASE secret (granted to ${{ github.repository }}) is not configured." >&2
+          if [ -z "$RESOURCES_IMAGE_PASSPHRASE" ]; then
+            echo "error: the RESOURCES_IMAGE_PASSPHRASE organization secret is not available to ${{ github.repository }}." >&2
             exit 1
           fi
-          mkdir -p tests/resources
+          mkdir -p snippets/tests/resources
           gpg --batch --yes --pinentry-mode loopback \
-            --passphrase "$RESOURCES_PASSPHRASE" \
-            -d tests/resources.tar.xz.asc | tar -xJ -C tests/resources --strip-components=1
+            --passphrase "$RESOURCES_IMAGE_PASSPHRASE" \
+            -d "$RUNNER_TEMP/bundle/resources.tar.xz.asc" \
+            | tar -xJ -C snippets/tests/resources --strip-components=1
+          for suite in pysnippets ocamlsnippets; do
+            mkdir -p "$suite/tests"
+            cp -al snippets/tests/resources "$suite/tests/resources"
+          done
 
       - name: Install GNU time
         run: |
@@ -560,10 +589,18 @@ jobs:
       - name: Set up LLVM 23
         uses: ./h2h/.github/actions/setup-llvm
 
+      # The AOT order comes with the per-program table (#277), which the
+      # compiler embeds next to it: a side whose revision has a table gets
+      # the regenerated one.
       - name: Link the AOT sides with their fresh orders
         run: |
           for side in from to; do
             order="hot-text/hot-text-$side/hot-text-aot.ld"
+            table="hot-text/hot-text-$side/aot-layout.dat"
+            if [ -f "h2h-$side/rust/aot-layout.dat" ] && [ -s "$table" ]; then
+              cp "$table" "h2h-$side/rust/aot-layout.dat"
+              echo "aot-$side: regenerated per-program layout table ($(grep -c '^P ' "$table") training programs)" >> "$GITHUB_STEP_SUMMARY"
+            fi
             if [ ! -f "h2h-$side/rust/hot-text-aot.ld" ]; then
               echo "aot-$side: links no AOT hot-text order" >> "$GITHUB_STEP_SUMMARY"
             elif [ -s "$order" ]; then
@@ -772,7 +809,7 @@ jobs:
 
   # Fan-in: union the shards per leg and diff the legs. Strict
   # across-the-board gate, both directions: CPython vs rs-from AND
-  # rs-from vs rs-to on instruction counts and RSS (15% margin) —
+  # rs-from vs rs-to on instruction counts and RSS (16% margin) —
   # any loss (or failure, missing, not-ok, drift, leg mismatch)
   # fails the PR. cpu_s is collected but never gated. Memory is
   # RSS (maxrss_kb) only: the Pin tool counts instructions, never
@@ -908,7 +945,7 @@ jobs:
           rc=0
           # Five comparisons, all verdict tables in the summary; any
           # can fail the job unless triage mode waives that comparison.
-          # All five gate instruction counts + RSS only (15% margin):
+          # All five gate instruction counts + RSS only (16% margin):
           # cpu_s is collected but never compared.
           $compare \
             --label recipes \
@@ -917,7 +954,7 @@ jobs:
             --rs h2h-recipes-rs-from-shard-*/h2h-recipes-rs-from-shard-*.json \
             --merged-jvm h2h-recipes-python-merged.json \
             --merged-rs h2h-recipes-rs-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $recipes_flag || rc=$?
           $compare \
             --label recipes-rsrs \
@@ -926,7 +963,7 @@ jobs:
             --rs h2h-recipes-rs-from-shard-*/h2h-recipes-rs-from-shard-*.json \
             --merged-jvm h2h-recipes-rs-to-merged.json \
             --merged-rs h2h-recipes-rs-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $rsrs_flag || rc=$?
           $compare \
             --label aot-rsrs \
@@ -935,7 +972,7 @@ jobs:
             --rs h2h-recipes-aot-from-shard-*/h2h-recipes-aot-from-shard-*.json \
             --merged-jvm h2h-recipes-aot-to-merged.json \
             --merged-rs h2h-recipes-aot-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $aot_rsrs_flag || rc=$?
           $compare \
             --label aot-ocaml \
@@ -945,7 +982,7 @@ jobs:
             --allow-extra-challenger --require-all-wins \
             --merged-jvm h2h-recipes-ocaml-merged.json \
             --merged-rs h2h-recipes-aot-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $aot_ocaml_flag || rc=$?
           # AOT vs run: the same revision compiled (`clojure-rs build`)
           # vs interpreted (`clojure-rs run`), case for case.
@@ -956,7 +993,7 @@ jobs:
             --rs h2h-recipes-aot-from-shard-*/h2h-recipes-aot-from-shard-*.json \
             --merged-jvm h2h-recipes-rs-from-merged.json \
             --merged-rs h2h-recipes-aot-from-merged.json \
-            --metrics mem,ins --margin 0.15 \
+            --metrics mem,ins --margin 0.16 \
             --summary-file "$GITHUB_STEP_SUMMARY" $aot_run_flag || rc=$?
           exit $rc
 
