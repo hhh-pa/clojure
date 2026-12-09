@@ -18,9 +18,9 @@
 //! in-place fallback for capacity growth.
 
 use clj_eval::aot_scalar::{
-    Calc, Cast, Cmp, Cond, Ctl, Effect, ExitVal, FpCalc, IExpr, Inner, IntOp1, IntOp2, IntTest1,
-    IntTest2, K, Leaf, Loc, MATH_BINARY, MATH_UNARY, MathOp1, MathOp2, Node, ScalarAst, Stmt,
-    compile_aot_expr, compile_aot_loop,
+    Calc, Cast, Cmp, Cond, Ctl, Effect, ExitVal, FpCalc, IExpr, IndexRead, Inner, IntOp1, IntOp2,
+    IntTest1, IntTest2, K, Leaf, Loc, MATH_BINARY, MATH_UNARY, MathOp1, MathOp2, Node, ScalarAst,
+    Stmt, compile_aot_expr, compile_aot_loop,
 };
 use clj_eval::expr::{Expr, Pattern};
 use clj_value::{Value, Var};
@@ -96,6 +96,7 @@ struct AstScan {
     mutated: Vec<Loc>,
     mutated_grow: Vec<Loc>,
     read_nth: Vec<Loc>,
+    read_aget: Vec<Loc>,
     read_count: Vec<Loc>,
     all_locs: Vec<Loc>,
     has_effects: bool,
@@ -256,9 +257,12 @@ impl AstScan {
                 self.record_coll(*loc, false, false);
                 Self::push_unique(&mut self.read_count, *loc);
             }
-            Calc::Index(loc, a, _) => {
+            Calc::Index(loc, a, read) => {
                 self.record_coll(*loc, false, false);
-                Self::push_unique(&mut self.read_nth, *loc);
+                match read {
+                    IndexRead::Nth => Self::push_unique(&mut self.read_nth, *loc),
+                    IndexRead::Aget => Self::push_unique(&mut self.read_aget, *loc),
+                }
                 self.scan_expr(a);
             }
             Calc::Nth2(loc, a, b) => {
@@ -386,12 +390,13 @@ impl<'ctx> Lowerer<'ctx> {
             return Ok(false);
         }
         let (bound, targets) = self.bind_scalar_loop_inits(f, bindings)?;
-        let read_only_nth = !scan.has_effects && !scan.read_nth.is_empty();
+        let read_only_index =
+            !scan.has_effects && (!scan.read_nth.is_empty() || !scan.read_aget.is_empty());
         let allow_fp = scan.has_fp
             || bindings
                 .iter()
                 .zip(&ast.scalar)
-                .any(|((_, init), &is_sc)| is_sc && init_needs_fp(init, read_only_nth));
+                .any(|((_, init), &is_sc)| is_sc && init_needs_fp(init, read_only_index));
         let sc_hdr = self.ctx.append_basic_block(f.func, "sc_hdr");
         let deopt_bb = self.ctx.append_basic_block(f.func, "sc_deopt");
         let boxed_hdr = self.ctx.append_basic_block(f.func, "sc_boxed");
@@ -2109,8 +2114,9 @@ impl<'ctx> Lowerer<'ctx> {
             }
             Calc::Fp(fp) => self.lower_sc_calc_fp(f, s, fp),
             Calc::Count(loc) => Ok(self.lower_sc_count(f, s, *loc)),
-            // The AOT host only emits nth for scalar collection reads.
-            Calc::Index(loc, idx, _) => self.lower_sc_nth(f, s, *loc, idx),
+            // The AOT host emits scalar collection reads, plus `aget`
+            // when the index is a scalar integer.
+            Calc::Index(loc, idx, read) => self.lower_sc_nth(f, s, *loc, idx, *read),
             Calc::Nth2(loc, idx, item) => self.lower_sc_nth2(f, s, *loc, idx, item),
         }
     }
@@ -2773,11 +2779,37 @@ impl<'ctx> Lowerer<'ctx> {
         s: &ScalarSession<'ctx>,
         loc: Loc,
         idx_e: &IExpr,
+        read: IndexRead,
     ) -> Result<(IntValue<'ctx>, IntValue<'ctx>), Unsupported> {
         let (ik, iv) = self.lower_sc_expr(f, s, idx_e)?;
         self.require_int(f, ik, s.deopt_bb);
         let c = &s.colls[s.coll_idx(loc)];
         let c_slot = c.slot;
+        if matches!(read, IndexRead::Aget) {
+            let hit = self
+                .call(
+                    "rt_bc_scalar_aget",
+                    Some(self.i8t),
+                    &[
+                        c_slot.into(),
+                        iv.into(),
+                        s.scratch_k.into(),
+                        s.scratch_v.into(),
+                        self.i8t.const_int(u64::from(s.allow_fp), false).into(),
+                    ],
+                )
+                .expect("hit");
+            let ok = self
+                .builder
+                .build_int_compare(IntPredicate::NE, hit, self.i8t.const_zero(), "hit")
+                .expect("cmp");
+            let ok_bb = self.ctx.append_basic_block(f.func, "sc_aget_ok");
+            self.builder
+                .build_conditional_branch(ok, ok_bb, s.deopt_bb)
+                .expect("br");
+            self.builder.position_at_end(ok_bb);
+            return Ok((self.load_i8(s.scratch_k), self.load_i64(s.scratch_v)));
+        }
         let res_k = self.entry_alloca(f, self.i8t, "nthk");
         let res_v = self.entry_alloca(f, self.i64t, "nthv");
         let ivec_chk_bb = self.ctx.append_basic_block(f.func, "sc_nth_ichk");
@@ -3952,12 +3984,13 @@ struct HofSrc<'ctx> {
     element_kind: IntValue<'ctx>,
 }
 
-fn init_needs_fp(e: &Expr, read_only_nth: bool) -> bool {
+fn init_needs_fp(e: &Expr, read_only_index: bool) -> bool {
     match e {
         Expr::Literal(Value::Double(_)) => true,
         Expr::DirectNative(dc) => {
             let name = dc.var.sym.name();
-            name == "double" || (read_only_nth && matches!(name, "nth" | "first" | "get"))
+            name == "double"
+                || (read_only_index && matches!(name, "nth" | "first" | "get" | "aget"))
         }
         _ => false,
     }

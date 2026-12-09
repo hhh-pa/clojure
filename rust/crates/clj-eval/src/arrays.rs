@@ -821,6 +821,51 @@ pub(crate) fn aget_fast(a: &Array, i: usize) -> Option<Value> {
     (i < store.len()).then(|| store_read(&store, i))
 }
 
+fn scalar_aget(coll: &Value, idx: i64, k_out: &mut u8, v_out: &mut i64, allow_fp: bool) -> bool {
+    let (Value::Array(array), Ok(i)) = (coll, usize::try_from(idx)) else {
+        return false;
+    };
+    let store = array.lock();
+    let pair = match &*store {
+        ArrayStore::Bools(xs) => xs.get(i).map(|&v| (2, i64::from(v))),
+        ArrayStore::Bytes(xs) => xs.get(i).map(|&v| (0, i64::from(v))),
+        ArrayStore::Chars(xs) => xs.get(i).map(|&v| (1, i64::from(u32::from(v)))),
+        ArrayStore::Shorts(xs) => xs.get(i).map(|&v| (0, i64::from(v))),
+        ArrayStore::Ints(xs) => xs.get(i).map(|&v| (0, i64::from(v))),
+        ArrayStore::Longs(xs) => xs.get(i).map(|&v| (0, v)),
+        ArrayStore::Floats(xs) | ArrayStore::Doubles(xs) if allow_fp => {
+            xs.get(i).map(|&v| (3, v.to_bits() as i64))
+        }
+        ArrayStore::Objs(xs) => xs.get(i).and_then(|v| match v {
+            Value::Int(n) => Some((0, *n)),
+            Value::Char(c) => Some((1, i64::from(u32::from(*c)))),
+            Value::Bool(b) => Some((2, i64::from(*b))),
+            Value::Double(d) if allow_fp => Some((3, d.to_bits() as i64)),
+            _ => None,
+        }),
+        ArrayStore::Floats(_) | ArrayStore::Doubles(_) | ArrayStore::Arrays(_) => None,
+    };
+    let Some((kind, value)) = pair else {
+        return false;
+    };
+    *k_out = kind;
+    *v_out = value;
+    true
+}
+
+/// AOT scalar-array read entrypoint (`1` on a scalar hit, writing `k_out`
+/// and `v_out`; otherwise the caller takes the native path).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_bc_scalar_aget(
+    coll: &Value,
+    idx: i64,
+    k_out: &mut u8,
+    v_out: &mut i64,
+    allow_fp: u8,
+) -> i8 {
+    i8::from(scalar_aget(coll, idx, k_out, v_out, allow_fp != 0))
+}
+
 /// The common `aset` stores (#271: the inline op): an in-bounds long,
 /// int (in range), double, boolean or char slot taking its own value
 /// type, stored as [`aset_direct`] would. `false` (nothing stored)
@@ -1993,6 +2038,76 @@ fn native_vector_of(eval: &mut Evaluator, args: &[Value]) -> Result<Value, Nativ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aot_scalar_aget_reads_supported_values_and_deopts_other_slots() {
+        let mut kind = u8::MAX;
+        let mut value = i64::MIN;
+        let cases = [
+            (
+                ArrayDesc::flat(BaseType::Boolean),
+                ArrayStore::Bools(vec![true]),
+                (2, 1),
+            ),
+            (
+                ArrayDesc::flat(BaseType::Byte),
+                ArrayStore::Bytes(vec![-3]),
+                (0, -3),
+            ),
+            (
+                ArrayDesc::flat(BaseType::Char),
+                ArrayStore::Chars(vec!['λ']),
+                (1, i64::from(u32::from('λ'))),
+            ),
+            (
+                ArrayDesc::flat(BaseType::Short),
+                ArrayStore::Shorts(vec![-400]),
+                (0, -400),
+            ),
+            (
+                ArrayDesc::flat(BaseType::Int),
+                ArrayStore::Ints(vec![7]),
+                (0, 7),
+            ),
+            (
+                ArrayDesc::flat(BaseType::Long),
+                ArrayStore::Longs(vec![9_000_000_000]),
+                (0, 9_000_000_000),
+            ),
+        ];
+        for (desc, store, want) in cases {
+            let array = Value::Array(Array::new(desc, store));
+            assert!(scalar_aget(&array, 0, &mut kind, &mut value, false));
+            assert_eq!((kind, value), want);
+        }
+
+        for (base, store, want) in [
+            (BaseType::Float, ArrayStore::Floats(vec![1.5]), 1.5),
+            (BaseType::Double, ArrayStore::Doubles(vec![2.5]), 2.5),
+        ] {
+            let array = Value::Array(Array::new(ArrayDesc::flat(base), store));
+            assert!(!scalar_aget(&array, 0, &mut kind, &mut value, false));
+            assert!(scalar_aget(&array, 0, &mut kind, &mut value, true));
+            assert_eq!((kind, f64::from_bits(value as u64)), (3, want));
+        }
+
+        let objects = Value::Array(Array::new(
+            ArrayDesc::flat(BaseType::Object),
+            ArrayStore::Objs(vec![Value::Int(11), Value::Str(Arc::from("no"))]),
+        ));
+        assert!(scalar_aget(&objects, 0, &mut kind, &mut value, false));
+        assert_eq!((kind, value), (0, 11));
+        assert!(!scalar_aget(&objects, 1, &mut kind, &mut value, false));
+        assert!(!scalar_aget(&objects, -1, &mut kind, &mut value, false));
+        assert!(!scalar_aget(&objects, 2, &mut kind, &mut value, false));
+        assert!(!scalar_aget(
+            &Value::Int(7),
+            0,
+            &mut kind,
+            &mut value,
+            false
+        ));
+    }
 
     /// The native `aset` stores each primitive itself (`apply`, a
     /// higher-order call, a multi-index walk's tail): the inline op only

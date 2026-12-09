@@ -2488,7 +2488,7 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
     }
 
     fn supports_array_read(&self) -> bool {
-        false
+        true
     }
 
     fn callee(&self, var: &Var, argc: usize) -> Option<Callee> {
@@ -4047,7 +4047,7 @@ mod tests {
     }
 
     #[test]
-    fn aot_scalar_loop_keeps_array_reads_on_its_general_path() {
+    fn aot_scalar_loop_compiles_scalar_array_reads() {
         let src = "(def xs (int-array [3 4 5]))
                    (loop [i 0 sum 0]
                      (if (< i 3) (recur (inc i) (+ sum (aget xs i))) sum))";
@@ -4061,7 +4061,50 @@ mod tests {
                 _ => None,
             })
             .expect("array loop");
-        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_none());
+        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_some());
+
+        let src = "(def isum (fn [xs n]
+                     (loop [i 0 sum 0]
+                       (if (< i n) (recur (inc i) (+ sum (aget xs i))) sum))))";
+        let mut ev = boot();
+        let front = front_end(&mut ev, src, "array-param-loop.clj").expect("plan");
+        let body = front
+            .units
+            .iter()
+            .find_map(|unit| match &unit.expr {
+                Expr::Def {
+                    init: Some(init), ..
+                } => match init.as_ref() {
+                    Expr::Fn(fun) => match &fun.arities[0].body[0] {
+                        Expr::Loop { body, .. } => Some(body),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("parameter array loop");
+        let ast = compile_aot_loop(body, &[2, 3], 4, &HashMap::new(), |_| true)
+            .expect("array argument loop should scalarize");
+        let Node::If(_, then_node, _) = &ast.node else {
+            panic!("expected loop condition");
+        };
+        let Node::Leaf(super::Leaf::Recur(args)) = then_node.as_ref() else {
+            panic!("expected recur on the true branch");
+        };
+        let Some(Some(super::IExpr::Calc(add))) = args.get(1) else {
+            panic!("expected scalar sum update");
+        };
+        let super::Calc::Op2(_, _, super::IExpr::Calc(read)) = add.as_ref() else {
+            panic!("expected a scalar addition");
+        };
+        assert!(
+            matches!(
+                read.as_ref(),
+                super::Calc::Index(_, _, super::IndexRead::Aget)
+            ),
+            "expected Aget AST, got a deopt or another read"
+        );
     }
 
     #[test]

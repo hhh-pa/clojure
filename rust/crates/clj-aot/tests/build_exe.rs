@@ -413,6 +413,57 @@ fn native_assoc_reads_the_collection_before_consuming_it() {
 }
 
 #[test]
+fn native_scalar_array_reads_preserve_fallbacks_and_redefinitions() {
+    let source = "\
+(defn isum [xs n]
+  (loop [i 0 sum 0]
+    (if (< i n)
+      (recur (inc i) (+ sum (aget xs i)))
+      sum)))
+(defn dsum [xs n]
+  (loop [i 0 sum 0.0]
+    (if (< i n)
+      (recur (inc i) (+ sum (aget xs i)))
+      sum)))
+(let [ints (int-array [3 4 5])
+      objects (object-array [3 \"x\" 5])
+      doubles (double-array [1.25 2.5 3.75])]
+  (println [(isum ints 3)
+            (dsum doubles 3)
+            (try (isum ints 4)
+                 (catch ArrayIndexOutOfBoundsException _ :bounds))
+            (try (isum [3 4 5] 3)
+                 (catch Throwable _ :not-array))
+            (try (isum objects 3)
+                 (catch Throwable _ :object-fallback))]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("scalar-array-read", source, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[12 7.5 :bounds :not-array :object-fallback]\n", "", 0)
+    );
+
+    let rebound = source.replace(
+        "(isum ints 3)",
+        "(with-redefs [aget (fn [_ _] 7)] (isum ints 3))",
+    );
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("scalar-array-read-rebound", &rebound, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[21 7.5 :bounds :not-array :object-fallback]\n", "", 0)
+    );
+}
+
+#[test]
 fn native_assoc_still_fuses_an_indexed_increment() {
     let source = "\
 (defn bump [v]

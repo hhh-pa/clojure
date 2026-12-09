@@ -135,6 +135,67 @@ fn tower_bigint_rows() {
     );
 }
 
+/// Issue #271: integer pairs with a `BigInt` side compute as integers
+/// (no rationals, no gcds), with the results the rational path gave:
+/// every row printed the same under the interpreter before the change.
+/// `Ratio` sides keep the rational path.
+#[test]
+fn tower_integer_pairs_271() {
+    let mut eval = boot();
+    for (form, want) in [
+        ("(+ 2N 3)", "5N"),
+        ("(+ 3 2N)", "5N"),
+        ("(+ 2N 3N)", "5N"),
+        ("(- 2N 5)", "-3N"),
+        ("(- 5 2N)", "3N"),
+        ("(* 3N -4)", "-12N"),
+        ("(* 9223372036854775807N 2)", "18446744073709551614N"),
+        ("(* 2 9223372036854775807N)", "18446744073709551614N"),
+        ("(quot 7N 2)", "3N"),
+        ("(quot -7N 2)", "-3N"),
+        ("(quot 7 -2N)", "-3N"),
+        ("(rem 7N 2)", "1N"),
+        ("(rem -7N 2)", "-1N"),
+        ("(rem 7 -2N)", "1N"),
+        ("(mod 7N 2)", "1N"),
+        ("(mod -7N 2)", "1N"),
+        ("(mod 7N -2)", "-1N"),
+        ("(mod -7 2N)", "1N"),
+        ("(mod 6N 3)", "0N"),
+        ("(mod 6 -3N)", "0N"),
+        ("(compare 5N 5)", "0"),
+        ("(compare 4N 5N)", "-1"),
+        ("(compare 5 4N)", "1"),
+        ("(< 2N 3)", "true"),
+        ("(> 2 3N)", "false"),
+        ("(* (biginteger 6) 7)", "42N"),
+        ("(class (* 2N 3))", "clojure.lang.BigInt"),
+        ("(class (mod 7 2N))", "clojure.lang.BigInt"),
+        ("(mod (biginteger -7) 2)", "1N"),
+        ("(+ 1/2 1N)", "3/2"),
+        ("(* 2/3 3N)", "2N"),
+        ("(- 1N 1/2)", "1/2"),
+        ("(mod 7/2 2N)", "3/2"),
+        ("(quot 7/2 1N)", "3N"),
+        ("(rem 7/2 1N)", "1/2"),
+        ("(compare 1/2 1N)", "-1"),
+        (
+            "(loop [r (mod 1 97N) b (mod 5N 97N) e 13N] (if (zero? e) r \
+             (recur (if (odd? e) (mod (* r b) 97N) r) (mod (* b b) 97N) (quot e 2))))",
+            "29N",
+        ),
+    ] {
+        assert_eq!(run_last(&mut eval, form), want, "{form}");
+    }
+    for form in ["(quot 1N 0)", "(rem 1 0N)", "(mod 1N 0N)", "(quot 1/2 0N)"] {
+        assert_eq!(
+            uncaught(&mut eval, form),
+            "java.lang.ArithmeticException | Divide by zero",
+            "{form}"
+        );
+    }
+}
+
 /// Issue #32: `bigdec` coercions (probes `bigdec-*`).
 #[test]
 fn tower_bigdec_rows() {

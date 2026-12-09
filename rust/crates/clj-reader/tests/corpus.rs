@@ -43,14 +43,14 @@ fn corpus_cases() {
     for case in &cases {
         assert!(
             expected.contains_key(&case.id),
-            "case {} has no checked-in oracle expectation (run ./regen.sh)",
+            "case {} has no checked-in oracle expectation (run `go -C scripts/ci/go run ./cmd/t1174-corpus-regen` from the repository root)",
             case.id
         );
     }
     for id in expected.keys() {
         assert!(
             cases.iter().any(|c| &c.id == id),
-            "stale oracle expectation for removed case {id} (run ./regen.sh)"
+            "stale oracle expectation for removed case {id} (run `go -C scripts/ci/go run ./cmd/t1174-corpus-regen` from the repository root)"
         );
     }
 

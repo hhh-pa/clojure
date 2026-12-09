@@ -449,6 +449,48 @@ fn normalize_rational(r: num_rational::BigRational) -> Value {
     }
 }
 
+/// Two exact operands, split for the integer fast path
+/// ([`exact_pair`]).
+enum Exact {
+    /// Both integers: an `Int` and a `BigInt`, or two `BigInt`s.
+    Integers(num_bigint::BigInt, num_bigint::BigInt),
+    /// Anything else exact (a `Ratio` side): the rational path.
+    Rationals(Num, Num),
+}
+
+/// Two exact operands split into [`Exact::Integers`] when each is an
+/// `Int` or a `BigInt` (`Int`/`Int` pairs take their own checked arms
+/// first). On integers the tower's rational path folds every sum,
+/// difference and product to `BigInt`; computing them as integers
+/// gives the same `BigInt` without the two gcds a rational product
+/// reduces by, which left bignum arithmetic gcd-bound (#271).
+fn exact_pair(a: Num, b: Num) -> Exact {
+    match (a, b) {
+        (Num::BigInt(x), Num::BigInt(y)) => Exact::Integers(x, y),
+        (Num::BigInt(x), Num::Int(y)) => Exact::Integers(x, y.into()),
+        (Num::Int(x), Num::BigInt(y)) => Exact::Integers(x.into(), y),
+        (a, b) => Exact::Rationals(a, b),
+    }
+}
+
+/// [`exact_pair`]'s integers over borrowed operands, for the dividing
+/// ops: the truncating quotient and remainder of two integers are
+/// integers, so `quot`, `rem` and `mod` compute them without rationals.
+fn integer_refs<'a>(
+    a: &'a Num,
+    b: &'a Num,
+) -> Option<(
+    std::borrow::Cow<'a, num_bigint::BigInt>,
+    std::borrow::Cow<'a, num_bigint::BigInt>,
+)> {
+    let integer = |n: &'a Num| match n {
+        Num::Int(i) => Some(std::borrow::Cow::Owned(num_bigint::BigInt::from(*i))),
+        Num::BigInt(n) => Some(std::borrow::Cow::Borrowed(n)),
+        _ => None,
+    };
+    Some((integer(a)?, integer(b)?))
+}
+
 /// Promotion rank (`Double` > `BigDec` > `Ratio` > `BigInt` > `Int`).
 fn num_rank(n: &Num) -> u8 {
     match n {
@@ -502,7 +544,10 @@ fn add(eval: &mut Evaluator, a: Num, b: Num) -> Result<Num, NativeError> {
                 Some(mc) => x.add_mc(&y, &mc).map_err(arithmetic)?,
             }))
         }
-        _ => Ok(num_ratio(num_rational(&a) + num_rational(&b))),
+        _ => Ok(match exact_pair(a, b) {
+            Exact::Integers(x, y) => Num::BigInt(x + y),
+            Exact::Rationals(a, b) => num_ratio(num_rational(&a) + num_rational(&b)),
+        }),
     }
 }
 
@@ -518,7 +563,10 @@ fn sub(eval: &mut Evaluator, a: Num, b: Num) -> Result<Num, NativeError> {
                 Some(mc) => x.sub_mc(&y, &mc).map_err(arithmetic)?,
             }))
         }
-        _ => Ok(num_ratio(num_rational(&a) - num_rational(&b))),
+        _ => Ok(match exact_pair(a, b) {
+            Exact::Integers(x, y) => Num::BigInt(x - y),
+            Exact::Rationals(a, b) => num_ratio(num_rational(&a) - num_rational(&b)),
+        }),
     }
 }
 
@@ -534,7 +582,10 @@ fn mul(eval: &mut Evaluator, a: Num, b: Num) -> Result<Num, NativeError> {
                 Some(mc) => x.mul_mc(&y, &mc).map_err(arithmetic)?,
             }))
         }
-        _ => Ok(num_ratio(num_rational(&a) * num_rational(&b))),
+        _ => Ok(match exact_pair(a, b) {
+            Exact::Integers(x, y) => Num::BigInt(x * y),
+            Exact::Rationals(a, b) => num_ratio(num_rational(&a) * num_rational(&b)),
+        }),
     }
 }
 
@@ -696,6 +747,10 @@ fn quot_double(x: f64, y: f64) -> Result<Value, NativeError> {
 /// `*math-context*` (S2 oracles `r2-quot`/`r7-quotmix`/
 /// `r8-quotscale`).
 fn quot_tower(eval: &mut Evaluator, a: &Num, b: &Num) -> Result<Value, NativeError> {
+    if let Some((x, y)) = integer_refs(a, b) {
+        // Integer division truncates toward zero, as `trunc_div` does.
+        return nonzero(&y).map(|y| Value::BigInt(Arc::new(&*x / y)));
+    }
     if num_rational(b).numer().is_zero() {
         return Err(divide_by_zero());
     }
@@ -708,6 +763,15 @@ fn quot_tower(eval: &mut Evaluator, a: &Num, b: &Num) -> Result<Value, NativeErr
     } else {
         let (x, y) = (num_rational(a), num_rational(b));
         Ok(num_value(num_ratio(trunc_div(&x, &y))))
+    }
+}
+
+/// An integer divisor, or the tower's `Divide by zero` for zero.
+fn nonzero(y: &num_bigint::BigInt) -> Result<&num_bigint::BigInt, NativeError> {
+    if y.is_zero() {
+        Err(divide_by_zero())
+    } else {
+        Ok(y)
     }
 }
 
@@ -762,6 +826,9 @@ fn rem_double(x: f64, y: f64) -> Result<Value, NativeError> {
 /// (S2 oracles `r7-remread`/`r7-remmix`); the remainder itself
 /// never rounds (S2 oracles `wp-rem`/`r3-rem`).
 fn rem_tower(eval: &mut Evaluator, a: &Num, b: &Num) -> Result<Value, NativeError> {
+    if let Some((x, y)) = integer_refs(a, b) {
+        return nonzero(&y).map(|y| Value::BigInt(Arc::new(&*x % y)));
+    }
     if num_rational(b).numer().is_zero() {
         return Err(divide_by_zero());
     }
@@ -818,6 +885,18 @@ fn mod_double(x: f64, y: f64) -> Result<Value, NativeError> {
 /// consults a bound context like `rem`, the result never
 /// rounds — S2 oracles `wp-mod`/`r7-remmix`).
 fn mod_tower(eval: &mut Evaluator, a: &Num, b: &Num) -> Result<Value, NativeError> {
+    if let Some((x, y)) = integer_refs(a, b) {
+        let y = nonzero(&y)?;
+        // The truncated remainder adjusted to the divisor's sign, as
+        // `mod_rational` adjusts it.
+        let r = &*x % y;
+        let r = if r.is_zero() || r.sign() == y.sign() {
+            r
+        } else {
+            r + y
+        };
+        return Ok(Value::BigInt(Arc::new(r)));
+    }
     if num_rational(b).numer().is_zero() {
         return Err(divide_by_zero());
     }
@@ -896,7 +975,10 @@ fn compare_exact(a: &Num, b: &Num) -> std::cmp::Ordering {
         (Num::Int(i), Num::BigDec(e)) => clj_value::BigDec::from_bigint((*i).into()).compare(e),
         (Num::BigDec(d), Num::BigInt(n)) => d.compare(&clj_value::BigDec::from_bigint(n.clone())),
         (Num::BigInt(n), Num::BigDec(d)) => clj_value::BigDec::from_bigint(n.clone()).compare(d),
-        _ => num_rational(a).cmp(&num_rational(b)),
+        _ => match integer_refs(a, b) {
+            Some((x, y)) => x.cmp(&y),
+            None => num_rational(a).cmp(&num_rational(b)),
+        },
     }
 }
 

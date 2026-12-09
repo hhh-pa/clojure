@@ -4623,10 +4623,12 @@ fn hash_extension<H: Hasher>(e: &Arc<dyn ExtensionValue>, state: &mut H) {
 }
 
 /// Hash of one map/set entry with a fixed seed, for the
-/// order-insensitive sums above.
+/// order-insensitive sums above. Fx like the tables themselves: a
+/// map or set used as a key (a parser's item sets, a DFA's state sets)
+/// hashes every entry on each probe, and SipHash made that a tenth of
+/// such programs' instructions (#271).
 fn entry_hash(k: &Value, v: &Value) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    let mut h = DefaultHasher::new();
+    let mut h = rustc_hash::FxHasher::default();
     k.hash(&mut h);
     v.hash(&mut h);
     h.finish()

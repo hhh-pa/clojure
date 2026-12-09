@@ -61,9 +61,12 @@
 # for CPython only, 'waive-ocaml' for AOT vs OCaml only, 'waive-aot-run'
 # for AOT vs run only) and click "Re-run failed jobs" on the compare step.
 #
-# Session recipe: the flags below encode the workstation h2h sweep
-# (PR225 test plan): --repeat 3 --no-alloc --no-perf --jobs 3, GNU
-# time as the cpu/maxrss signal, CPython 3.11 for the baseline legs.
+# Session recipe: interpreter/baseline legs use --repeat 3;
+# --no-alloc --no-perf --jobs 3, GNU time as the cpu/maxrss signal,
+# CPython 3.11 for the baseline legs. AOT legs use 5 runtime repeats
+# and 7 Pin repeats: randomized workloads (notably quick_sort) vary
+# substantially between process seeds, and two Pin samples can make
+# the strict 16% gate hinge on one unusually costly pivot sequence.
 #
 # Suite revisions pin to master SHAs (env defaults below); dispatch
 # inputs override either pin for bisection, mirroring the
@@ -270,19 +273,79 @@ jobs:
             echo "  to: \`$to_sha\` ($to)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # Restore/build the repository's Go CI-tools bundle once. Rust CI
+  # normally primes this exact source-hash cache; the local build is
+  # the fallback for dispatches and cache misses.
+  go-tools:
+    needs: [resolve]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write # shared Go CI-tools binary cache
+    steps:
+      - name: Check out tooling
+        uses: actions/checkout@v5
+        with:
+          path: h2h
+          fetch-depth: 1
+
+      - name: Restore Go CI-tools binaries
+        id: tools-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: h2h/ci-tools-bin
+          key: ci-tools-Linux-${{ hashFiles('h2h/scripts/ci/go/**') }}
+
+      - name: Set up Go
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: h2h/scripts/ci/go/go.mod
+          cache: false
+
+      - name: Cache Go build
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/go-build
+          key: go-build-Linux-${{ hashFiles('h2h/scripts/ci/go/**') }}
+          restore-keys: go-build-Linux-
+
+      - name: Test and build Go CI-tools
+        id: build-tools
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          cd h2h/scripts/ci/go
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
+          GOOS=windows go build ./...
+          GOOS=darwin go build ./...
+          mkdir -p "$GITHUB_WORKSPACE/h2h/ci-tools-bin"
+          for tool in coverage-floor coverage-patch coverage-summary geiger complexity lcov-merge rust-quality-gates hot-text setup-instrumentation perf-207 jvm-matrix t1174-normalize t1174-probe t1174-corpus-regen; do
+            CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/h2h/ci-tools-bin/$tool" ./cmd/$tool
+          done
+
+      - name: Save Go CI-tools binaries
+        if: steps.tools-cache.outputs.cache-hit != 'true' && steps.build-tools.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: h2h/ci-tools-bin
+          key: ci-tools-Linux-${{ hashFiles('h2h/scripts/ci/go/**') }}
+
   # Fresh hot-text orders per side (#226, #271). Linux release links pack
   # the runtime functions rust/hot-text.ld (interpreter) and
   # rust/hot-text-aot.ld (AOT) list into one `.text.hot` section; each
   # order names functions, so it goes stale whenever runtime code moves,
   # and a stale order costs peak RSS. Each side's orders are regenerated
   # from that revision's runtime over the generic training workloads
-  # (scripts/bench/hot-text/regen-{run,aot}.sh, from this run's checkout:
-  # the same workloads for both sides, never the snippets or their
+  # (the Go hot-text command, from this run's checkout): the same
+  # workloads for both sides, never the snippets or their
   # inputs), so both `run` and AOT legs link fresh orders, as a release
   # build does (rust-release.yml). A failed regeneration keeps the side's
   # committed order (the measure job falls back below).
   hot-text:
-    needs: [resolve]
+    needs: [resolve, go-tools]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     continue-on-error: true
@@ -307,6 +370,12 @@ jobs:
         with:
           path: h2h
           fetch-depth: 1
+
+      - name: Restore Go CI-tools binaries
+        uses: actions/cache/restore@v5
+        with:
+          path: h2h/ci-tools-bin
+          key: ci-tools-Linux-${{ hashFiles('h2h/scripts/ci/go/**') }}
 
       - name: Install valgrind
         run: |
@@ -346,7 +415,8 @@ jobs:
             echo "rs-${{ matrix.side }}: this revision links no interpreter hot-text order" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          bash h2h/scripts/bench/hot-text/regen-run.sh rev/rust "$RUNNER_TEMP/hot-text-out/hot-text.ld"
+          h2h/ci-tools-bin/hot-text regen-run \
+            "$GITHUB_WORKSPACE/rev/rust" "$RUNNER_TEMP/hot-text-out/hot-text.ld"
 
       - name: Set up LLVM 23
         uses: ./h2h/.github/actions/setup-llvm
@@ -362,7 +432,8 @@ jobs:
             echo "aot-${{ matrix.side }}: this revision links no AOT hot-text order" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          bash h2h/scripts/bench/hot-text/regen-aot.sh rev/rust "$RUNNER_TEMP/hot-text-out/hot-text-aot.ld" \
+          h2h/ci-tools-bin/hot-text regen-aot \
+            "$GITHUB_WORKSPACE/rev/rust" "$RUNNER_TEMP/hot-text-out/hot-text-aot.ld" \
             "$RUNNER_TEMP/hot-text-out/aot-layout.dat"
 
       - uses: actions/upload-artifact@v6
@@ -390,7 +461,7 @@ jobs:
   # hides the other two; the compare job still fails the run on
   # the missing or not-ok leg.
   measure:
-    needs: [resolve, hot-text]
+    needs: [resolve, hot-text, go-tools]
     # A failed order regeneration keeps the committed order (below).
     if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-latest
@@ -425,6 +496,12 @@ jobs:
         with:
           path: h2h
           fetch-depth: 1
+
+      - name: Restore Go CI-tools binaries
+        uses: actions/cache/restore@v5
+        with:
+          path: h2h/ci-tools-bin
+          key: ci-tools-Linux-${{ hashFiles('h2h/scripts/ci/go/**') }}
 
       - name: Check out snippet suite
         uses: actions/checkout@v5
@@ -656,11 +733,11 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/instrumentation
-          key: instrumentation-pin-4.4-${{ hashFiles('h2h/scripts/ci/setup-instrumentation.sh', 'h2h/scripts/ci/instrumentation/inscount.cpp') }}
+          key: instrumentation-pin-4.4-${{ hashFiles('h2h/scripts/ci/go/cmd/setup-instrumentation/**', 'h2h/scripts/ci/instrumentation/**') }}
 
       - name: Provision instrumentation
         run: |
-          bash h2h/scripts/ci/setup-instrumentation.sh
+          h2h/ci-tools-bin/setup-instrumentation
 
       - name: Measure rs-from shard
         if: always()
@@ -742,12 +819,12 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 3 --timeout 300 \
             --runtime aot-from \
             --build-template "$GITHUB_WORKSPACE/aot-from-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-from-build-cache" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
-            --pin-repeat 2 --pin-timeout 1500 \
+            --pin-repeat 7 --pin-timeout 1500 \
             --shard ${{ matrix.shard }}/32 \
             --output "h2h-recipes-aot-from-shard-${{ matrix.shard }}.json" \
             --summary-file "$GITHUB_STEP_SUMMARY"
@@ -765,12 +842,12 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 3 --timeout 300 \
             --runtime aot-to \
             --build-template "$GITHUB_WORKSPACE/aot-to-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-to-build-cache" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
-            --pin-repeat 2 --pin-timeout 1500 \
+            --pin-repeat 7 --pin-timeout 1500 \
             --shard ${{ matrix.shard }}/32 \
             --output "h2h-recipes-aot-to-shard-${{ matrix.shard }}.json" \
             --summary-file "$GITHUB_STEP_SUMMARY"
