@@ -464,6 +464,38 @@ fn native_scalar_array_reads_preserve_fallbacks_and_redefinitions() {
 }
 
 #[test]
+fn native_map_indexed_vector_stages_keep_indices_and_fallbacks() {
+    let source = "\
+(defn indexed [xs]
+  (vec (map-indexed (fn [i x] [i x]) xs)))
+(defn named-indexed [xs]
+  (vec (map-indexed vector xs)))
+(defn indexed-into [xs]
+  (into {} (map-indexed vector xs)))
+(println [(indexed [7 9])
+          (indexed (range 4))
+          (named-indexed [10 20])
+          [(get (indexed-into [30 40]) 0)
+           (get (indexed-into (range 3)) 2)]
+          (vec (map-indexed vector '(3 4)))
+          (count (map-indexed (fn [i x] [i x]) [1 2 3]))])
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("map-indexed-vector", source, &[]);
+    assert!(
+        report.starts_with("aot: native 3/3 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[0 7] [1 9]] [[0 0] [1 1] [2 2] [3 3]] [[0 10] [1 20]] [30 2] [[0 3] [1 4]] 3]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
 fn native_assoc_still_fuses_an_indexed_increment() {
     let source = "\
 (defn bump [v]

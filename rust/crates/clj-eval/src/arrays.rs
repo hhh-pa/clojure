@@ -826,31 +826,59 @@ fn scalar_aget(coll: &Value, idx: i64, k_out: &mut u8, v_out: &mut i64, allow_fp
         return false;
     };
     let store = array.lock();
-    let pair = match &*store {
+    let Some((kind, value)) = scalar_store_aget(&store, i, allow_fp) else {
+        return false;
+    };
+    *k_out = kind;
+    *v_out = value;
+    true
+}
+
+fn scalar_store_aget(store: &ArrayStore, i: usize, allow_fp: bool) -> Option<(u8, i64)> {
+    match store {
+        ArrayStore::Objs(xs) => xs.get(i).and_then(|v| scalar_obj_aget(v, allow_fp)),
+        ArrayStore::Arrays(_) => None,
+        _ => scalar_primitive_aget(store, i, allow_fp),
+    }
+}
+
+fn scalar_primitive_aget(store: &ArrayStore, i: usize, allow_fp: bool) -> Option<(u8, i64)> {
+    scalar_integer_aget(store, i).or_else(|| scalar_fp_aget(store, i, allow_fp))
+}
+
+fn scalar_integer_aget(store: &ArrayStore, i: usize) -> Option<(u8, i64)> {
+    match store {
         ArrayStore::Bools(xs) => xs.get(i).map(|&v| (2, i64::from(v))),
         ArrayStore::Bytes(xs) => xs.get(i).map(|&v| (0, i64::from(v))),
         ArrayStore::Chars(xs) => xs.get(i).map(|&v| (1, i64::from(u32::from(v)))),
         ArrayStore::Shorts(xs) => xs.get(i).map(|&v| (0, i64::from(v))),
         ArrayStore::Ints(xs) => xs.get(i).map(|&v| (0, i64::from(v))),
         ArrayStore::Longs(xs) => xs.get(i).map(|&v| (0, v)),
-        ArrayStore::Floats(xs) | ArrayStore::Doubles(xs) if allow_fp => {
-            xs.get(i).map(|&v| (3, v.to_bits() as i64))
-        }
-        ArrayStore::Objs(xs) => xs.get(i).and_then(|v| match v {
-            Value::Int(n) => Some((0, *n)),
-            Value::Char(c) => Some((1, i64::from(u32::from(*c)))),
-            Value::Bool(b) => Some((2, i64::from(*b))),
-            Value::Double(d) if allow_fp => Some((3, d.to_bits() as i64)),
+        _ => None,
+    }
+}
+
+fn scalar_fp_aget(store: &ArrayStore, i: usize, allow_fp: bool) -> Option<(u8, i64)> {
+    if allow_fp {
+        match store {
+            ArrayStore::Floats(xs) | ArrayStore::Doubles(xs) => {
+                xs.get(i).map(|&v| (3, v.to_bits() as i64))
+            }
             _ => None,
-        }),
-        ArrayStore::Floats(_) | ArrayStore::Doubles(_) | ArrayStore::Arrays(_) => None,
-    };
-    let Some((kind, value)) = pair else {
-        return false;
-    };
-    *k_out = kind;
-    *v_out = value;
-    true
+        }
+    } else {
+        None
+    }
+}
+
+fn scalar_obj_aget(value: &Value, allow_fp: bool) -> Option<(u8, i64)> {
+    match value {
+        Value::Int(n) => Some((0, *n)),
+        Value::Char(c) => Some((1, i64::from(u32::from(*c)))),
+        Value::Bool(b) => Some((2, i64::from(*b))),
+        Value::Double(d) if allow_fp => Some((3, d.to_bits() as i64)),
+        _ => None,
+    }
 }
 
 /// AOT scalar-array read entrypoint (`1` on a scalar hit, writing `k_out`

@@ -24,13 +24,15 @@ use clj_value::Value;
 use inkwell::IntPredicate;
 use inkwell::values::PointerValue;
 
-use super::{FnCtx, LocalRef, Lowerer, Unsupported, inline_fn, is_core_global};
+use super::{FnCtx, LocalRef, Lowerer, TAG_INT, Unsupported, inline_fn, is_core_global};
 
 /// How a stage yields items.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// `(map F xs)`: one item per element, `F`'s value.
     Map,
+    /// `(map-indexed F xs)`: `F` gets the zero-based index and item.
+    MapIndexed,
     /// `(__for-keep* F xs skip)`: the innermost stage under `:when`s, an
     /// item per element whose chain reaches its body.
     Keep,
@@ -55,8 +57,8 @@ enum StageFn<'a> {
     Named(&'a Expr),
 }
 
-/// Whether a fn by name lowers as a `map` stage's one-arg eta `fn`.
-type Named<'n> = dyn Fn(&Expr) -> bool + 'n;
+/// Whether a fn by name lowers as a stage's eta `fn`.
+type Named<'n> = dyn Fn(&Expr, usize) -> bool + 'n;
 
 /// A stage `fn`'s body: its `:let`s and `:when`s down to the item or the
 /// next stage.
@@ -71,8 +73,9 @@ enum Step<'a> {
         next: Box<Step<'a>>,
     },
     Item(&'a [Expr]),
-    /// A `map` stage's fn by name over its param (Slice 6e).
-    NamedItem(&'a Expr, clj_reader::Span),
+    /// A `map` stage's fn by name over its param (Slice 6e), or a
+    /// `map-indexed` stage's fn over its index and item.
+    NamedItem(&'a Expr, clj_reader::Span, usize),
     Stage(Box<Stage<'a>>),
 }
 
@@ -146,25 +149,26 @@ fn applies_whole(g: &Expr) -> bool {
 }
 
 /// `e` as a comprehension stage whose whole shape lowers here.
-fn stage<'a>(e: &'a Expr, named: &Named<'_>) -> Option<Stage<'a>> {
+fn stage<'a>(e: &'a Expr, named: &Named<'_>, allow_map_indexed: bool) -> Option<Stage<'a>> {
     let Expr::DirectNative(call) = e else {
         return None;
     };
     if call.var.sym.namespace() != Some("clojure.core") {
         return None;
     }
-    let (kind, fe, coll) = match (call.var.sym.name(), call.args.as_slice()) {
-        ("map", [fe, coll]) => (Kind::Map, fe, coll),
-        ("mapcat", [fe, coll]) => (Kind::Cat, fe, coll),
+    let (kind, fe, coll, n_params) = match (call.var.sym.name(), call.args.as_slice()) {
+        ("map", [fe, coll]) => (Kind::Map, fe, coll, 1),
+        ("map-indexed", [fe, coll]) if allow_map_indexed => (Kind::MapIndexed, fe, coll, 2),
+        ("mapcat", [fe, coll]) => (Kind::Cat, fe, coll, 1),
         ("__for-keep*", [fe, coll, skip]) if is_core_global(skip, "__for-keep*") => {
-            (Kind::Keep, fe, coll)
+            (Kind::Keep, fe, coll, 1)
         }
         _ => return None,
     };
-    if let Some((fun, arity)) = inline_fn(fe, 1) {
+    if let Some((fun, arity)) = inline_fn(fe, n_params) {
         let body = match kind {
-            Kind::Map => Step::Item(&arity.body),
-            _ => step(&arity.body, kind, named)?,
+            Kind::Map | Kind::MapIndexed => Step::Item(&arity.body),
+            _ => step(&arity.body, kind, named, allow_map_indexed)?,
         };
         return Some(Stage {
             kind,
@@ -174,12 +178,12 @@ fn stage<'a>(e: &'a Expr, named: &Named<'_>) -> Option<Stage<'a>> {
             body,
         });
     }
-    (kind == Kind::Map && named(fe)).then_some(Stage {
+    (matches!(kind, Kind::Map | Kind::MapIndexed) && named(fe, n_params)).then_some(Stage {
         kind,
         call,
         fun: StageFn::Named(fe),
         coll,
-        body: Step::NamedItem(fe, call.span),
+        body: Step::NamedItem(fe, call.span, n_params),
     })
 }
 
@@ -187,19 +191,29 @@ fn stage<'a>(e: &'a Expr, named: &Named<'_>) -> Option<Stage<'a>> {
 /// and `if`s whose else is the stage's skip (the `__for-keep*` sentinel,
 /// or `nil` for an outer stage), ending in the item (which must not name
 /// the sentinel) or the next stage.
-fn step<'a>(body: &'a [Expr], kind: Kind, named: &Named<'_>) -> Option<Step<'a>> {
+fn step<'a>(
+    body: &'a [Expr],
+    kind: Kind,
+    named: &Named<'_>,
+    allow_map_indexed: bool,
+) -> Option<Step<'a>> {
     match body {
         [Expr::Let { bindings, body }] => Some(Step::Let {
             bindings,
             body,
-            next: Box::new(step(body, kind, named)?),
+            next: Box::new(step(body, kind, named, allow_map_indexed)?),
         }),
         [Expr::If { test, then, els }] if skips(els, kind) => Some(Step::When {
             test,
-            next: Box::new(step(std::slice::from_ref(then), kind, named)?),
+            next: Box::new(step(
+                std::slice::from_ref(then),
+                kind,
+                named,
+                allow_map_indexed,
+            )?),
         }),
         [e] if kind == Kind::Keep => (!names_skip(e)).then_some(Step::Item(body)),
-        [e] => stage(e, named).map(|s| Step::Stage(Box::new(s))),
+        [e] => stage(e, named, allow_map_indexed).map(|s| Step::Stage(Box::new(s))),
         _ => None,
     }
 }
@@ -241,8 +255,20 @@ impl<'ctx> Lowerer<'ctx> {
         // a traversal loop already (see `hof_loop`); under the other
         // consumers it runs here too (#271 Slice 6d).
         let single_ok = matches!(consumer, Consumer::Call(_) | Consumer::Into(_));
-        let named = |fe: &Expr| self.named_callable(fe, 1);
-        let Some(st) = stage(e, &named).filter(|s| s.kind != Kind::Map || single_ok) else {
+        // These consumers first collect mapped values in a vector or in
+        // `into`'s 32-item chunks; neither folds or stops while a lazy
+        // map-indexed chunk is being produced. A sum sink does, so it must
+        // keep the lazy path to preserve the order of effects and errors.
+        let allow_map_indexed = matches!(
+            &consumer,
+            Consumer::Vector | Consumer::Into(_) | Consumer::Call(_)
+        );
+        let named = |fe: &Expr, n| self.named_callable(fe, n);
+        let Some(st) = stage(e, &named, allow_map_indexed).filter(|s| match s.kind {
+            Kind::Map => single_ok,
+            Kind::MapIndexed => true,
+            Kind::Keep | Kind::Cat => true,
+        }) else {
             return Ok(false);
         };
         let (prior, sink) = match consumer {
@@ -538,14 +564,33 @@ impl<'ctx> Lowerer<'ctx> {
             .build_int_add(i, self.i64t.const_int(1, false), "i_next")
             .expect("add");
         self.builder.build_store(i_ptr, i_next).expect("store");
+        let index = if st.kind == Kind::MapIndexed {
+            let slot = self.slot(f);
+            // This slot only ever holds an Int; replacing it needs no
+            // runtime drop on each iteration.
+            self.write_tag(slot, TAG_INT);
+            self.builder
+                .build_store(self.byte_at(slot, 8), i)
+                .expect("store");
+            f.env.push(Some(LocalRef::Slot(slot)));
+            Some(slot)
+        } else {
+            None
+        };
         f.env.push(Some(LocalRef::Slot(item)));
         let stepped = self.emit_step(f, &st.body, sink);
         f.env.truncate(base);
         stepped?;
+        if let Some(index) = index {
+            self.write_tag(index, 0);
+        }
         self.drop_and_nil_slots(f.func, &[item]);
         self.builder.build_unconditional_branch(head).expect("br");
         self.builder.position_at_end(exit);
         f.free_slots.push(item);
+        if let Some(index) = index {
+            f.free_slots.push(index);
+        }
         self.builder.build_unconditional_branch(next).expect("br");
         self.builder.position_at_end(general);
         let range_args = self.materialize_range_srcs(f, rsrc.as_ref(), None, coll, None);
@@ -601,9 +646,11 @@ impl<'ctx> Lowerer<'ctx> {
                 self.free_slots(f, &[res]);
                 Ok(())
             }
-            Step::NamedItem(fe, span) => {
-                let param = f.env.len() - 1;
-                let fun = self.named_fn(fe, 1, param, *span).expect("named_callable");
+            Step::NamedItem(fe, span, n_params) => {
+                let param = f.env.len() - n_params;
+                let fun = self
+                    .named_fn(fe, *n_params, param, *span)
+                    .expect("named_callable");
                 let res = self.slot(f);
                 self.lower_body(f, &fun.arities[0].body, res)?;
                 self.sink_item(f, sink, res);

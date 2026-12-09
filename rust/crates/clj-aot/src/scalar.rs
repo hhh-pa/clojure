@@ -357,6 +357,23 @@ impl<'ctx> ScalarSession<'ctx> {
     }
 }
 
+fn scalar_loop_patterns_supported(bindings: &[(Pattern, Expr)]) -> bool {
+    !bindings.is_empty()
+        && bindings
+            .iter()
+            .all(|(pattern, _)| matches!(pattern, Pattern::Symbol(_)))
+}
+
+fn scalar_loop_allow_fp(bindings: &[(Pattern, Expr)], ast: &ScalarAst, scan: &AstScan) -> bool {
+    let read_only_index =
+        !scan.has_effects && (!scan.read_nth.is_empty() || !scan.read_aget.is_empty());
+    scan.has_fp
+        || bindings
+            .iter()
+            .zip(&ast.scalar)
+            .any(|((_, init), &is_scalar)| is_scalar && init_needs_fp(init, read_only_index))
+}
+
 impl<'ctx> Lowerer<'ctx> {
     /// Attempt to lower `(loop bindings body...)` via unboxed scalar IR,
     /// returning `Ok(false)` when the loop is not eligible.
@@ -367,13 +384,7 @@ impl<'ctx> Lowerer<'ctx> {
         body: &[Expr],
         dest: PointerValue<'ctx>,
     ) -> Result<bool, Unsupported> {
-        if !self.inline_arith || !self.use_bitcode || bindings.is_empty() {
-            return Ok(false);
-        }
-        if !bindings
-            .iter()
-            .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
-        {
+        if !self.inline_arith || !self.use_bitcode || !scalar_loop_patterns_supported(bindings) {
             return Ok(false);
         }
         let depth = f.env.len();
@@ -390,13 +401,7 @@ impl<'ctx> Lowerer<'ctx> {
             return Ok(false);
         }
         let (bound, targets) = self.bind_scalar_loop_inits(f, bindings)?;
-        let read_only_index =
-            !scan.has_effects && (!scan.read_nth.is_empty() || !scan.read_aget.is_empty());
-        let allow_fp = scan.has_fp
-            || bindings
-                .iter()
-                .zip(&ast.scalar)
-                .any(|((_, init), &is_sc)| is_sc && init_needs_fp(init, read_only_index));
+        let allow_fp = scalar_loop_allow_fp(bindings, &ast, &scan);
         let sc_hdr = self.ctx.append_basic_block(f.func, "sc_hdr");
         let deopt_bb = self.ctx.append_basic_block(f.func, "sc_deopt");
         let boxed_hdr = self.ctx.append_basic_block(f.func, "sc_boxed");
