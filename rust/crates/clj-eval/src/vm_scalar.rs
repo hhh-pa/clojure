@@ -4063,9 +4063,12 @@ mod tests {
             .expect("array loop");
         assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_some());
 
-        let src = "(def isum (fn [xs n]
-                     (loop [i 0 sum 0]
-                       (if (< i n) (recur (inc i) (+ sum (aget xs i))) sum))))";
+        let src = "(identity 1)
+                    (def not-fn 1)
+                    (defn not-loop [] 1)
+                    (def isum (fn [xs n]
+                      (loop [i 0 sum 0]
+                        (if (< i n) (recur (inc i) (+ sum (aget xs i))) sum))))";
         let mut ev = boot();
         let front = front_end(&mut ev, src, "array-param-loop.clj").expect("plan");
         let body = front
@@ -4086,25 +4089,62 @@ mod tests {
             .expect("parameter array loop");
         let ast = compile_aot_loop(body, &[2, 3], 4, &HashMap::new(), |_| true)
             .expect("array argument loop should scalarize");
-        let Node::If(_, then_node, _) = &ast.node else {
-            panic!("expected loop condition");
-        };
-        let Node::Leaf(super::Leaf::Recur(args)) = then_node.as_ref() else {
-            panic!("expected recur on the true branch");
-        };
-        let Some(Some(super::IExpr::Calc(add))) = args.get(1) else {
-            panic!("expected scalar sum update");
-        };
-        let super::Calc::Op2(_, _, super::IExpr::Calc(read)) = add.as_ref() else {
-            panic!("expected a scalar addition");
-        };
-        assert!(
+
+        fn is_scalar_aget(node: &Node) -> bool {
             matches!(
-                read.as_ref(),
-                super::Calc::Index(_, _, super::IndexRead::Aget)
-            ),
-            "expected Aget AST, got a deopt or another read"
+                node,
+                Node::If(
+                    _,
+                    then_node,
+                    _
+                ) if matches!(
+                    then_node.as_ref(),
+                    Node::Leaf(super::Leaf::Recur(args))
+                        if matches!(
+                            args.get(1),
+                            Some(Some(super::IExpr::Calc(add)))
+                                if matches!(
+                                    add.as_ref(),
+                                    super::Calc::Op2(
+                                        _,
+                                        _,
+                                        super::IExpr::Calc(read)
+                                    ) if matches!(
+                                        read.as_ref(),
+                                        super::Calc::Index(
+                                            _,
+                                            _,
+                                            super::IndexRead::Aget
+                                        )
+                                    )
+                                )
+                        )
+                )
+            )
+        }
+
+        assert!(is_scalar_aget(&ast.node), "expected scalar Aget AST");
+        let nth_read = super::Calc::Index(
+            super::Loc::Reg(0),
+            super::IExpr::Kst(super::Sv::int(0)),
+            super::IndexRead::Nth,
         );
+        let non_aget_ast = Node::If(
+            super::Cond::Leaf(super::Cmp::Truthy(super::IExpr::Kst(super::Sv::int(1)))),
+            Box::new(Node::Leaf(super::Leaf::Recur(
+                vec![
+                    None,
+                    Some(super::IExpr::Calc(Box::new(super::Calc::Op2(
+                        super::IntOp2::Add,
+                        super::IExpr::Kst(super::Sv::int(0)),
+                        super::IExpr::Calc(Box::new(nth_read)),
+                    )))),
+                ]
+                .into_boxed_slice(),
+            ))),
+            Box::new(Node::Deopt),
+        );
+        assert!(!is_scalar_aget(&non_aget_ast));
     }
 
     #[test]

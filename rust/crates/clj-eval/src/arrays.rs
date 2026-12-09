@@ -2119,15 +2119,46 @@ mod tests {
             assert_eq!((kind, f64::from_bits(value as u64)), (3, want));
         }
 
+        let empty_longs = Value::Array(Array::new(
+            ArrayDesc::flat(BaseType::Long),
+            ArrayStore::Longs(vec![]),
+        ));
+        assert!(!scalar_aget(&empty_longs, 0, &mut kind, &mut value, true));
+
         let objects = Value::Array(Array::new(
             ArrayDesc::flat(BaseType::Object),
-            ArrayStore::Objs(vec![Value::Int(11), Value::Str(Arc::from("no"))]),
+            ArrayStore::Objs(vec![
+                Value::Int(11),
+                Value::Char('λ'),
+                Value::Bool(true),
+                Value::Double(2.5),
+                Value::Str(Arc::from("no")),
+            ]),
         ));
         assert!(scalar_aget(&objects, 0, &mut kind, &mut value, false));
         assert_eq!((kind, value), (0, 11));
-        assert!(!scalar_aget(&objects, 1, &mut kind, &mut value, false));
+        assert!(scalar_aget(&objects, 1, &mut kind, &mut value, false));
+        assert_eq!((kind, value), (1, i64::from(u32::from('λ'))));
+        assert!(scalar_aget(&objects, 2, &mut kind, &mut value, false));
+        assert_eq!((kind, value), (2, 1));
+        assert!(!scalar_aget(&objects, 3, &mut kind, &mut value, false));
+        assert!(scalar_aget(&objects, 3, &mut kind, &mut value, true));
+        assert_eq!((kind, f64::from_bits(value as u64)), (3, 2.5));
+        assert!(!scalar_aget(&objects, 4, &mut kind, &mut value, false));
         assert!(!scalar_aget(&objects, -1, &mut kind, &mut value, false));
-        assert!(!scalar_aget(&objects, 2, &mut kind, &mut value, false));
+        assert!(!scalar_aget(&objects, 5, &mut kind, &mut value, false));
+        assert_eq!(rt_bc_scalar_aget(&objects, 3, &mut kind, &mut value, 1), 1);
+        assert_eq!((kind, f64::from_bits(value as u64)), (3, 2.5));
+        assert_eq!(rt_bc_scalar_aget(&objects, 4, &mut kind, &mut value, 0), 0);
+        let nested = Value::Array(Array::new(
+            ArrayDesc {
+                base: BaseType::Object,
+                dims: 2,
+                component: None,
+            },
+            ArrayStore::Arrays(vec![None]),
+        ));
+        assert!(!scalar_aget(&nested, 0, &mut kind, &mut value, false));
         assert!(!scalar_aget(
             &Value::Int(7),
             0,
