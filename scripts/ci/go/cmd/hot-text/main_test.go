@@ -109,6 +109,29 @@ EOF
 	}
 }
 
+func TestArchiveMembersKeepsNmOutputOnNonzeroExit(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeHotTextExecutable(t, filepath.Join(fakeBin, "nm"), `#!/bin/sh
+cat <<'EOF'
+libm.a:sin.o:00000000 T sin
+EOF
+exit 1
+`)
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	got, err := archiveMembers(filepath.Join(dir, "libm.a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["sin"] != "sin.o" {
+		t.Fatalf("archiveMembers = %#v, want sin owned by sin.o", got)
+	}
+}
+
 func TestMergeRunLayout(t *testing.T) {
 	dir := t.TempDir()
 	shared := filepath.Join(dir, "shared.ld")

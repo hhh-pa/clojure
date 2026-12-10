@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -84,7 +85,14 @@ func archiveMembers(archive string) (map[string]string, error) {
 	cmd := exec.CommandContext(commandContext, "nm", "-A", "--defined-only", archive)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("nm -A --defined-only %s: %w", archive, err)
+		// GNU nm can report an unreadable archive member with a nonzero
+		// exit status after writing symbols for the members it could read.
+		// Keep those results, as the previous Python implementation did.
+		// Still report failures to start nm (or other non-exit errors).
+		var exitErr *exec.ExitError
+		if commandContext.Err() != nil || !errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("nm -A --defined-only %s: %w", archive, err)
+		}
 	}
 	owner := map[string]string{}
 	for _, line := range bytes.Split(out, []byte{'\n'}) {
