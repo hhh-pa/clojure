@@ -883,7 +883,11 @@ fn scalar_obj_aget(value: &Value, allow_fp: bool) -> Option<(u8, i64)> {
 
 /// AOT scalar-array read entrypoint (`1` on a scalar hit, writing `k_out`
 /// and `v_out`; otherwise the caller takes the native path).
-#[unsafe(no_mangle)]
+// Workspace coverage links several instrumented copies of this crate, and
+// LLVM merges profiles by symbol name. Keep the unit-test copy distinct so
+// its coverage counters do not collide with the production C ABI symbol.
+#[cfg_attr(not(test), unsafe(no_mangle))]
+#[cfg_attr(test, unsafe(export_name = "rt_bc_scalar_aget_unit_test"))]
 pub extern "C" fn rt_bc_scalar_aget(
     coll: &Value,
     idx: i64,
