@@ -736,8 +736,9 @@ jobs:
           key: instrumentation-pin-4.4-${{ hashFiles('h2h/scripts/ci/go/cmd/setup-instrumentation/**', 'h2h/scripts/ci/instrumentation/**') }}
 
       - name: Provision instrumentation
-        run: |
-          h2h/ci-tools-bin/setup-instrumentation
+        # The Go provisioner locates its source tree from the working directory.
+        working-directory: h2h
+        run: ci-tools-bin/setup-instrumentation
 
       - name: Measure rs-from shard
         if: always()
