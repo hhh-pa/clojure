@@ -144,8 +144,9 @@ jobs:
       # rust/hot-text-aot.ld (embedded in the binary for AOT links):
       # regenerate both for this revision from the generic training
       # workloads before the build, so the shipped orders are never
-      # stale (#226, #271). The AOT hot-text command also rewrites the
-      # layout table rust/aot-layout.dat from the same profiles (#277).
+      # stale (#226, #271). The Go hot-text command replaces the former
+      # shell wrappers; its AOT subcommand also updates the layout table
+      # from the same profiles (#277).
       # A failure keeps the committed files.
       - name: Regenerate the hot-text orders
         if: runner.os == 'Linux'

@@ -46,6 +46,10 @@ func setup() error {
 		}
 		instrumentDir = filepath.Join(home, "instrumentation")
 	}
+	instrumentDir, err = filepath.Abs(instrumentDir)
+	if err != nil {
+		return err
+	}
 	kitDir := filepath.Join(instrumentDir, pinTopDir)
 	bin := filepath.Join(kitDir, "pin")
 	toolBuild := filepath.Join(instrumentDir, "toolbuild")

@@ -31,6 +31,14 @@ func regenerate(outDir string) error {
 	if err != nil {
 		return err
 	}
+	return regenerateAt(root, outDir)
+}
+
+func regenerateAt(root, outDir string) error {
+	root, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
 	if !filepath.IsAbs(outDir) {
 		outDir = filepath.Join(root, outDir)
 	}
@@ -87,6 +95,7 @@ func regenerate(outDir string) error {
 	rawDump := filepath.Join(outDir, "raw-dump.edn")
 	checkCmd := exec.Command(java, "-cp", cp, "clojure.main", check, rawDump)
 	checkCmd.Dir = root
+	checkCmd.Env = withEnv(os.Environ(), "OUT", outDir)
 	checkCmd.Stdout = io.MultiWriter(os.Stdout, checkLog)
 	checkCmd.Stderr = io.MultiWriter(os.Stdout, checkLog)
 	checkErr := checkCmd.Run()

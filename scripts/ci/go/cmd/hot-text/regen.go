@@ -58,7 +58,7 @@ func replaceEnv(base []string, key, value string) []string {
 }
 
 func runCommand(dir string, env []string, stdout, stderr io.Writer, name string, args ...string) error {
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(commandContext, name, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -79,7 +79,7 @@ func runLogged(dir string, env []string, logPath, name string, args ...string) e
 }
 
 func runCaptured(dir string, name string, args ...string) ([]byte, error) {
-	cmd := exec.Command(name, args...)
+	cmd := exec.CommandContext(commandContext, name, args...)
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -124,7 +124,7 @@ func workloadFiles(dir string) ([]string, error) {
 	return files, nil
 }
 
-func regenRun(args []string) error {
+func regenRun(args []string) (retErr error) {
 	if len(args) < 1 || len(args) > 2 {
 		return fmt.Errorf("usage: hot-text regen-run RUST_WORKSPACE [OUT.ld]")
 	}
@@ -159,7 +159,9 @@ func regenRun(args []string) error {
 	restored := false
 	defer func() {
 		if !restored {
-			_ = previous.restore()
+			if err := previous.restore(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("restore %s: %w", order, err))
+			}
 		}
 	}()
 	work, err := os.MkdirTemp("", "hot-text-run-*")
@@ -241,7 +243,7 @@ func profileRunWorkloads(bin string, workloads []string, prefix, cgDir string) (
 			errFile.Close()
 			return nil, err
 		}
-		cmd := exec.Command("valgrind",
+		cmd := exec.CommandContext(commandContext, "valgrind",
 			"--tool=callgrind", "--demangle=no", "--dump-instr=no",
 			"--callgrind-out-file="+profile, bin, "run", workload)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = input, io.Discard, errFile
@@ -258,7 +260,7 @@ func profileRunWorkloads(bin string, workloads []string, prefix, cgDir string) (
 	return profiles, nil
 }
 
-func regenAOT(args []string) error {
+func regenAOT(args []string) (retErr error) {
 	if len(args) < 1 || len(args) > 3 {
 		return fmt.Errorf("usage: hot-text regen-aot RUST_WORKSPACE [OUT.ld [OUT.dat]]")
 	}
@@ -314,7 +316,9 @@ func regenAOT(args []string) error {
 	}
 	defer func() {
 		if !restored {
-			_ = restore()
+			if err := restore(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("restore embedded hot-text inputs: %w", err))
+			}
 		}
 	}()
 	work, err := os.MkdirTemp("", "hot-text-aot-*")
@@ -400,7 +404,7 @@ func regenAOT(args []string) error {
 	fmt.Println("== order")
 	var archives []string
 	for _, lib := range []string{"libc.a", "libm.a", "libgcc.a"} {
-		path, err := exec.Command("cc", "-print-file-name="+lib).Output()
+		path, err := exec.CommandContext(commandContext, "cc", "-print-file-name="+lib).Output()
 		if err != nil {
 			continue
 		}
@@ -478,7 +482,7 @@ func runValgrind(program, input, profile, errPath string) error {
 		return err
 	}
 	defer errFile.Close()
-	cmd := exec.Command("valgrind",
+	cmd := exec.CommandContext(commandContext, "valgrind",
 		"--tool=callgrind", "--demangle=no", "--dump-instr=no",
 		"--callgrind-out-file="+profile, program)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, io.Discard, errFile

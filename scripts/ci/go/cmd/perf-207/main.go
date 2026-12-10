@@ -5,14 +5,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -35,7 +38,7 @@ func main() {
 	binary := flag.String("binary", "", "clojure-rs binary")
 	scripts := flag.String("scripts", "", "recipes source directory")
 	resources := flag.String("resources", "", "shared resources directory")
-	timeout := flag.Duration("timeout", time.Hour, "per-case timeout")
+	timeoutText := flag.String("timeout", "3600", "per-case timeout in seconds (or a Go duration)")
 	var selected []string
 	flag.Func("cases", "space- or comma-separated case labels", func(v string) error {
 		selected = append(selected, strings.Split(v, ",")...)
@@ -49,7 +52,12 @@ func main() {
 		selected = append(selected, strings.Split(arg, ",")...)
 	}
 	if *binary == "" || *scripts == "" || *resources == "" {
-		fmt.Fprintln(os.Stderr, "usage: perf-207 --binary BIN --scripts DIR --resources DIR [--timeout 1h] [--cases LABEL ...]")
+		fmt.Fprintln(os.Stderr, "usage: perf-207 --binary BIN --scripts DIR --resources DIR [--timeout 3600] [--cases LABEL ...]")
+		os.Exit(2)
+	}
+	timeout, err := parseTimeout(*timeoutText)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "perf-207:", err)
 		os.Exit(2)
 	}
 	root, err := repoRoot(".")
@@ -65,10 +73,26 @@ func main() {
 			selected = append(selected, c.label)
 		}
 	}
-	if err := runBenchmarks(*binary, *scripts, *resources, *timeout, selected, os.Stdout); err != nil {
+	if err := runBenchmarks(*binary, *scripts, *resources, timeout, selected, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func parseTimeout(value string) (time.Duration, error) {
+	if duration, err := time.ParseDuration(value); err == nil {
+		return duration, nil
+	}
+	seconds, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return 0, fmt.Errorf("invalid timeout %q (want seconds or a Go duration)", value)
+	}
+	maxSeconds := float64(time.Duration(1<<63-1)) / float64(time.Second)
+	minSeconds := float64(time.Duration(-1<<63)) / float64(time.Second)
+	if seconds >= maxSeconds || seconds <= minSeconds {
+		return 0, fmt.Errorf("timeout is out of range: %q", value)
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
 }
 
 func rootedPath(root, path string) string {
@@ -191,7 +215,7 @@ func runOne(binary, script, testCase string, timeout time.Duration) (bool, time.
 	}
 	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
-			return false, elapsed, fmt.Sprintf("rc=%d %q", exit.ExitCode(), stderr.String()[:min(200, stderr.Len())]), nil
+			return false, elapsed, fmt.Sprintf("rc=%d %s", exit.ExitCode(), pythonBytesRepr(stderr.Bytes()[:min(200, stderr.Len())])), nil
 		}
 		return false, elapsed, "", err
 	}
@@ -203,4 +227,43 @@ func runOne(binary, script, testCase string, timeout time.Duration) (bool, time.
 		return false, elapsed, "OUTPUT-DIFF", nil
 	}
 	return true, elapsed, "OK", nil
+}
+
+func pythonBytesRepr(data []byte) string {
+	quote := byte('\'')
+	hasSingle, hasDouble := false, false
+	for _, b := range data {
+		hasSingle = hasSingle || b == '\''
+		hasDouble = hasDouble || b == '"'
+	}
+	if hasSingle && !hasDouble {
+		quote = '"'
+	}
+	var out strings.Builder
+	out.WriteString("b")
+	out.WriteByte(quote)
+	for _, b := range data {
+		switch b {
+		case '\\', quote:
+			out.WriteByte('\\')
+			out.WriteByte(b)
+		case '\t':
+			out.WriteString(`\t`)
+		case '\n':
+			out.WriteString(`\n`)
+		case '\r':
+			out.WriteString(`\r`)
+		default:
+			if b >= 0x20 && b <= 0x7e {
+				out.WriteByte(b)
+			} else {
+				out.WriteString(`\x`)
+				var encoded [2]byte
+				hex.Encode(encoded[:], []byte{b})
+				out.Write(encoded[:])
+			}
+		}
+	}
+	out.WriteByte(quote)
+	return out.String()
 }

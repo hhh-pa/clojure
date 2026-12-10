@@ -72,16 +72,22 @@ func reproduce(outDir string) error {
 	runCase := func(c struct {
 		name string
 		want int
-	}) {
-		code, _ := runJavaFile(java, cp, filepath.Join(probeDir, c.name), filepath.Join(outDir, strings.TrimSuffix(c.name, ".clj")+".out"))
+	}) error {
+		code, err := runJavaFile(java, cp, filepath.Join(probeDir, c.name), filepath.Join(outDir, strings.TrimSuffix(c.name, ".clj")+".out"))
+		if code < 0 {
+			return fmt.Errorf("run %s: %w", c.name, err)
+		}
 		if code != c.want {
 			fmt.Printf("UNEXPECTED exit %d (want %d): %s\n", code, c.want, strings.TrimSuffix(c.name, ".clj"))
 			failed = true
 		} else {
 			fmt.Printf("ok (%d): %s\n", code, strings.TrimSuffix(c.name, ".clj"))
 		}
+		return nil
 	}
-	runCase(probeCases[0])
+	if err := runCase(probeCases[0]); err != nil {
+		return err
+	}
 	combined, err := os.ReadFile(filepath.Join(probeDir, "probe.clj"))
 	if err != nil {
 		return err
@@ -103,11 +109,15 @@ func reproduce(outDir string) error {
 	if runErr == nil {
 		fmt.Printf("UNEXPECTED exit %d (want nonzero): probe-all\n", code)
 		failed = true
+	} else if code < 0 {
+		return fmt.Errorf("run probe-all: %w", runErr)
 	} else {
 		fmt.Printf("ok (exit %d): probe-all (probe2 ends in a deliberate reader error)\n", code)
 	}
 	for _, c := range probeCases[1:] {
-		runCase(c)
+		if err := runCase(c); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("outputs in %s (gensym ids, @hex suffixes, and inst dates vary run to run)\n", outDir)
 	// Match the original probe helper: report all unexpected exit codes

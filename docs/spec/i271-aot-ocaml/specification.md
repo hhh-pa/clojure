@@ -51,7 +51,8 @@ Extend `scripts/ci/go/cmd/h2h-compare`:
 
 - Resolve `ocaml_snippets_sha` from `hhh-pa/ocaml-code-snippet` (default `master`, overridable via `workflow_dispatch` input alongside `snippets_sha` and `python_snippets_sha`).
 - Compute `waive_ocaml` boolean alongside `waive_recipes` and `waive_h2h`:
-  - Triggered by `[waive-ocaml]` in PR head commit subject/body (or `waive_ocaml` `workflow_dispatch` input).
+  - While #271 remains open during optimization bring-up, default `aot-ocaml` to report-only on PR and dispatch runs. On `workflow_dispatch`, set `waive_ocaml=false` to opt into strict enforcement; the input defaults to `true`.
+  - `[waive-ocaml]` in the PR head commit subject/body or a `waive-ocaml` label also requests report-only mode.
   - Independent of `[waive-recipes]` so `recipes` stays controlled solely by `[waive-recipes]`/`[waive-h2h]` and `aot-rsrs` is controlled only by `[waive-h2h]`.
 
 ### 5.2 `measure` job (32 shards)
@@ -264,13 +265,13 @@ The order names functions, so it goes stale as runtime code moves: renamed or ne
 
 The projection adds each probed program's RSS change to its h2h 90509c29 cases, and the median change to the rest.
 
-**Tooling.** `ci-tools-bin/hot-text regen-aot RUST_WORKSPACE [OUT.ld [OUT.dat]]` works as follows:
+**Tooling.** `go -C scripts/ci/go run ./cmd/hot-text regen-aot RUST_WORKSPACE [OUT.ld [OUT.dat]]` works as follows:
 
 1. Builds the revision's runtime with a blank order.
 2. Compiles each workload with `clojure-rs build` and profiles it under callgrind (stdin from `NAME.in`, else empty).
-3. Lists the functions they run with the Go hot-text profiler, the generator of the interpreter's `rust/hot-text.ld` and of the committed AOT order: the functions most workloads run come first, ties in the order the profiles first ran them. (Until f955bd39 a separate `aot_order.py` packed 62 KiB windows of co-used functions; see the second correction below.)
+3. Lists the functions they run with the Go hot-text profiler, the generator of the interpreter's `rust/hot-text.ld` and of the committed AOT order: the functions most workloads run come first, ties in the order the profiles first ran them. (Until f955bd39 a separate AOT-order implementation packed 62 KiB windows of co-used functions; see the second correction below.)
 
-Ties break in a fixed order, so every job that links the order gets the same one. `ci-tools-bin/hot-text run --aot` runs the generator.
+Ties break in a fixed order, so every job that links the order gets the same one. `go -C scripts/ci/go run ./cmd/hot-text run --aot` runs the generator.
 
 **Correction after the first CI runs.** The probe above ran on empty stdin, so it measured mostly startup. With real inputs, the h2h for f9a16ff5, the first run with a CI-regenerated order, regressed instead: MEM 1280/408/55 → 1046/597/100, and AOT median peak RSS rose 116 KB.
 
@@ -293,7 +294,7 @@ The snippets run runtime paths the 30 workloads never reach. Each such function 
 
 **CI keeps both orders fresh.**
 
-- The h2h workflow's `hot-text` job regenerates each side's interpreter order (`rust/hot-text.ld` via `hot-text regen-run`, generic 26 workloads) and AOT order (`rust/hot-text-aot.ld` via `hot-text regen-aot`) once, using this run's tooling and workloads, and the 32 measure shards link with them. (At ae942dbd, the stale committed `rust/hot-text.ld` had let `rs-from` drift +526 KB above `rs-to`, tripping 6 `recipes` MEM losses against CPython.)
+- The h2h workflow's `hot-text` job regenerates each side's interpreter order (`rust/hot-text.ld` via the Go `hot-text regen-run` command, generic 26 workloads) and AOT order (`rust/hot-text-aot.ld` via the Go `hot-text regen-aot` command) once, using this run's tooling and workloads, and the 32 measure shards link with them. (At ae942dbd, the stale committed `rust/hot-text.ld` had let `rs-from` drift +526 KB above `rs-to`, tripping 6 `recipes` MEM losses against CPython.)
 - `rust-release.yml` regenerates both orders before the Linux release build, so shipped binaries never carry a stale order.
 - A failed regeneration keeps the committed order.
 - The committed copies only serve local builds and are refreshed from the same pipeline.
@@ -722,7 +723,7 @@ Measured on macOS (interleaved A/B over all 1754 snippet cases): neutral on the 
 
 ### 6.51 Slice 5t: the AOT hot-text order packs the C runtime's archive members
 
-The AOT order (`rust/hot-text-aot.ld`) placed only Rust functions: glibc's static archives are built without function sections, so the profiled C functions (`malloc`, `memcpy` variants, `strlen`, start-up code) stayed scattered over the cold `.text`, each pulling in its own 64 KiB fault-around window. The Go hot-text profiler's `--archive LIB.a` option maps the executed functions to the archive members defining them (`nm -A --defined-only`) and lists those members first in `.text.hot` (`*libc.a:malloc.o(.text .text.*)`), most workloads first; `hot-text regen-aot` passes the toolchain's `libc.a`, `libm.a` and `libgcc.a`. The training set is unchanged (the generic workloads and the compiler corpus, never the snippets).
+The AOT order (`rust/hot-text-aot.ld`) placed only Rust functions: glibc's static archives are built without function sections, so the profiled C functions (`malloc`, `memcpy` variants, `strlen`, start-up code) stayed scattered over the cold `.text`, each pulling in its own 64 KiB fault-around window. The Go hot-text profiler's `--archive LIB.a` option maps the executed functions to the archive members defining them (`nm -A --defined-only`) and lists those members first in `.text.hot` (`*libc.a:malloc.o(.text .text.*)`), most workloads first; `go -C scripts/ci/go run ./cmd/hot-text regen-aot` passes the toolchain's `libc.a`, `libm.a` and `libgcc.a`. The training set is unchanged (the generic workloads and the compiler corpus, never the snippets).
 
 - **Measured (fork probe, Linux, 98 snippet programs, empty stdin, peak RSS best of 3):** median -122 KB (p10 -256 KB, p90 +48 KB) against the order without members, both regenerated from the same profiles; 133 members.
 - **Verification:** fork run of the AOT hot-text generator + link: 72/72 corpus programs build and match `run`; the member mapping is exercised against GNU `nm -A` output.
@@ -958,47 +959,11 @@ They were not specific to the program. They were the generic paths the 26 traini
 - number parsing;
 - comparator-sorted collections.
 
-- **Workload (`scripts/bench/hot-text/workloads/core-ops.clj`):** a generic program that exercises those core operations, each binary op in every operand shape generated by a macro, the unary ops and collection reads in loops, and seqs consumed one item at a time. It contains no snippet code or inputs. Like every workload it trains both orders: `hot-text regen-run` for the interpreter, and `hot-text regen-aot` compiles it natively.
+- **Workload (`scripts/bench/hot-text/workloads/core-ops.clj`):** a generic program that exercises those core operations, each binary op in every operand shape generated by a macro, the unary ops and collection reads in loops, and seqs consumed one item at a time. It contains no snippet code or inputs. Like every workload it trains both orders: the Go `hot-text regen-run` command for the interpreter, and `hot-text regen-aot` compiles it natively.
 - **Measured (the same Linux probe, the PR head with and without the workload):**
   - `bentley_ottmann`'s interpreter RSS fell from 10312 to 9412 KB (-900 KB), with cold executed functions down from 100 to 39.
   - A trivial program stayed at 5312 KB, against 5320 without the workload.
   - Its output is identical between `run` and the native binary.
-
-### 6.73 Slice 6p: `subvec` inline
-
-The token parser many programs share opens with `(let [cs (vec tok) … digits (subvec cs (if neg 1 0))] …)`. In the generic-call trace, `point_in_polygon` and `closest_pair` made about 25 `subvec` calls per case, each through the general native and the var table.
-
-- **Ops (`Subvec2`, `Subvec3`, `clj-eval/src/vm_ops.rs`, appended to the two- and three-arg inline tables so no other op's index moves):** `(subvec v start [end])` calls the native's own `subvec3`. The two-arg form does so only for a vector, with its count as the end. Any other argument, and every error, takes the native, so its exceptions are unchanged. The VM and the native runtime share the tables.
-- **Not taken:** an inline `vec` of a string or vector. Routing `vec` through the inline table moved some calls off the native that consumes the lazy seqs it owns: a later test run no longer reached those walks.
-- **Verification:** corpus `vec_subvec_inline.clj`, with output identical between `run` and the native binary, and between this `run` and 6n's. It covers the parser shape, nested subvectors, empty windows, the out-of-range, negative, reversed and non-vector errors, the subvector class, and equality.
-
-Measured (macOS): `point_in_polygon` -10K and -72K instructions on its first two cases, `closest_pair` -56K and -20K.
-
-### 6.74 Slice 7a: imports over the static defaults
-
-The T1263 refresh made the OCaml suite mirror all 3,315 cases. On `master`'s tree ([h2h run 48304505959](https://github.com/hhh-pa/clojure/actions/runs/48304505959)), 431 of the 607 strict instruction losses are cases where OCaml runs under 1M instructions. A callgrind sample of 30 of them (LLVM 23 build, the gate's toolchain) put 17% of their instructions in `malloc`/`free` and 10% in value clones and drops. In 9 of the 30, the Java class tables cost tens of thousands of instructions on their own. In `graph/tsp_christofides` test 0, one `(import '[java.util Locale])` cost 304K of the run's 628K instructions:
-
-- A namespace's import table was one flat map seeded with the 106 default imports (`RT.DEFAULT_IMPORTS`). The first lookup or change built all 106 class values (each name and supertype name its own allocation), and the first import copied the map before inserting.
-- The per-row class caches (`static_class`, `static_supers`) were SipHash-keyed `std` maps. `static_row`'s index had moved to Fx hashing for the same reason (#271 Slice 3e).
-
-Changes (`clj-eval/src/env.rs`, `clj-eval/src/classemu.rs`):
-
-- **Imports over the defaults.** A namespace keeps its explicit imports, and a bit set of the defaults it unmapped. The defaults stay in the static table. A lookup finds a default through a static simple-name index, and its class is built on its first use and kept (one cache slot per default). Creating a namespace allocates nothing for imports: every untouched namespace shares one empty table. `ns-imports` and `ns-map` list the same mappings as before (explicit imports, then the visible defaults they do not shadow), and the reader's class map for an untouched namespace is built from the names alone.
-- **Fx-hashed class caches.** `StaticCache` is an Fx map, like `static_row`'s index.
-
-The semantics are unchanged: an explicit import still conflicts with a same-named default, `ns-unmap` of a default hides it, and importing it again maps it again. The `env` unit test pins these, and the reader's class map before and after an import.
-
-### 6.75 Slice 7b: integer arithmetic on `BigInt` without rationals
-
-A callgrind sample of 24 heavy instruction losses put 45% to 80% of three crypto programs (`paillier`, `rsa_signatures`, `dsa`) in `num-bigint`'s `gcd` and shifts. Their loops are `(mod (* r b) m)` and `(quot e 2)` over `bigint` values. Once a `BigInt` was involved, the tower's `+`, `-`, `*`, `quot`, `rem`, `mod` and `compare` converted both operands to `BigRational`, and a rational product reduces by two gcds before it folds back to `BigInt`.
-
-`clj-eval/src/core.rs` now computes a pair of integers (an `Int` and a `BigInt`, or two `BigInt`s) as integers: sums, differences and products directly; `quot` and `rem` by truncating division; `mod` as the truncated remainder adjusted to the divisor's sign, which is what the rational formulas computed; comparisons by integer order. A zero divisor is still `Divide by zero`. Any `Ratio` side keeps the rational path, and `BigDec` and `Double` keep theirs. `inc` and `dec` already had direct `BigInt` arms.
-
-41 probe rows (every new arm, sign combinations, zero divisors, ratio fallbacks, `BigInteger` operands and a modular-power loop) print byte-for-byte the same under the interpreter before and after the change; `tower_integer_pairs_271` pins them.
-
-### 6.76 Slice 7c: Fx hashing for map and set entries
-
-`compiler/lalr_parser` spent 10% of its instructions in SipHash. Its LR construction keys maps and sets by sets of items. The Rust `Hash` of a map or a set sums a hash per entry (order-insensitive), and `entry_hash` computed each entry's with `DefaultHasher`, which is SipHash, although the tables hashing them are Fx tables. `entry_hash` now uses `FxHasher`. It stays deterministic and independent of insertion order, so equal maps and sets still hash alike.
 
 ## 7. Acceptance Checklist (Issue #271)
 

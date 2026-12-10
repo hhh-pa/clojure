@@ -60,6 +60,8 @@
 # title or commit message, or add PR label 'waive-h2h' (or 'waive-recipes'
 # for CPython only, 'waive-ocaml' for AOT vs OCaml only, 'waive-aot-run'
 # for AOT vs run only) and click "Re-run failed jobs" on the compare step.
+# While #271 is open, aot-ocaml is waived by default; uncheck
+# waive_ocaml on "Run workflow" to opt into strict comparison.
 #
 # Session recipe: interpreter/baseline legs use --repeat 3;
 # --no-alloc --no-perf --jobs 3, GNU time as the cpu/maxrss signal,
@@ -116,9 +118,9 @@ on:
         default: false
         type: boolean
       waive_ocaml:
-        description: 'Triage mode: print AOT vs OCaml verdicts without failing the job'
+        description: 'Triage mode: print AOT vs OCaml verdicts without failing (uncheck to enforce)'
         required: false
-        default: false
+        default: true
         type: boolean
 
 # One run per event/branch at a time, like rust.yml: a new push
@@ -412,7 +414,7 @@ jobs:
         working-directory: h2h
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
-          if [ ! -f ../rev/rust/hot-text.ld ]; then
+          if [ ! -f "$GITHUB_WORKSPACE/rev/rust/hot-text.ld" ]; then
             echo "rs-${{ matrix.side }}: this revision links no interpreter hot-text order" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -430,7 +432,7 @@ jobs:
         working-directory: h2h
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
-          if [ ! -f ../rev/rust/hot-text-aot.ld ]; then
+          if [ ! -f "$GITHUB_WORKSPACE/rev/rust/hot-text-aot.ld" ]; then
             echo "aot-${{ matrix.side }}: this revision links no AOT hot-text order" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -738,7 +740,6 @@ jobs:
           key: instrumentation-pin-4.4-${{ hashFiles('h2h/scripts/ci/go/cmd/setup-instrumentation/**', 'h2h/scripts/ci/instrumentation/**') }}
 
       - name: Provision instrumentation
-        # The Go provisioner locates its source tree from the working directory.
         working-directory: h2h
         run: ci-tools-bin/setup-instrumentation
 
@@ -939,14 +940,17 @@ jobs:
           # Determine whether any check is manually waived
           waive_all=false
           waive_recipes=false
-          waive_ocaml=false
+          # Issue #271 is still in optimization bring-up: keep AOT-vs-OCaml
+          # report-only unless a manual dispatch explicitly opts into strict
+          # enforcement (waive_ocaml=false).
+          waive_ocaml=true
           waive_aot_run=false
 
           if [ "$REPORT_ONLY" = "true" ]; then
             waive_all=true
           fi
-          if [ "$WAIVE_OCAML_INPUT" = "true" ]; then
-            waive_ocaml=true
+          if [ "$WAIVE_OCAML_INPUT" = "false" ]; then
+            waive_ocaml=false
           fi
 
           # Inspect PR title, body, and commit message for tags

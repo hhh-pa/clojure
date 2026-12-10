@@ -3,12 +3,20 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 )
 
+var commandContext = context.Background()
+
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	commandContext = ctx
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "hot-text:", err)
 		os.Exit(1)
