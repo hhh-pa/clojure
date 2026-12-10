@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -73,6 +74,27 @@ func TestProfileOrder(t *testing.T) {
 	}
 	if !strings.Contains(text, "    *(.text*.first)\n    *(.text*.second)\n") {
 		t.Fatalf("unexpected order:\n%s", text)
+	}
+}
+
+func TestArchiveMembersKeepsNmOutputOnNonzeroExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake nm uses a POSIX shell script")
+	}
+	dir := t.TempDir()
+	nm := filepath.Join(dir, "nm")
+	script := "#!/bin/sh\nprintf '%s\\n' '/usr/lib/libm.a:trig.o:0000000000000000 T sin'\nexit 1\n"
+	if err := os.WriteFile(nm, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	got, err := archiveMembers("/usr/lib/libm.a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["sin"] != "trig.o" {
+		t.Fatalf("archiveMembers = %#v, want sin owned by trig.o", got)
 	}
 }
 

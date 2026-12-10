@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -84,7 +85,15 @@ func archiveMembers(archive string) (map[string]string, error) {
 	cmd := exec.Command("nm", "-A", "--defined-only", archive)
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("nm -A --defined-only %s: %w", archive, err)
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			return nil, fmt.Errorf("nm -A --defined-only %s: %w", archive, err)
+		}
+		// Some systems (including the current Ubuntu runner) expose libm.a
+		// as a linker script, not an archive, so nm exits nonzero. Keep any
+		// symbols it did emit and continue, as the previous Python generator
+		// did; archive-member ordering is only an optional hot-text hint.
+		fmt.Fprintf(os.Stderr, "hot-text: nm could not fully read optional archive %s: %v\n", archive, err)
 	}
 	owner := map[string]string{}
 	for _, line := range bytes.Split(out, []byte{'\n'}) {
