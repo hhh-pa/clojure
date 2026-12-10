@@ -86,7 +86,8 @@ under `-Xint`, re-verified 2026-10-30 on stock 1.13.0-alpha9) and
 the pure-bytecode level (`probes/monitor-matrix-jvms.txt`,
 unanimous across both vendors × default / `-Xint`; full repro —
 generator, driver, javap listings, run script — in
-`probes/jvm-matrix/`, re-run 2026-10-30 with identical output).
+`probes/jvm-matrix/`, re-run 2026-10-30 with identical output; rerun it
+with `go -C scripts/ci/go run ./cmd/jvm-matrix`).
 The mechanism is unexplained (the template-interpreter source
 shows a leading `null_check`, which predicts NPE-always), so the
 port follows the spec text and keeps the repro for re-testing.

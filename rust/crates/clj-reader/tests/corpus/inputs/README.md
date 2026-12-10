@@ -4,7 +4,8 @@ The S2 differential corpus regenerates by running the JVM oracle
 over upstream's own `.clj` sources (`driver.clj` `file-rels`). When
 the JVM tree (`src/`, `test/`) was removed from this repo, the 138
 enumerated files were vendored here — bit-identical to their HEAD
-blobs at removal time — so `./regen.sh` keeps working and
+blobs at removal time — so
+`go -C scripts/ci/go run ./cmd/t1174-corpus-regen` keeps working and
 `files.edn` `:path` rels (`src/clj/...`, `test/...`) stay
 byte-stable.
 

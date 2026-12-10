@@ -20,9 +20,10 @@ Ours: `clojure-rs repl --no-history < NN-topic.in`.
 
 ## Differential rule
 
-`normalize.py` strips the ambient JVM differences pinned in P6
-(banner, `<ns>=> ` prompts) and non-deterministic `Full report
-at:` lines. After normalization:
+`go -C scripts/ci/go run ./cmd/t1174-normalize
+docs/spec/t1174/s7-corpus/expected/01-basics.jvm.out` strips the ambient
+JVM differences pinned in P6 (banner, `<ns>=> ` prompts) and
+non-deterministic `Full report at:` lines. After normalization:
 
 - `01-basics`, `02-multiline`, `04-ns`: byte-identical to
   `expected/*.ours.out` (verified at commission, both sides
@@ -57,4 +58,5 @@ at:` lines. After normalization:
 `rust/tests/repl_transcripts.rs` replays every `.in` through the
 built binary and asserts `expected/*.ours.out` byte-exact (runs
 on CI, no JVM needed). Re-verify the JVM side on demand with
-`normalize.py` per the recipe above.
+`go -C scripts/ci/go run ./cmd/t1174-normalize expected/NN-topic.jvm.out`
+per the recipe above.
