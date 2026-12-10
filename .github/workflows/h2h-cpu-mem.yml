@@ -409,13 +409,14 @@ jobs:
       - name: Regenerate the interpreter hot-text order
         continue-on-error: true
         if: ${{ !inputs.hot_text_run_id }}
+        working-directory: h2h
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
-          if [ ! -f rev/rust/hot-text.ld ]; then
+          if [ ! -f ../rev/rust/hot-text.ld ]; then
             echo "rs-${{ matrix.side }}: this revision links no interpreter hot-text order" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          h2h/ci-tools-bin/hot-text regen-run \
+          ci-tools-bin/hot-text regen-run \
             "$GITHUB_WORKSPACE/rev/rust" "$RUNNER_TEMP/hot-text-out/hot-text.ld"
 
       - name: Set up LLVM 23
@@ -426,13 +427,14 @@ jobs:
       - name: Regenerate the AOT hot-text order
         continue-on-error: true
         if: ${{ !inputs.hot_text_run_id }}
+        working-directory: h2h
         run: |
           mkdir -p "$RUNNER_TEMP/hot-text-out"
-          if [ ! -f rev/rust/hot-text-aot.ld ]; then
+          if [ ! -f ../rev/rust/hot-text-aot.ld ]; then
             echo "aot-${{ matrix.side }}: this revision links no AOT hot-text order" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          h2h/ci-tools-bin/hot-text regen-aot \
+          ci-tools-bin/hot-text regen-aot \
             "$GITHUB_WORKSPACE/rev/rust" "$RUNNER_TEMP/hot-text-out/hot-text-aot.ld" \
             "$RUNNER_TEMP/hot-text-out/aot-layout.dat"
 
