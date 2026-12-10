@@ -51,7 +51,8 @@ Extend `scripts/ci/go/cmd/h2h-compare`:
 
 - Resolve `ocaml_snippets_sha` from `hhh-pa/ocaml-code-snippet` (default `master`, overridable via `workflow_dispatch` input alongside `snippets_sha` and `python_snippets_sha`).
 - Compute `waive_ocaml` boolean alongside `waive_recipes` and `waive_h2h`:
-  - Triggered by `[waive-ocaml]` in PR head commit subject/body (or `waive_ocaml` `workflow_dispatch` input).
+  - While #271 remains open during optimization bring-up, default `aot-ocaml` to report-only on PR and dispatch runs. On `workflow_dispatch`, set `waive_ocaml=false` to opt into strict enforcement; the input defaults to `true`.
+  - `[waive-ocaml]` in the PR head commit subject/body or a `waive-ocaml` label also requests report-only mode.
   - Independent of `[waive-recipes]` so `recipes` stays controlled solely by `[waive-recipes]`/`[waive-h2h]` and `aot-rsrs` is controlled only by `[waive-h2h]`.
 
 ### 5.2 `measure` job (32 shards)

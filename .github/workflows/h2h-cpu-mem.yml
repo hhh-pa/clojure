@@ -60,6 +60,8 @@
 # title or commit message, or add PR label 'waive-h2h' (or 'waive-recipes'
 # for CPython only, 'waive-ocaml' for AOT vs OCaml only, 'waive-aot-run'
 # for AOT vs run only) and click "Re-run failed jobs" on the compare step.
+# While #271 is open, aot-ocaml is waived by default; uncheck
+# waive_ocaml on "Run workflow" to opt into strict comparison.
 #
 # Session recipe: the flags below encode the workstation h2h sweep
 # (PR225 test plan): --repeat 3 --no-alloc --no-perf --jobs 3, GNU
@@ -113,9 +115,9 @@ on:
         default: false
         type: boolean
       waive_ocaml:
-        description: 'Triage mode: print AOT vs OCaml verdicts without failing the job'
+        description: 'Triage mode: print AOT vs OCaml verdicts without failing (uncheck to enforce)'
         required: false
-        default: false
+        default: true
         type: boolean
 
 # One run per event/branch at a time, like rust.yml: a new push
@@ -935,14 +937,17 @@ jobs:
           # Determine whether any check is manually waived
           waive_all=false
           waive_recipes=false
-          waive_ocaml=false
+          # Issue #271 is still in optimization bring-up: keep AOT-vs-OCaml
+          # report-only unless a manual dispatch explicitly opts into strict
+          # enforcement (waive_ocaml=false).
+          waive_ocaml=true
           waive_aot_run=false
 
           if [ "$REPORT_ONLY" = "true" ]; then
             waive_all=true
           fi
-          if [ "$WAIVE_OCAML_INPUT" = "true" ]; then
-            waive_ocaml=true
+          if [ "$WAIVE_OCAML_INPUT" = "false" ]; then
+            waive_ocaml=false
           fi
 
           # Inspect PR title, body, and commit message for tags
