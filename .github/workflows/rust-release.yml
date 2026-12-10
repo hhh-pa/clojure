@@ -96,12 +96,57 @@ jobs:
         with:
           workspaces: rust
           save-if: 'true'
+      - name: Restore Go CI-tools binaries
+        id: tools-cache
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v5
+        with:
+          path: ci-tools-bin
+          key: ci-tools-Linux-${{ hashFiles('scripts/ci/go/**') }}
+      - name: Set up Go on a cache miss
+        if: runner.os == 'Linux' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: scripts/ci/go/go.mod
+          cache: false
+      - name: Cache Go build on a cache miss
+        if: runner.os == 'Linux' && steps.tools-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/go-build
+          key: go-build-Linux-${{ hashFiles('scripts/ci/go/**') }}
+          restore-keys: go-build-Linux-
+      - name: Test Go CI-tools on a cache miss
+        if: runner.os == 'Linux' && steps.tools-cache.outputs.cache-hit != 'true'
+        working-directory: scripts/ci/go
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
+          GOOS=windows go build ./...
+          GOOS=darwin go build ./...
+      - name: Build Go CI-tools on a cache miss
+        id: build-tools
+        if: runner.os == 'Linux' && steps.tools-cache.outputs.cache-hit != 'true'
+        working-directory: scripts/ci/go
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ci-tools-bin"
+          for tool in coverage-floor coverage-patch coverage-summary geiger complexity lcov-merge rust-quality-gates hot-text setup-instrumentation perf-207 jvm-matrix t1174-normalize t1174-probe t1174-corpus-regen; do
+            CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/ci-tools-bin/$tool" ./cmd/$tool
+          done
+      - name: Save Go CI-tools binaries
+        if: runner.os == 'Linux' && steps.tools-cache.outputs.cache-hit != 'true' && steps.build-tools.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: ci-tools-bin
+          key: ci-tools-Linux-${{ hashFiles('scripts/ci/go/**') }}
       # Linux builds follow rust/hot-text.ld (interpreter) and
       # rust/hot-text-aot.ld (embedded in the binary for AOT links):
       # regenerate both for this revision from the generic training
       # workloads before the build, so the shipped orders are never
-      # stale (#226, #271). regen-aot.sh also rewrites the per-program
-      # layout table rust/aot-layout.dat from the same profiles (#277).
+      # stale (#226, #271). The Go hot-text command replaces the former
+      # shell wrappers; its AOT subcommand also updates the layout table
+      # from the same profiles (#277).
       # A failure keeps the committed files.
       - name: Regenerate the hot-text orders
         if: runner.os == 'Linux'
@@ -110,8 +155,8 @@ jobs:
           set -euo pipefail
           sudo DEBIAN_FRONTEND=noninteractive apt-get update -q
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q valgrind
-          bash ../scripts/bench/hot-text/regen-run.sh .
-          bash ../scripts/bench/hot-text/regen-aot.sh .
+          ../ci-tools-bin/hot-text run
+          ../ci-tools-bin/hot-text run --aot
       - run: cargo build --release --locked
       # Materialize the S8 runtime archive (dependency builds only
       # emit the rlib; the staticlib ships next to the binary). Built

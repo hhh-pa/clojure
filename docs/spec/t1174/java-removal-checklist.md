@@ -58,7 +58,7 @@ parts too), `antsetup.sh` (ant-classpath writer), `readme.txt`
 this repo). Kept as still-true: `changes.md`, `CONTRIBUTING.md`,
 `doc/*.markdown` (design essays), `codecov.yml`, `.dockerignore`.
 Kept-file fixups in the same commit: the `rust-release.yml` name
-note, the `regen.sh` oracle-source comment, and the S9 progress
+note, the corpus driver oracle-source comment, and the S9 progress
 row. No root README is written here (follow-up if wanted).
 
 Regen preservation: the S2 corpus driver enumerated `src/clj` +
@@ -68,5 +68,6 @@ no files; nothing aborts). The 138 enumerated `.clj`/`.cljc` files
 are vendored bit-identical under
 `rust/crates/clj-reader/tests/corpus/inputs/` (mirroring layout;
 LF-pinned), and the driver re-roots there while keeping `:path`
-rels byte-stable. Verified by running `./regen.sh` before and
-after and diffing `files.edn` + `expectations.edn` (identical).
+rels byte-stable. Verified by running
+`go -C scripts/ci/go run ./cmd/t1174-corpus-regen` before and after
+and diffing `files.edn` + `expectations.edn` (identical).

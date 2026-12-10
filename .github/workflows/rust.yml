@@ -462,7 +462,7 @@ jobs:
         run: |
           rm -rf ci-tools-bin && mkdir -p ci-tools-bin
           cd scripts/ci/go
-          for tool in coverage-floor coverage-patch coverage-summary geiger complexity lcov-merge rust-quality-gates; do
+          for tool in coverage-floor coverage-patch coverage-summary geiger complexity lcov-merge rust-quality-gates hot-text setup-instrumentation perf-207 jvm-matrix t1174-normalize t1174-probe t1174-corpus-regen; do
             CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/ci-tools-bin/$tool" ./cmd/$tool
           done
           ls "$GITHUB_WORKSPACE/ci-tools-bin"
@@ -601,7 +601,7 @@ jobs:
         run: |
           rm -rf ci-tools-bin && mkdir -p ci-tools-bin
           cd scripts/ci/go
-          for tool in coverage-floor coverage-patch coverage-summary geiger complexity lcov-merge rust-quality-gates; do
+          for tool in coverage-floor coverage-patch coverage-summary geiger complexity lcov-merge rust-quality-gates hot-text setup-instrumentation perf-207 jvm-matrix t1174-normalize t1174-probe t1174-corpus-regen; do
             CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/ci-tools-bin/$tool" ./cmd/$tool
           done
           ls "$GITHUB_WORKSPACE/ci-tools-bin"

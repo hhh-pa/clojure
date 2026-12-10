@@ -264,36 +264,36 @@ The order names functions, so it goes stale as runtime code moves: renamed or ne
 
 The projection adds each probed program's RSS change to its h2h 90509c29 cases, and the median change to the rest.
 
-**Tooling.** `scripts/bench/hot-text/regen-aot.sh RUST_WORKSPACE [OUT.ld]` works as follows:
+**Tooling.** `go -C scripts/ci/go run ./cmd/hot-text regen-aot RUST_WORKSPACE [OUT.ld [OUT.dat]]` works as follows:
 
 1. Builds the revision's runtime with a blank order.
 2. Compiles each workload with `clojure-rs build` and profiles it under callgrind (stdin from `NAME.in`, else empty).
-3. Lists the functions they run with `hot_text.py`, the generator of the interpreter's `rust/hot-text.ld` and of the committed AOT order: the functions most workloads run come first, ties in the order the profiles first ran them. (Until f955bd39 a separate `aot_order.py` packed 62 KiB windows of co-used functions; see the second correction below.)
+3. Lists the functions they run with the Go hot-text profiler, the generator of the interpreter's `rust/hot-text.ld` and of the committed AOT order: the functions most workloads run come first, ties in the order the profiles first ran them. (Until f955bd39 a separate AOT-order implementation packed 62 KiB windows of co-used functions; see the second correction below.)
 
-Ties break in a fixed order, so every job that links the order gets the same one. `run.sh --aot` delegates to the script.
+Ties break in a fixed order, so every job that links the order gets the same one. `go -C scripts/ci/go run ./cmd/hot-text run --aot` runs the generator.
 
 **Correction after the first CI runs.** The probe above ran on empty stdin, so it measured mostly startup. With real inputs, the h2h for f9a16ff5, the first run with a CI-regenerated order, regressed instead: MEM 1280/408/55 → 1046/597/100, and AOT median peak RSS rose 116 KB.
 
 The runtime changes in between were not the cause: on macOS, which has no layout order, peak RSS on the same inputs fell (median −80 KB). A same-runtime probe on empty stdin still ranked the CI order 192 KB better than the committed one.
 
-The first suspect was the generator's name filter. `aot_order.py` kept only Rust-mangled names, so it dropped the runtime's `rt_*` C-ABI entry points (`rt_n_core_call`, `rt_n_drop`, `rt_n_deref`, `rt_n_core_own`, …). Every compiled program calls these while it processes input, but empty-stdin runs barely touch them. The committed order (from `hot_text.py`) listed them. f955bd39 kept `rt_*` names alongside Rust ones.
+The first suspect was the generator's name filter. The first AOT-order implementation kept only Rust-mangled names, so it dropped the runtime's `rt_*` C-ABI entry points (`rt_n_core_call`, `rt_n_drop`, `rt_n_deref`, `rt_n_core_own`, …). Every compiled program calls these while it processes input, but empty-stdin runs barely touch them. The committed order listed them. f955bd39 kept `rt_*` names alongside Rust ones.
 
 **Second correction.** That was not the whole cause. The h2h for f955bd39 (run 44411733078) still gave MEM 1024/616/103 and an AOT median of 2992 KB, against 2876 KB with the committed order at 90509c29. Per case, the shift from the committed order is broad, not a constant: median +116 KB, 5th to 95th percentile −160 to +368 KB. 300 cases that won MEM at 90509c29 no longer win.
 
-Both orders come from the same 30 workload profiles. The one remaining difference is the layout: the committed order lists functions by how many workloads run them (`hot_text.py`), while `aot_order.py` packed 62 KiB windows of co-used functions. `regen-aot.sh` therefore lays out with `hot_text.py` itself, and `aot_order.py` is gone. The next h2h checks the result.
+Both orders come from the same 30 workload profiles. The one remaining difference is the layout: the committed order lists functions by how many workloads run them, while the earlier experimental AOT order packed 62 KiB windows of co-used functions. The generator therefore uses the same profile-order algorithm for both orders. The next h2h checks the result.
 
-**Third correction: coverage, not layout.** With `hot_text.py` itself, the h2h for fdc5a900 gave MEM 1037/612/94 (AOT median 2976 KB). After the next runtime slices, dd228091 dropped to 627/857/259 (3176 KB), while the master leg without an order stayed at 7196 KB. On macOS, which links no order, the worst-hit scripts used the same or less RSS at dd228091. The jump was text pages, not heap.
+**Third correction: coverage, not layout.** With the profile-order algorithm itself, the h2h for fdc5a900 gave MEM 1037/612/94 (AOT median 2976 KB). After the next runtime slices, dd228091 dropped to 627/857/259 (3176 KB), while the master leg without an order stayed at 7196 KB. On macOS, which links no order, the worst-hit scripts used the same or less RSS at dd228091. The jump was text pages, not heap.
 
 Two fork probes on Linux (generic programs, no snippet inputs) settled the cause:
 
 - **Revision by order.** On the i259 corpus programs, dd228091 with a fresh order (2968 KB median) matched 90509c29 with its own orders (2996 fresh, 2968 committed). Code growth alone cost about 120 KB (3680 → 3800 KB with no order).
 - **Held-out training.** Orders trained on the workloads alone, and on the workloads plus half of the corpus, were measured on the other half of the corpus, which neither saw. The wider training cut median peak RSS by 508 KB there (p10 −576, p90 −256). It cost 62 KB on the workloads themselves.
 
-The snippets run runtime paths the 30 workloads never reach. Each such function sits in the cold text and faults in its own 64 KiB window. `regen-aot.sh` now also profiles the compiler's test corpus (`docs/spec/i259-native-compiler/corpus`, empty stdin): generic programs, still never the benchmark snippets or their inputs.
+The snippets run runtime paths the 30 workloads never reach. Each such function sits in the cold text and faults in its own 64 KiB window. `hot-text regen-aot` also profiles the compiler's test corpus (`docs/spec/i259-native-compiler/corpus`, empty stdin): generic programs, still never the benchmark snippets or their inputs.
 
 **CI keeps both orders fresh.**
 
-- The h2h workflow's `hot-text` job regenerates each side's interpreter order (`rust/hot-text.ld` via `regen-run.sh`, generic 26 workloads) and AOT order (`rust/hot-text-aot.ld` via `regen-aot.sh`) once, using this run's tooling and workloads, and the 32 measure shards link with them. (At ae942dbd, the stale committed `rust/hot-text.ld` had let `rs-from` drift +526 KB above `rs-to`, tripping 6 `recipes` MEM losses against CPython.)
+- The h2h workflow's `hot-text` job regenerates each side's interpreter order (`rust/hot-text.ld` via the Go `hot-text regen-run` command, generic 26 workloads) and AOT order (`rust/hot-text-aot.ld` via the Go `hot-text regen-aot` command) once, using this run's tooling and workloads, and the 32 measure shards link with them. (At ae942dbd, the stale committed `rust/hot-text.ld` had let `rs-from` drift +526 KB above `rs-to`, tripping 6 `recipes` MEM losses against CPython.)
 - `rust-release.yml` regenerates both orders before the Linux release build, so shipped binaries never carry a stale order.
 - A failed regeneration keeps the committed order.
 - The committed copies only serve local builds and are refreshed from the same pipeline.
@@ -722,10 +722,10 @@ Measured on macOS (interleaved A/B over all 1754 snippet cases): neutral on the 
 
 ### 6.51 Slice 5t: the AOT hot-text order packs the C runtime's archive members
 
-The AOT order (`rust/hot-text-aot.ld`) placed only Rust functions: glibc's static archives are built without function sections, so the profiled C functions (`malloc`, `memcpy` variants, `strlen`, start-up code) stayed scattered over the cold `.text`, each pulling in its own 64 KiB fault-around window. `scripts/bench/hot-text/hot_text.py --archive LIB.a` now maps the executed functions to the archive members defining them (`nm -A --defined-only`) and lists those members first in `.text.hot` (`*libc.a:malloc.o(.text .text.*)`), most workloads first; `regen-aot.sh` passes the toolchain's `libc.a`, `libm.a` and `libgcc.a`. The training set is unchanged (the generic workloads and the compiler corpus, never the snippets).
+The AOT order (`rust/hot-text-aot.ld`) placed only Rust functions: glibc's static archives are built without function sections, so the profiled C functions (`malloc`, `memcpy` variants, `strlen`, start-up code) stayed scattered over the cold `.text`, each pulling in its own 64 KiB fault-around window. The Go hot-text profiler's `--archive LIB.a` option maps the executed functions to the archive members defining them (`nm -A --defined-only`) and lists those members first in `.text.hot` (`*libc.a:malloc.o(.text .text.*)`), most workloads first; `go -C scripts/ci/go run ./cmd/hot-text regen-aot` passes the toolchain's `libc.a`, `libm.a` and `libgcc.a`. The training set is unchanged (the generic workloads and the compiler corpus, never the snippets).
 
 - **Measured (fork probe, Linux, 98 snippet programs, empty stdin, peak RSS best of 3):** median -122 KB (p10 -256 KB, p90 +48 KB) against the order without members, both regenerated from the same profiles; 133 members.
-- **Verification:** fork run of `regen-aot.sh` + link: 72/72 corpus programs build and match `run`; the member mapping is exercised against GNU `nm -A` output.
+- **Verification:** fork run of the AOT hot-text generator + link: 72/72 corpus programs build and match `run`; the member mapping is exercised against GNU `nm -A` output.
 
 ### 6.52 Slice 5u: in-place owned vector `assoc`/`conj` in compiled code, and a numeric `(reduce + …)` fold
 
@@ -786,7 +786,7 @@ Measured (macOS, interleaved A/B over all 1754 cases against the same-session ba
 ### 6.57 Slice 5z: small map entries inline, stripped release binaries, and an x86-64-v3 runtime archive
 
 - **Small maps (`clj-value/src/value.rs`):** a shaped map's entries (`SmallMap`: the interned shape plus its values) live inline in the map's data instead of behind their own `Arc`, so a map version is two blocks (data and values) instead of three, as 5y did for vectors. A shaped map's identity (`Map::id`) is its data's address (a hash map's stays its trie's): a shared map's writers copy its data once (fresh identity), a uniquely held one updates in place (unobservable, as before), `Map::set_small` installs new entries without copying a shared map's old ones, and a `dissoc` or `update` miss returns the map itself (no copy, same identity). Empty maps allocate no entries. Linux A/B (fork probe `probe/ab-map-271`, callgrind, public programs on synthetic inputs): `count_strings` -1.8%, `mutex` -1.2%, `delaunay`/`voronoi` -0.5%, the rest within +-0.2%; peak RSS within noise.
-- **Stripped binaries:** the release profile strips the symbol table (`strip = true`) and `clojure-rs build` links stripped binaries (`link::strip_args`: `--strip-all` on Linux, local and debug symbols on macOS; Windows keeps symbols in a separate PDB). Symbols are never loaded, so only the files shrink. `--keep-symbols` keeps them for profilers; the hot-text regenerations, which profile release builds by function name, keep them (`regen-run.sh` overrides the profile, `regen-aot.sh` passes the flag when the revision's compiler has it).
+- **Stripped binaries:** the release profile strips the symbol table (`strip = true`) and `clojure-rs build` links stripped binaries (`link::strip_args`: `--strip-all` on Linux, local and debug symbols on macOS; Windows keeps symbols in a separate PDB). Symbols are never loaded, so only the files shrink. `--keep-symbols` keeps them for profilers; the hot-text regenerations, which profile release builds by function name, keep them (the interpreter generator overrides the profile, and the AOT generator passes the flag when the revision's compiler has it).
 - **x86-64-v3 runtime archive:** on Linux x86-64 the release and the h2h AOT legs also build the runtime with `-C target-cpu=x86-64-v3` (`libcljrt-v3.a`, next to `libcljrt.a`); `clojure-rs build` links it when the host CPU has every v3 feature (`link::host_has_x86_64_v3`, std feature detection) and `--portable` is not given, else the baseline archive (an explicit `--runtime-archive` always wins), so binaries built on older CPUs still run there. Linux probes (`probe/opt-271`, `probe/cpu-271`, callgrind on public programs): the v3 runtime cuts 2-4% of instructions on most programs with input (`lzw` -4.1%, `count_strings` and `lexer` -3%, `steiner` -3.1%, `sudoku` -1.8%), x86-64-v2 gains nothing, compiling the program module for v3 adds at most 1%; peak RSS within noise. Also measured and not adopted: the `default<O3>` AOT pipeline with aggressive codegen (neutral on macOS and Linux) and Linux mimalloc (+370-480K startup instructions, +200-700 KB RSS).
 - **Verification:** `clj-value` unit test `shaped_map_identity_follows_its_data_271` (misses keep identity, shared writes mint it and leave the original intact, value takes clone or move, updates over shared maps, emptying shared and unique maps); `clj-aot` unit tests for `strip_args` and the archive choice (override, v3 present or absent, preferred or not); `build_exe` `native_binaries_strip_symbols_unless_kept_271` (same output, the stripped binary smaller).
 
@@ -958,7 +958,7 @@ They were not specific to the program. They were the generic paths the 26 traini
 - number parsing;
 - comparator-sorted collections.
 
-- **Workload (`scripts/bench/hot-text/workloads/core-ops.clj`):** a generic program that exercises those core operations, each binary op in every operand shape generated by a macro, the unary ops and collection reads in loops, and seqs consumed one item at a time. It contains no snippet code or inputs. Like every workload it trains both orders: `regen-run.sh` for the interpreter, and `regen-aot.sh` compiles it natively.
+- **Workload (`scripts/bench/hot-text/workloads/core-ops.clj`):** a generic program that exercises those core operations, each binary op in every operand shape generated by a macro, the unary ops and collection reads in loops, and seqs consumed one item at a time. It contains no snippet code or inputs. Like every workload it trains both orders: the Go `hot-text regen-run` command for the interpreter, and `hot-text regen-aot` compiles it natively.
 - **Measured (the same Linux probe, the PR head with and without the workload):**
   - `bentley_ottmann`'s interpreter RSS fell from 10312 to 9412 KB (-900 KB), with cold executed functions down from 100 to 39.
   - A trivial program stayed at 5312 KB, against 5320 without the workload.

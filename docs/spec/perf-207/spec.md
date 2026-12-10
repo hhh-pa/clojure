@@ -190,8 +190,10 @@ the in-tree facts are even better: the crate is already built.)
   vs `rust/complexity-baseline.json`), and 100% llvm-cov coverage on every
   new/changed Rust line (colocated `#[cfg(test)]` cover tests per repo
   convention; benchmark harness itself lives outside the covered crates).
-- Benchmarks live in `scripts/bench/perf-207/` (runner + case list; test
-  data stays in the workstation resources dir, passed via `--resources`).
+- Workloads live in `scripts/bench/perf-207/`; run them with
+  `go -C scripts/ci/go run ./cmd/perf-207`, passing `--binary`,
+  `--scripts`, and `--resources` (test data stays in the workstation
+  resources dir).
 
 ## 4. Deliberately left out (with reasons)
 
@@ -218,7 +220,8 @@ the in-tree facts are even better: the crate is already built.)
 
 ## 5. Work plan (spec-first, issue order, largest first)
 
-1. This spec, committed alone. 2. `scripts/bench/perf-207/` harness.
+1. This spec, committed alone. 2. The Go `perf-207` command plus
+   `scripts/bench/perf-207/` workloads.
 3. F3a+F3b (`Env` + `bind_pattern`), F3c (root cache), F1a (narrow root
    reads) — the deref+recur core; micro-bench after each. 4. F2a (FxHash),
    F3d (scan memo), F1c (lazy error names). 5. F4 (arities/body sharing),

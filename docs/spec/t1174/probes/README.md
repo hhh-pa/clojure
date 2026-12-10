@@ -95,6 +95,6 @@ root-cause exception (class | message | ex-data line/col).
   dangling aliases, cross-ns `def`/`var`) and top-level `do`
   splitting in `eval`.
 
-Run: `./probe.sh [outdir]`. Gensym ids (`p1__243#`), identity hashes
-(`@7fc19ced`), and inst renderings vary between runs; the contract
-records only the stable shapes.
+Run: `go -C scripts/ci/go run ./cmd/t1174-probe [outdir]`. Gensym ids
+(`p1__243#`), identity hashes (`@7fc19ced`), and inst renderings vary
+between runs; the contract records only the stable shapes.

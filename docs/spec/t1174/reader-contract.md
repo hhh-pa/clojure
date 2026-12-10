@@ -6,7 +6,8 @@ source reads (`src/jvm/clojure/lang/LispReader.java`, plus `RT.java`,
 `Util.java`, `Compiler.java`, `LineNumberingPushbackReader.java`,
 `PersistentArrayMap.java`, `PersistentHashSet.java`,
 `src/clj/clojure/core_print.clj`) and by oracle probes
-(`docs/spec/t1174/probes/probe*.clj`, run via `docs/spec/t1174/probes/probe.sh`
+(`docs/spec/t1174/probes/probe*.clj`, run via
+`go -C scripts/ci/go run ./cmd/t1174-probe`
 against `target/clojure-1.13.0-master-SNAPSHOT.jar`). Probe citations look
 like `(probe3 POS unread-nl)`.
 
