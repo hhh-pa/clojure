@@ -46,7 +46,7 @@ mod volatile;
 
 pub use agent::{Agent, AgentAction, AgentInner, AgentPool, ErrorMode, ExecTarget, QueuedAction};
 pub use array::{Array, ArrayDesc, ArrayStore, BaseType, MAX_ARRAY_BYTES};
-pub use atom::{Atom, AtomState};
+pub use atom::{Atom, AtomState, box_atom_value, unbox_atom_value};
 pub use channel::{
     BufferDesc, BufferKind, ChanError, Channel, MAX_QUEUE_SIZE, OpReady, StepOut, StepReq, Waiter,
     Xform, as_buffer, as_channel,
@@ -76,8 +76,8 @@ pub use jvm::{jvm_class_of, map_class_of, set_class_of};
 pub use keyword::Keyword;
 pub use multifn::{MultiFn, method_for, multifn_hex, multifn_str};
 pub use print::{
-    CHAR_ESCAPES, CHAR_NAMES, class_java_debug, java_debug, java_double_string, lift_ns, pr_into,
-    pr_to_string, print, print_opts::PrintOpts, print_to_string, str_of_value,
+    CHAR_ESCAPES, CHAR_NAMES, class_java_debug, java_debug, java_double_string, java_float_string,
+    lift_ns, pr_into, pr_to_string, print, print_opts::PrintOpts, print_to_string, str_of_value,
 };
 pub use promise::{Promise, PromiseState};
 pub use pvec::{Elem8, PrimitiveVector};

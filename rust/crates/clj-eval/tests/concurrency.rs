@@ -609,9 +609,87 @@ fn cas_identity() {
     assert_eq!(
         run_last(
             &mut eval,
+            "(let [a (atom 1000)] \
+               [(identical? @a @a) (compare-and-set! a @a :updated) @a])"
+        ),
+        "[true true :updated]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000)] \
+               [(str @a) (number? @a) (integer? @a) (= @a 1000)])"
+        ),
+        "[\"1000\" true true true]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 2)] \
+               [(pos-int? @a) (nth [:a :b :c] @a) \
+                (vec (range @a 4))])"
+        ),
+        "[true :c [2 3]]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000)] \
+               [(identical? @a @a) (+ @a 1) \
+                (compare-and-set! a @a :updated) @a])"
+        ),
+        "[true 1001 true :updated]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 127)] \
+               (swap! a inc) \
+               [(identical? @a @a) (compare-and-set! a @a :updated) @a])"
+        ),
+        "[true true :updated]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 0) [_ current] (reset-vals! a 1000)] \
+               [(identical? current @a) \
+                (compare-and-set! a current :updated) @a])"
+        ),
+        "[true true :updated]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
             "(let [a (atom 1.5)] (compare-and-set! a 1.5 :x))"
         ),
         "false"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1.5)] \
+               [(identical? @a @a) (compare-and-set! a @a :updated) @a])"
+        ),
+        "[true true :updated]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1.5)] \
+               [(identical? @a @a) (+ @a 1.0) \
+                (compare-and-set! a @a :updated) @a])"
+        ),
+        "[true 2.5 true :updated]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 0)] \
+               (reset! a 1.5) \
+               [(identical? @a @a) (compare-and-set! a @a :updated) @a])"
+        ),
+        "[true true :updated]"
     );
     assert_eq!(
         run_last(

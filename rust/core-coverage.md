@@ -130,7 +130,7 @@ Checked i64 arithmetic (overflow raises, never wraps) plus exact numeric coercio
 | `int` | implemented | arith.rs coerce_rows (stays Long, int-range checked) |
 | `long` | implemented | arith.rs coerce_rows (i64 range, NaN→0) |
 | `double` | implemented | arith.rs coerce_rows (chars rejected) |
-| `float` | implemented | arith.rs coerce_rows (range-checked, exact double) |
+| `float` | implemented | arith.rs float_rows (range-checked, rounded to JVM f32 Float; arithmetic widens to Double) |
 | `short` | implemented | arith.rs coerce_rows (NaN→IAE, chars convert) |
 | `byte` | implemented | arith.rs coerce_rows (NaN→IAE, chars convert) |
 | `char` | implemented | arith.rs coerce_rows (surrogates rejected, divergent) |
@@ -196,7 +196,7 @@ Type and shape predicates.
 | `ifn?` | implemented | `counted_pred_rows` |
 | `var?` | implemented | arith.rs pred_backlog_rows |
 | `seq?` | implemented | `counted_pred_rows` + case assoc-test incl. seq-const (`case_hashes`) |
-| `seqable?` | implemented | `counted_pred_rows` |
+| `seqable?` | implemented | `counted_pred_rows`; `iteration` is seqable but not itself a seq (S12/#283) |
 | `record?` | implemented | arith.rs pred_backlog_rows (always false) |
 | `odd?` | implemented | control.rs odd_even (parity) |
 | `even?` | implemented | control.rs odd_even (parity) |
@@ -207,7 +207,7 @@ String building, conversion, and formatting.
 
 | var | status | notes |
 | --- | --- | --- |
-| `str` | implemented | variadic; LazySeq prints @content-hash, seqs/colls readably |
+| `str` | implemented | variadic; LazySeq prints @content-hash, seqs/colls readably; non-finite Double/Float use Java `toString` (`Infinity`, `NaN`) while `pr-str` keeps EDN literals |
 | `keyword` | implemented | arith.rs str_fn_rows (nil else-arm, fixprobe8) |
 | `symbol` | implemented | arith.rs str_fn_rows (no-conversion IAE) |
 | `name` | implemented | arith.rs str_fn_rows (getName NPE, Named CCE) |
@@ -248,7 +248,7 @@ Persistent collections: lookup, update, transients, sets, maps.
 | `merge` | implemented | coll.rs merge_rows (nil→nil, into-shaped error) |
 | `merge-with` | implemented | coll.rs merge_with_rows (kvreduce incl. vectors, Map$Entry CCE) |
 | `select-keys` | implemented | coll.rs select_keys_rows (get-able, meta restore) |
-| `vec` | implemented | coll.rs vec_rows (subvec stays SubVector, meta stripped) |
+| `vec` | implemented | coll.rs vec_rows (subvec stays SubVector, meta stripped); accepts direct `iteration` values (#283) |
 | `vector` | implemented | early for syntax-quote (S5C) |
 | `list` | implemented | early for syntax-quote (S5C) |
 | `list*` | implemented | coll.rs list_star_rows |
@@ -408,8 +408,8 @@ Exception info carriers.
 
 | var | status | notes |
 | --- | --- | --- |
-| `ex-info` | implemented | native real; str.rs str_lazy_content_hash (ExceptionInfo/boom) + control.rs with_out_str_rows |
-| `ex-data` | implemented | control.rs ex_data_trampoline_rows |
+| `ex-info` | implemented | native real; nil data normalizes to `{}` (#285); str.rs str_lazy_content_hash (ExceptionInfo/boom) + control.rs with_out_str_rows |
+| `ex-data` | implemented | control.rs ex_data_trampoline_rows; `ex-info` nil data is `{}` (#285) |
 | `ex-message` | implemented | native real; control.rs eval_chains_and_catch |
 | `ex-cause` | implemented | native real; control.rs eval_chains_and_catch |
 
@@ -507,8 +507,8 @@ Significant vars with no port slice, grouped below by area with the reason. (Thr
 | `with-open` | implemented | protocols.rs with_open_*; S-typechain stage 2 (#33): Closeable contract, reverse-order finally closes |
 | `extend` | implemented | protocols.rs extend_*; S-typechain stage 2 (#33): map-form extends, bare-fn per-arity merge |
 | `extend-type` | implemented | protocols.rs extend_*; S-typechain stage 2 (#33): named-type extensions under the var-alter lock |
-| `extend-protocol` | implemented | protocols.rs extend_*; S-typechain stage 2 (#33): host-class/null/IPersistentMap extensions |
-| `satisfies?` | implemented | protocols.rs satisfies_*; S-typechain stage 2 (#33): registry + inline claims; descriptors never satisfy |
+| `extend-protocol` | implemented | protocols.rs extend_*; S-typechain stage 2 (#33): host-class/null/IPersistentMap extensions; Object is the non-nil fallback (#284) |
+| `satisfies?` | implemented | protocols.rs satisfies_*; S-typechain stage 2 (#33): registry + inline claims; Object fallback covers non-nil values; descriptors never satisfy |
 | `extends?` | implemented | protocols.rs extends_*; S-typechain stage 2 (#33): descriptor names, class-name strings, IPM fallback |
 
 ### Concurrency (implemented — atoms, futures, agents; STM excluded above)
@@ -518,11 +518,11 @@ Significant vars with no port slice, grouped below by area with the reason. (Thr
 | `atom` | implemented | concurrency.rs atom_ctor_rows (validator/meta options, odd-opts IAE) |
 | `swap!` | implemented | concurrency.rs swap_rows (CAS loop, extra args, unconditional watch fire) |
 | `reset!` | implemented | concurrency.rs reset_rows (validates, fires) |
-| `compare-and-set!` | implemented | concurrency.rs cas_rows (bool, validates pre-compare, no fire on miss) + cas_identity (reference compare: uncached longs/doubles/fresh strings miss, cache/kw/lit hit) |
+| `compare-and-set!` | implemented | concurrency.rs cas_rows (bool, validates pre-compare, no fire on miss) + cas_identity (reference compare: dereferenced atom longs/doubles succeed #289; distinct fresh boxes still miss; cache/kw/lit hit) |
 | `shutdown-agents` | implemented | concurrency.rs agent_shutdown_rows (nil; returns at once, exit join drains; later pool sends drop, custom sends run) |
 | `delay` | implemented | concurrency.rs delay_rows (delay* form over trapped closure) |
 | `force` | implemented | concurrency.rs force_rows (non-delays pass through) |
-| `deref` | implemented | concurrency.rs deref_rows + deref_timeout_rows (1-arity atoms/delays/vars/futures/promises; 3-arity IBlockingDeref with Future-cast-first) |
+| `deref` | implemented | concurrency.rs deref_rows + deref_timeout_rows (atom scalar reads retain boxed identity for CAS/identical? #289; 1-arity atoms/delays/vars/futures/promises; 3-arity IBlockingDeref with Future-cast-first) |
 | `future` | implemented | concurrency.rs future_rows (core.clj macro over future-call) |
 | `future-call` | implemented | concurrency.rs future_rows (binding conveyance, cached failures; post-shutdown rejects) |
 | `future?` | implemented | concurrency.rs future_pred_rows (futures only; promises false) |
@@ -760,7 +760,7 @@ No slice on this branch: hard-never reasons stand alone, design-blocked rows nam
 | `file-seq` | implemented | jdkio.rs dispatch native (S17, #61): string roots walk as paths (tests/collmisc.rs fileseq_rows), File-handle roots as files (jdkio.rs file_seq_rows, file_seq_unreadable_rows); S12 union — strings stay valid roots, no CCE-on-string |
 | `find-protocol-impl` | implemented | S14 class walk over `:impls` (inline answers x; normalized `{kw → fn}`); typeinternals.rs find_protocol_impl_rows, find_protocol_errors (S14, #58) |
 | `find-protocol-method` | implemented | S14 `(get (find-protocol-impl p x) methodk)`; typeinternals.rs find_protocol_method_walk, find_protocol_method_edges, find_protocol_errors, find_multi_arity_and_pref, nil_extension_row (S14, #58) |
-| `float-array` | implemented | S15 arrays (#59): arrays.rs ctor_array (Numbers rules; D3 exact f64); tests/arrays.rs ctors_zero, ctors_seq, ctors_init, descriptors (probes a-float-*, b-float-*, b-float-inf) |
+| `float-array` | implemented | S15 arrays (#59): arrays.rs ctor_array (Numbers rules; slots round to f32); tests/arrays.rs ctors_zero, ctors_seq, ctors_init, descriptors (probes a-float-*, b-float-*, b-float-inf) |
 | `floats` | implemented | S15 arrays (#59): arrays.rs cast_array (exact [F checkcast); tests/arrays.rs casts_bytesq (probes d-floats-*) |
 | `get-proxy-class` | implemented | S14 proxy class-name string (`Object` default; strings-or-defs); typeinternals.rs get_proxy_class_rows, get_proxy_class_errors (S14, #58) |
 | `hash-combine` | implemented | tests/collmisc.rs mixhash_rows (Util/hash path; tower y structural, §2.4) |
@@ -832,7 +832,7 @@ No slice on this branch: hard-never reasons stand alone, design-blocked rows nam
 | `tagged-literal?` | implemented | S6 `pred1!`; zero_oos_s6_datareaders.rs tagged_literal_predicate |
 | `tap->` | implemented | cellstaps.rs tap_thread_first (verbatim core.clj one-liner: returns x and delivers it) |
 | `tap>` | implemented | cellstaps.rs tap_returns + tap_deliver + tap_nil + tap_full (non-blocking offer; true with room, false past 1024) |
-| `to-array` | implemented | S15 arrays (#59): arrays.rs native_to_array (RT.toArray: shared empty, same-handle Object[]); tests/arrays.rs to_arrays (probes f-to-*, d-*, e-to-*) |
+| `to-array` | implemented | S15 arrays (#59): arrays.rs native_to_array (RT.toArray: shared empty, same-handle Object[]); tests/arrays.rs to_arrays (probes f-to-*, d-*, e-to-*; direct `iteration`, #283) |
 | `to-array-2d` | implemented | S15 arrays (#59): arrays.rs native_to_array_2d (^Collection hint, per-row to-array); tests/arrays.rs to_arrays (probes f-to2d-*, g-to2d-*, mi-3d t2d-*) |
 | `unchecked-add` | implemented | core.rs wrapping-`Int` tower fold; tests/extarith.rs s11_unchecked_long_rows (S11, #56; probes `ua-*`) |
 | `unchecked-add-int` | implemented | core.rs checked-intcast wrapping `i32` op; tests/extarith.rs s11_unchecked_int_rows (S11, #56; probes `uai-*`, `xi-*`, `g-int*`) |
@@ -842,7 +842,7 @@ No slice on this branch: hard-never reasons stand alone, design-blocked rows nam
 | `unchecked-dec-int` | implemented | core.rs checked-intcast wrapping `i32` step; tests/extarith.rs s11_unchecked_int_rows (S11, #56; probes `udi-*`) |
 | `unchecked-divide-int` | implemented | core.rs checked-intcast `i32` `/` (`/ by zero`); tests/extarith.rs s11_unchecked_int_rows (S11, #56; probes `udv-*`, `xd-*`) |
 | `unchecked-double` | implemented | core.rs extensionally `double`; tests/extarith.rs s11_unchecked_coercion_rows (S11, #56; probes `ucd-*`, `xc-dchar`) |
-| `unchecked-float` | implemented | core.rs exact-`Double` (no `Float` kind — documented); tests/extarith.rs s11_unchecked_coercion_rows (S11, #56; probes `ucf-*`, `xc-fchar`) |
+| `unchecked-float` | implemented | core.rs returns f32-rounded Float (overflow becomes infinity); tests/extarith.rs s11_unchecked_coercion_rows (S11, #56; probes `ucf-*`, `xc-fchar`) |
 | `unchecked-inc` | implemented | core.rs wrapping-`Int` tower step; tests/extarith.rs s11_unchecked_long_rows (S11, #56; probes `ui-*`) |
 | `unchecked-inc-int` | implemented | core.rs checked-intcast wrapping `i32` step; tests/extarith.rs s11_unchecked_int_rows (S11, #56; probes `uii-*`) |
 | `unchecked-int` | implemented | core.rs truncating `intValue` (ratios saturate via `double`); tests/extarith.rs s11_unchecked_coercion_rows (S11, #56; probes `uci-*`, `xr-int*`, `xc-intbool`) |

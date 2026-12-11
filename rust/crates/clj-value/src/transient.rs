@@ -633,7 +633,12 @@ impl TransientVector {
             if let Some(slot) = x.get_mut(idx) {
                 if matches!(
                     slot,
-                    Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Double(_) | Value::Char(_)
+                    Value::Nil
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Double(_)
+                        | Value::Float(_)
+                        | Value::Char(_)
                 ) {
                     std::mem::forget(std::mem::replace(slot, Value::Bool(b)));
                     return true;

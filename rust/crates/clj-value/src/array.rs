@@ -129,9 +129,9 @@ impl ArrayDesc {
     }
 }
 
-/// The mutable payload, one variant per base type (`Floats`
-/// stores `f64` — the port has no `f32`, like its `float`
-/// native; `Arrays` slots are `None` until set).
+/// The mutable payload, one variant per base type (`Floats` stores
+/// f32 values losslessly widened to `f64`; `Arrays` slots are `None`
+/// until set).
 #[derive(Clone, Debug)]
 pub enum ArrayStore {
     /// Boolean slots.
@@ -285,9 +285,8 @@ impl Array {
             ArrayStore::Shorts(v) => v.iter().copied().map(i64::from).map(Value::Int).collect(),
             ArrayStore::Ints(v) => v.iter().copied().map(i64::from).map(Value::Int).collect(),
             ArrayStore::Longs(v) => v.iter().copied().map(Value::Int).collect(),
-            ArrayStore::Floats(v) | ArrayStore::Doubles(v) => {
-                v.iter().copied().map(Value::Double).collect()
-            }
+            ArrayStore::Floats(v) => v.iter().map(|x| Value::Float(*x as f32)).collect(),
+            ArrayStore::Doubles(v) => v.iter().copied().map(Value::Double).collect(),
             ArrayStore::Objs(v) => v.clone(),
             ArrayStore::Arrays(v) => snapshot_arrays(v),
         }
@@ -308,4 +307,19 @@ fn snapshot_arrays(slots: &[Option<Array>]) -> Vec<Value> {
         .iter()
         .map(|o| o.clone().map(Value::Array).unwrap_or(Value::Nil))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Array, ArrayDesc, ArrayStore, BaseType};
+    use crate::Value;
+
+    #[test]
+    fn float_array_snapshots_keep_the_float_wrapper() {
+        let array = Array::new(
+            ArrayDesc::flat(BaseType::Float),
+            ArrayStore::Floats(vec![f64::from(1.5_f32)]),
+        );
+        assert_eq!(array.snapshot(), vec![Value::Float(1.5)]);
+    }
 }

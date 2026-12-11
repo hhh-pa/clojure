@@ -755,10 +755,10 @@ fn iseq_err(v: &Value) -> NativeError {
     )
 }
 
-/// Whether `vec` accepts the value (mirrors `RT.canSeq` over
-/// our value types: transients and throwables are not seqable,
-/// so `vec` fails them with the conversion error, not the seq
-/// error). `seqable?` keeps its own predicate in `core.rs`;
+/// Whether `vec` and `to-array` accept the value (mirrors
+/// `RT.canSeq` over our value types: transients and throwables are
+/// not seqable, so conversion fails them rather than reporting the
+/// seq error). `seqable?` keeps its own predicate in `core.rs`;
 /// S10's `hash-*-coll` starts from this set (plus the subvector
 /// and eduction views `step_unit` walks).
 pub(crate) fn is_seqable(v: &Value) -> bool {
@@ -789,6 +789,7 @@ pub(crate) fn is_seqable(v: &Value) -> bool {
                 || any.downcast_ref::<ConsValue>().is_some()
                 || any.downcast_ref::<KeySeqValue>().is_some()
                 || any.downcast_ref::<ValSeqValue>().is_some()
+                || crate::collmisc::as_iteration(v).is_some()
                 || any.downcast_ref::<QueueValue>().is_some()
                 || crate::emucoll::as_list(v).is_some()
         }
@@ -1805,6 +1806,7 @@ fn nthrest_count(eval: &mut Evaluator, n: &Value) -> Result<f64, Signal> {
     match n {
         Value::Int(i) => Ok(*i as f64),
         Value::Double(d) => Ok(*d),
+        Value::Float(f) => Ok(f64::from(*f)),
         Value::Nil => Err(eval.throw(crate::core::npe_getclass())),
         _ => Err(eval.throw(crate::core::cce_err(n, "java.lang.Number"))),
     }
@@ -3409,13 +3411,16 @@ fn partition_next(
     if s_idrop {
         // The `.drop` count coercion on the RAW step (huge doubles
         // fail the long range check, like `nthrest`). `take_count`
-        // above already rejected non-numbers, so only Int/Double
-        // arrive here.
+        // above already rejected non-numbers, so only integer and
+        // floating values arrive here.
         if let Value::Int(i) = step {
             crate::core::int_exact_long(*i).map_err(|e| eval.throw(e))?;
         }
         if let Value::Double(d) = step {
             crate::core::int_cast_double(d.ceil()).map_err(|e| eval.throw(e))?;
+        }
+        if let Value::Float(f) = step {
+            crate::core::int_cast_double(f64::from(*f).ceil()).map_err(|e| eval.throw(e))?;
         }
     }
     let step_usize = step_count as usize;
@@ -5704,6 +5709,7 @@ fn is_atomic(v: &Value) -> bool {
             | Value::Bool(_)
             | Value::Int(_)
             | Value::Double(_)
+            | Value::Float(_)
             | Value::Char(_)
             | Value::Str(_)
             | Value::Keyword(_)
@@ -6004,9 +6010,10 @@ fn num_rational(n: &Num) -> num_rational::BigRational {
 fn range_num(v: &Value) -> RangeNum {
     // Callers validate numbers first; sequential tests keep every
     // line live.
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => RangeNum::Int(*i),
         Value::Double(d) => RangeNum::Double(*d),
+        Value::Float(f) => RangeNum::Double(f64::from(*f)),
         Value::BigInt(n) | Value::BigInteger(n) => RangeNum::BigInt(n.as_ref().clone()),
         Value::Ratio(r) => RangeNum::Ratio(r.as_ref().clone()),
         Value::BigDec(d) => RangeNum::BigDec(d.as_ref().clone()),
@@ -6077,7 +6084,7 @@ fn double_range(start: Value, end: Value, step: Value) -> Result<Value, NativeEr
 /// `LongRange.create`, else `Range.create` (whose `isPos` errors
 /// on non-numbers).
 pub(crate) fn range1(end: Value) -> Result<Value, NativeError> {
-    if let Value::Int(e) = &end {
+    if let Value::Int(e) = clj_value::unbox_atom_value(&end) {
         return Ok(long_range(0, *e, 1));
     }
     if num_sign(&end, true)? {
@@ -6095,7 +6102,10 @@ pub(crate) fn range1(end: Value) -> Result<Value, NativeError> {
 
 /// The 2-arity `(range start end)`.
 pub(crate) fn range2(start: Value, end: Value) -> Result<Value, NativeError> {
-    if let (Value::Int(s), Value::Int(e)) = (&start, &end) {
+    if let (Value::Int(s), Value::Int(e)) = (
+        clj_value::unbox_atom_value(&start),
+        clj_value::unbox_atom_value(&end),
+    ) {
         return Ok(long_range(*s, *e, 1));
     }
     double_range(start, end, Value::Int(1))
@@ -6103,7 +6113,11 @@ pub(crate) fn range2(start: Value, end: Value) -> Result<Value, NativeError> {
 
 /// The 3-arity `(range start end step)`.
 pub(crate) fn range3(start: Value, end: Value, step: Value) -> Result<Value, NativeError> {
-    if let (Value::Int(s), Value::Int(e), Value::Int(st)) = (&start, &end, &step) {
+    if let (Value::Int(s), Value::Int(e), Value::Int(st)) = (
+        clj_value::unbox_atom_value(&start),
+        clj_value::unbox_atom_value(&end),
+        clj_value::unbox_atom_value(&step),
+    ) {
         return Ok(long_range(*s, *e, *st));
     }
     double_range(start, end, step)

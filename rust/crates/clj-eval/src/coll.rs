@@ -66,6 +66,7 @@ fn num_index(k: &Value) -> Option<i32> {
     match k {
         Value::Int(i) => Some(*i as i32),
         Value::Double(d) => Some(*d as i32),
+        Value::Float(f) => Some(*f as i32),
         _ => None,
     }
 }

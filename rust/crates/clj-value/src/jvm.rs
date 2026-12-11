@@ -18,11 +18,13 @@ use crate::{HostKind, HostVal, Map, Set, Value};
 /// `canBePAM` exactly over insertion order).
 #[must_use]
 pub fn jvm_class_of(v: &Value) -> String {
+    let v = crate::unbox_atom_value(v);
     match v {
         Value::Nil => "null".to_owned(),
         Value::Bool(_) => "java.lang.Boolean".to_owned(),
         Value::Int(_) => "java.lang.Long".to_owned(),
         Value::Double(_) => "java.lang.Double".to_owned(),
+        Value::Float(_) => "java.lang.Float".to_owned(),
         Value::BigInt(_) | Value::BigInteger(_) | Value::BigDec(_) | Value::Ratio(_) => {
             tower_class_of(v)
         }
@@ -140,6 +142,7 @@ fn jvm_class_of_host(v: &Value) -> String {
         | Value::Bool(_)
         | Value::Int(_)
         | Value::Double(_)
+        | Value::Float(_)
         | Value::BigInt(_)
         | Value::BigInteger(_)
         | Value::BigDec(_)

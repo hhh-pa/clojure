@@ -11,7 +11,7 @@
 //! `docs/spec/zero-oos-s11-arith/probes/*.{clj,out}`). Every oracle
 //! label replays below; the documented port mappings (runtime
 //! arity errors for the `:inline`d fns, no
-//! `Integer`/`Short`/`Byte`/`Float` kinds, exact-double
+//! `Integer`/`Short`/`Byte` wrapper kinds, f32-rounded
 //! `unchecked-float`, surrogate `unchecked-char`) are pinned
 //! with the upstream value in the comment.
 
@@ -603,29 +603,27 @@ fn s11_unchecked_coercion_rows() {
             ("(unchecked-long -36893488147419103233/2)", "0"), // xr-longneg
             ("(unchecked-float 5)", "5.0"),                    // ucf-plain
             ("(unchecked-float 0.1)", "0.1"),                  // ucf-dbl
-            // PORT MAPPING: upstream `##Inf` (Float); the port
-            // has no Float and keeps the exact double.
-            ("(unchecked-float 1.0E300)", "1.0E300"), // ucf-huge
-            ("(unchecked-float ##NaN)", "##NaN"),     // ucf-nan
-            ("(unchecked-float ##Inf)", "##Inf"),     // ucf-inf
-            ("(unchecked-float 5N)", "5.0"),          // ucf-big
-            ("(unchecked-float 1/2)", "0.5"),         // ucf-rat
-            ("(unchecked-float 0.1M)", "0.1"),        // ucf-dec
-            ("(unchecked-double 5)", "5.0"),          // ucd-plain
-            ("(unchecked-double 0.1)", "0.1"),        // ucd-dbl
-            ("(unchecked-double 5N)", "5.0"),         // ucd-big
-            ("(unchecked-double 1/2)", "0.5"),        // ucd-rat
-            ("(unchecked-double 0.1M)", "0.1"),       // ucd-dec
-            ("(unchecked-short 5)", "5"),             // ucs-plain
-            ("(unchecked-short 32768)", "-32768"),    // ucs-wrap
-            ("(unchecked-short -32769)", "32767"),    // ucs-negwrap
-            ("(unchecked-short 1.5)", "1"),           // ucs-dbl
-            ("(unchecked-short ##NaN)", "0"),         // ucs-nan
-            ("(unchecked-short ##Inf)", "-1"),        // xc-sinf
-            ("(unchecked-short ##-Inf)", "0"),        // xc-sneginf
-            ("(unchecked-short 65536N)", "0"),        // ucs-big
-            ("(unchecked-short 7/2)", "3"),           // ucs-rat
-            ("(unchecked-short 7.5M)", "7"),          // ucs-dec
+            ("(unchecked-float 1.0E300)", "##Inf"),            // ucf-huge
+            ("(unchecked-float ##NaN)", "##NaN"),              // ucf-nan
+            ("(unchecked-float ##Inf)", "##Inf"),              // ucf-inf
+            ("(unchecked-float 5N)", "5.0"),                   // ucf-big
+            ("(unchecked-float 1/2)", "0.5"),                  // ucf-rat
+            ("(unchecked-float 0.1M)", "0.1"),                 // ucf-dec
+            ("(unchecked-double 5)", "5.0"),                   // ucd-plain
+            ("(unchecked-double 0.1)", "0.1"),                 // ucd-dbl
+            ("(unchecked-double 5N)", "5.0"),                  // ucd-big
+            ("(unchecked-double 1/2)", "0.5"),                 // ucd-rat
+            ("(unchecked-double 0.1M)", "0.1"),                // ucd-dec
+            ("(unchecked-short 5)", "5"),                      // ucs-plain
+            ("(unchecked-short 32768)", "-32768"),             // ucs-wrap
+            ("(unchecked-short -32769)", "32767"),             // ucs-negwrap
+            ("(unchecked-short 1.5)", "1"),                    // ucs-dbl
+            ("(unchecked-short ##NaN)", "0"),                  // ucs-nan
+            ("(unchecked-short ##Inf)", "-1"),                 // xc-sinf
+            ("(unchecked-short ##-Inf)", "0"),                 // xc-sneginf
+            ("(unchecked-short 65536N)", "0"),                 // ucs-big
+            ("(unchecked-short 7/2)", "3"),                    // ucs-rat
+            ("(unchecked-short 7.5M)", "7"),                   // ucs-dec
             // `N/1` reads as BigInt (low 16 bits).
             ("(unchecked-short 100000000000000000000/1)", "0"), // xr-short
             ("(unchecked-short 100000000000000000000/3)", "-1"), // g-shortrat

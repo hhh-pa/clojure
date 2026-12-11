@@ -327,6 +327,13 @@ fn comparator_order(r: Value) -> Result<std::cmp::Ordering, NativeError> {
         } else {
             std::cmp::Ordering::Equal
         }),
+        Value::Float(f) => Ok(if f.trunc() > 0.0 {
+            std::cmp::Ordering::Greater
+        } else if f.trunc() < 0.0 {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }),
         _ => Err(crate::core::cce_err(&r, "java.lang.Number")),
     }
 }

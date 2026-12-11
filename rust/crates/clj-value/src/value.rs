@@ -8,9 +8,11 @@
 //! The [`Value`] enum: every runtime value is one variant, immutable
 //! and `Send + Sync`, shared by `Arc` (no tracing GC — drops reclaim).
 //!
-//! Equality is Clojure `=` ([`PartialEq`]): same-type numerics
-//! (`Int`/`Int` by value, `Double`/`Double` by `==` — `(= 1 1.0)`
-//! is false, `(= 0.0 -0.0)` true, `(= ##NaN ##NaN)` false),
+//! Equality is Clojure `=` ([`PartialEq`]): integers compare within
+//! their category; Float/Double compare by their widened floating
+//! values (`(= 1 1.0)` is false, `(= 1.0 (float 1))` true,
+//! `(= (float 0.1) 0.1)` false, `(= 0.0 -0.0)` true,
+//! `(= ##NaN ##NaN)` false),
 //! sequential comparison across [`Value::List`]/[`Value::Vector`],
 //! and identity comparison for [`Value::Regex`] (mirroring
 //! `java.util.regex.Pattern`, which has no value equality: two
@@ -18,9 +20,9 @@
 //! same value are).
 //!
 //! [`Hash`] is equiv-consistent: values that are `=` hash equally,
-//! so `rpds` maps and sets obey Clojure lookup semantics (mixed
-//! numerics are distinct keys: `(get {1 :a} 1.0)` misses and
-//! `{1 :a 1.0 :b}` keeps both). NaN hashes deterministically
+//! so `rpds` maps and sets obey Clojure lookup semantics (integer
+//! and floating numerics are distinct keys: `(get {1 :a} 1.0)` misses
+//! and `{1 :a 1.0 :b}` keeps both). NaN hashes deterministically
 //! (canonical bits); `-0.0` hashes as `0.0` (they are `=`).
 //!
 //! Collection literals are duplicate-checked on construction
@@ -1713,6 +1715,7 @@ impl Vector {
                                 | Value::Bool(_)
                                 | Value::Int(_)
                                 | Value::Double(_)
+                                | Value::Float(_)
                                 | Value::Char(_)
                         ) =>
                     {
@@ -3679,8 +3682,9 @@ pub fn reader_conditional(form: Value, splicing: bool) -> Value {
 /// `repr(u8)` (issue #259): natively compiled code relies on this
 /// layout — tag byte at offset 0 in declaration order (`Nil`=0,
 /// `Bool`=1 with its payload at offset 1, `Int`=2 / `Double`=3 with
-/// payloads at offset 8, `Char`=9) — pinned by `value_layout_abi`.
-/// The repr changes nothing measured: same 32 bytes, same bytes.
+/// payloads at offset 8, `Char`=9; appended `Float`=41 with its
+/// payload at offset 4) — pinned by `value_layout_abi`.
+/// New variants are appended so existing native tags stay stable.
 #[derive(Clone, Debug)]
 #[repr(u8)]
 pub enum Value {
@@ -3807,6 +3811,8 @@ pub enum Value {
     /// An executor (fence 3c): a single-thread pool `send-via`
     /// honors. Identity equality (shared pool — no meta).
     Executor(Executor),
+    /// IEEE-754 single-precision float (`java.lang.Float`).
+    Float(f32),
 }
 
 /// Read metadata off a sequence extension value (borrowed).
@@ -3914,7 +3920,12 @@ impl Value {
     pub fn assign(&mut self, v: Value) {
         if matches!(
             self,
-            Value::Nil | Value::Bool(_) | Value::Int(_) | Value::Double(_) | Value::Char(_)
+            Value::Nil
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Double(_)
+                | Value::Float(_)
+                | Value::Char(_)
         ) {
             std::mem::forget(std::mem::replace(self, v));
         } else {
@@ -4048,7 +4059,11 @@ impl PartialEq for Value {
     /// stack frame; every other pair takes [`value_eq_full`] (#271:
     /// its frame cost more than the compare in set and map probes).
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
+        let (lhs, rhs) = (
+            crate::unbox_atom_value(self),
+            crate::unbox_atom_value(other),
+        );
+        match (lhs, rhs) {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Keyword(a), Value::Keyword(b)) => a == b,
             _ => value_eq_full(self, other),
@@ -4066,6 +4081,11 @@ fn value_eq_full(a: &Value, b: &Value) -> bool {
         // requires one category; `(== 1 1.0)` is the value
         // comparison, arriving with numerics in S4).
         (Value::Double(a), Value::Double(b)) => a == b,
+        // Float is rounded to f32, then compares within the JVM's
+        // floating category (including against a Double).
+        (Value::Float(a), Value::Float(b)) => a == b,
+        (Value::Float(a), Value::Double(b)) => f64::from(*a) == *b,
+        (Value::Double(a), Value::Float(b)) => *a == f64::from(*b),
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Symbol(a), Value::Symbol(b)) => a == b,
@@ -4351,7 +4371,7 @@ impl Hash for Value {
     /// its frame cost several times the two hasher writes).
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
+        match crate::unbox_atom_value(self) {
             Value::Int(i) => {
                 state.write_u8(2);
                 state.write_i64(*i);
@@ -4364,8 +4384,8 @@ impl Hash for Value {
 
 #[inline(never)]
 fn hash_value_full<H: Hasher>(v: &Value, state: &mut H) {
-    // Family markers keep unequal types apart (`Int` and
-    // `Double` hash separately — they are never `=`).
+    // Family markers keep unequal types apart (`Int` and floating
+    // values hash separately — they are never `=`).
     match v {
         Value::Bool(b) => {
             state.write_u8(1);
@@ -4374,6 +4394,13 @@ fn hash_value_full<H: Hasher>(v: &Value, state: &mut H) {
         Value::Double(d) => {
             state.write_u8(3);
             state.write_u64(double_hash_bits(*d));
+        }
+        // Rust's Hash contract follows Value equality, including
+        // equal Float/Double values. JVM hasheq/hashCode have their
+        // own Float-specific behavior in `hasheq.rs`.
+        Value::Float(f) => {
+            state.write_u8(3);
+            state.write_u64(double_hash_bits(f64::from(*f)));
         }
         Value::BigInt(_) | Value::BigInteger(_) | Value::BigDec(_) | Value::Ratio(_) => {
             hash_tower_value(v, state);
@@ -4705,8 +4732,8 @@ fn equal_key(a: &Value, b: &Value) -> bool {
 /// - Doubles compare by `==` (`0.0` ≡ `-0.0`); NaN ≡ NaN holds
 ///   because every S2 NaN is the one `##NaN` (on the JVM, the shared
 ///   `Double.NaN` instance, caught by the `k1 == k2` identity probe).
-/// - Mixed `Int`/`Double` never compare: `Numbers.equal` requires
-///   the same category.
+/// - Float and Double compare by their widened numeric values;
+///   Float/Int never compare.
 /// - Collections compare through `pcequiv` (`ASeq.equiv` /
 ///   `doEquiv` / `APersistentMap.equiv` / `APersistentSet.equiv`),
 ///   recursing with full `equiv` — sequential comparison crosses
@@ -4722,8 +4749,12 @@ fn jvm_equiv(a: &Value, b: &Value) -> bool {
                 x == y
             }
         }
+        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Float(x), Value::Double(y)) => f64::from(*x) == *y,
+        (Value::Double(x), Value::Float(y)) => *x == f64::from(*y),
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Int(_), Value::Double(_)) | (Value::Double(_), Value::Int(_)) => false,
+        (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
         // Tower rules live in `tower_equiv` (shared with `==`).
         (a, b) if is_tower(a) || is_tower(b) => tower_equiv(a, b),
         // Port-defined types `equiv` exactly like `=`.
@@ -4923,6 +4954,9 @@ fn plain_equals(a: &Value, b: &Value) -> bool {
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
         (Value::Double(x), Value::Double(y)) => x.to_bits() == y.to_bits(),
+        (Value::Float(x), Value::Float(y)) => {
+            x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+        }
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Char(x), Value::Char(y)) => x == y,
         (Value::Symbol(x), Value::Symbol(y)) => x == y,
@@ -5211,6 +5245,9 @@ mod tests {
         let d = bytes(&Value::Double(1.5));
         assert_eq!(d[0], 3);
         assert_eq!(f64::from_ne_bytes(d[8..16].try_into().expect("8")), 1.5);
+        let f = bytes(&Value::Float(1.5));
+        assert_eq!(f[0], 41);
+        assert_eq!(f32::from_ne_bytes(f[4..8].try_into().expect("4")), 1.5);
         let c = bytes(&Value::Char('\u{1F600}'));
         assert_eq!(c[0], 9);
         // The AOT compiler reads a char's code point at offset 4 (#259).
@@ -5459,8 +5496,8 @@ mod tests {
 
     #[test]
     fn numerics_equiv_and_hash() {
-        // Same-type comparison (`(== 1 1.0)` is the value
-        // comparison; `=` requires one category).
+        // Integer and floating categories differ; Float and Double
+        // compare within the JVM's floating category after f32 rounding.
         assert_ne!(Value::Int(1), Value::Double(1.0));
         assert_ne!(Value::Int(0), Value::Double(-0.0));
         assert_ne!(
@@ -5470,6 +5507,10 @@ mod tests {
         assert_hash_consistent(&Value::Int(1), &Value::Int(1));
         assert_hash_consistent(&Value::Double(1.5), &Value::Double(1.5));
         assert_hash_consistent(&Value::Double(0.0), &Value::Double(-0.0));
+        assert_eq!(Value::Float(1.0), Value::Double(1.0));
+        assert_ne!(Value::Float(0.1), Value::Double(0.1));
+        assert_ne!(Value::Float(1.0), Value::Int(1));
+        assert_hash_consistent(&Value::Float(1.0), &Value::Double(1.0));
         assert_ne!(Value::Int(1), Value::Double(1.5));
         assert_ne!(Value::Double(1.5), Value::Double(2.5));
     }

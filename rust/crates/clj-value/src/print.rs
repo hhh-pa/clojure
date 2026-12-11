@@ -159,6 +159,7 @@ pub fn str_of_value(v: &Value) -> String {
 /// `print-sequential`: each collection decrements first, then prints
 /// `#` when the budget goes negative.
 fn print_into(v: &Value, opts: &PrintOpts, level: Option<i64>, out: &mut String) {
+    let v = crate::unbox_atom_value(v);
     if !opts.dup {
         print_meta_prefix(v, opts, level, out);
         print_scalars(v, opts, level, out);
@@ -331,7 +332,20 @@ fn print_scalars(v: &Value, opts: &PrintOpts, level: Option<i64>, out: &mut Stri
         Value::Bool(true) => out.push_str("true"),
         Value::Bool(false) => out.push_str("false"),
         Value::Int(i) => write!(out, "{i}").unwrap(),
-        Value::Double(d) => out.push_str(&print_double(*d)),
+        Value::Double(d) => {
+            if opts.str_form {
+                out.push_str(&java_double_string(*d));
+            } else {
+                out.push_str(&print_double(*d));
+            }
+        }
+        Value::Float(f) => {
+            if opts.str_form {
+                out.push_str(&java_float_string(*f));
+            } else {
+                out.push_str(&print_float(*f));
+            }
+        }
         Value::BigInt(_) | Value::BigInteger(_) | Value::BigDec(_) | Value::Ratio(_) => {
             print_tower(v, opts, out)
         }
@@ -1070,6 +1084,22 @@ fn print_double(d: f64) -> String {
     java_double_string(d)
 }
 
+/// Print a Float readably: non-finite values use reader literals,
+/// while finite values use `Float.toString` formatting.
+fn print_float(f: f32) -> String {
+    if f.is_nan() {
+        return "##NaN".to_owned();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            "##Inf".to_owned()
+        } else {
+            "##-Inf".to_owned()
+        };
+    }
+    java_float_string(f)
+}
+
 /// Render a value the way the JVM reader interpolates it into error
 /// messages (`"" + x`: scalars raw, collections readably; doubles
 /// via [`java_double_string`], never `##`-forms).
@@ -1080,6 +1110,7 @@ pub fn java_debug(v: &Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
         Value::Double(d) => java_double_string(*d),
+        Value::Float(f) => java_float_string(*f),
         Value::Str(s) => s.to_string(),
         Value::Char(c) => c.to_string(),
         Value::Symbol(s) => s.to_string(),
@@ -1193,7 +1224,16 @@ fn java_debug_throwable(t: &crate::Throwable) -> String {
 /// Shortest digits + decimal exponent parsed back from ryu's
 /// unambiguous output: value = `d1.d2..dn × 10^exp10` with `d1 != 0`.
 fn ryu_parts(d: f64) -> (bool, String, i32) {
-    let text = ryu::Buffer::new().format(d).to_owned();
+    decimal_parts(ryu::Buffer::new().format(d).to_owned())
+}
+
+/// Shortest decimal digits/exponent from Rust's shortest-roundtrip
+/// f32 formatter (used for JVM `Float.toString`).
+fn ryu_parts_f32(f: f32) -> (bool, String, i32) {
+    decimal_parts(f.to_string())
+}
+
+fn decimal_parts(text: String) -> (bool, String, i32) {
     let neg = text.starts_with('-');
     let text = text.strip_prefix('-').unwrap_or(text.as_str());
     let (mantissa, exp): (&str, i32) = match text.split_once(['e', 'E']) {
@@ -1261,6 +1301,55 @@ pub fn java_double_string(d: f64) -> String {
     }
     let (neg, digits, exp10) = ryu_parts(d);
     java_finite_digits(neg, &digits, exp10)
+}
+
+/// `Float.toString`: shortest round-trip digits with Java's
+/// plain/scientific layout and `Float`'s single-precision rounding.
+#[must_use]
+pub fn java_float_string(f: f32) -> String {
+    if f.is_nan() {
+        return "NaN".to_owned();
+    }
+    if f.is_infinite() {
+        return if f.is_sign_positive() {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        };
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() {
+            "-0.0".to_owned()
+        } else {
+            "0.0".to_owned()
+        };
+    }
+    if let Some(patched) = ftoa_subnormal_patch(f.to_bits() & 0x7fff_ffff) {
+        return if f.is_sign_negative() {
+            format!("-{patched}")
+        } else {
+            patched.to_owned()
+        };
+    }
+    let (neg, digits, exp10) = ryu_parts_f32(f);
+    java_finite_digits(neg, &digits, exp10)
+}
+
+/// `Float.toString` spellings where the shortest f32 formatter chooses
+/// a different decimal than the JVM's `FloatingDecimal`.
+fn ftoa_subnormal_patch(magnitude_bits: u32) -> Option<&'static str> {
+    match magnitude_bits {
+        0x0000_0001 => Some("1.4E-45"),
+        0x0000_0002 => Some("2.8E-45"),
+        0x0000_0003 => Some("4.2E-45"),
+        0x0000_0004 => Some("5.6E-45"),
+        0x0000_0006 => Some("8.4E-45"),
+        0x0000_0007 => Some("9.8E-45"),
+        0x0000_0015 => Some("2.9E-44"),
+        0x0000_001d => Some("4.1E-44"),
+        0x0000_0047 => Some("9.9E-44"),
+        _ => None,
+    }
 }
 
 fn java_infinite_string(d: f64) -> String {
@@ -1347,7 +1436,7 @@ fn push_scientific_digits(out: &mut String, digits: &str, exp10: i32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{PrintOpts, java_double_string, pr_to_string, print_to_string};
+    use super::{PrintOpts, java_double_string, java_float_string, pr_to_string, print_to_string};
     use crate::{Keyword, Symbol, Value};
     use std::sync::Arc;
 
@@ -1400,6 +1489,10 @@ mod tests {
         assert_eq!(pr(&Value::Bool(false)), "false");
         assert_eq!(pr(&Value::Int(42)), "42");
         assert_eq!(pr(&Value::Int(-7)), "-7");
+        assert_eq!(pr(&Value::Float(0.1)), "0.1");
+        assert_eq!(pr(&Value::Float(1.0)), "1.0");
+        assert_eq!(pr(&Value::Float(f32::NAN)), "##NaN");
+        assert_eq!(pr(&Value::Float(f32::INFINITY)), "##Inf");
         assert_eq!(pr(&Value::Str(Arc::from("hi"))), "\"hi\"");
         assert_eq!(pr(&Value::Char('a')), "\\a");
         assert_eq!(pr(&Value::Char('\n')), "\\newline");
@@ -1409,6 +1502,23 @@ mod tests {
         assert_eq!(pr(&Value::Keyword(Keyword::new(None, "k"))), ":k");
         assert_eq!(pr(&Value::Keyword(Keyword::new(Some("u"), "id"))), ":u/id");
         assert_eq!(pr(&Value::Regex(Arc::from("a+"))), "#\"a+\"");
+    }
+
+    #[test]
+    fn str_mode_uses_java_non_finite_number_spellings() {
+        use super::str_of_value;
+
+        for (value, readable, java) in [
+            (Value::Double(f64::INFINITY), "##Inf", "Infinity"),
+            (Value::Double(f64::NEG_INFINITY), "##-Inf", "-Infinity"),
+            (Value::Double(f64::NAN), "##NaN", "NaN"),
+            (Value::Float(f32::INFINITY), "##Inf", "Infinity"),
+            (Value::Float(f32::NEG_INFINITY), "##-Inf", "-Infinity"),
+            (Value::Float(f32::NAN), "##NaN", "NaN"),
+        ] {
+            assert_eq!(pr(&value), readable);
+            assert_eq!(str_of_value(&value), java);
+        }
     }
 
     #[test]
@@ -1510,6 +1620,30 @@ mod tests {
         // Neighbors still take the `ryu` path.
         assert_eq!(pr(&Value::Double(f64::from_bits(0x3))), "1.5E-323");
         assert_eq!(pr(&Value::Double(f64::from_bits(0x16))), "1.1E-322");
+    }
+
+    #[test]
+    fn floats_use_jvm_shortest_roundtrip_rendering() {
+        let cases = [
+            (f32::from_bits(1), "1.4E-45"),
+            (f32::from_bits(2), "2.8E-45"),
+            (f32::from_bits(3), "4.2E-45"),
+            (f32::from_bits(4), "5.6E-45"),
+            (f32::from_bits(6), "8.4E-45"),
+            (f32::from_bits(7), "9.8E-45"),
+            (f32::from_bits(21), "2.9E-44"),
+            (f32::from_bits(29), "4.1E-44"),
+            (f32::from_bits(71), "9.9E-44"),
+        ];
+        for (f, want) in cases {
+            assert_eq!(pr(&Value::Float(f)), want);
+            assert_eq!(pr(&Value::Float(-f)), format!("-{want}"));
+            assert_eq!(java_float_string(f), want);
+        }
+        assert_eq!(java_float_string(0.1), "0.1");
+        assert_eq!(java_float_string(f32::MAX), "3.4028235E38");
+        assert_eq!(java_float_string(1.0e-4), "1.0E-4");
+        assert_eq!(java_float_string(1.0e7), "1.0E7");
     }
 
     #[test]

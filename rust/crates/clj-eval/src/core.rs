@@ -68,9 +68,10 @@ pub(crate) fn cce_err(v: &Value, to_jvm: &str) -> NativeError {
 /// infinities take everything-or-nothing, `nil` is the numbers
 /// NPE, anything else fails to `Number`.
 pub(crate) fn take_count(v: &Value) -> Result<i64, NativeError> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => Ok(take_double(*d)),
+        Value::Float(f) => Ok(take_double(f64::from(*f))),
         // Tower counts like `double` counts (the JVM `pos?`/`dec`
         // loop behaves as `ceil`: oracle `index-tower`,
         // `index-big` with its `1.0E20` rendering).
@@ -100,9 +101,10 @@ fn take_double(d: f64) -> i64 {
 /// infinities saturate; `nil` trips the `Repeat.create`
 /// `doubleValue` NPE, anything else fails to `Number`).
 pub(crate) fn repeat_count(v: &Value) -> Result<i64, NativeError> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => repeat_double(*d),
+        Value::Float(f) => repeat_double(f64::from(*f)),
         // Tower truncates like `intValue`, through the same
         // range check (the drop-path `double` rendering stays).
         Value::BigInt(n) | Value::BigInteger(n) => repeat_double(n.to_f64().unwrap_or(f64::NAN)),
@@ -180,6 +182,7 @@ pub(crate) fn idrop_coerce(v: &Value) -> Result<i32, NativeError> {
 /// `Number`. Staged for `coll.rs` (S5D); shared with the `clj-rt`
 /// string fast path (same function, zero drift).
 pub fn nth_index(v: &Value) -> Result<i32, NativeError> {
+    let v = clj_value::unbox_atom_value(v);
     if matches!(v, Value::Nil) {
         return Err(NativeError::new(
             ThrowClass::NullPointerException,
@@ -189,6 +192,7 @@ pub fn nth_index(v: &Value) -> Result<i32, NativeError> {
     match v {
         Value::Int(i) => int_exact_long(*i),
         Value::Double(d) => int_cast_double(*d),
+        Value::Float(f) => int_cast_double(f64::from(*f)),
         // `nth` truncates toward zero first, then takes the `long`
         // range check (exact digits) and `toIntExact` (oracle
         // `nth-trunc2`, `nth-big`, `nth-intrange`); decimals
@@ -414,7 +418,7 @@ pub(crate) enum Num {
 }
 
 pub(crate) fn as_num(v: &Value) -> Result<Num, NativeError> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => Ok(Num::Int(*i)),
         // `BigInteger` folds into `Num::BigInt`: ops absorb it
         // (results print `N` — S2 oracles `r8-add`..`r8-typeop`).
@@ -422,6 +426,8 @@ pub(crate) fn as_num(v: &Value) -> Result<Num, NativeError> {
         Value::Ratio(r) => Ok(Num::Ratio(r.as_ref().clone())),
         Value::BigDec(d) => Ok(Num::BigDec(d.as_ref().clone())),
         Value::Double(d) => Ok(Num::Double(*d)),
+        // Arithmetic widens JVM Float operands to Double.
+        Value::Float(f) => Ok(Num::Double(f64::from(*f))),
         Value::Nil => Err(npe_getclass()),
         _ => Err(cce_err(v, "java.lang.Number")),
     }
@@ -1155,7 +1161,16 @@ fn minmax(display: &str, args: &[Value], want_max: bool) -> Result<Value, Native
             winner = i + 1;
         }
     }
-    Ok(args[winner].clone())
+    let value = &args[winner];
+    // `Numbers.max/min` widens Float operands to Double for a
+    // two-or-more-argument operation; the one-argument form above
+    // deliberately passes its value through unchanged.
+    if args.len() > 1 {
+        if let Value::Float(f) = value {
+            return Ok(Value::Double(f64::from(*f)));
+        }
+    }
+    Ok(value.clone())
 }
 
 fn native_max(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -1330,6 +1345,10 @@ fn native_neg(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErro
 /// non-`Comparable`s (whose own class fails against
 /// `Comparable`). All probed.
 pub(crate) fn jvm_compare(x: &Value, y: &Value) -> Result<std::cmp::Ordering, NativeError> {
+    let (x, y) = (
+        clj_value::unbox_atom_value(x),
+        clj_value::unbox_atom_value(y),
+    );
     if let Some(ord) = compare_long_double(x, y) {
         return Ok(ord);
     }
@@ -1649,21 +1668,31 @@ fn is_boolean(v: &Value) -> bool {
 }
 fn is_integer(v: &Value) -> bool {
     // `BigInteger` is an integer (S2 oracle `r8-integerp`).
-    matches!(v, Value::Int(_) | Value::BigInt(_) | Value::BigInteger(_))
+    matches!(
+        clj_value::unbox_atom_value(v),
+        Value::Int(_) | Value::BigInt(_) | Value::BigInteger(_)
+    )
 }
 /// `int?` stays `Int`-only (oracle: `(int? 5N)` is false — the
 /// pinned `(int? 1)` wedge for `Long` stays too).
 fn is_int(v: &Value) -> bool {
-    matches!(v, Value::Int(_))
+    matches!(clj_value::unbox_atom_value(v), Value::Int(_))
 }
 fn is_double(v: &Value) -> bool {
-    matches!(v, Value::Double(_))
+    matches!(clj_value::unbox_atom_value(v), Value::Double(_))
+}
+fn is_float(v: &Value) -> bool {
+    matches!(
+        clj_value::unbox_atom_value(v),
+        Value::Float(_) | Value::Double(_)
+    )
 }
 fn is_number(v: &Value) -> bool {
     matches!(
-        v,
+        clj_value::unbox_atom_value(v),
         Value::Int(_)
             | Value::Double(_)
+            | Value::Float(_)
             | Value::BigInt(_)
             | Value::BigInteger(_)
             | Value::BigDec(_)
@@ -1671,16 +1700,16 @@ fn is_number(v: &Value) -> bool {
     )
 }
 fn is_ratio(v: &Value) -> bool {
-    matches!(v, Value::Ratio(_))
+    matches!(clj_value::unbox_atom_value(v), Value::Ratio(_))
 }
 fn is_decimal(v: &Value) -> bool {
-    matches!(v, Value::BigDec(_))
+    matches!(clj_value::unbox_atom_value(v), Value::BigDec(_))
 }
 /// Upstream `(or (integer? n) (ratio? n) (decimal? n))` —
 /// decimals INCLUDED (S2 oracles `pred-rat-*`).
 fn is_rational(v: &Value) -> bool {
     matches!(
-        v,
+        clj_value::unbox_atom_value(v),
         Value::Int(_)
             | Value::BigInt(_)
             | Value::BigInteger(_)
@@ -1692,7 +1721,7 @@ fn is_string(v: &Value) -> bool {
     matches!(v, Value::Str(_))
 }
 fn is_char(v: &Value) -> bool {
-    matches!(v, Value::Char(_))
+    matches!(clj_value::unbox_atom_value(v), Value::Char(_))
 }
 fn is_keyword(v: &Value) -> bool {
     matches!(v, Value::Keyword(_))
@@ -1829,6 +1858,7 @@ fn is_seqable(v: &Value) -> bool {
     ) || as_subvector(v).is_some()
         || crate::coll::as_queue(v).is_some()
         || is_seq_value(v)
+        || crate::collmisc::as_iteration(v).is_some()
         || crate::types::is_host_record(v)
         || crate::types::is_host_struct(v)
 }
@@ -1866,13 +1896,13 @@ fn is_indexed(v: &Value) -> bool {
 // port's `int?` (`Int`-only — BigInts answer false exactly like
 // the oracle, probes `p-nat-*` / `p-neg-*` / `p-pos-*`).
 fn is_nat_int(v: &Value) -> bool {
-    matches!(v, Value::Int(n) if *n >= 0)
+    matches!(clj_value::unbox_atom_value(v), Value::Int(n) if *n >= 0)
 }
 fn is_neg_int(v: &Value) -> bool {
-    matches!(v, Value::Int(n) if *n < 0)
+    matches!(clj_value::unbox_atom_value(v), Value::Int(n) if *n < 0)
 }
 fn is_pos_int(v: &Value) -> bool {
-    matches!(v, Value::Int(n) if *n > 0)
+    matches!(clj_value::unbox_atom_value(v), Value::Int(n) if *n > 0)
 }
 // `special-symbol?` (S1): the oracle's 23-member set (probes
 // `p-special-*`); qualified symbols never qualify.
@@ -1924,7 +1954,7 @@ pred1!(native_falsep, "clojure.core/false?", is_false);
 pred1!(native_booleanp, "clojure.core/boolean?", is_boolean);
 pred1!(native_integerp, "clojure.core/integer?", is_integer);
 pred1!(native_intp, "clojure.core/int?", is_int);
-pred1!(native_floatp, "clojure.core/float?", is_double);
+pred1!(native_floatp, "clojure.core/float?", is_float);
 pred1!(native_doublep, "clojure.core/double?", is_double);
 pred1!(native_numberp, "clojure.core/number?", is_number);
 pred1!(native_ratiop, "clojure.core/ratio?", is_ratio);
@@ -2013,6 +2043,7 @@ pred1!(
 fn double_predicate(v: &Value, test: fn(f64) -> bool) -> Result<bool, NativeError> {
     match v {
         Value::Double(d) => Ok(test(*d)),
+        Value::Float(f) => Ok(test(f64::from(*f))),
         Value::Int(_)
         | Value::BigInt(_)
         | Value::BigInteger(_)
@@ -2764,6 +2795,16 @@ fn print_limit(v: &Value, is_level: bool) -> Result<Option<usize>, NativeError> 
                 Ok(Some(*d as usize))
             }
         }
+        Value::Float(f) => {
+            let d = f64::from(*f);
+            if d.is_nan() || d.fract() != 0.0 {
+                Ok(None)
+            } else if d < 0.0 {
+                Ok(if is_level { Some(0) } else { None })
+            } else {
+                Ok(Some(d as usize))
+            }
+        }
         v => Err(cce_err(v, "java.lang.Number")),
     }
 }
@@ -3356,9 +3397,10 @@ pub(crate) fn out_of_range(kind: &str, n: Num) -> NativeError {
 /// the same `Character` cast — oracles `sq-cap-str`,
 /// `fixprobe10`).
 pub(crate) fn int_cast_value(v: &Value) -> Result<i64, NativeError> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => int_exact_long(*i).map(i64::from),
         Value::Double(d) => double_int(*d),
+        Value::Float(f) => double_int(f64::from(*f)),
         Value::Char(c) => Ok(*c as i64),
         // Tower integers take the `long` range check (exact
         // digits) then `toIntExact` (oracles `conv-i1`,
@@ -3379,9 +3421,10 @@ pub(crate) fn int_cast_value(v: &Value) -> Result<i64, NativeError> {
 /// else fails to `Number` (oracles `mh-mix-str`,
 /// `mh-comb-seed-str`).
 pub(crate) fn number_int_cast(v: &Value) -> Result<i32, NativeError> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => int_exact_long(*i),
         Value::Double(d) => int_cast_double(*d),
+        Value::Float(f) => int_cast_double(f64::from(*f)),
         Value::BigInt(n) => tower_intcast(n),
         Value::Ratio(r) => tower_intcast(&trunc_ratio(r)),
         Value::BigDec(d) => bigdec_intcast(d),
@@ -3415,9 +3458,10 @@ fn double_int(d: f64) -> Result<i64, NativeError> {
 
 pub(crate) fn native_long(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/long", args, &[1])?;
-    Ok(Value::Int(match &args[0] {
+    Ok(Value::Int(match clj_value::unbox_atom_value(&args[0]) {
         Value::Int(i) => *i,
         Value::Double(d) => double_long(*d)?,
+        Value::Float(f) => double_long(f64::from(*f))?,
         Value::Char(c) => *c as i64,
         Value::BigInt(n) | Value::BigInteger(n) => bigint_long(n)?,
         Value::Ratio(r) => bigint_long(&trunc_ratio(r))?,
@@ -3431,9 +3475,10 @@ pub(crate) fn native_long(_eval: &mut Evaluator, args: &[Value]) -> Result<Value
 
 pub(crate) fn native_double(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/double", args, &[1])?;
-    Ok(Value::Double(match &args[0] {
+    Ok(Value::Double(match clj_value::unbox_atom_value(&args[0]) {
         Value::Int(i) => *i as f64,
         Value::Double(d) => *d,
+        Value::Float(f) => f64::from(*f),
         Value::BigInt(n) | Value::BigInteger(n) => n.to_f64().unwrap_or(f64::NAN),
         Value::Ratio(r) => clj_value::ratio_to_f64(r),
         Value::BigDec(d) => d.to_f64(),
@@ -3451,7 +3496,7 @@ pub(crate) fn native_double(_eval: &mut Evaluator, args: &[Value]) -> Result<Val
 /// `IllegalArgumentException` (all oracle-verbatim).
 fn native_bigint(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/bigint", args, &[1])?;
-    match &args[0] {
+    match clj_value::unbox_atom_value(&args[0]) {
         // `BigInt` passes through (the same object — upstream
         // answers `x`); `BigInteger` coerces to a fresh `BigInt`
         // (S2 oracle `r8-bigrd`).
@@ -3460,6 +3505,10 @@ fn native_bigint(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
         Value::Int(i) => Ok(Value::BigInt(Arc::new(num_bigint::BigInt::from(*i)))),
         Value::Double(d) => {
             let dec = clj_value::BigDec::value_of_f64(*d).map_err(number_format)?;
+            Ok(Value::BigInt(Arc::new(dec.to_bigint_trunc())))
+        }
+        Value::Float(f) => {
+            let dec = clj_value::BigDec::value_of_f64(f64::from(*f)).map_err(number_format)?;
             Ok(Value::BigInt(Arc::new(dec.to_bigint_trunc())))
         }
         Value::BigDec(d) => Ok(Value::BigInt(Arc::new(d.to_bigint_trunc()))),
@@ -3512,7 +3561,7 @@ fn native_abs(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError
 /// Results print bare (`5`, never `5N`).
 fn native_biginteger(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/biginteger", args, &[1])?;
-    match &args[0] {
+    match clj_value::unbox_atom_value(&args[0]) {
         // `BigInteger` passes through (the same object —
         // upstream answers `x`); `BigInt` coerces to a fresh
         // `BigInteger`.
@@ -3521,6 +3570,10 @@ fn native_biginteger(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, Nat
         Value::Int(i) => Ok(Value::BigInteger(Arc::new(num_bigint::BigInt::from(*i)))),
         Value::Double(d) => {
             let dec = clj_value::BigDec::value_of_f64(*d).map_err(number_format)?;
+            Ok(Value::BigInteger(Arc::new(dec.to_bigint_trunc())))
+        }
+        Value::Float(f) => {
+            let dec = clj_value::BigDec::value_of_f64(f64::from(*f)).map_err(number_format)?;
             Ok(Value::BigInteger(Arc::new(dec.to_bigint_trunc())))
         }
         Value::BigDec(d) => Ok(Value::BigInteger(Arc::new(d.to_bigint_trunc()))),
@@ -3668,7 +3721,7 @@ fn native_bigdec(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeEr
 /// Numeric `bigdec` inputs, split from `native_bigdec` for the
 /// complexity budget.
 fn bigdec_convert(eval: &mut Evaluator, v: &Value) -> Result<Value, NativeError> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         // `BigDec` passes through (the same object — upstream
         // answers `x`); every other arm boxes fresh (the JDK's
         // `new BigDecimal` ctors — never `valueOf`).
@@ -3678,6 +3731,9 @@ fn bigdec_convert(eval: &mut Evaluator, v: &Value) -> Result<Value, NativeError>
         ))),
         Value::Double(d) => Ok(Value::BigDec(Arc::new(
             clj_value::BigDec::value_of_f64(*d).map_err(number_format)?,
+        ))),
+        Value::Float(f) => Ok(Value::BigDec(Arc::new(
+            clj_value::BigDec::value_of_f64(f64::from(*f)).map_err(number_format)?,
         ))),
         Value::BigInt(n) | Value::BigInteger(n) => Ok(Value::BigDec(Arc::new(
             clj_value::BigDec::from_bigint(n.as_ref().clone()),
@@ -3717,10 +3773,11 @@ fn bigdec_convert_rest(eval: &mut Evaluator, v: &Value) -> Result<Value, NativeE
 /// anything else fails the `Number` cast (oracle `num-str`).
 fn native_num(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/num", args, &[1])?;
-    match &args[0] {
+    match clj_value::unbox_atom_value(&args[0]) {
         Value::Nil => Ok(Value::Nil),
         Value::Int(_)
         | Value::Double(_)
+        | Value::Float(_)
         | Value::BigInt(_)
         | Value::BigInteger(_)
         | Value::BigDec(_)
@@ -3737,10 +3794,19 @@ fn native_num(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErro
 /// `Number` cast (all oracle-verbatim).
 fn native_rationalize(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/rationalize", args, &[1])?;
-    match &args[0] {
+    match clj_value::unbox_atom_value(&args[0]) {
         Value::Nil => Ok(Value::Nil),
         Value::Int(_) | Value::BigInt(_) | Value::BigInteger(_) | Value::Ratio(_) => {
             Ok(args[0].clone())
+        }
+        Value::Float(f) => {
+            let dec = clj_value::BigDec::value_of_f64(f64::from(*f)).map_err(number_format)?;
+            let r = dec.to_rational();
+            if r.denom() == &num_bigint::BigInt::from(1) {
+                Ok(Value::BigInt(Arc::new(r.numer().clone())))
+            } else {
+                Ok(Value::Ratio(Arc::new(r)))
+            }
         }
         Value::Double(d) => {
             let dec = clj_value::BigDec::value_of_f64(*d).map_err(number_format)?;
@@ -3775,15 +3841,18 @@ pub(crate) fn arithmetic(message: impl Into<String>) -> NativeError {
 
 pub(crate) fn native_float(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/float", args, &[1])?;
-    // No `Float` exists: the float range is checked, then the
-    // EXACT double is returned (no `f32` rounding — printing and
-    // simple values match; the class/precision gap is documented).
-    Ok(Value::Double(match &args[0] {
-        Value::Int(i) => *i as f64,
+    // Narrow to the JVM's single-precision value after checking the
+    // same range. Numeric operations subsequently widen Float to
+    // Double through `as_num`.
+    Ok(Value::Float(match clj_value::unbox_atom_value(&args[0]) {
+        Value::Int(i) => float_checked(*i as f64, Num::Int(*i))?,
         // `NaN` falls through (all comparisons false).
         Value::Double(d) => float_checked(*d, Num::Double(*d))?,
-        // Tower narrows like `double`, then takes the same
-        // range check (the class/precision gap is documented).
+        // An existing Float already has the target width; unlike
+        // converting a Double infinity, its infinity is preserved.
+        Value::Float(f) => *f,
+        // Tower values first convert through `doubleValue`, then
+        // receive the same range check and f32 rounding.
         Value::BigInt(n) | Value::BigInteger(n) => float_checked(
             n.to_f64().unwrap_or(f64::NAN),
             Num::BigInt(n.as_ref().clone()),
@@ -3797,20 +3866,20 @@ pub(crate) fn native_float(_eval: &mut Evaluator, args: &[Value]) -> Result<Valu
     }))
 }
 
-/// A `float` from a narrowed `f64` with its error rendering: past
-/// the `f32` range fails `Value out of range for float`, else the
-/// exact `double` (no `f32` rounding).
-fn float_checked(f: f64, err: Num) -> Result<f64, NativeError> {
+/// A `Float` from a narrowed `f64`: past the `f32` range fails
+/// `Value out of range for float`, otherwise the value is rounded to
+/// IEEE-754 single precision.
+fn float_checked(f: f64, err: Num) -> Result<f32, NativeError> {
     if f > f64::from(f32::MAX) || f < -f64::from(f32::MAX) {
         Err(out_of_range("float", err))
     } else {
-        Ok(f)
+        Ok(f as f32)
     }
 }
 
 pub(crate) fn native_short(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/short", args, &[1])?;
-    Ok(Value::Int(match &args[0] {
+    Ok(Value::Int(match clj_value::unbox_atom_value(&args[0]) {
         Value::Char(c) => *c as i64,
         Value::Nil => return Err(npe_double_value()),
         // Numbers narrow through `narrow_num` (doubles check
@@ -3822,7 +3891,7 @@ pub(crate) fn native_short(_eval: &mut Evaluator, args: &[Value]) -> Result<Valu
 
 pub(crate) fn native_byte(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/byte", args, &[1])?;
-    Ok(Value::Int(match &args[0] {
+    Ok(Value::Int(match clj_value::unbox_atom_value(&args[0]) {
         Value::Char(c) => *c as i64,
         Value::Nil => return Err(npe_double_value()),
         // Numbers narrow through `narrow_num` (oracles `tower-r2e`,
@@ -3833,7 +3902,7 @@ pub(crate) fn native_byte(_eval: &mut Evaluator, args: &[Value]) -> Result<Value
 
 pub(crate) fn native_char(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/char", args, &[1])?;
-    Ok(Value::Char(match &args[0] {
+    Ok(Value::Char(match clj_value::unbox_atom_value(&args[0]) {
         Value::Char(c) => *c,
         Value::Nil => return Err(npe_long_value()),
         // Numbers narrow through `char_of_num` (oracles
@@ -4143,7 +4212,7 @@ fn native_ex_info(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
         v => return Err(cce_err(v, "java.lang.String")),
     };
     let data = match &args[1] {
-        Value::Nil => None,
+        Value::Nil => Some(Box::new(Value::Map(new_map()))),
         Value::Map(m) => Some(Box::new(Value::Map(m.clone()))),
         v => return Err(cce_err(v, "clojure.lang.IPersistentMap")),
     };
@@ -4225,9 +4294,9 @@ fn s20_frame(link: &Throwable) -> Value {
     ]))
 }
 
-/// S20: an `ExceptionInfo` link's `:data` value — the alpha10
-/// `ex-info` nil→`{}` normalization (probe `l-raw-data`), applied at
-/// the projection because the port's `ex-info` still stores nil.
+/// S20: an `ExceptionInfo` link's `:data` value. Native `ex-info`
+/// stores the JVM-normalized map at construction; this fallback
+/// covers synthetic ExceptionInfo links without a data payload.
 fn s20_link_data(link: &Throwable) -> Value {
     link.data
         .as_deref()
@@ -4609,6 +4678,7 @@ fn cast_to_number(v: &Value) -> Result<Value, NativeError> {
     match v {
         Value::Int(_)
         | Value::Double(_)
+        | Value::Float(_)
         | Value::BigInt(_)
         | Value::BigInteger(_)
         | Value::Ratio(_)
@@ -4796,6 +4866,7 @@ pub(crate) fn intcast(v: &Value) -> Result<i32, NativeError> {
     match v {
         Value::Int(i) => int_exact_long(*i),
         Value::Double(d) => int_cast_double(*d),
+        Value::Float(f) => int_cast_double(f64::from(*f)),
         Value::BigInt(n) | Value::BigInteger(n) => tower_intcast(n),
         Value::Ratio(r) => tower_intcast(&trunc_ratio(r)),
         Value::BigDec(d) => bigdec_intcast(d),
@@ -4953,25 +5024,29 @@ fn native_unchecked_int(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, 
     // Truncating `intValue` (ratios saturate through `double`
     // — oracle `xr-intwrap`; characters convert, nil is the
     // `charValue` NPE, anything else fails to `Character`).
-    Ok(Value::Int(i64::from(match &args[0] {
-        Value::Int(i) => *i as i32,
-        Value::Double(d) => java_double_to_int(*d),
-        Value::BigInt(n) | Value::BigInteger(n) => bigint_int_value(n),
-        Value::Ratio(r) => java_double_to_int(r.to_f64().unwrap_or(f64::NAN)),
-        Value::BigDec(d) => bigint_int_value(&d.to_bigint_trunc()),
-        Value::Char(c) => *c as i32,
-        Value::Nil => return Err(npe_char_value()),
-        v => return Err(cce_err(v, "java.lang.Character")),
-    })))
+    Ok(Value::Int(i64::from(
+        match clj_value::unbox_atom_value(&args[0]) {
+            Value::Int(i) => *i as i32,
+            Value::Double(d) => java_double_to_int(*d),
+            Value::Float(f) => java_double_to_int(f64::from(*f)),
+            Value::BigInt(n) | Value::BigInteger(n) => bigint_int_value(n),
+            Value::Ratio(r) => java_double_to_int(r.to_f64().unwrap_or(f64::NAN)),
+            Value::BigDec(d) => bigint_int_value(&d.to_bigint_trunc()),
+            Value::Char(c) => *c as i32,
+            Value::Nil => return Err(npe_char_value()),
+            v => return Err(cce_err(v, "java.lang.Character")),
+        },
+    )))
 }
 
 fn native_unchecked_long(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/unchecked-long", args, &[1])?;
     // Truncating `longValue` (characters do NOT convert —
     // oracle `ucl-char`).
-    Ok(Value::Int(match &args[0] {
+    Ok(Value::Int(match clj_value::unbox_atom_value(&args[0]) {
         Value::Int(i) => *i,
         Value::Double(d) => java_double_to_long(*d),
+        Value::Float(f) => java_double_to_long(f64::from(*f)),
         Value::BigInt(n) | Value::BigInteger(n) => bigint_long_value(n),
         Value::Ratio(r) => bigint_long_value(&trunc_ratio(r)),
         Value::BigDec(d) => bigint_long_value(&d.to_bigint_trunc()),
@@ -4982,28 +5057,27 @@ fn native_unchecked_long(_eval: &mut Evaluator, args: &[Value]) -> Result<Value,
 
 fn native_unchecked_float(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/unchecked-float", args, &[1])?;
-    // No `Float` exists: like `float` but unchecked — the
-    // EXACT double, so common values print identically
-    // (oracle `ucf-dbl` prints `0.1` either way);
-    // out-of-`f32` values stay exact instead of `Inf`
-    // (oracle `ucf-huge` — documented, pinned).
-    Ok(Value::Double(match &args[0] {
+    // Like `float` but unchecked: narrow to f32, allowing overflow
+    // to infinity as `Number.floatValue` does.
+    Ok(Value::Float(match clj_value::unbox_atom_value(&args[0]) {
         Value::Int(i) => *i as f64,
         Value::Double(d) => *d,
+        Value::Float(f) => f64::from(*f),
         Value::BigInt(n) | Value::BigInteger(n) => n.to_f64().unwrap_or(f64::NAN),
         Value::Ratio(r) => r.to_f64().unwrap_or(f64::NAN),
         Value::BigDec(d) => d.to_f64(),
         Value::Nil => return Err(npe_float_value()),
         v => return Err(cce_err(v, "java.lang.Number")),
-    }))
+    } as f32))
 }
 
 fn native_unchecked_double(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/unchecked-double", args, &[1])?;
     // Extensionally `double` (oracles `ucd-*`, `xc-dchar`).
-    Ok(Value::Double(match &args[0] {
+    Ok(Value::Double(match clj_value::unbox_atom_value(&args[0]) {
         Value::Int(i) => *i as f64,
         Value::Double(d) => *d,
+        Value::Float(f) => f64::from(*f),
         Value::BigInt(n) | Value::BigInteger(n) => n.to_f64().unwrap_or(f64::NAN),
         Value::Ratio(r) => r.to_f64().unwrap_or(f64::NAN),
         Value::BigDec(d) => d.to_f64(),
@@ -5017,30 +5091,36 @@ fn native_unchecked_short(_eval: &mut Evaluator, args: &[Value]) -> Result<Value
     // Truncating `shortValue` (doubles and ratios narrow
     // through the Java `(int)` cast first — oracles
     // `xc-sinf`, `g-shortrat`).
-    Ok(Value::Int(i64::from(match &args[0] {
-        Value::Int(i) => *i as i16,
-        Value::Double(d) => java_double_to_int(*d) as i16,
-        Value::BigInt(n) | Value::BigInteger(n) => bigint_int_value(n) as i16,
-        Value::Ratio(r) => java_double_to_int(r.to_f64().unwrap_or(f64::NAN)) as i16,
-        Value::BigDec(d) => bigint_int_value(&d.to_bigint_trunc()) as i16,
-        Value::Nil => return Err(npe_short_value()),
-        v => return Err(cce_err(v, "java.lang.Number")),
-    })))
+    Ok(Value::Int(i64::from(
+        match clj_value::unbox_atom_value(&args[0]) {
+            Value::Int(i) => *i as i16,
+            Value::Double(d) => java_double_to_int(*d) as i16,
+            Value::Float(f) => java_double_to_int(f64::from(*f)) as i16,
+            Value::BigInt(n) | Value::BigInteger(n) => bigint_int_value(n) as i16,
+            Value::Ratio(r) => java_double_to_int(r.to_f64().unwrap_or(f64::NAN)) as i16,
+            Value::BigDec(d) => bigint_int_value(&d.to_bigint_trunc()) as i16,
+            Value::Nil => return Err(npe_short_value()),
+            v => return Err(cce_err(v, "java.lang.Number")),
+        },
+    )))
 }
 
 fn native_unchecked_byte(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/unchecked-byte", args, &[1])?;
     // Truncating `byteValue` (the `unchecked-short` shape at
     // 8 bits — oracles `ucb-*`, `g-byterat`, `xc-binf`).
-    Ok(Value::Int(i64::from(match &args[0] {
-        Value::Int(i) => *i as i8,
-        Value::Double(d) => java_double_to_int(*d) as i8,
-        Value::BigInt(n) | Value::BigInteger(n) => bigint_int_value(n) as i8,
-        Value::Ratio(r) => java_double_to_int(r.to_f64().unwrap_or(f64::NAN)) as i8,
-        Value::BigDec(d) => bigint_int_value(&d.to_bigint_trunc()) as i8,
-        Value::Nil => return Err(npe_byte_value()),
-        v => return Err(cce_err(v, "java.lang.Number")),
-    })))
+    Ok(Value::Int(i64::from(
+        match clj_value::unbox_atom_value(&args[0]) {
+            Value::Int(i) => *i as i8,
+            Value::Double(d) => java_double_to_int(*d) as i8,
+            Value::Float(f) => java_double_to_int(f64::from(*f)) as i8,
+            Value::BigInt(n) | Value::BigInteger(n) => bigint_int_value(n) as i8,
+            Value::Ratio(r) => java_double_to_int(r.to_f64().unwrap_or(f64::NAN)) as i8,
+            Value::BigDec(d) => bigint_int_value(&d.to_bigint_trunc()) as i8,
+            Value::Nil => return Err(npe_byte_value()),
+            v => return Err(cce_err(v, "java.lang.Number")),
+        },
+    )))
 }
 
 fn native_unchecked_char(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -5048,10 +5128,11 @@ fn native_unchecked_char(_eval: &mut Evaluator, args: &[Value]) -> Result<Value,
     // `(char)longValue` over numbers (oracles `ucc-*`,
     // `xc-charhuge`, `xr-char`); lone surrogates share the
     // checked-`char` divergence (house range error).
-    let w = match &args[0] {
+    let w = match clj_value::unbox_atom_value(&args[0]) {
         Value::Char(c) => return Ok(Value::Char(*c)),
         Value::Int(i) => *i,
         Value::Double(d) => java_double_to_long(*d),
+        Value::Float(f) => java_double_to_long(f64::from(*f)),
         Value::BigInt(n) | Value::BigInteger(n) => bigint_long_value(n),
         Value::Ratio(r) => bigint_long_value(&trunc_ratio(r)),
         Value::BigDec(d) => bigint_long_value(&d.to_bigint_trunc()),
@@ -5069,7 +5150,7 @@ fn native_unchecked_char(_eval: &mut Evaluator, args: &[Value]) -> Result<Value,
 /// port lacks); nil is the `getClass` NPE, anything else is
 /// the `bit operation not supported for` IAE.
 fn bit_operand(v: &Value) -> Result<i64, NativeError> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => Ok(*i),
         Value::Nil => Err(npe_getclass()),
         v => Err(NativeError::new(

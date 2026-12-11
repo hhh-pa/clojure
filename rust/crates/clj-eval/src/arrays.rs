@@ -312,6 +312,7 @@ fn num_int_narrow(v: &Value) -> Result<i32, NativeError> {
     match v {
         Value::Int(i) => Ok(*i as i32),
         Value::Double(d) => Ok(*d as i32),
+        Value::Float(f) => Ok(*f as i32),
         Value::BigInt(n) | Value::BigInteger(n) => Ok(bigint_int_value(n)),
         Value::Ratio(r) => Ok(bigint_int_value(&(r.numer() / r.denom()))),
         Value::BigDec(d) => Ok(bigint_int_value(&d.to_bigint_trunc())),
@@ -326,6 +327,7 @@ fn num_long_narrow(v: &Value) -> Result<i64, NativeError> {
     match v {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => Ok(*d as i64),
+        Value::Float(f) => Ok(*f as i64),
         Value::BigInt(n) | Value::BigInteger(n) => Ok(bigint_long_value(n)),
         Value::Ratio(r) => Ok(bigint_long_value(&(r.numer() / r.denom()))),
         Value::BigDec(d) => Ok(bigint_long_value(&d.to_bigint_trunc())),
@@ -348,20 +350,26 @@ fn num_int_narrow_then<T>(
     }
 }
 
-/// A `floatValue`/`doubleValue` fill: the exact `f64` (tower via
-/// `to_f64`, `NaN` past range — the port keeps `float` exact per
-/// D3, so both widths share this; oracles `b-float-seq`,
-/// `b-double-seq`, `b-double-nil`, `b-float-inf`).
+/// Java `Number.doubleValue` for primitive-array fills: tower values
+/// convert through `to_f64`, and Float wrappers widen their already
+/// rounded f32 value. Float arrays narrow the result separately.
 fn num_double_narrow(v: &Value, method: &str) -> Result<f64, NativeError> {
     match v {
         Value::Int(i) => Ok(*i as f64),
         Value::Double(d) => Ok(*d),
+        Value::Float(f) => Ok(f64::from(*f)),
         Value::BigInt(n) | Value::BigInteger(n) => Ok(n.to_f64().unwrap_or(f64::NAN)),
         Value::Ratio(r) => Ok(r.to_f64().unwrap_or(f64::NAN)),
         Value::BigDec(d) => Ok(d.to_f64()),
         Value::Nil => Err(npe_fill_method("Number", method)),
         _ => Err(cce_err(v, "java.lang.Number")),
     }
+}
+
+/// Java `floatValue` narrows to f32, including overflow to infinity
+/// (unlike the checked core `float` conversion).
+fn num_float_narrow(v: &Value, method: &str) -> Result<f64, NativeError> {
+    Ok(num_double_narrow(v, method)? as f32 as f64)
 }
 
 /// A `char[]` fill: the strict `(Character)` unbox (oracles
@@ -393,6 +401,7 @@ fn oor_val(kind: &str, v: &Value) -> NativeError {
     let x = match v {
         Value::Int(i) => i.to_string(),
         Value::Double(d) => clj_value::java_double_string(*d),
+        Value::Float(f) => clj_value::java_float_string(*f),
         Value::BigInt(n) | Value::BigInteger(n) => n.to_string(),
         Value::Ratio(r) => format!("{r}"),
         Value::BigDec(d) => d.to_bigdec_string(),
@@ -414,6 +423,7 @@ fn intcast_value(v: &Value) -> Result<i32, NativeError> {
     match v {
         Value::Int(i) => int_exact_long(*i),
         Value::Double(d) => int_cast_double(*d),
+        Value::Float(f) => int_cast_double(f64::from(*f)),
         Value::Char(c) => Ok(*c as i32),
         Value::BigInt(n) | Value::BigInteger(n) => tower_intcast(n),
         Value::Ratio(r) => tower_intcast(&(r.numer() / r.denom())),
@@ -429,6 +439,7 @@ fn longstop_value(v: &Value) -> Result<i64, NativeError> {
     match v {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => double_long(*d),
+        Value::Float(f) => double_long(f64::from(*f)),
         Value::Char(c) => Ok(*c as i64),
         Value::BigInt(n) | Value::BigInteger(n) => n
             .to_i64()
@@ -501,7 +512,7 @@ fn core_double(eval: &mut Evaluator, v: &Value) -> Result<f64, NativeError> {
 }
 
 /// Core-`float` of a value (`aset-float`, `into-array` float).
-/// The native answers `Double` by construction; re-narrowing is
+/// The native answers `Float` by construction; widening is
 /// total on that shape (identity, infallible).
 fn core_float(eval: &mut Evaluator, v: &Value) -> Result<f64, NativeError> {
     num_double_narrow(&native_float(eval, std::slice::from_ref(v))?, "floatValue")
@@ -537,6 +548,7 @@ fn is_number(v: &Value) -> bool {
         v,
         Value::Int(_)
             | Value::Double(_)
+            | Value::Float(_)
             | Value::BigInt(_)
             | Value::BigInteger(_)
             | Value::Ratio(_)
@@ -612,7 +624,7 @@ fn fill_store(base: BaseType, size: usize, items: &[Value]) -> Result<ArrayStore
         )),
         BaseType::Int => fill!(Ints, num_int_narrow),
         BaseType::Long => fill!(Longs, num_long_narrow),
-        BaseType::Float => fill!(Floats, |v: &Value| num_double_narrow(v, "floatValue")),
+        BaseType::Float => fill!(Floats, |v: &Value| num_float_narrow(v, "floatValue")),
         BaseType::Double => fill!(Doubles, |v: &Value| num_double_narrow(v, "doubleValue")),
         BaseType::Object => {
             let mut v: Vec<Value> = zero_vec(base, size, Value::Nil)?;
@@ -678,8 +690,8 @@ fn ctor_scalar_longs(base: BaseType, size: usize, init: &Value) -> Result<ArrayS
     Ok(ArrayStore::Longs(v))
 }
 
-/// Scalar-fill a `float[]`/`double[]` (the exact `f64` — the port
-/// keeps `float` exact per D3, so both widths share this).
+/// Scalar-fill a `float[]`/`double[]` (the float array narrows to f32;
+/// the double array keeps the full f64).
 fn ctor_scalar_floats(
     base: BaseType,
     size: usize,
@@ -690,7 +702,11 @@ fn ctor_scalar_floats(
     } else {
         "doubleValue"
     };
-    let f = num_double_narrow(init, method)?;
+    let f = if base == BaseType::Float {
+        num_float_narrow(init, method)?
+    } else {
+        num_double_narrow(init, method)?
+    };
     let mut v: Vec<f64> = zero_vec(base, size, 0.0)?;
     v.fill(f);
     if base == BaseType::Float {
@@ -808,8 +824,8 @@ fn native_object_array(eval: &mut Evaluator, args: &[Value]) -> Result<Value, Na
 }
 
 /// Read slot `i` (callers bounds-check): the boxing reads —
-/// narrow numbers collapse to `Int`/`Double`, like the port's
-/// `byte`/`short`/`int`/`float` natives.
+/// narrow numbers collapse to `Int`, `Float`, or `Double`, like the
+/// corresponding core casts.
 pub(crate) fn array_read(a: &Array, i: usize) -> Value {
     store_read(&a.lock(), i)
 }
@@ -850,7 +866,8 @@ fn store_read(store: &ArrayStore, i: usize) -> Value {
         ArrayStore::Shorts(v) => Value::Int(i64::from(v[i])),
         ArrayStore::Ints(v) => Value::Int(i64::from(v[i])),
         ArrayStore::Longs(v) => Value::Int(v[i]),
-        ArrayStore::Floats(v) | ArrayStore::Doubles(v) => Value::Double(v[i]),
+        ArrayStore::Floats(v) => Value::Float(v[i] as f32),
+        ArrayStore::Doubles(v) => Value::Double(v[i]),
         ArrayStore::Objs(v) => v[i].clone(),
         ArrayStore::Arrays(v) => v[i].clone().map(Value::Array).unwrap_or(Value::Nil),
     }
@@ -864,6 +881,7 @@ pub(crate) fn array_intvalue_key(k: &Value) -> Option<i32> {
     match k {
         Value::Int(i) => Some(*i as i32),
         Value::Double(d) => Some(*d as i32),
+        Value::Float(f) => Some(*f as i32),
         Value::BigInt(n) | Value::BigInteger(n) => Some(bigint_int_value(n)),
         Value::Ratio(r) => Some(bigint_int_value(&(r.numer() / r.denom()))),
         Value::BigDec(d) => Some(bigint_int_value(&d.to_bigint_trunc())),
@@ -978,8 +996,10 @@ fn aset_direct_prim(
     match (base, v) {
         (BaseType::Boolean, Value::Bool(b)) => Ok(DirectStore::Bool(*b)),
         (BaseType::Char, Value::Char(c)) => Ok(DirectStore::Char(*c)),
-        (BaseType::Float, Value::Double(d)) => Ok(DirectStore::Float(*d)),
+        (BaseType::Float, Value::Double(d)) => Ok(DirectStore::Float(f64::from(*d as f32))),
+        (BaseType::Float, Value::Float(f)) => Ok(DirectStore::Float(f64::from(*f))),
         (BaseType::Double, Value::Double(d)) => Ok(DirectStore::Double(*d)),
+        (BaseType::Double, Value::Float(f)) => Ok(DirectStore::Double(f64::from(*f))),
         (BaseType::Int, Value::Int(l)) => Ok(DirectStore::Int(int_exact_long(*l)?)),
         (BaseType::Long, Value::Int(l)) => Ok(DirectStore::Long(*l)),
         // D2: the JVM only matches the erased `Short`/`Byte`
@@ -1023,8 +1043,8 @@ fn aset_direct_store(
     match (store, &mut *cell) {
         (DirectStore::Bool(b), ArrayStore::Bools(v)) => v[i] = b,
         (DirectStore::Char(c), ArrayStore::Chars(v)) => v[i] = c,
-        // D3: the exact `f64` (the JVM literal rule narrows to
-        // `Inf` past `f32` — the port keeps floats exact).
+        // Float array slots narrow to `f32`; an out-of-range value
+        // becomes infinity as it does on the JVM.
         (DirectStore::Float(d), ArrayStore::Floats(v)) => v[i] = d,
         (DirectStore::Double(d), ArrayStore::Doubles(v)) => v[i] = d,
         (DirectStore::Int(l), ArrayStore::Ints(v)) => v[i] = l,
@@ -1144,8 +1164,9 @@ fn aset_raw_char(a: &Array, i: usize, v: &Value) -> Result<(), NativeError> {
 
 fn aset_raw_float(a: &Array, i: usize, v: &Value) -> Result<(), NativeError> {
     let x = match v {
-        Value::Int(l) => Some(*l as f64),
-        Value::Char(c) => Some(*c as i64 as f64),
+        Value::Int(l) => Some((*l as f32) as f64),
+        Value::Char(c) => Some(((*c as u32) as f32) as f64),
+        Value::Float(f) => Some(f64::from(*f)),
         _ => None,
     };
     let mut cell = a.lock();
@@ -1161,6 +1182,7 @@ fn aset_raw_float(a: &Array, i: usize, v: &Value) -> Result<(), NativeError> {
 fn aset_raw_double(a: &Array, i: usize, v: &Value) -> Result<(), NativeError> {
     let x = match v {
         Value::Double(d) => Some(*d),
+        Value::Float(f) => Some(f64::from(*f)),
         Value::Int(l) => Some(*l as f64),
         Value::Char(c) => Some(*c as i64 as f64),
         _ => None,
@@ -1459,8 +1481,8 @@ fn setx_store(a: &Array, x: SetX, i: usize, co: &SetXVal) -> Result<(), NativeEr
         ) => widens!(
             Floats,
             match co {
-                SetXVal::Int(l) => Some(*l as f64),
-                SetXVal::Char(c) => Some(*c as i64 as f64),
+                SetXVal::Int(l) => Some((*l as f32) as f64),
+                SetXVal::Char(c) => Some(((*c as u32) as f32) as f64),
                 SetXVal::Double(d) => Some(*d),
                 _ => None,
             }
@@ -1925,7 +1947,7 @@ fn vector_coerce_wide(eval: &mut Evaluator, elem: Elem8, v: &Value) -> Result<Va
     match elem {
         Elem8::Int => Ok(Value::Int(core_int(eval, v)?)),
         Elem8::Long => Ok(Value::Int(core_long(eval, v)?)),
-        Elem8::Float => Ok(Value::Double(core_float(eval, v)?)),
+        Elem8::Float => Ok(Value::Float(core_float(eval, v)? as f32)),
         _ => {
             debug_assert!(matches!(elem, Elem8::Double));
             Ok(Value::Double(core_double(eval, v)?))

@@ -258,6 +258,40 @@ fn extend_ipm_map() {
     );
 }
 
+#[test]
+fn object_extension_is_non_nil_fallback() {
+    let mut eval = boot();
+    assert_eq!(
+        run(
+            &mut eval,
+            "(do
+               (import 'java.lang.Object 'java.lang.String)
+               (defprotocol Fallback (fallback [x]) (fallback2 [x]))
+               (extend-protocol Fallback
+                 Object
+                 (fallback [_] :object)
+                 (fallback2 [_] :object2))
+               (extend-protocol Fallback
+                 String
+                 (fallback [_] :string))
+               [(fallback 42) (fallback \"s\")
+                (satisfies? Fallback 42) (satisfies? Fallback nil)])"
+        ),
+        "[:object :string true false]"
+    );
+    // Nil has its own dispatch key rather than falling through to Object.
+    assert_eq!(
+        uncaught(&mut eval, "(fallback nil)"),
+        "java.lang.IllegalArgumentException | No implementation of method: :fallback of protocol: #'user/Fallback found for class: null"
+    );
+    // An exact class implementation wins as a whole; a missing method
+    // on String does not fall back to Object.
+    assert_eq!(
+        uncaught(&mut eval, "(fallback2 \"s\")"),
+        "java.lang.IllegalArgumentException | No implementation of method: :fallback2 of protocol: #'user/Fallback found for class: java.lang.String"
+    );
+}
+
 // ---- D: extend map form ----
 
 #[test]

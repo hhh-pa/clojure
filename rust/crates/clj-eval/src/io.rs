@@ -601,6 +601,7 @@ fn is_join_plain(v: &Value) -> bool {
             | Value::Char(_)
             | Value::Bool(_)
             | Value::Double(_)
+            | Value::Float(_)
             | Value::Nil
     )
 }
@@ -836,6 +837,7 @@ pub(crate) fn is_print_scalar(v: &Value) -> bool {
             | Value::Bool(_)
             | Value::Int(_)
             | Value::Double(_)
+            | Value::Float(_)
             | Value::Str(_)
             | Value::Char(_)
             | Value::Keyword(_)

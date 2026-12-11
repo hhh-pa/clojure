@@ -1028,6 +1028,7 @@ fn map_kv_plain_eq(a: &Value, b: &Value) -> Option<bool> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Some(x == y),
         (Value::Double(x), Value::Double(y)) => Some(x == y),
+        (Value::Float(x), Value::Float(y)) => Some(x == y),
         (Value::Bool(x), Value::Bool(y)) => Some(x == y),
         (Value::Char(x), Value::Char(y)) => Some(x == y),
         (Value::Str(x), Value::Str(y)) => Some(x == y),

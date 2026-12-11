@@ -89,11 +89,12 @@ const UNREALIZED_EXTENSION_HASH: i32 = 0x51e9_0001_u32 as i32;
 /// deterministic type. See the module docs for the caller contract.
 #[must_use]
 pub fn hasheq(v: &Value) -> i32 {
-    match v {
+    match crate::unbox_atom_value(v) {
         Value::Nil => 0,
         Value::Bool(b) => bool_hash(*b),
         Value::Int(i) => hash_long(*i),
         Value::Double(d) => double_hasheq(*d),
+        Value::Float(f) => float_hasheq(*f),
         Value::Str(s) => hash_int(str_hashcode(s)),
         Value::Char(c) => (*c) as i32,
         Value::Symbol(s) => symbol_hasheq(s),
@@ -294,11 +295,12 @@ fn hasheq_extension(ext: &dyn ExtensionValue) -> i32 {
 /// `hasheq`. See the module docs for the caller contract.
 #[must_use]
 pub fn hash_code(v: &Value) -> i32 {
-    match v {
+    match crate::unbox_atom_value(v) {
         Value::Nil => 0,
         Value::Bool(b) => bool_hash(*b),
         Value::Int(i) => long_hash_code(*i as u64),
         Value::Double(d) => double_hash_code(*d),
+        Value::Float(f) => float_hash_code(*f),
         Value::Str(s) => str_hashcode(s),
         Value::Char(c) => (*c) as i32,
         Value::Symbol(s) => symbol_hash_code(s),
@@ -521,6 +523,22 @@ fn double_hash_code(d: f64) -> i32 {
         d.to_bits()
     };
     long_hash_code(bits)
+}
+
+/// Java `Float.hashCode`: `Float.floatToIntBits`, canonicalizing NaN.
+fn float_hash_code(f: f32) -> i32 {
+    if f.is_nan() {
+        0x7fc0_0000
+    } else {
+        f.to_bits() as i32
+    }
+}
+
+/// `Numbers.hasheq`, Float branch: signed zero hashes as zero, as
+/// required by Clojure numeric equivalence; other values use the
+/// Float bit hash.
+fn float_hasheq(f: f32) -> i32 {
+    if f == 0.0 { 0 } else { float_hash_code(f) }
 }
 
 /// `Numbers.hasheq`, Double branch: exactly `-0.0` (bitwise, matching
@@ -943,6 +961,21 @@ mod tests {
         assert_eq!(hash_code(&dbl(f64::INFINITY)), 0x7ff0_0000);
         assert_eq!(hash_code(&dbl(f64::NEG_INFINITY)), 0xfff0_0000_u32 as i32);
         assert_eq!(hasheq(&vecv(vec![dbl(f64::NAN)])), -298_223_043);
+    }
+
+    #[test]
+    fn float_hashes_match_jvm_wrapper_hashes() {
+        let one = Value::Float(1.0);
+        assert_eq!(hasheq(&one), 1_065_353_216);
+        assert_eq!(hash_code(&one), 1_065_353_216);
+        assert_eq!(hasheq(&Value::Float(0.1)), 1_036_831_949);
+        assert_eq!(hasheq(&Value::Float(-0.0)), 0);
+        assert_eq!(hash_code(&Value::Float(-0.0)), i32::MIN);
+        assert_eq!(hasheq(&Value::Float(f32::NAN)), 0x7fc0_0000);
+        // The JVM compares Float and Double numerically in Clojure,
+        // but Numbers.hasheq keeps each wrapper's hash behavior.
+        assert_eq!(one, Value::Double(1.0));
+        assert_ne!(hasheq(&one), hasheq(&Value::Double(1.0)));
     }
 
     #[test]
@@ -1438,6 +1471,8 @@ mod tests {
     /// numeric `=` rule (in-range `Int`/`BigInt`/`BigInteger`, wide
     /// magnitudes by value, scale-insensitive decimals, normalized
     /// ratios, `±0.0`). Each pair asserts `=` AND the shared `hasheq`.
+    /// Float/Double equivalence is excluded: the JVM compares those
+    /// wrappers numerically but hashes each wrapper by its own bits.
     #[test]
     fn hasheq_consistent_with_equiv() {
         let pairs = [

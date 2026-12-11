@@ -241,17 +241,17 @@ fn fire_watches(
     Ok(())
 }
 
-/// Publish `new` iff the state still equals `old` (the CAS: `=`
-/// stands in for the JVM's reference comparison — values here have
-/// no object identity to compare). Success snapshots the watches
+/// Publish `new` iff the stored reference is still `old`, as
+/// `AtomicReference.compareAndSet` does. Success snapshots the watches
 /// (fired by the caller, lock-free); `None` retries the `swap!` loop.
-fn try_publish(atom: &Atom, old: &Value, new: &Value) -> Option<Map> {
+fn try_publish(atom: &Atom, old: &Value, new: &Value) -> Option<(Map, Value)> {
     let mut state = atom.lock();
-    if state.value != *old {
+    if !crate::classemu::identical_values(&state.value, old) {
         return None;
     }
-    state.value = new.clone();
-    Some(state.watches.clone())
+    let published = clj_value::box_atom_value(new.clone());
+    state.value = published.clone();
+    Some((state.watches.clone(), published))
 }
 
 /// The `swap!` CAS loop: apply `f`, validate, publish iff the state
@@ -274,9 +274,9 @@ fn swap_loop(
         if let Some(vf) = validator {
             validate_new(eval, &vf, &new)?;
         }
-        if let Some(watches) = try_publish(atom, &old, &new) {
-            fire_watches(eval, atom, &old, &new, &watches)?;
-            return Ok((old, new));
+        if let Some((watches, published)) = try_publish(atom, &old, &new) {
+            fire_watches(eval, atom, &old, &published, &watches)?;
+            return Ok((old, published));
         }
     }
 }
@@ -327,6 +327,8 @@ fn native_swap(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErro
             if let Some(new) =
                 crate::vm_ops::try_swap_in_place(&mut state.value, &args[1], &args[2..], true)
             {
+                let new = clj_value::box_atom_value(new);
+                state.value = new.clone();
                 return Ok(new);
             }
         }
@@ -343,13 +345,14 @@ fn native_reset(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
     if let Some(vf) = atom.lock().validator.clone() {
         validate_new(eval, &vf, &args[1])?;
     }
-    let (old, watches) = {
+    let (old, new, watches) = {
         let mut state = atom.lock();
-        let old = std::mem::replace(&mut state.value, args[1].clone());
-        (old, state.watches.clone())
+        let new = clj_value::box_atom_value(args[1].clone());
+        let old = std::mem::replace(&mut state.value, new.clone());
+        (old, new, state.watches.clone())
     };
-    fire_watches(eval, &atom, &old, &args[1], &watches)?;
-    Ok(args[1].clone())
+    fire_watches(eval, &atom, &old, &new, &watches)?;
+    Ok(new)
 }
 
 fn native_cas(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -370,15 +373,16 @@ fn native_cas(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError
     let outcome = {
         let mut state = atom.lock();
         if crate::classemu::identical_values(&state.value, &args[1]) {
-            let old = std::mem::replace(&mut state.value, args[2].clone());
-            Some((old, state.watches.clone()))
+            let new = clj_value::box_atom_value(args[2].clone());
+            let old = std::mem::replace(&mut state.value, new.clone());
+            Some((old, new, state.watches.clone()))
         } else {
             None
         }
     };
     match outcome {
-        Some((old, watches)) => {
-            fire_watches(eval, &atom, &old, &args[2], &watches)?;
+        Some((old, new, watches)) => {
+            fire_watches(eval, &atom, &old, &new, &watches)?;
             Ok(Value::Bool(true))
         }
         None => Ok(Value::Bool(false)),
@@ -663,6 +667,7 @@ fn timeout_millis(v: &Value) -> Result<u64, NativeError> {
     match v {
         Value::Int(n) => Ok(u64::try_from(*n).unwrap_or(0)),
         Value::Double(d) => Ok(u64::try_from(*d as i64).unwrap_or(0)),
+        Value::Float(f) => Ok(u64::try_from(*f as i64).unwrap_or(0)),
         Value::Nil => Err(npe(
             "Cannot invoke \"java.lang.Number.doubleValue()\" because \"x\" is null",
         )),
@@ -2309,13 +2314,14 @@ fn native_reset_vals(eval: &mut Evaluator, args: &[Value]) -> Result<Value, Nati
     if let Some(vf) = atom.lock().validator.clone() {
         validate_new(eval, &vf, &args[1])?;
     }
-    let (old, watches) = {
+    let (old, new, watches) = {
         let mut state = atom.lock();
-        let old = std::mem::replace(&mut state.value, args[1].clone());
-        (old, state.watches.clone())
+        let new = clj_value::box_atom_value(args[1].clone());
+        let old = std::mem::replace(&mut state.value, new.clone());
+        (old, new, state.watches.clone())
     };
-    fire_watches(eval, &atom, &old, &args[1], &watches)?;
-    Ok(Value::Vector(Vector::from_vec(vec![old, args[1].clone()])))
+    fire_watches(eval, &atom, &old, &new, &watches)?;
+    Ok(Value::Vector(Vector::from_vec(vec![old, new])))
 }
 
 /// The `IAtom2.swapVals` overload name for the nil-receiver NPE
@@ -2510,6 +2516,7 @@ fn monitor_key_scalar(v: &Value) -> Option<(u64, u64)> {
         Value::Bool(b) => (1, u64::from(*b)),
         Value::Int(i) => (2, *i as u64),
         Value::Double(f) => (3, f.to_bits()),
+        Value::Float(f) => (41, u64::from(f.to_bits())),
         Value::BigInt(b) => (4, hash_debug(b)),
         Value::BigInteger(b) => (5, hash_debug(b)),
         Value::BigDec(d) => (6, hash_debug(d)),
@@ -3382,7 +3389,7 @@ mod tests {
                   (let [exec (executor)
                         f (future 1)]
                     @f
-                    [nil true 1 1.5 1N 1000000000000000000000000000000N 1.5M 1/2
+                    [nil true 1 1.5 (float 1.5) 1N 1000000000000000000000000000000N 1.5M 1/2
                      "s" \a 's :k '(1) [1] (first {:a 1}) {:a 1} #{1} #"a"
                      #uuid "00000000-0000-0000-0000-000000000000"
                      #inst "2020-01-01T00:00:00Z"

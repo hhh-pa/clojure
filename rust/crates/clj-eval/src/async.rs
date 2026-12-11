@@ -140,6 +140,7 @@ fn buf_size(v: &Value) -> Result<(bool, i64, bool), NativeError> {
     match v {
         Value::Int(n) => Ok((*n > 0, *n, true)),
         Value::Double(f) => Ok(double_cap(*f)),
+        Value::Float(f) => Ok(double_cap(f64::from(*f))),
         Value::BigInt(b) | Value::BigInteger(b) => Ok(bigint_cap(b)),
         Value::Ratio(r) => Ok(ratio_cap(r)),
         Value::BigDec(d) => {

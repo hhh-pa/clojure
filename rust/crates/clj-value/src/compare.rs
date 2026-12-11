@@ -57,6 +57,7 @@ impl std::error::Error for CompareError {}
 
 /// `Util.compare`: total within comparable pairs, `Err` across them.
 pub fn compare(a: &Value, b: &Value) -> Result<Ordering, CompareError> {
+    let (a, b) = (crate::unbox_atom_value(a), crate::unbox_atom_value(b));
     if let Some(ord) = compare_numbers(a, b) {
         return Ok(ord);
     }
@@ -123,6 +124,7 @@ fn is_number(v: &Value) -> bool {
         v,
         Value::Int(_)
             | Value::Double(_)
+            | Value::Float(_)
             | Value::BigInt(_)
             | Value::BigInteger(_)
             | Value::BigDec(_)
@@ -175,7 +177,9 @@ fn jvm_name(v: &Value) -> &'static str {
 /// compares as `f64`, like the combined ops; every other tower
 /// pairing compares exactly over `BigRational`.
 fn compare_numbers(a: &Value, b: &Value) -> Option<Ordering> {
-    if matches!(a, Value::Double(_)) || matches!(b, Value::Double(_)) {
+    if matches!(a, Value::Double(_) | Value::Float(_))
+        || matches!(b, Value::Double(_) | Value::Float(_))
+    {
         let (x, y) = (to_f64_value(a)?, to_f64_value(b)?);
         return Some(num_cmp(x, y));
     }
@@ -224,6 +228,7 @@ fn to_f64_value(v: &Value) -> Option<f64> {
     match v {
         Value::Int(i) => Some(*i as f64),
         Value::Double(d) => Some(*d),
+        Value::Float(f) => Some(f64::from(*f)),
         Value::BigInt(n) | Value::BigInteger(n) => n.to_f64(),
         Value::BigDec(d) => Some(d.to_f64()),
         Value::Ratio(r) => Some(crate::ratio_to_f64(r)),

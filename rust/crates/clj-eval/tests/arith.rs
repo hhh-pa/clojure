@@ -7,7 +7,7 @@
 
 //! S5D arithmetic/comparison fixes (coverage-audit findings, oracle
 //! fixprobe batches 1–6): `not` truthiness, `max`/`min`
-//! latter-wins + `NaN` poison, `float?` ≡ `double?`,
+//! latter-wins + `NaN` poison, Float-vs-Double typing and arithmetic,
 //! `quot`/`rem`/`mod` zero/non-finite rules and int-zero texts,
 //! single-arg comparisons passing unchecked.
 
@@ -82,6 +82,40 @@ fn float_rows() {
     assert_eq!(run_last(&mut eval, "(float? 1)"), "false");
     assert_eq!(run_last(&mut eval, "(double? 1.0)"), "true");
     assert_eq!(run_last(&mut eval, "(double? 1)"), "false");
+    assert_eq!(
+        run_last(&mut eval, "(class (float 0.1))"),
+        "java.lang.Float"
+    );
+    assert_eq!(run_last(&mut eval, "(float? (float 0.1))"), "true");
+    assert_eq!(run_last(&mut eval, "(double? (float 0.1))"), "false");
+    assert_eq!(
+        run_last(&mut eval, "(float Float/POSITIVE_INFINITY)"),
+        "##Inf"
+    );
+    assert_eq!(run_last(&mut eval, "(= (float 0.1) 0.1)"), "false");
+    assert_eq!(run_last(&mut eval, "(== (float 0.1) 0.1)"), "false");
+    assert_eq!(run_last(&mut eval, "(= (float 1) 1.0)"), "true");
+    assert_eq!(run_last(&mut eval, "(> (float 0.1) 0.1)"), "true");
+    assert_eq!(run_last(&mut eval, "(= (float 1) 1M)"), "false");
+    assert_eq!(run_last(&mut eval, "(== (float 1) 1M)"), "true");
+    assert_eq!(run_last(&mut eval, "(hash (float 1))"), "1065353216");
+    assert_eq!(
+        run_last(&mut eval, "(identical? (float 1) (float 1))"),
+        "false"
+    );
+    assert_eq!(run_last(&mut eval, "(.equals (float 1) (float 1))"), "true");
+    assert_eq!(run_last(&mut eval, "(.equals (float 1) 1.0)"), "false");
+    assert_eq!(run_last(&mut eval, "(pr-str (float 0.1))"), "\"0.1\"");
+    assert_eq!(run_last(&mut eval, "(str (float 0.1))"), "\"0.1\"");
+    assert_eq!(run_last(&mut eval, "(double? (inc (float 0.1)))"), "true");
+    assert_eq!(
+        run_last(&mut eval, "(double? (max (float 0.1) (float 0.1)))"),
+        "true"
+    );
+    assert_eq!(
+        run_last(&mut eval, "(class (+ (float 0.1) (float 0.1)))"),
+        "java.lang.Double"
+    );
 }
 
 #[test]
@@ -452,6 +486,21 @@ fn str_fn_rows() {
         run_last(&mut eval, "(pr-str 1 \"a\" :k)"),
         "\"1 \\\"a\\\" :k\""
     );
+    // `str` uses Java numeric `toString`; readable printing keeps
+    // EDN's non-finite literals.
+    for (form, want) in [
+        ("(str ##Inf)", "\"Infinity\""),
+        ("(str ##-Inf)", "\"-Infinity\""),
+        ("(str ##NaN)", "\"NaN\""),
+        ("(pr-str ##Inf)", "\"##Inf\""),
+        ("(pr-str ##-Inf)", "\"##-Inf\""),
+        ("(pr-str ##NaN)", "\"##NaN\""),
+        ("(str Float/POSITIVE_INFINITY)", "\"Infinity\""),
+        ("(str Float/NEGATIVE_INFINITY)", "\"-Infinity\""),
+        ("(str Float/NaN)", "\"NaN\""),
+    ] {
+        assert_eq!(run_last(&mut eval, form), want, "{form}");
+    }
 }
 
 #[test]

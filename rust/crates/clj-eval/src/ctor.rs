@@ -687,6 +687,9 @@ pub(crate) fn build_bigdecimal(args: &[Value]) -> Result<Value, NativeError> {
         [Value::Double(d)] => clj_value::BigDec::from_f64_exact(*d)
             .map(|d| Value::BigDec(Arc::new(d)))
             .map_err(crate::core::number_format),
+        [Value::Float(f)] => clj_value::BigDec::from_f64_exact(f64::from(*f))
+            .map(|d| Value::BigDec(Arc::new(d)))
+            .map_err(crate::core::number_format),
         [Value::Int(n)] => Ok(Value::BigDec(Arc::new(clj_value::BigDec::from_bigint(
             num_bigint::BigInt::from(*n),
         )))),

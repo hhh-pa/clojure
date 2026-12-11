@@ -2350,7 +2350,11 @@ pub(crate) fn apply_swap_fx(args: &mut [Value]) -> Option<Value> {
     if state.validator.is_some() || !state.watches.is_empty() {
         return None;
     }
-    try_swap_in_place(&mut state.value, f, extra, false)
+    let result = try_swap_in_place(&mut state.value, f, extra, false);
+    if result.is_some() {
+        state.value = clj_value::box_atom_value(state.value.clone());
+    }
+    result
 }
 
 /// Owned fast path for 2-key `(swap! atom assoc-in [k1 k2] v)` lowered as

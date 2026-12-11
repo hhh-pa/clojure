@@ -150,6 +150,7 @@ pub(crate) fn case_int_value(v: &Value) -> Option<i32> {
     match v {
         Value::Int(i) => Some(*i as i32),
         Value::Double(d) => Some(*d as i32),
+        Value::Float(f) => Some(*f as i32),
         _ => None,
     }
 }

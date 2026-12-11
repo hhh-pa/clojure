@@ -46,9 +46,10 @@ const MAX_SPIN_RETRIES: u32 = 64;
 /// each other through it.
 static COMMIT_CLOCK: AtomicU64 = AtomicU64::new(0);
 
-/// Active-reader start points (§1g trim-retain rule): pushed at
+/// Active-reader IDs and start points (§1g trim-retain rule): pushed at
 /// begin, removed at end (one entry per open outermost transaction).
-static ACTIVE_READERS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static NEXT_READER_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_READERS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// The internal conflict restart: unwinds to the attempt loop (user
 /// code cannot catch it — [`sync_begin`] is the only catcher).
@@ -69,6 +70,7 @@ fn raise_retry() -> ! {
 /// order, the pre-first-commute snapshots (a memo — the step-2 replay
 /// base), the set-guard and ensure sets, and the deferred sends.
 pub(crate) struct Transaction {
+    reader_id: u64,
     start_point: u64,
     depth: u32,
     reads: BTreeMap<u64, u64>,
@@ -84,6 +86,7 @@ pub(crate) struct Transaction {
 impl Transaction {
     fn new(start_point: u64) -> Self {
         Self {
+            reader_id: NEXT_READER_ID.fetch_add(1, Ordering::Relaxed),
             start_point,
             depth: 0,
             reads: BTreeMap::new(),
@@ -112,30 +115,30 @@ fn tx_mut(eval: &mut Evaluator) -> &mut Transaction {
 
 /// Lock the readers registry (single-line recovery — held across no
 /// user code, so poison is unreachable).
-fn lock_readers() -> MutexGuard<'static, Vec<u64>> {
+fn lock_readers() -> MutexGuard<'static, Vec<(u64, u64)>> {
     ACTIVE_READERS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Remove one reader entry (the opener's own — a duplicate start
-fn pop_reader_entry(readers: &mut Vec<u64>, start: u64) {
-    if let Some(i) = readers.iter().position(|s| *s == start) {
+/// Remove one reader entry by identity (overlapping readers can share a
+/// start point, so removing by start alone cannot identify the opener).
+fn pop_reader_entry(readers: &mut Vec<(u64, u64)>, reader_id: u64) {
+    if let Some(i) = readers.iter().position(|(id, _)| *id == reader_id) {
         readers.swap_remove(i);
     }
 }
 
-/// Remove one occurrence of `start` (an overlapping reader's start
-/// point from another transaction survives).
-fn remove_reader(start: u64) {
+/// Remove the transaction's reader registration.
+fn remove_reader(reader_id: u64) {
     let mut readers = lock_readers();
-    pop_reader_entry(&mut readers, start);
+    pop_reader_entry(&mut readers, reader_id);
 }
 
-/// The OTHER active readers' start points (one occurrence of the
-/// committer's own start excluded — it is leaving).
-fn other_readers(start: u64) -> Vec<u64> {
+/// The OTHER active readers' start points (the committer's own reader
+/// excluded — it is leaving).
+fn other_readers(reader_id: u64) -> Vec<u64> {
     let mut readers = lock_readers().clone();
-    pop_reader_entry(&mut readers, start);
-    readers
+    pop_reader_entry(&mut readers, reader_id);
+    readers.into_iter().map(|(_, start)| start).collect()
 }
 
 /// Open an attempt: a fresh start point, a registered reader, a fresh
@@ -143,8 +146,9 @@ fn other_readers(start: u64) -> Vec<u64> {
 /// with it — §1g).
 fn begin_attempt(eval: &mut Evaluator) {
     let start = COMMIT_CLOCK.load(Ordering::SeqCst);
-    lock_readers().push(start);
-    eval.tx = Some(Transaction::new(start));
+    let tx = Transaction::new(start);
+    lock_readers().push((tx.reader_id, start));
+    eval.tx = Some(tx);
 }
 
 /// Close an attempt on an abort path (retry, body throw, commit
@@ -152,7 +156,7 @@ fn begin_attempt(eval: &mut Evaluator) {
 /// its reader (committed attempts pop both at step 8 instead).
 fn end_attempt(eval: &mut Evaluator) {
     if let Some(tx) = eval.tx.take() {
-        remove_reader(tx.start_point);
+        remove_reader(tx.reader_id);
     }
 }
 
@@ -560,8 +564,8 @@ fn install_writes(
         return Vec::new();
     }
     let fresh = COMMIT_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
-    let start = tx_ref(eval).start_point;
-    let others = other_readers(start);
+    let reader_id = tx_ref(eval).reader_id;
+    let others = other_readers(reader_id);
     let mut out = Vec::with_capacity(ids.len());
     for id in ids {
         out.push(install_one(eval, targets, guards, *id, fresh, &others));
@@ -648,7 +652,7 @@ fn second_newer_than(history: &VecDeque<(u64, Value)>, start: u64) -> bool {
 /// drop at the call site, before watches and sends run).
 fn pop_commit(eval: &mut Evaluator) -> Vec<(Agent, QueuedAction)> {
     let tx = eval.tx.take().expect("commit pops its transaction");
-    remove_reader(tx.start_point);
+    remove_reader(tx.reader_id);
     tx.outbox
 }
 
@@ -1315,10 +1319,21 @@ mod tests {
         // A non-`Retry` panic (a port bug — user throws are signals,
         // not panics) still closes the attempt, then resumes.
         let mut eval = Evaluator::new("test");
+        let reader_id = Arc::new(AtomicU64::new(0));
+        let panic_reader_id = Arc::clone(&reader_id);
         eval.install_native(
             "user",
             "s19-boom",
-            Arc::new(|_, _| panic!("s19 foreign panic")),
+            Arc::new(move |ev, _| {
+                panic_reader_id.store(
+                    ev.tx
+                        .as_ref()
+                        .expect("panic runs in the transaction")
+                        .reader_id,
+                    Ordering::Relaxed,
+                );
+                panic!("s19 foreign panic")
+            }),
         );
         let sym = Symbol::new(Some("user"), "s19-boom");
         let id = eval
@@ -1331,7 +1346,6 @@ mod tests {
             span: clj_reader::Span::new(1, 1),
         }];
         let env = Env::new();
-        let before = lock_readers().len();
         let payload = std::panic::catch_unwind(AssertUnwindSafe(|| {
             sync_begin(&mut eval, &|ev: &mut Evaluator| ev.eval_body(&body, &env))
         }))
@@ -1340,7 +1354,14 @@ mod tests {
             payload.downcast_ref::<String>().is_some() || payload.downcast_ref::<&str>().is_some()
         );
         assert!(eval.tx.is_none());
-        assert_eq!(lock_readers().len(), before);
+        let reader_id = reader_id.load(Ordering::Relaxed);
+        assert_ne!(reader_id, 0);
+        assert!(
+            lock_readers()
+                .iter()
+                .all(|(active_id, _)| *active_id != reader_id),
+            "the panicking transaction's reader registration must be removed"
+        );
     }
 
     /// A never-run deferred action (the failed-agent dispatch
@@ -1421,7 +1442,7 @@ mod tests {
         let mut eval = Evaluator::new("test");
         eval.shutdown_agents().expect("shutdown latches");
         let mut tx = Transaction::new(u64::MAX);
-        lock_readers().push(u64::MAX);
+        lock_readers().push((tx.reader_id, tx.start_point));
         let (agent, item) = failed_outbox();
         tx.outbox.push((agent, item));
         eval.tx = Some(tx);
@@ -1441,7 +1462,7 @@ mod tests {
         eval.shutdown_agents().expect("shutdown latches");
         let reff = Ref::new(Value::Int(0));
         let mut tx = Transaction::new(u64::MAX);
-        lock_readers().push(u64::MAX);
+        lock_readers().push((tx.reader_id, tx.start_point));
         tx.touched.insert(reff.id(), reff.clone());
         tx.writes.insert(reff.id(), Value::Int(1));
         let (agent, item) = failed_outbox();
@@ -1482,12 +1503,13 @@ mod tests {
     }
 
     #[test]
-    fn pop_reader_entry_removes_first_match_or_is_idle() {
-        let mut readers = vec![3, 7, 3];
+    fn pop_reader_entry_removes_exact_reader_or_is_idle() {
+        let mut readers = vec![(1, 3), (2, 7), (3, 3)];
         pop_reader_entry(&mut readers, 9);
-        assert_eq!(readers, vec![3, 7, 3]);
-        pop_reader_entry(&mut readers, 3);
+        assert_eq!(readers, vec![(1, 3), (2, 7), (3, 3)]);
+        pop_reader_entry(&mut readers, 1);
         assert_eq!(readers.len(), 2);
-        assert!(readers.contains(&7));
+        assert!(readers.iter().any(|(_, start)| *start == 7));
+        assert!(readers.iter().any(|(id, start)| *id == 3 && *start == 3));
     }
 }

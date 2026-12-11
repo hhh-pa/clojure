@@ -724,6 +724,7 @@ fn apply_decimal_float_spec(spec: &FormatSpec, arg: &Value) -> Result<String, Na
     let d = match arg {
         Value::Nil => return Ok(pad("null", spec)),
         Value::Double(d) => *d,
+        Value::Float(f) => f64::from(*f),
         v => return Err(conversion_err(conv, v)),
     };
     let s = format_float(d, conv, spec.precision.unwrap_or(6), spec);
@@ -740,6 +741,7 @@ fn apply_hexfloat_spec(spec: &FormatSpec, arg: &Value) -> Result<String, NativeE
     let d = match arg {
         Value::Nil => return Ok(pad("null", spec)),
         Value::Double(d) => *d,
+        Value::Float(f) => f64::from(*f),
         v => return Err(conversion_err(conv, v)),
     };
     let s = format_hexfloat(d, spec.precision, spec);

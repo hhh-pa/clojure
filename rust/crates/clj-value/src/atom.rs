@@ -22,7 +22,82 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::{Map, Value};
+use crate::{ExtensionValue, Map, PrintOpts, Value};
+
+/// A boxed scalar stored by an atom. `Value` keeps `Long`, floating
+/// point, and `Character` values immediate for compactness; an atom
+/// needs a shared object identity so dereferencing it can supply the
+/// same expected reference to `compare-and-set!`.
+#[derive(Debug)]
+struct BoxedAtomScalar {
+    value: Value,
+}
+
+impl ExtensionValue for BoxedAtomScalar {
+    fn class_name(&self) -> String {
+        crate::jvm_class_of(&self.value)
+    }
+
+    fn print(&self) -> String {
+        crate::pr_to_string(&self.value, &PrintOpts::pr())
+    }
+
+    fn print_str(&self) -> Option<String> {
+        Some(crate::str_of_value(&self.value))
+    }
+
+    fn java_str(&self) -> Option<String> {
+        Some(crate::str_of_value(&self.value))
+    }
+
+    fn dyn_eq(&self, other: &dyn ExtensionValue) -> bool {
+        other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self.value == other.value)
+    }
+
+    fn dyn_hash(&self, state: &mut dyn std::hash::Hasher) {
+        state.write_i32(crate::hasheq(&self.value));
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Box immediate values whose JVM object identity must survive atom
+/// storage and dereference. The JVM caches `Long` values in `-128..=127`
+/// and `Character` values through `0x7f`; `Double` and `Float` do not
+/// cache. Existing heap-backed values already carry their own identity.
+#[must_use]
+pub fn box_atom_value(value: Value) -> Value {
+    let needs_box = match &value {
+        Value::Int(n) => !(-128..=127).contains(n),
+        Value::Double(_) | Value::Float(_) => true,
+        Value::Char(c) => (*c as u32) >= 128,
+        _ => false,
+    };
+    if needs_box {
+        Value::Extension(std::sync::Arc::new(BoxedAtomScalar { value }))
+    } else {
+        value
+    }
+}
+
+/// Return an atom-boxed immediate's payload, or the input unchanged.
+/// Used by numeric operations and value-level interfaces to make the
+/// identity carrier transparent except to `identical?` and CAS.
+#[must_use]
+pub fn unbox_atom_value(value: &Value) -> &Value {
+    match value {
+        Value::Extension(ext) => ext
+            .as_any()
+            .downcast_ref::<BoxedAtomScalar>()
+            .map_or(value, |boxed| &boxed.value),
+        _ => value,
+    }
+}
 
 /// Fresh atom identities (print-only; equality is shared-cell).
 static ATOM_ID: AtomicU64 = AtomicU64::new(1);
@@ -60,7 +135,7 @@ impl Atom {
         Self {
             id: ATOM_ID.fetch_add(1, Ordering::Relaxed),
             cell: Arc::new(Mutex::new(AtomState {
-                value,
+                value: box_atom_value(value),
                 validator: None,
                 meta: None,
                 watches: crate::new_map(),
