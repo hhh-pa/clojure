@@ -2329,11 +2329,12 @@ pub(crate) fn try_swap_in_place(
     keep_ret: bool,
 ) -> Option<Value> {
     let nat = crate::ext::as_native(f)?;
-    if extra.is_empty()
-        && let Some(delta) = fast_inc_dec_delta_for(nat.fast)
-        && let Some(result) = try_swap_int_delta(val, delta, keep_ret)
-    {
-        return Some(result);
+    if extra.is_empty() {
+        if let Some(delta) = fast_inc_dec_delta_for(nat.fast) {
+            if let Some(result) = try_swap_int_delta(val, delta, keep_ret) {
+                return Some(result);
+            }
+        }
     }
     match (&*nat.display, extra) {
         ("clojure.core/assoc", [k, v]) => {
