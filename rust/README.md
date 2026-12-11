@@ -85,6 +85,16 @@ the deps.edn basis classpath as the runtime load path. The native runtime
 does not provide JVM or JavaScript build toolchains; accepting these
 invocations does not imply compatibility with every app build.
 
+## Source-based compatibility boundary
+
+Compatibility here means Clojure-level behavior, not JVM binary
+compatibility. `clojure-rs` does not load or execute Java `.class`
+bytecode or provide Java class interoperability. Clojure libraries are
+processed from source and rebuilt by `clojure-rs`; libraries that rely on
+precompiled Java classes must be reimplemented or rebuilt for this
+runtime. CLI alias support provides invocation and source classpath
+handling, not JVM or JavaScript build toolchains.
+
 ## Layout
 
 - `src/bin/clojure-rs/` — the `clojure-rs` binary (CLI shell).
