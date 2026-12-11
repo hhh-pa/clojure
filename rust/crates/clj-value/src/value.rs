@@ -4101,7 +4101,6 @@ impl PartialEq for Value {
                 );
                 match (lhs, rhs) {
                     (Value::Int(a), Value::Int(b)) => a == b,
-                    (Value::Keyword(a), Value::Keyword(b)) => a == b,
                     _ => value_eq_full(lhs, rhs),
                 }
             }
