@@ -72,6 +72,15 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # Ubuntu 26.04 runners may ship a Microsoft apt source that
+        # returns HTTP 403 during llvm.sh's apt refresh. LLVM does not
+        # use that feed, so disable it on this ephemeral runner rather
+        # than letting an unrelated third-party repo block toolchain setup.
+        for source in /etc/apt/sources.list.d/*; do
+          if [ -f "$source" ] && grep -q 'packages\.microsoft\.com' "$source"; then
+            sudo mv "$source" "$source.disabled"
+          fi
+        done
         sudo apt-get update
         sudo apt-get install -y wget gnupg lsb-release
         wget -q https://apt.llvm.org/llvm.sh
