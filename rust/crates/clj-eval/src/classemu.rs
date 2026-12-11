@@ -2353,24 +2353,33 @@ pub(crate) fn default_import_names() -> impl Iterator<Item = (&'static str, &'st
 
 /// The position in [`DEFAULT_IMPORTS`] of the default import named
 /// `simple`, if it is one. Default imports are capitalized class
-/// names, so a lowercase var name answers without the index.
+/// names, so a lowercase var name answers without the scan. The scan
+/// builds nothing: an index of the simple names, built on the first
+/// class lookup, split and hashed every entry (about 30K instructions
+/// in each program that names a class), while a scan costs a length
+/// test and a byte compare per entry (#271).
 pub(crate) fn default_import_slot(simple: &str) -> Option<usize> {
-    static INDEX: std::sync::OnceLock<crate::env::FxHashMap<&'static str, usize>> =
-        std::sync::OnceLock::new();
     if !simple
         .as_bytes()
         .first()
         .is_some_and(u8::is_ascii_uppercase)
+        || simple.contains('.')
     {
         return None;
     }
-    INDEX
-        .get_or_init(|| {
-            let names = default_import_names().enumerate();
-            names.map(|(slot, (simple, _))| (simple, slot)).collect()
-        })
-        .get(simple)
-        .copied()
+    DEFAULT_IMPORTS
+        .iter()
+        .position(|fqn| is_simple_name_of(fqn, simple))
+}
+
+/// Whether `fqn` ends in `.simple`: its package, then its simple name.
+/// The byte before the suffix is tested first, so most entries fail on
+/// one compare.
+fn is_simple_name_of(fqn: &str, simple: &str) -> bool {
+    let bytes = fqn.as_bytes();
+    bytes.len() > simple.len()
+        && bytes[bytes.len() - simple.len() - 1] == b'.'
+        && fqn.ends_with(simple)
 }
 
 /// Default import `slot`'s simple name and class. Each class is
@@ -8158,6 +8167,22 @@ pub(crate) fn surface_member_name(meth: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_import_slots_are_found_by_simple_name() {
+        for (slot, (simple, fqn)) in default_import_names().enumerate() {
+            assert_eq!(default_import_slot(simple), Some(slot), "{fqn}");
+        }
+        let string = DEFAULT_IMPORTS
+            .iter()
+            .position(|fqn| *fqn == "java.lang.String");
+        assert!(string.is_some());
+        assert_eq!(default_import_slot("String"), string);
+        assert_eq!(default_import_slot("string"), None);
+        assert_eq!(default_import_slot("Missing"), None);
+        assert_eq!(default_import_slot("lang.String"), None);
+        assert_eq!(default_import_slot(""), None);
+    }
 
     // Fence 4a: kinds with no Clojure surface (upstream has no URI
     // constructor either) — same allocation true, distinct false.
