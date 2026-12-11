@@ -4088,13 +4088,23 @@ impl PartialEq for Value {
     /// stack frame; every other pair takes [`value_eq_full`] (#271:
     /// its frame cost more than the compare in set and map probes).
     fn eq(&self, other: &Self) -> bool {
-        let (lhs, rhs) = (
-            crate::unbox_atom_value(self),
-            crate::unbox_atom_value(other),
-        );
-        match (lhs, rhs) {
+        match (self, other) {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Keyword(a), Value::Keyword(b)) => a == b,
+            // Atom-boxed scalars are the only Values whose equality
+            // needs unboxing. Keep the ordinary path free of the
+            // ExtensionValue downcast used by `unbox_atom_value`.
+            (Value::Extension(_), _) | (_, Value::Extension(_)) => {
+                let (lhs, rhs) = (
+                    crate::unbox_atom_value(self),
+                    crate::unbox_atom_value(other),
+                );
+                match (lhs, rhs) {
+                    (Value::Int(a), Value::Int(b)) => a == b,
+                    (Value::Keyword(a), Value::Keyword(b)) => a == b,
+                    _ => value_eq_full(lhs, rhs),
+                }
+            }
             _ => value_eq_full(self, other),
         }
     }
@@ -5544,6 +5554,20 @@ mod tests {
             Value::Keyword(Keyword::new(None, "a"))
         );
         assert_ne!(Value::Str(Arc::from("a")), Value::Char('a'));
+    }
+
+    #[test]
+    fn atom_boxed_scalars_compare_as_their_values() {
+        for value in [
+            Value::Int(1_000),
+            Value::Double(1.5),
+            Value::Float(1.5),
+            Value::Char('\u{80}'),
+        ] {
+            let boxed = crate::box_atom_value(value.clone());
+            assert_eq!(boxed, value);
+            assert_eq!(value, boxed);
+        }
     }
 
     #[test]
