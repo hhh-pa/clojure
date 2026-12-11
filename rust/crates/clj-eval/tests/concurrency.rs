@@ -350,6 +350,15 @@ fn swap_rows() {
     // Extra args apply (`(apply f old args*)`).
     assert_eq!(run_last(&mut eval, "(swap! (atom 0) + 1 2 3)"), "6");
     assert_eq!(run_last(&mut eval, "(swap! (atom 0) + 1 2 3 4 5)"), "15");
+    // The integer swap fast path still publishes an identity-bearing
+    // Long when the result leaves the JVM's small-value cache.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 127)] [(swap! a inc) (swap! a + 1) (identical? @a @a) (compare-and-set! a @a 130) @a])"
+        ),
+        "[128 129 true true 130]"
+    );
     // Any `IFn` serves (keywords invoke as lookups).
     assert_eq!(run_last(&mut eval, "(swap! (atom {:a 1}) :a)"), "1");
     assert_eq!(
