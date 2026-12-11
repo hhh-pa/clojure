@@ -20,16 +20,16 @@ use crate::{HostKind, HostVal, Map, Set, Value};
 pub fn jvm_class_of(v: &Value) -> String {
     let v = crate::unbox_atom_value(v);
     match v {
-        Value::Nil => "null".to_owned(),
-        Value::Bool(_) => "java.lang.Boolean".to_owned(),
-        Value::Int(_) => "java.lang.Long".to_owned(),
-        Value::Double(_) => "java.lang.Double".to_owned(),
-        Value::Float(_) => "java.lang.Float".to_owned(),
+        Value::Nil
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Double(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Char(_) => primitive_class_of(v),
         Value::BigInt(_) | Value::BigInteger(_) | Value::BigDec(_) | Value::Ratio(_) => {
             tower_class_of(v)
         }
-        Value::Str(_) => "java.lang.String".to_owned(),
-        Value::Char(_) => "java.lang.Character".to_owned(),
         Value::Symbol(_) | Value::Keyword(_) => named_class_of(v),
         Value::Uuid(_) | Value::Instant(_) | Value::Uri(_) => scalar_class_of(v),
         Value::Vector(_) => "clojure.lang.PersistentVector".to_owned(),
@@ -37,6 +37,19 @@ pub fn jvm_class_of(v: &Value) -> String {
         Value::Map(m) => map_class_of(m).to_owned(),
         Value::Set(s) => set_class_of(s).to_owned(),
         other => jvm_class_of_ref(other),
+    }
+}
+
+fn primitive_class_of(v: &Value) -> String {
+    match v {
+        Value::Nil => "null".to_owned(),
+        Value::Bool(_) => "java.lang.Boolean".to_owned(),
+        Value::Int(_) => "java.lang.Long".to_owned(),
+        Value::Double(_) => "java.lang.Double".to_owned(),
+        Value::Float(_) => "java.lang.Float".to_owned(),
+        Value::Str(_) => "java.lang.String".to_owned(),
+        Value::Char(_) => "java.lang.Character".to_owned(),
+        _ => unreachable!("caller passes primitive kinds only"),
     }
 }
 

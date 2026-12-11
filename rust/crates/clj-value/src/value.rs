@@ -4073,19 +4073,12 @@ impl PartialEq for Value {
 
 #[inline(never)]
 fn value_eq_full(a: &Value, b: &Value) -> bool {
+    if let Some(eq) = value_eq_numeric(a, b) {
+        return eq;
+    }
     match (a, b) {
         (Value::Nil, Value::Nil) => true,
         (Value::Bool(a), Value::Bool(b)) => a == b,
-        // `=` on doubles is `==` (`0.0` ≡ `-0.0`, NaN never).
-        // Mixed `Int`/`Double` is never `=` (`Numbers.equal`
-        // requires one category; `(== 1 1.0)` is the value
-        // comparison, arriving with numerics in S4).
-        (Value::Double(a), Value::Double(b)) => a == b,
-        // Float is rounded to f32, then compares within the JVM's
-        // floating category (including against a Double).
-        (Value::Float(a), Value::Float(b)) => a == b,
-        (Value::Float(a), Value::Double(b)) => f64::from(*a) == *b,
-        (Value::Double(a), Value::Float(b)) => *a == f64::from(*b),
         (Value::Str(a), Value::Str(b)) => a == b,
         (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Symbol(a), Value::Symbol(b)) => a == b,
@@ -4101,6 +4094,19 @@ fn value_eq_full(a: &Value, b: &Value) -> bool {
         (a, b) if either_seq(a, b) => seq_items_eq(a, b),
         pair => value_eq_mid(pair.0, pair.1),
     }
+}
+
+fn value_eq_numeric(a: &Value, b: &Value) -> Option<bool> {
+    Some(match (a, b) {
+        // `=` on doubles is `==` (`0.0` ≡ `-0.0`, NaN never).
+        (Value::Double(a), Value::Double(b)) => a == b,
+        // Float is rounded to f32, then compares within the JVM's
+        // floating category (including against a Double).
+        (Value::Float(a), Value::Float(b)) => a == b,
+        (Value::Float(a), Value::Double(b)) => f64::from(*a) == *b,
+        (Value::Double(a), Value::Float(b)) => *a == f64::from(*b),
+        _ => return None,
+    })
 }
 
 /// List equality: the same list without a walk, as the JVM's
@@ -4741,22 +4747,10 @@ fn equal_key(a: &Value, b: &Value) -> bool {
 ///   level (an entry is its 2-vector).
 /// - Anything else falls back to Java `.equals` ([`plain_equals`]).
 fn jvm_equiv(a: &Value, b: &Value) -> bool {
+    if let Some(eq) = jvm_numeric_equiv(a, b) {
+        return eq;
+    }
     match (a, b) {
-        (Value::Double(x), Value::Double(y)) => {
-            if x.is_nan() && y.is_nan() {
-                true
-            } else {
-                x == y
-            }
-        }
-        (Value::Float(x), Value::Float(y)) => x == y,
-        (Value::Float(x), Value::Double(y)) => f64::from(*x) == *y,
-        (Value::Double(x), Value::Float(y)) => *x == f64::from(*y),
-        (Value::Int(x), Value::Int(y)) => x == y,
-        (Value::Int(_), Value::Double(_)) | (Value::Double(_), Value::Int(_)) => false,
-        (Value::Int(_), Value::Float(_)) | (Value::Float(_), Value::Int(_)) => false,
-        // Tower rules live in `tower_equiv` (shared with `==`).
-        (a, b) if is_tower(a) || is_tower(b) => tower_equiv(a, b),
         // Port-defined types `equiv` exactly like `=`.
         (Value::HostType(a), Value::HostType(b)) => host_pair_eq(a, b),
         // Multimethods `equiv` by identity (like `=`).
@@ -4771,6 +4765,21 @@ fn jvm_equiv(a: &Value, b: &Value) -> bool {
             }
         }
     }
+}
+
+fn jvm_numeric_equiv(a: &Value, b: &Value) -> Option<bool> {
+    Some(match (a, b) {
+        (Value::Double(x), Value::Double(y)) => x.is_nan() && y.is_nan() || x == y,
+        (Value::Float(x), Value::Float(y)) => x == y,
+        (Value::Float(x), Value::Double(y)) => f64::from(*x) == *y,
+        (Value::Double(x), Value::Float(y)) => *x == f64::from(*y),
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Int(_), Value::Double(_) | Value::Float(_))
+        | (Value::Double(_) | Value::Float(_), Value::Int(_)) => false,
+        // Tower rules live in `tower_equiv` (shared with `==`).
+        (a, b) if is_tower(a) || is_tower(b) => tower_equiv(a, b),
+        _ => return None,
+    })
 }
 
 fn is_collection(v: &Value) -> bool {
@@ -4949,7 +4958,17 @@ fn seq_items(v: &Value) -> Option<Vec<Value>> {
 /// or nested inside [`Value::TaggedLiteral`]/[`Value::ReaderConditional`]
 /// forms (whose `equals` delegates to the form's `.equals`).
 fn plain_equals(a: &Value, b: &Value) -> bool {
-    match (a, b) {
+    if let Some(eq) = plain_equals_basic(a, b) {
+        return eq;
+    }
+    if let Some(eq) = plain_equals_identity(a, b) {
+        return eq;
+    }
+    port_pair_eq(a, b).unwrap_or_else(|| plain_equals_rest(a, b))
+}
+
+fn plain_equals_basic(a: &Value, b: &Value) -> Option<bool> {
+    Some(match (a, b) {
         (Value::Nil, Value::Nil) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Int(x), Value::Int(y)) => x == y,
@@ -4961,13 +4980,17 @@ fn plain_equals(a: &Value, b: &Value) -> bool {
         (Value::Char(x), Value::Char(y)) => x == y,
         (Value::Symbol(x), Value::Symbol(y)) => x == y,
         (Value::Keyword(x), Value::Keyword(y)) => x == y,
-        (Value::Regex(x), Value::Regex(y)) => Arc::ptr_eq(x, y),
-        (Value::Var(a), Value::Var(b)) => a.id == b.id,
-        (Value::Unbound(a), Value::Unbound(b)) => a.var_id == b.var_id,
-        (Value::Throwable(a), Value::Throwable(b)) => a.id == b.id,
-        other => {
-            port_pair_eq(other.0, other.1).unwrap_or_else(|| plain_equals_rest(other.0, other.1))
-        }
+        _ => return None,
+    })
+}
+
+fn plain_equals_identity(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Regex(x), Value::Regex(y)) => Some(Arc::ptr_eq(x, y)),
+        (Value::Var(a), Value::Var(b)) => Some(a.id == b.id),
+        (Value::Unbound(a), Value::Unbound(b)) => Some(a.var_id == b.var_id),
+        (Value::Throwable(a), Value::Throwable(b)) => Some(a.id == b.id),
+        _ => None,
     }
 }
 

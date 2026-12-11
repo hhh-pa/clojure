@@ -90,6 +90,19 @@ const UNREALIZED_EXTENSION_HASH: i32 = 0x51e9_0001_u32 as i32;
 #[must_use]
 pub fn hasheq(v: &Value) -> i32 {
     match crate::unbox_atom_value(v) {
+        simple @ (Value::Nil
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Double(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Char(_)) => hasheq_simple(simple),
+        other => hasheq_complex(other),
+    }
+}
+
+fn hasheq_simple(v: &Value) -> i32 {
+    match v {
         Value::Nil => 0,
         Value::Bool(b) => bool_hash(*b),
         Value::Int(i) => hash_long(*i),
@@ -97,6 +110,12 @@ pub fn hasheq(v: &Value) -> i32 {
         Value::Float(f) => float_hasheq(*f),
         Value::Str(s) => hash_int(str_hashcode(s)),
         Value::Char(c) => (*c) as i32,
+        _ => unreachable!("caller passes simple hash kinds only"),
+    }
+}
+
+fn hasheq_complex(v: &Value) -> i32 {
+    match v {
         Value::Symbol(s) => symbol_hasheq(s),
         Value::Keyword(k) => keyword_hasheq(k),
         Value::List(l) => hash_ordered(l.iter().map(hasheq)),
@@ -296,6 +315,19 @@ fn hasheq_extension(ext: &dyn ExtensionValue) -> i32 {
 #[must_use]
 pub fn hash_code(v: &Value) -> i32 {
     match crate::unbox_atom_value(v) {
+        simple @ (Value::Nil
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Double(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Char(_)) => hash_code_simple(simple),
+        other => hash_code_complex(other),
+    }
+}
+
+fn hash_code_simple(v: &Value) -> i32 {
+    match v {
         Value::Nil => 0,
         Value::Bool(b) => bool_hash(*b),
         Value::Int(i) => long_hash_code(*i as u64),
@@ -303,6 +335,12 @@ pub fn hash_code(v: &Value) -> i32 {
         Value::Float(f) => float_hash_code(*f),
         Value::Str(s) => str_hashcode(s),
         Value::Char(c) => (*c) as i32,
+        _ => unreachable!("caller passes simple hash kinds only"),
+    }
+}
+
+fn hash_code_complex(v: &Value) -> i32 {
+    match v {
         Value::Symbol(s) => symbol_hash_code(s),
         Value::Keyword(k) => keyword_hash_code(k),
         Value::List(l) => list_hash_code(l.iter().map(hash_code)),

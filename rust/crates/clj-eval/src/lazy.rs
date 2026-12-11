@@ -778,23 +778,28 @@ pub(crate) fn is_seqable(v: &Value) -> bool {
         | Value::Str(_)
         | Value::Array(_)
         | Value::PrimitiveVector(_) => true,
-        Value::Extension(e) => {
-            let any = e.as_any();
-            any.downcast_ref::<PendingSeq>().is_some()
-                || any.downcast_ref::<RealizedSeq>().is_some()
-                || any.downcast_ref::<RangeValue>().is_some()
-                || any.downcast_ref::<RepeatValue>().is_some()
-                || any.downcast_ref::<CycleValue>().is_some()
-                || any.downcast_ref::<IterateValue>().is_some()
-                || any.downcast_ref::<ConsValue>().is_some()
-                || any.downcast_ref::<KeySeqValue>().is_some()
-                || any.downcast_ref::<ValSeqValue>().is_some()
-                || crate::collmisc::as_iteration(v).is_some()
-                || any.downcast_ref::<QueueValue>().is_some()
-                || crate::emucoll::as_list(v).is_some()
-        }
+        Value::Extension(_) => seqable_extension(v),
         _ => false,
     }
+}
+
+fn seqable_extension(v: &Value) -> bool {
+    let Value::Extension(e) = v else {
+        unreachable!("caller passes extensions only");
+    };
+    let any = e.as_any();
+    any.downcast_ref::<PendingSeq>().is_some()
+        || any.downcast_ref::<RealizedSeq>().is_some()
+        || any.downcast_ref::<RangeValue>().is_some()
+        || any.downcast_ref::<RepeatValue>().is_some()
+        || any.downcast_ref::<CycleValue>().is_some()
+        || any.downcast_ref::<IterateValue>().is_some()
+        || any.downcast_ref::<ConsValue>().is_some()
+        || any.downcast_ref::<KeySeqValue>().is_some()
+        || any.downcast_ref::<ValSeqValue>().is_some()
+        || crate::collmisc::as_iteration(v).is_some()
+        || any.downcast_ref::<QueueValue>().is_some()
+        || crate::emucoll::as_list(v).is_some()
 }
 
 /// Force a pending cell one step (memoized; errors restore the
@@ -3409,19 +3414,7 @@ fn partition_next(
         return Ok(chain_tail(window, &rest));
     }
     if s_idrop {
-        // The `.drop` count coercion on the RAW step (huge doubles
-        // fail the long range check, like `nthrest`). `take_count`
-        // above already rejected non-numbers, so only integer and
-        // floating values arrive here.
-        if let Value::Int(i) = step {
-            crate::core::int_exact_long(*i).map_err(|e| eval.throw(e))?;
-        }
-        if let Value::Double(d) = step {
-            crate::core::int_cast_double(d.ceil()).map_err(|e| eval.throw(e))?;
-        }
-        if let Value::Float(f) = step {
-            crate::core::int_cast_double(f64::from(*f).ceil()).map_err(|e| eval.throw(e))?;
-        }
+        validate_idrop_step(eval, step)?;
     }
     let step_usize = step_count as usize;
     if step_usize >= window.len() {
@@ -3438,6 +3431,18 @@ fn partition_next(
     } else {
         Ok(chain_tail(&window[step_usize..], &rest))
     }
+}
+
+/// Validate the raw step as `IDrop.drop` would; `take_count` has
+/// already rejected non-numbers.
+fn validate_idrop_step(eval: &mut Evaluator, step: &Value) -> Result<(), Signal> {
+    let checked = match step {
+        Value::Int(i) => crate::core::int_exact_long(*i),
+        Value::Double(d) => crate::core::int_cast_double(d.ceil()),
+        Value::Float(f) => crate::core::int_cast_double(f64::from(*f).ceil()),
+        _ => return Ok(()),
+    };
+    checked.map(|_| ()).map_err(|e| eval.throw(e))
 }
 
 /// A `partition` window: a realized lazy seq (the JVM's `doall`

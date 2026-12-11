@@ -327,25 +327,10 @@ fn print_ext_dup_shape(
 }
 
 fn print_scalars(v: &Value, opts: &PrintOpts, level: Option<i64>, out: &mut String) {
+    if print_simple_scalar(v, opts, out) {
+        return;
+    }
     match v {
-        Value::Nil => out.push_str("nil"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(i) => write!(out, "{i}").unwrap(),
-        Value::Double(d) => {
-            if opts.str_form {
-                out.push_str(&java_double_string(*d));
-            } else {
-                out.push_str(&print_double(*d));
-            }
-        }
-        Value::Float(f) => {
-            if opts.str_form {
-                out.push_str(&java_float_string(*f));
-            } else {
-                out.push_str(&print_float(*f));
-            }
-        }
         Value::BigInt(_) | Value::BigInteger(_) | Value::BigDec(_) | Value::Ratio(_) => {
             print_tower(v, opts, out)
         }
@@ -380,6 +365,32 @@ fn print_scalars(v: &Value, opts: &PrintOpts, level: Option<i64>, out: &mut Stri
         }
         other => print_more(other, opts, level, out),
     }
+}
+
+fn print_simple_scalar(v: &Value, opts: &PrintOpts, out: &mut String) -> bool {
+    match v {
+        Value::Nil => out.push_str("nil"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Int(i) => write!(out, "{i}").unwrap(),
+        Value::Double(d) => {
+            let rendered = if opts.str_form {
+                java_double_string(*d)
+            } else {
+                print_double(*d)
+            };
+            out.push_str(&rendered);
+        }
+        Value::Float(f) => {
+            let rendered = if opts.str_form {
+                java_float_string(*f)
+            } else {
+                print_float(*f)
+            };
+            out.push_str(&rendered);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Symbols and keywords print bare. Chained so each match stays
@@ -1106,6 +1117,27 @@ fn print_float(f: f32) -> String {
 #[must_use]
 pub fn java_debug(v: &Value) -> String {
     match v {
+        Value::Nil
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Double(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Char(_)
+        | Value::Symbol(_)
+        | Value::Keyword(_)
+        | Value::Regex(_) => java_debug_simple(v),
+        // S9 `toString`s: UUID/URI bare, instants as `Date.toString`.
+        Value::Uuid(_) | Value::Instant(_) | Value::Uri(_) => scalar_debug(v),
+        Value::Var(v) => format!("#'{}", v.sym),
+        Value::Unbound(u) => format!("Unbound: #'{}", u.sym),
+        Value::Throwable(t) => java_debug_throwable(t),
+        other => java_debug_rest(other),
+    }
+}
+
+fn java_debug_simple(v: &Value) -> String {
+    match v {
         Value::Nil => "null".to_owned(),
         Value::Bool(b) => b.to_string(),
         Value::Int(i) => i.to_string(),
@@ -1116,12 +1148,7 @@ pub fn java_debug(v: &Value) -> String {
         Value::Symbol(s) => s.to_string(),
         Value::Keyword(k) => k.to_string(),
         Value::Regex(pattern) => pattern.to_string(),
-        // S9 `toString`s: UUID/URI bare, instants as `Date.toString`.
-        Value::Uuid(_) | Value::Instant(_) | Value::Uri(_) => scalar_debug(v),
-        Value::Var(v) => format!("#'{}", v.sym),
-        Value::Unbound(u) => format!("Unbound: #'{}", u.sym),
-        Value::Throwable(t) => java_debug_throwable(t),
-        other => java_debug_rest(other),
+        _ => unreachable!("caller passes simple debug kinds only"),
     }
 }
 

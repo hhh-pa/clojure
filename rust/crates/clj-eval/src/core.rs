@@ -1124,39 +1124,7 @@ fn minmax(display: &str, args: &[Value], want_max: bool) -> Result<Value, Native
     let mut winner = 0;
     for (i, arg) in args[1..].iter().enumerate() {
         let n = as_num(arg)?;
-        // The incumbent survives only on a strict win; anything
-        // else (a tie, or a latter-side `NaN` since every `NaN`
-        // comparison is false) takes the latter — except a `NaN`
-        // incumbent, which always survives (`:max-nan1`). Tower
-        // pairs without a `Double` compare exactly.
-        let keep = match (&acc, &n) {
-            (Num::Int(a), Num::Int(b)) => {
-                if want_max {
-                    a > b
-                } else {
-                    a < b
-                }
-            }
-            _ if either_double(&acc, &n) => {
-                let (a, b) = (to_f64(acc.clone()), to_f64(n.clone()));
-                if a.is_nan() {
-                    true
-                } else if want_max {
-                    a > b
-                } else {
-                    a < b
-                }
-            }
-            _ => {
-                let ord = compare_exact(&acc, &n);
-                if want_max {
-                    ord == std::cmp::Ordering::Greater
-                } else {
-                    ord == std::cmp::Ordering::Less
-                }
-            }
-        };
-        if !keep {
+        if !minmax_keeps_acc(&acc, &n, want_max) {
             acc = n;
             winner = i + 1;
         }
@@ -1165,12 +1133,36 @@ fn minmax(display: &str, args: &[Value], want_max: bool) -> Result<Value, Native
     // `Numbers.max/min` widens Float operands to Double for a
     // two-or-more-argument operation; the one-argument form above
     // deliberately passes its value through unchanged.
-    if args.len() > 1 {
-        if let Value::Float(f) = value {
-            return Ok(Value::Double(f64::from(*f)));
-        }
+    if let Value::Float(f) = value {
+        return Ok(Value::Double(f64::from(*f)));
     }
     Ok(value.clone())
+}
+
+/// Whether the incumbent strictly beats the later candidate. Ties take
+/// the later value, while a leading NaN remains the winner.
+fn minmax_keeps_acc(acc: &Num, next: &Num, want_max: bool) -> bool {
+    match (acc, next) {
+        (Num::Int(a), Num::Int(b)) => {
+            if want_max {
+                a > b
+            } else {
+                a < b
+            }
+        }
+        _ if either_double(acc, next) => {
+            let (a, b) = (to_f64(acc.clone()), to_f64(next.clone()));
+            a.is_nan() || if want_max { a > b } else { a < b }
+        }
+        _ => {
+            let ord = compare_exact(acc, next);
+            if want_max {
+                ord == std::cmp::Ordering::Greater
+            } else {
+                ord == std::cmp::Ordering::Less
+            }
+        }
+    }
 }
 
 fn native_max(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
@@ -2779,33 +2771,28 @@ pub(crate) fn drain_fired_tags(
 fn print_limit(v: &Value, is_level: bool) -> Result<Option<usize>, NativeError> {
     match v {
         Value::Nil => Ok(None),
-        Value::Int(n) => {
-            if *n < 0 {
-                Ok(if is_level { Some(0) } else { None })
-            } else {
-                Ok(Some(*n as usize))
-            }
-        }
-        Value::Double(d) => {
-            if d.is_nan() || d.fract() != 0.0 {
-                Ok(None)
-            } else if *d < 0.0 {
-                Ok(if is_level { Some(0) } else { None })
-            } else {
-                Ok(Some(*d as usize))
-            }
-        }
-        Value::Float(f) => {
-            let d = f64::from(*f);
-            if d.is_nan() || d.fract() != 0.0 {
-                Ok(None)
-            } else if d < 0.0 {
-                Ok(if is_level { Some(0) } else { None })
-            } else {
-                Ok(Some(d as usize))
-            }
-        }
+        Value::Int(n) => Ok(signed_print_limit(*n, is_level)),
+        Value::Double(d) => Ok(floating_print_limit(*d, is_level)),
+        Value::Float(f) => Ok(floating_print_limit(f64::from(*f), is_level)),
         v => Err(cce_err(v, "java.lang.Number")),
+    }
+}
+
+fn signed_print_limit(n: i64, is_level: bool) -> Option<usize> {
+    if n < 0 {
+        is_level.then_some(0)
+    } else {
+        Some(n as usize)
+    }
+}
+
+fn floating_print_limit(n: f64, is_level: bool) -> Option<usize> {
+    if n.is_nan() || n.fract() != 0.0 {
+        None
+    } else if n < 0.0 {
+        is_level.then_some(0)
+    } else {
+        Some(n as usize)
     }
 }
 
@@ -3458,19 +3445,25 @@ fn double_int(d: f64) -> Result<i64, NativeError> {
 
 pub(crate) fn native_long(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/long", args, &[1])?;
-    Ok(Value::Int(match clj_value::unbox_atom_value(&args[0]) {
-        Value::Int(i) => *i,
-        Value::Double(d) => double_long(*d)?,
-        Value::Float(f) => double_long(f64::from(*f))?,
-        Value::Char(c) => *c as i64,
-        Value::BigInt(n) | Value::BigInteger(n) => bigint_long(n)?,
-        Value::Ratio(r) => bigint_long(&trunc_ratio(r))?,
+    Ok(Value::Int(long_value(clj_value::unbox_atom_value(
+        &args[0],
+    ))?))
+}
+
+fn long_value(v: &Value) -> Result<i64, NativeError> {
+    match v {
+        Value::Int(i) => Ok(*i),
+        Value::Double(d) => double_long(*d),
+        Value::Float(f) => double_long(f64::from(*f)),
+        Value::Char(c) => Ok(*c as i64),
+        Value::BigInt(n) | Value::BigInteger(n) => bigint_long(n),
+        Value::Ratio(r) => bigint_long(&trunc_ratio(r)),
         // Decimals narrow through `double` (oracle `conv-declong`:
         // `(long 1E+30M)` fails `1.0E30`).
-        Value::BigDec(d) => double_long(d.to_f64())?,
-        Value::Nil => return Err(npe_double_value()),
-        v => return Err(cce_err(v, "java.lang.Number")),
-    }))
+        Value::BigDec(d) => double_long(d.to_f64()),
+        Value::Nil => Err(npe_double_value()),
+        v => Err(cce_err(v, "java.lang.Number")),
+    }
 }
 
 pub(crate) fn native_double(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
