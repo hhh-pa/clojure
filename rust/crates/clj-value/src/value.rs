@@ -47,6 +47,35 @@ use crate::{
     Unbound, Var, Volatile, host_eq,
 };
 
+#[cfg(test)]
+mod float_equality_tests {
+    use super::{Value, jvm_numeric_equiv, plain_equals_basic};
+
+    #[test]
+    fn float_cross_type_and_nan_equality_paths() {
+        assert_eq!(Value::Double(1.25), Value::Float(1.25));
+        assert_eq!(
+            jvm_numeric_equiv(&Value::Float(1.0), &Value::Float(1.0)),
+            Some(true)
+        );
+        assert_eq!(
+            jvm_numeric_equiv(&Value::Float(1.0), &Value::Double(1.0)),
+            Some(true)
+        );
+        assert_eq!(
+            jvm_numeric_equiv(&Value::Double(1.0), &Value::Float(1.0)),
+            Some(true)
+        );
+        assert_eq!(
+            plain_equals_basic(
+                &Value::Float(f32::NAN),
+                &Value::Float(f32::from_bits(0x7fc0_0001))
+            ),
+            Some(true)
+        );
+    }
+}
+
 /// Deterministic Fx hasher for maps/sets (rpds's default RandomState
 /// is not stable across runs). Same non-crypto posture as the JVM's
 /// murmur-based hashing. (Iteration order comes from the insertion

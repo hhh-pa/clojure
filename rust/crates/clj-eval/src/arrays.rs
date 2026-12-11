@@ -78,6 +78,29 @@ fn more_than_one(name: &str) -> NativeError {
     )
 }
 
+#[cfg(test)]
+mod float_array_coercion_tests {
+    use super::*;
+
+    #[test]
+    fn float_values_use_number_coercions_for_arrays() {
+        let value = Value::Float(3.75);
+        assert_eq!(num_int_narrow(&value).unwrap(), 3);
+        assert_eq!(num_long_narrow(&value).unwrap(), 3);
+        assert_eq!(
+            oor_val("float", &value).message,
+            "Value out of range for float: 3.75"
+        );
+        assert_eq!(intcast_value(&value).unwrap(), 3);
+        assert_eq!(longstop_value(&value).unwrap(), 3);
+        assert_eq!(array_intvalue_key(&value), Some(3));
+
+        let stored =
+            aset_direct_prim(&mut Evaluator::new_bare("user"), BaseType::Float, &value).unwrap();
+        assert!(matches!(stored, DirectStore::Float(n) if n == f64::from(3.75_f32)));
+    }
+}
+
 /// `IAE | No matching method {name} found taking {n} args`
 /// (non-arrays, and direct-`aset` value misses — oracles
 /// `a-nonarray`, `b-narrow`, `g-clone-nonarray`).

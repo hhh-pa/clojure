@@ -46,6 +46,17 @@ pub struct LiveForms {
     failed: Option<SourceError>,
 }
 
+#[cfg(test)]
+mod float_case_key_tests {
+    use super::case_int_value;
+    use clj_value::Value;
+
+    #[test]
+    fn float_case_key_truncates_to_int() {
+        assert_eq!(case_int_value(&Value::Float(3.75)), Some(3));
+    }
+}
+
 /// `eval_source` failures: reader errors, analyzer errors, uncaught
 /// throwables, and (unreachable by construction) escaping `recur`s.
 #[derive(Debug)]

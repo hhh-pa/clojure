@@ -12,6 +12,18 @@
 
 use crate::{HostKind, HostVal, Map, Set, Value};
 
+#[cfg(test)]
+mod primitive_class_partition_tests {
+    use super::primitive_class_of;
+    use crate::Value;
+
+    #[test]
+    #[should_panic(expected = "caller passes primitive kinds only")]
+    fn primitive_class_partition_rejects_non_primitive_values() {
+        let _ = primitive_class_of(&Value::Vector(crate::Vector::from_vec(vec![])));
+    }
+}
+
 /// The JVM class name of a value: cast sources, arity names, and
 /// `ISeq` errors (§E8). Collection names are size-dependent like
 /// the JVM's (`AFn.name = getClass().getName()`; maps mirror

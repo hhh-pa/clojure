@@ -48,6 +48,17 @@ fn on_key() -> Value {
     Value::Keyword(Keyword::new(None, "on"))
 }
 
+#[cfg(test)]
+mod type_dispatch_fallback_tests {
+    use super::type_entry;
+    use clj_value::{Value, new_map};
+
+    #[test]
+    fn map_like_value_without_protocol_or_object_entry_has_no_fallback() {
+        assert!(type_entry(&new_map(), &Value::Map(new_map())).is_none());
+    }
+}
+
 fn sigs_key() -> Value {
     Value::Keyword(Keyword::new(None, "sigs"))
 }
@@ -348,10 +359,7 @@ fn type_entry<'a>(impls: &'a Map, v: &Value) -> Option<&'a Value> {
             if is_map_like(v) {
                 match impls.get(&Value::Str(Arc::from("clojure.lang.IPersistentMap"))) {
                     Some(e) => Some(e),
-                    None if !matches!(v, Value::Nil) => {
-                        impls.get(&Value::Str(Arc::from("java.lang.Object")))
-                    }
-                    None => None,
+                    None => impls.get(&Value::Str(Arc::from("java.lang.Object"))),
                 }
             } else if !matches!(v, Value::Nil) {
                 impls.get(&Value::Str(Arc::from("java.lang.Object")))

@@ -24,6 +24,41 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{ExtensionValue, Map, PrintOpts, Value};
 
+#[cfg(test)]
+mod boxed_scalar_tests {
+    use super::{BoxedAtomScalar, box_atom_value, unbox_atom_value};
+    use crate::{ExtensionValue, Value};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+    use std::sync::Arc;
+
+    #[test]
+    fn boxed_scalar_extension_preserves_value_interfaces() {
+        let boxed: Arc<dyn ExtensionValue> = Arc::new(BoxedAtomScalar {
+            value: Value::Float(1.25),
+        });
+        assert_eq!(boxed.class_name(), "java.lang.Float");
+        assert_eq!(boxed.print(), "1.25");
+        assert_eq!(boxed.print_str().as_deref(), Some("1.25"));
+        assert_eq!(boxed.java_str().as_deref(), Some("1.25"));
+        assert!(boxed.dyn_eq(boxed.as_ref()));
+        let other: Arc<dyn ExtensionValue> = Arc::new(BoxedAtomScalar {
+            value: Value::Float(2.5),
+        });
+        assert!(!boxed.dyn_eq(other.as_ref()));
+        let mut hasher = DefaultHasher::new();
+        boxed.dyn_hash(&mut hasher);
+        assert_ne!(hasher.finish(), 0);
+
+        let value = Value::Extension(Arc::clone(&boxed));
+        assert_eq!(unbox_atom_value(&value), &Value::Float(1.25));
+        assert!(matches!(
+            box_atom_value(Value::Char('\u{80}')),
+            Value::Extension(_)
+        ));
+    }
+}
+
 /// A boxed scalar stored by an atom. `Value` keeps `Long`, floating
 /// point, and `Character` values immediate for compactness; an atom
 /// needs a shared object identity so dereferencing it can supply the

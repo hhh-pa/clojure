@@ -182,6 +182,17 @@ fn parse_clojure_cli_mode(token: &str) -> Result<Option<(ClojureCliMode, Vec<Str
 /// The OS-argument entry point: Clojure CLI args become strings,
 /// while a non-Unicode argument receives a concise usage error.
 fn cmd_clojure_cli_os(mode: ClojureCliMode, aliases: &[String], args: &[OsString]) -> ExitCode {
+    cmd_clojure_cli_os_with_cwd(mode, aliases, args, std::env::current_dir)
+}
+
+/// Inject the cwd lookup so its I/O-error path is testable without
+/// changing the process-wide working directory.
+fn cmd_clojure_cli_os_with_cwd(
+    mode: ClojureCliMode,
+    aliases: &[String],
+    args: &[OsString],
+    current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> ExitCode {
     let mut strings = Vec::with_capacity(args.len());
     for arg in args {
         let Some(arg) = arg.to_str() else {
@@ -190,7 +201,7 @@ fn cmd_clojure_cli_os(mode: ClojureCliMode, aliases: &[String], args: &[OsString
         };
         strings.push(arg.to_owned());
     }
-    let cwd = match std::env::current_dir() {
+    let cwd = match current_dir() {
         Ok(cwd) => cwd,
         Err(err) => {
             eprintln!("clojure-rs: cannot read current directory: {err}");
@@ -1438,5 +1449,47 @@ mod tests {
         std::fs::write(&script, "(+ 1 2)\n").unwrap();
         assert_eq!(cmd_run(&script, &[]), ExitCode::SUCCESS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_clojure_cli_modes_parse_without_aliases() {
+        assert!(matches!(
+            parse_clojure_cli_mode("-M").unwrap(),
+            Some((ClojureCliMode::Main, aliases)) if aliases.is_empty()
+        ));
+        assert!(matches!(
+            parse_clojure_cli_mode("-X").unwrap(),
+            Some((ClojureCliMode::Exec, aliases)) if aliases.is_empty()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clojure_cli_rejects_non_utf8_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = [OsString::from_vec(vec![0xff])];
+        assert_eq!(
+            cmd_clojure_cli_os(ClojureCliMode::Main, &[], &args),
+            ExitCode::from(2)
+        );
+    }
+
+    #[test]
+    fn clojure_cli_reports_current_directory_errors() {
+        let args: [OsString; 0] = [];
+        let exit = cmd_clojure_cli_os_with_cwd(ClojureCliMode::Main, &[], &args, || {
+            Err(std::io::Error::other("test current-directory failure"))
+        });
+        assert_eq!(exit, ExitCode::from(3));
+    }
+
+    #[test]
+    fn clojure_cli_exec_without_function_reports_eval_error() {
+        let dir = std::env::temp_dir().join(format!("clj-cli-no-exec-fn-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create project directory");
+        std::fs::write(dir.join("deps.edn"), "{}").expect("write deps file");
+        let exit = cmd_clojure_cli(ClojureCliMode::Exec, &[], &[], &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(exit, ExitCode::from(1));
     }
 }

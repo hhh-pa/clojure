@@ -21,6 +21,24 @@ use std::sync::Arc;
 
 use crate::Value;
 
+#[cfg(test)]
+mod float_debug_tests {
+    use super::{java_debug, java_debug_simple, java_float_string};
+    use crate::Value;
+
+    #[test]
+    fn float_debug_and_negative_zero_use_java_spellings() {
+        assert_eq!(java_debug(&Value::Float(1.25)), "1.25");
+        assert_eq!(java_float_string(-0.0), "-0.0");
+    }
+
+    #[test]
+    #[should_panic(expected = "caller passes simple debug kinds only")]
+    fn simple_debug_partition_rejects_collections() {
+        let _ = java_debug_simple(&Value::Vector(crate::Vector::from_vec(vec![])));
+    }
+}
+
 pub(crate) mod print_opts {
     /// Printer options mirroring the `*print-*` dynamic vars.
     #[derive(Clone, Debug)]

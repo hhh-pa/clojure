@@ -1356,10 +1356,15 @@ mod tests {
         assert!(eval.tx.is_none());
         let reader_id = reader_id.load(Ordering::Relaxed);
         assert_ne!(reader_id, 0);
+        let absent = {
+            let mut readers = lock_readers();
+            readers.push((0, 0));
+            let absent = readers.iter().all(|(active_id, _)| *active_id != reader_id);
+            readers.retain(|(active_id, _)| *active_id != 0);
+            absent
+        };
         assert!(
-            lock_readers()
-                .iter()
-                .all(|(active_id, _)| *active_id != reader_id),
+            absent,
             "the panicking transaction's reader registration must be removed"
         );
     }

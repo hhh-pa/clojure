@@ -63,6 +63,24 @@ pub(crate) struct Frame<'f> {
     pub(crate) rec: &'f [Value],
 }
 
+#[cfg(test)]
+mod float_key_value_tests {
+    use super::map_kv_plain_eq;
+    use clj_value::Value;
+
+    #[test]
+    fn float_key_value_fast_path_compares_same_variants() {
+        assert_eq!(
+            map_kv_plain_eq(&Value::Float(1.25), &Value::Float(1.25)),
+            Some(true)
+        );
+        assert_eq!(
+            map_kv_plain_eq(&Value::Float(1.25), &Value::Float(2.5)),
+            Some(false)
+        );
+    }
+}
+
 impl Frame<'_> {
     pub(crate) fn get(&self, loc: Loc) -> &Value {
         match loc {

@@ -70,6 +70,17 @@ fn default_port() -> Value {
     Value::Keyword(Keyword::new(None, "default"))
 }
 
+#[cfg(test)]
+mod float_capacity_tests {
+    use super::buf_size;
+    use clj_value::Value;
+
+    #[test]
+    fn float_channel_capacity_uses_rounded_double_rules() {
+        assert_eq!(buf_size(&Value::Float(1.5)).unwrap(), (true, 2, false));
+    }
+}
+
 /// The missing-protocol error (`take!`/`ReadPort` & co. — oracle
 /// `e-take-nonchan`; nil renders `nil`, not `null`).
 fn proto_err(v: &Value, method: &str, proto: &str) -> NativeError {

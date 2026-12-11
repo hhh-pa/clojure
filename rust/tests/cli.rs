@@ -454,6 +454,28 @@ fn cli_exec_mode_merges_alias_and_edn_arguments() {
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
 
+#[test]
+fn malformed_deps_alias_list_is_a_usage_error() {
+    let out = run(["-M:launch:"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("invalid alias list"));
+}
+
+#[test]
+fn cli_exec_mode_without_a_function_reports_evaluation_error() {
+    let dir = build_tmp("deps-exec-missing-fn");
+    std::fs::create_dir(&dir).expect("create project directory");
+    std::fs::write(dir.join("deps.edn"), "{}").expect("write deps file");
+    let out = bin().current_dir(&dir).arg("-X").output().expect("run -X");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("-X requires an exec-fn or function argument"),
+        "stderr:\n{}",
+        stderr(&out)
+    );
+}
+
 /// A scratch dir for one CLI test (pid-suffixed, removed by the test).
 fn build_tmp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("clj-rs-cli-{}-{name}", std::process::id()))

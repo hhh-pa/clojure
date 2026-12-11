@@ -5453,6 +5453,95 @@ pub(crate) const TOWER_NATIVES: &[(&str, NativeFnPtr)] = &[("math-context", nati
 mod tests {
     use super::*;
 
+    #[test]
+    fn float_compatibility_coercions_and_tower_conversions() {
+        let f = Value::Float(3.75);
+        assert_eq!(take_count(&f).unwrap(), 4);
+        assert_eq!(repeat_count(&f).unwrap(), 3);
+        assert_eq!(nth_index(&f).unwrap(), 3);
+        assert_eq!(int_cast_value(&f).unwrap(), 3);
+        assert_eq!(number_int_cast(&f).unwrap(), 3);
+        assert_eq!(long_value(&f).unwrap(), 3);
+        assert_eq!(intcast(&f).unwrap(), 3);
+        assert!(double_predicate(&Value::Float(f32::NAN), f64::is_nan).unwrap());
+        assert_eq!(print_limit(&Value::Float(2.0), false).unwrap(), Some(2));
+
+        let mut eval = Evaluator::new_bare("user");
+        assert_eq!(
+            native_double(&mut eval, std::slice::from_ref(&f)).unwrap(),
+            Value::Double(f64::from(3.75_f32))
+        );
+        assert!(matches!(
+            native_bigint(&mut eval, std::slice::from_ref(&f)).unwrap(),
+            Value::BigInt(n) if n.as_ref() == &num_bigint::BigInt::from(3)
+        ));
+        assert!(matches!(
+            native_biginteger(&mut eval, std::slice::from_ref(&f)).unwrap(),
+            Value::BigInteger(n) if n.as_ref() == &num_bigint::BigInt::from(3)
+        ));
+        assert!(matches!(
+            native_bigdec(&mut eval, std::slice::from_ref(&f)).unwrap(),
+            Value::BigDec(_)
+        ));
+        assert!(matches!(
+            native_rationalize(&mut eval, &[Value::Float(4.0)]).unwrap(),
+            Value::BigInt(n) if n.as_ref() == &num_bigint::BigInt::from(4)
+        ));
+        assert!(matches!(
+            native_rationalize(&mut eval, &[Value::Float(1.25)]).unwrap(),
+            Value::Ratio(r) if r.as_ref() == &num_rational::BigRational::new(
+                num_bigint::BigInt::from(5),
+                num_bigint::BigInt::from(4),
+            )
+        ));
+    }
+
+    #[test]
+    fn float_compatibility_unchecked_casts() {
+        let f = Value::Float(3.75);
+        let args = std::slice::from_ref(&f);
+        assert_eq!(
+            native_unchecked_int(&mut Evaluator::new_bare("user"), args).unwrap(),
+            Value::Int(3)
+        );
+        assert_eq!(
+            native_unchecked_long(&mut Evaluator::new_bare("user"), args).unwrap(),
+            Value::Int(3)
+        );
+        assert_eq!(
+            native_unchecked_float(&mut Evaluator::new_bare("user"), args).unwrap(),
+            Value::Float(3.75)
+        );
+        assert_eq!(
+            native_unchecked_double(&mut Evaluator::new_bare("user"), args).unwrap(),
+            Value::Double(f64::from(3.75_f32))
+        );
+        assert_eq!(
+            native_unchecked_short(&mut Evaluator::new_bare("user"), args).unwrap(),
+            Value::Int(3)
+        );
+        assert_eq!(
+            native_unchecked_byte(&mut Evaluator::new_bare("user"), args).unwrap(),
+            Value::Int(3)
+        );
+        assert_eq!(
+            native_unchecked_char(&mut Evaluator::new_bare("user"), args).unwrap(),
+            Value::Char('\u{3}')
+        );
+    }
+
+    #[test]
+    fn synthetic_exception_info_without_data_defaults_to_empty_map() {
+        let link = clj_value::Throwable {
+            id: 1,
+            class: ThrowClass::ExceptionInfo,
+            message: None,
+            data: None,
+            cause: None,
+        };
+        assert!(matches!(s20_link_data(&link), Value::Map(map) if map.size() == 0));
+    }
+
     /// Split vectors order as vectors; mixed vector-likes name
     /// the interface in cast errors.
     #[test]

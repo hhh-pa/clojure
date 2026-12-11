@@ -85,6 +85,24 @@ const FMIX_M2: i32 = 0xc2b2_ae35_u32 as i32;
 /// tag only keeps the functions total. Never asserted differentially.
 const UNREALIZED_EXTENSION_HASH: i32 = 0x51e9_0001_u32 as i32;
 
+#[cfg(test)]
+mod simple_hash_partition_tests {
+    use super::{hash_code_simple, hasheq_simple};
+    use crate::Value;
+
+    #[test]
+    #[should_panic(expected = "caller passes simple hash kinds only")]
+    fn simple_hasheq_rejects_non_simple_values() {
+        let _ = hasheq_simple(&Value::Vector(crate::Vector::from_vec(vec![])));
+    }
+
+    #[test]
+    #[should_panic(expected = "caller passes simple hash kinds only")]
+    fn simple_hash_code_rejects_non_simple_values() {
+        let _ = hash_code_simple(&Value::Vector(crate::Vector::from_vec(vec![])));
+    }
+}
+
 /// Clojure `hasheq` (`(hash x)`), bit-exact with the JVM for every
 /// deterministic type. See the module docs for the caller contract.
 #[must_use]

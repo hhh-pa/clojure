@@ -35,6 +35,23 @@ use crate::expr::Expr;
 use crate::jdkio::JdkCursor;
 use crate::ns::{NativeFnPtr, check_arity, signal_to_native};
 
+#[cfg(test)]
+mod float_lazy_count_tests {
+    use super::{RangeNum, nthrest_count, range_num, validate_idrop_step};
+    use clj_value::Value;
+
+    #[test]
+    fn float_lazy_counts_steps_and_range_bounds_widen() {
+        let value = Value::Float(1.5);
+        assert_eq!(
+            nthrest_count(&mut crate::eval::Evaluator::new_bare("user"), &value).unwrap(),
+            1.5
+        );
+        validate_idrop_step(&mut crate::eval::Evaluator::new_bare("user"), &value).unwrap();
+        assert!(matches!(range_num(&value), RangeNum::Double(n) if n == f64::from(1.5_f32)));
+    }
+}
+
 /// Which lazy class a [`PendingSeq`] reports: almost everything is
 /// a `LazySeq`, but `rest` of a forced chunk is a `ChunkedCons`
 /// (like the JVM's `more`).
@@ -778,15 +795,12 @@ pub(crate) fn is_seqable(v: &Value) -> bool {
         | Value::Str(_)
         | Value::Array(_)
         | Value::PrimitiveVector(_) => true,
-        Value::Extension(_) => seqable_extension(v),
+        Value::Extension(e) => seqable_extension(v, e.as_ref()),
         _ => false,
     }
 }
 
-fn seqable_extension(v: &Value) -> bool {
-    let Value::Extension(e) = v else {
-        unreachable!("caller passes extensions only");
-    };
+fn seqable_extension(v: &Value, e: &dyn ExtensionValue) -> bool {
     let any = e.as_any();
     any.downcast_ref::<PendingSeq>().is_some()
         || any.downcast_ref::<RealizedSeq>().is_some()

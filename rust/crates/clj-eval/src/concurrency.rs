@@ -90,6 +90,17 @@ fn invalid_reference_state() -> NativeError {
     )
 }
 
+#[cfg(test)]
+mod float_timeout_tests {
+    use super::timeout_millis;
+    use clj_value::Value;
+
+    #[test]
+    fn float_deref_timeout_truncates_milliseconds() {
+        assert_eq!(timeout_millis(&Value::Float(3.75)).unwrap(), 3);
+    }
+}
+
 /// An `IAtom` receiver with a fixed nil shape (`reset!`,
 /// `compare-and-set!`): nil trips the call-shape NPE, anything else
 /// non-atom the `IAtom` cast.

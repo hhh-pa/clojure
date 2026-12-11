@@ -25,6 +25,21 @@ use num_traits::ToPrimitive;
 
 use crate::{SubVectorValue, Value};
 
+#[cfg(test)]
+mod float_comparison_tests {
+    use super::compare;
+    use crate::Value;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn float_comparison_widens_the_rounded_single_precision_value() {
+        assert_eq!(
+            compare(&Value::Float(1.5), &Value::Double(2.0)),
+            Ok(Ordering::Less)
+        );
+    }
+}
+
 /// A failed comparison: the JVM throws `ClassCastException` here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompareError {

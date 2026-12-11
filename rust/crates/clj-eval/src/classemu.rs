@@ -77,6 +77,27 @@ struct StaticRow {
     bases: &'static [&'static str],
 }
 
+#[cfg(test)]
+mod float_reflection_tests {
+    use super::{long_arg, math_double_arg, static_bigdec_value_of, str_int_arg};
+    use clj_value::{ThrowClass, Value};
+
+    #[test]
+    fn float_reflection_arguments_and_bigdec_value_of() {
+        let value = Value::Float(3.75);
+        assert_eq!(long_arg(&value).unwrap(), 3);
+        assert_eq!(math_double_arg(&value, "abs").unwrap(), f64::from(3.75_f32));
+        assert_eq!(str_int_arg(&value).unwrap(), 3);
+        assert!(matches!(
+            static_bigdec_value_of(&[Value::Float(1.25)]).unwrap(),
+            Value::BigDec(_)
+        ));
+        let error = static_bigdec_value_of(&[Value::Float(f32::INFINITY)])
+            .expect_err("BigDecimal rejects a non-finite float");
+        assert_eq!(error.class, ThrowClass::NumberFormatException);
+    }
+}
+
 /// The static lattice: the 214 oracle rows plus the documented
 /// synthetic rows (the future/promise/iteration reifies, the
 /// nonexistent MissingFormatConversionException, and
