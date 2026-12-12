@@ -20,7 +20,7 @@
 use clj_eval::aot_scalar::{
     Calc, Cast, Cmp, Cond, Ctl, Effect, ExitVal, FpCalc, IExpr, IndexRead, Inner, IntOp1, IntOp2,
     IntTest1, IntTest2, K, Leaf, Loc, MATH_BINARY, MATH_UNARY, MathOp1, MathOp2, Node, ScalarAst,
-    Stmt, compile_aot_expr, compile_aot_loop,
+    Stmt, Sv, compile_aot_expr, compile_aot_loop,
 };
 use clj_eval::expr::{Expr, Pattern};
 use clj_value::{Value, Var};
@@ -327,7 +327,35 @@ struct ScalarSession<'ctx> {
     colls: Vec<CollCache<'ctx>>,
     scratch_k: PointerValue<'ctx>,
     scratch_v: PointerValue<'ctx>,
+    scratch_k2: PointerValue<'ctx>,
+    scratch_v2: PointerValue<'ctx>,
     deopt_bb: BasicBlock<'ctx>,
+}
+
+fn scalar_nth2_pair_expr<'a>(
+    a: &'a IExpr,
+    b: &'a IExpr,
+) -> Option<(Loc, &'a IExpr, &'a IExpr, &'a IExpr)> {
+    let nth2 = |e: &'a IExpr| match e {
+        IExpr::Calc(calc) => match calc.as_ref() {
+            Calc::Nth2(loc, row, column) => Some((*loc, row, column)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (loc1, row1, column1) = nth2(a)?;
+    let (loc2, row2, column2) = nth2(b)?;
+    (loc1 == loc2 && same_scalar_expr(row1, row2)).then_some((loc1, row1, column1, column2))
+}
+
+fn same_scalar_expr(a: &IExpr, b: &IExpr) -> bool {
+    match (a, b) {
+        (IExpr::Slot(a), IExpr::Slot(b)) => a == b,
+        (IExpr::Loc(a), IExpr::Loc(b)) => a == b,
+        (IExpr::Global(a), IExpr::Global(b)) => a.id == b.id,
+        (IExpr::Kst(a), IExpr::Kst(b)) => a == b,
+        _ => false,
+    }
 }
 
 impl<'ctx> ScalarSession<'ctx> {
@@ -727,6 +755,8 @@ impl<'ctx> Lowerer<'ctx> {
         }
         let scratch_k = self.entry_alloca(f, self.i8t, "scrk");
         let scratch_v = self.entry_alloca(f, self.i64t, "scrv");
+        let scratch_k2 = self.entry_alloca(f, self.i8t, "scrk2");
+        let scratch_v2 = self.entry_alloca(f, self.i64t, "scrv2");
         for (p, &is_sc) in ast.scalar.iter().enumerate() {
             if is_sc {
                 let (ok, k, v) = self.unbox_scalar(bound[p], allow_fp);
@@ -771,6 +801,8 @@ impl<'ctx> Lowerer<'ctx> {
             colls,
             scratch_k,
             scratch_v,
+            scratch_k2,
+            scratch_v2,
             deopt_bb,
         }
     }
@@ -2113,6 +2145,17 @@ impl<'ctx> Lowerer<'ctx> {
                 Ok(self.lower_sc_op1_any(f, s, *op, ak, av))
             }
             Calc::Op2(op, a, b) => {
+                if *op == IntOp2::Mul
+                    && let Some((loc, row, column1, column2)) = scalar_nth2_pair_expr(a, b)
+                {
+                    if same_scalar_expr(column1, column2) {
+                        let (k, v) = self.lower_sc_nth2(f, s, loc, row, column1)?;
+                        return Ok(self.lower_sc_op2_any(f, s, *op, k, v, k, v));
+                    }
+                    let ((k1, v1), (k2, v2)) =
+                        self.lower_sc_nth2_pair(f, s, loc, row, column1, column2)?;
+                    return Ok(self.lower_sc_op2_any(f, s, *op, k1, v1, k2, v2));
+                }
                 let (ak, av) = self.lower_sc_expr(f, s, a)?;
                 let (bk, bv) = self.lower_sc_expr(f, s, b)?;
                 Ok(self.lower_sc_op2_any(f, s, *op, ak, av, bk, bv))
@@ -3117,6 +3160,61 @@ impl<'ctx> Lowerer<'ctx> {
         Ok((self.load_i8(s.scratch_k), self.load_i64(s.scratch_v)))
     }
 
+    #[allow(clippy::type_complexity)]
+    fn lower_sc_nth2_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        loc: Loc,
+        row_e: &IExpr,
+        column1_e: &IExpr,
+        column2_e: &IExpr,
+    ) -> Result<
+        (
+            (IntValue<'ctx>, IntValue<'ctx>),
+            (IntValue<'ctx>, IntValue<'ctx>),
+        ),
+        Unsupported,
+    > {
+        let (row_k, row_v) = self.lower_sc_expr(f, s, row_e)?;
+        self.require_int(f, row_k, s.deopt_bb);
+        let (column1_k, column1_v) = self.lower_sc_expr(f, s, column1_e)?;
+        self.require_int(f, column1_k, s.deopt_bb);
+        let (column2_k, column2_v) = self.lower_sc_expr(f, s, column2_e)?;
+        self.require_int(f, column2_k, s.deopt_bb);
+        let coll = s.colls[s.coll_idx(loc)].slot;
+        let ok = self
+            .call(
+                "rt_bc_scalar_nth2_pair",
+                Some(self.i8t),
+                &[
+                    coll.into(),
+                    row_v.into(),
+                    column1_v.into(),
+                    column2_v.into(),
+                    s.scratch_k.into(),
+                    s.scratch_v.into(),
+                    s.scratch_k2.into(),
+                    s.scratch_v2.into(),
+                    self.i8t.const_int(u64::from(s.allow_fp), false).into(),
+                ],
+            )
+            .expect("paired scalar nth2");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "pair_hit")
+            .expect("cmp");
+        let ok_bb = self.ctx.append_basic_block(f.func, "sc_nth2_pair_ok");
+        self.builder
+            .build_conditional_branch(hit, ok_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(ok_bb);
+        Ok((
+            (self.load_i8(s.scratch_k), self.load_i64(s.scratch_v)),
+            (self.load_i8(s.scratch_k2), self.load_i64(s.scratch_v2)),
+        ))
+    }
+
     fn is_k_int(&self, k: IntValue<'ctx>) -> IntValue<'ctx> {
         self.builder
             .build_int_compare(IntPredicate::EQ, k, self.i8t.const_zero(), "ki")
@@ -3248,9 +3346,22 @@ impl<'ctx> Lowerer<'ctx> {
                 deopt_bb,
                 boxed_bb,
             )?,
-            ScalarHofKind::Reduce => self.emit_shof_reduce(
-                f, &session, &ast.expr, acc, st1.n, &src1, dest, done, deopt_bb, boxed_bb,
-            )?,
+            ScalarHofKind::Reduce => {
+                if let Some((loc, column1, column2)) = scalar_dot_reduce_expr(&ast.expr) {
+                    let generic_bb = self.ctx.append_basic_block(f.func, "shof_dot_generic");
+                    self.emit_shof_dot_reduce(
+                        f, &session, loc, column1, column2, acc, st1, dest, done, generic_bb,
+                    )?;
+                    self.builder.position_at_end(generic_bb);
+                    self.emit_shof_reduce(
+                        f, &session, &ast.expr, acc, st1.n, &src1, dest, done, deopt_bb, boxed_bb,
+                    )?;
+                } else {
+                    self.emit_shof_reduce(
+                        f, &session, &ast.expr, acc, st1.n, &src1, dest, done, deopt_bb, boxed_bb,
+                    )?;
+                }
+            }
             ScalarHofKind::Sum { has_init } => self.emit_shof_sum(
                 f,
                 &session,
@@ -3274,6 +3385,226 @@ impl<'ctx> Lowerer<'ctx> {
         }
         self.builder.position_at_end(boxed_bb);
         Ok(())
+    }
+
+    /// Fuse three adjacent, pure dot-product reductions over the same
+    /// matrix and range into one matrix-row traversal.
+    pub(super) fn try_lower_dot3_reduce_group(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        exprs: [&Expr; 3],
+        dests: [PointerValue<'ctx>; 3],
+    ) -> Result<bool, Unsupported> {
+        let base = f.env.len();
+        let mut loops = Vec::with_capacity(3);
+        for (offset, expr) in exprs.into_iter().enumerate() {
+            let item_base = base + offset;
+            let Expr::DirectNative(call) = expr else {
+                return Ok(false);
+            };
+            let fns = super::LoopFns {
+                lowerer: self,
+                base: item_base,
+                span: call.span,
+            };
+            let Some(hl) = super::hof_loop(call, &fns) else {
+                return Ok(false);
+            };
+            if hl.kind != HofKind::Reduce
+                || !matches!(hl.init, Some(Expr::Literal(Value::Double(_))))
+            {
+                return Ok(false);
+            }
+            loops.push((hl, item_base));
+        }
+
+        let Some(range0) = super::range_plan_call(loops[0].0.coll) else {
+            return Ok(false);
+        };
+        for (hl, _) in &loops[1..] {
+            let Some(range) = super::range_plan_call(hl.coll) else {
+                return Ok(false);
+            };
+            if range.var.id != range0.var.id
+                || range.args.len() != range0.args.len()
+                || !range.args.iter().zip(&range0.args).all(|(a, b)| {
+                    super::same_stable_pair_expr(a, b) && super::is_stable_pair_key(f, a)
+                })
+            {
+                return Ok(false);
+            }
+        }
+        if !range0
+            .args
+            .iter()
+            .all(|arg| super::is_stable_pair_key(f, arg))
+        {
+            return Ok(false);
+        }
+
+        let mut parsed = Vec::with_capacity(3);
+        let mut matrix_loc = None;
+        for (hl, item_base) in &loops {
+            let Some((ast, scan)) = self.scalar_hof_ast(f, hl, *item_base) else {
+                return Ok(false);
+            };
+            let Some((loc, _, _)) = scalar_dot_reduce_expr(&ast.expr) else {
+                return Ok(false);
+            };
+            if matrix_loc.is_some_and(|prev| prev != loc) {
+                return Ok(false);
+            }
+            matrix_loc = Some(loc);
+            parsed.push((ast, scan));
+        }
+        let matrix_loc = matrix_loc.expect("three parsed reductions");
+        let init_bits: [i64; 3] =
+            std::array::from_fn(|i| match loops[i].0.init.expect("checked init") {
+                Expr::Literal(Value::Double(value)) => value.to_bits() as i64,
+                _ => unreachable!("checked double init"),
+            });
+
+        let slow = self.ctx.append_basic_block(f.func, "dot3_slow");
+        let done = self.ctx.append_basic_block(f.func, "dot3_done");
+        let enclosing_moves = f.moves.clone();
+        let mut captured = std::collections::BTreeSet::new();
+        for (hl, item_base) in &loops {
+            super::arity_free(hl.arity, *item_base, &mut captured);
+        }
+        for arg in &range0.args {
+            if let Expr::Local(i) = arg {
+                captured.insert(*i);
+            }
+        }
+        f.moves.retain(|m| !captured.contains(&m.1));
+
+        let range_slot = self.slot(f);
+        self.write_nil(f.func, range_slot);
+        let (range_kind, range_plan, range_src) =
+            self.emit_coll_plan(f, loops[0].0.coll, range_slot)?;
+        let range_src = range_src.expect("range-plan source");
+        let is_range = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                range_kind,
+                self.i8t.const_int(2, false),
+                "dot3_range",
+            )
+            .expect("cmp");
+        let fast = self.ctx.append_basic_block(f.func, "dot3_fast");
+        self.builder
+            .build_conditional_branch(is_range, fast, slow)
+            .expect("br");
+        self.builder.position_at_end(fast);
+
+        let acc = self.slot(f);
+        self.write_double(
+            f.func,
+            acc,
+            self.ctx
+                .f64_type()
+                .const_float(f64::from_bits(init_bits[0] as u64)),
+        );
+        let (state, _) =
+            self.load_hof_states(acc, range_slot, (range_kind, range_plan), None, None);
+
+        let mut sessions = Vec::with_capacity(3);
+        for (ast, scan) in &parsed {
+            sessions.push(self.init_hof_session(
+                f,
+                ast.nslots,
+                &ast.global_colls,
+                scan,
+                slow,
+                slow,
+            ));
+        }
+
+        let mut columns = [self.i64t.const_zero(); 6];
+        for (i, ((ast, _), session)) in parsed.iter().zip(&sessions).enumerate() {
+            let (_, column1, column2) =
+                scalar_dot_reduce_expr(&ast.expr).expect("parsed dot reduction");
+            for (j, column) in [column1, column2].into_iter().enumerate() {
+                let (kind, value) = self.lower_sc_expr(f, session, column)?;
+                let is_int = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        self.i8t.const_zero(),
+                        "dot3_col_int",
+                    )
+                    .expect("cmp");
+                let col_ok = self.ctx.append_basic_block(f.func, "dot3_col_ok");
+                self.builder
+                    .build_conditional_branch(is_int, col_ok, slow)
+                    .expect("br");
+                self.builder.position_at_end(col_ok);
+                columns[i * 2 + j] = value;
+            }
+        }
+
+        let matrix = sessions[0].colls[sessions[0].coll_idx(matrix_loc)].slot;
+        let results = [
+            self.entry_alloca(f, self.i64t, "dot3_out1"),
+            self.entry_alloca(f, self.i64t, "dot3_out2"),
+            self.entry_alloca(f, self.i64t, "dot3_out3"),
+        ];
+        let status = self
+            .call(
+                "rt_bc_scalar_nth2_dot3_reduce",
+                Some(self.i8t),
+                &[
+                    results[0].into(),
+                    results[1].into(),
+                    results[2].into(),
+                    matrix.into(),
+                    state.n.into(),
+                    state.start.into(),
+                    state.step.into(),
+                    columns[0].into(),
+                    columns[1].into(),
+                    columns[2].into(),
+                    columns[3].into(),
+                    columns[4].into(),
+                    columns[5].into(),
+                    self.i64t.const_int(init_bits[0] as u64, false).into(),
+                    self.i64t.const_int(init_bits[1] as u64, false).into(),
+                    self.i64t.const_int(init_bits[2] as u64, false).into(),
+                ],
+            )
+            .expect("dot3 reduce status");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, status, self.i8t.const_zero(), "dot3_hit")
+            .expect("cmp");
+        let fast_done = self.ctx.append_basic_block(f.func, "dot3_fast_done");
+        self.builder
+            .build_conditional_branch(hit, fast_done, slow)
+            .expect("br");
+        self.builder.position_at_end(fast_done);
+        for (out, result) in dests.iter().copied().zip(results) {
+            self.write_double(f.func, out, self.bits_to_f64(self.load_i64(result)));
+        }
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(slow);
+        f.moves = enclosing_moves.clone();
+        let env_len = f.env.len();
+        for (expr, dest) in exprs.into_iter().zip(dests) {
+            self.lower(f, expr, dest)?;
+            f.env.push(Some(super::LocalRef::Slot(dest)));
+        }
+        f.env.truncate(env_len);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        let mut cleanup = vec![acc, range_slot];
+        cleanup.extend(range_src.args);
+        self.drop_and_nil_slots(f.func, &cleanup);
+        self.free_slots(f, &cleanup);
+        f.moves = enclosing_moves;
+        Ok(true)
     }
 
     fn scalar_hof_ast(
@@ -3311,6 +3642,124 @@ impl<'ctx> Lowerer<'ctx> {
             return None;
         }
         Some((ast, scan))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_shof_dot_reduce(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        loc: Loc,
+        column1: &IExpr,
+        column2: &IExpr,
+        acc: PointerValue<'ctx>,
+        st: &LoopState<'ctx>,
+        dest: PointerValue<'ctx>,
+        done: BasicBlock<'ctx>,
+        generic_bb: BasicBlock<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let range_bb = self.ctx.append_basic_block(f.func, "shof_dot_range");
+        let is_range = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.kind,
+                self.i8t.const_int(2, false),
+                "dot_range",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_range, range_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(range_bb);
+
+        let (acc_ok, acc_kind, acc_bits) = self.unbox_scalar(acc, true);
+        let init_bb = self.ctx.append_basic_block(f.func, "shof_dot_init");
+        self.builder
+            .build_conditional_branch(acc_ok, init_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(init_bb);
+        let is_double = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                acc_kind,
+                self.i8t.const_int(3, false),
+                "dot_init_double",
+            )
+            .expect("cmp");
+        let cols_bb = self.ctx.append_basic_block(f.func, "shof_dot_cols");
+        self.builder
+            .build_conditional_branch(is_double, cols_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(cols_bb);
+
+        let (column1_kind, column1_value) = self.lower_sc_expr(f, s, column1)?;
+        let column1_is_int = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                column1_kind,
+                self.i8t.const_zero(),
+                "dot_col1_int",
+            )
+            .expect("cmp");
+        let col1_bb = self.ctx.append_basic_block(f.func, "shof_dot_col1");
+        self.builder
+            .build_conditional_branch(column1_is_int, col1_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(col1_bb);
+
+        let (column2_kind, column2_value) = self.lower_sc_expr(f, s, column2)?;
+        let column2_is_int = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                column2_kind,
+                self.i8t.const_zero(),
+                "dot_col2_int",
+            )
+            .expect("cmp");
+        let call_bb = self.ctx.append_basic_block(f.func, "shof_dot_call");
+        self.builder
+            .build_conditional_branch(column2_is_int, call_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(call_bb);
+
+        let result_bits = self.entry_alloca(f, self.i64t, "shof_dot_bits");
+        self.builder
+            .build_store(result_bits, acc_bits)
+            .expect("store");
+        let matrix = s.colls[s.coll_idx(loc)].slot;
+        let status = self
+            .call(
+                "rt_bc_scalar_nth2_dot_reduce",
+                Some(self.i8t),
+                &[
+                    result_bits.into(),
+                    matrix.into(),
+                    st.n.into(),
+                    st.start.into(),
+                    st.step.into(),
+                    column1_value.into(),
+                    column2_value.into(),
+                    acc_bits.into(),
+                ],
+            )
+            .expect("dot reduce status");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, status, self.i8t.const_zero(), "dot_hit")
+            .expect("cmp");
+        let done_bb = self.ctx.append_basic_block(f.func, "shof_dot_done");
+        self.builder
+            .build_conditional_branch(hit, done_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(done_bb);
+        let result = self.bits_to_f64(self.load_i64(result_bits));
+        self.write_double(f.func, dest, result);
+        self.builder.build_unconditional_branch(done).expect("br");
+        Ok(())
     }
 
     fn emit_shof_empty(
@@ -3365,6 +3814,8 @@ impl<'ctx> Lowerer<'ctx> {
         }
         let scratch_k = self.entry_alloca(f, self.i8t, "hscrk");
         let scratch_v = self.entry_alloca(f, self.i64t, "hscrv");
+        let scratch_k2 = self.entry_alloca(f, self.i8t, "hscrk2");
+        let scratch_v2 = self.entry_alloca(f, self.i64t, "hscrv2");
         let mut load_vals = Vec::with_capacity(scan.loads.len());
         for &loc in &scan.loads {
             let slot = self.loc_slot(f, global_colls, loc);
@@ -3394,6 +3845,8 @@ impl<'ctx> Lowerer<'ctx> {
             colls,
             scratch_k,
             scratch_v,
+            scratch_k2,
+            scratch_v2,
             deopt_bb,
         }
     }
@@ -3963,6 +4416,39 @@ enum ScalarHofKind {
     Sum { has_init: bool },
     Every,
     CountFilter,
+}
+
+/// The `reduce` body `( + accumulator (* (get-in matrix [row column1])
+/// (get-in matrix [row column2])))`, with both columns loop-invariant.
+fn scalar_dot_reduce_expr(expr: &IExpr) -> Option<(Loc, &IExpr, &IExpr)> {
+    let IExpr::Calc(add) = expr else {
+        return None;
+    };
+    let Calc::Op2(IntOp2::Add, IExpr::Slot(0), product) = add.as_ref() else {
+        return None;
+    };
+    let IExpr::Calc(product) = product else {
+        return None;
+    };
+    let Calc::Op2(IntOp2::Mul, left, right) = product.as_ref() else {
+        return None;
+    };
+    let (IExpr::Calc(left), IExpr::Calc(right)) = (left, right) else {
+        return None;
+    };
+    let (Calc::Nth2(loc1, IExpr::Slot(1), column1), Calc::Nth2(loc2, IExpr::Slot(1), column2)) =
+        (left.as_ref(), right.as_ref())
+    else {
+        return None;
+    };
+    if loc1 != loc2 || !scalar_dot_column(column1) || !scalar_dot_column(column2) {
+        return None;
+    }
+    Some((*loc1, column1, column2))
+}
+
+fn scalar_dot_column(expr: &IExpr) -> bool {
+    matches!(expr, IExpr::Loc(_) | IExpr::Kst(Sv { k: K::Int, .. }))
 }
 
 impl ScalarHofKind {
