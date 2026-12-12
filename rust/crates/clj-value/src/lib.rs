@@ -46,7 +46,10 @@ mod volatile;
 
 pub use agent::{Agent, AgentAction, AgentInner, AgentPool, ErrorMode, ExecTarget, QueuedAction};
 pub use array::{Array, ArrayDesc, ArrayStore, BaseType, MAX_ARRAY_BYTES};
-pub use atom::{Atom, AtomState, box_atom_value, unbox_atom_value};
+pub use atom::{
+    Atom, AtomState, box_atom_value, reset_atom_scalar_if_unique, step_atom_int_if_unique,
+    unbox_atom_value,
+};
 pub use channel::{
     BufferDesc, BufferKind, ChanError, Channel, MAX_QUEUE_SIZE, OpReady, StepOut, StepReq, Waiter,
     Xform, as_buffer, as_channel,

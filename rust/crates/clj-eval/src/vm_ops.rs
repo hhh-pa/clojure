@@ -2312,6 +2312,9 @@ fn finish_swap(val: &mut Value, res: Result<Value, Value>, keep_ret: bool) -> Op
 /// Apply an integer step to an atom value; the caller reboxes a
 /// successful result before publishing it.
 fn try_swap_int_delta(val: &mut Value, delta: i64, keep_ret: bool) -> Option<Value> {
+    if let Some(result) = clj_value::step_atom_int_if_unique(val, delta, keep_ret) {
+        return Some(result);
+    }
     let Value::Int(old) = clj_value::unbox_atom_value(val) else {
         return None;
     };

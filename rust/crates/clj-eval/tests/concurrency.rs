@@ -359,6 +359,29 @@ fn swap_rows() {
         ),
         "[128 129 true true 130]"
     );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000) result (swap! a inc)] (identical? result @a))"
+        ),
+        "true"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000) result (swap! a inc)] \
+               (swap! a inc) [result (identical? result @a)])"
+        ),
+        "[1001 false]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 128) result (swap! a dec)] \
+               [(identical? result @a) (compare-and-set! a 127 129) @a])"
+        ),
+        "[true true 129]"
+    );
     // Any `IFn` serves (keywords invoke as lookups).
     assert_eq!(run_last(&mut eval, "(swap! (atom {:a 1}) :a)"), "1");
     assert_eq!(
@@ -489,6 +512,41 @@ fn reset_rows() {
             "(let [log (atom []) a (atom 1)] (add-watch a :k (fn [k r o n] (swap! log conj [o n]))) (reset! a 1) @log)"
         ),
         "[[1 1]]"
+    );
+}
+
+#[test]
+fn reset_boxed_scalar_identity() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000)] (reset! a 2000) (reset! a 3000) @a)"
+        ),
+        "3000"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000) result (reset! a 2000)] (identical? result @a))"
+        ),
+        "true"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000) result (reset! a 2000)] \
+               (reset! a 3000) [result (identical? result @a)])"
+        ),
+        "[2000 false]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (atom 1000) old @a] (reset! a 2000) \
+               [(identical? old @a) (compare-and-set! a old :bad) @a])"
+        ),
+        "[false false 2000]"
     );
 }
 

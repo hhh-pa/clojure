@@ -421,8 +421,8 @@ pub trait ExtensionValue: std::fmt::Debug + Send + Sync {
     /// Downcasting support for [`dyn_eq`](ExtensionValue::dyn_eq).
     fn as_any(&self) -> &dyn Any;
 
-    /// Mutable downcasting support (for iterative cleanup of
-    /// lazily-linked cells; only seq cells override this).
+    /// Mutable downcasting support for private in-place updates
+    /// (lazy-cell cleanup and uniquely owned atom-scalar reuse).
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         None
     }

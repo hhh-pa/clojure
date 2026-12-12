@@ -358,6 +358,13 @@ fn native_reset(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
     }
     let (old, new, watches) = {
         let mut state = atom.lock();
+        if state.watches.is_empty() {
+            if let Some(new) =
+                clj_value::reset_atom_scalar_if_unique(&mut state.value, args[1].clone())
+            {
+                return Ok(new);
+            }
+        }
         let new = clj_value::box_atom_value(args[1].clone());
         let old = std::mem::replace(&mut state.value, new.clone());
         (old, new, state.watches.clone())
