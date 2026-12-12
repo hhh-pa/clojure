@@ -11,7 +11,7 @@
 
 mod support;
 
-use clj_value::Value;
+use clj_value::{Value, Vector};
 use cljrt::nabi;
 use cljrt::{
     rt_argv, rt_bool, rt_clone, rt_double, rt_drop, rt_int, rt_is_truthy, rt_keyword, rt_nil,
@@ -247,6 +247,145 @@ fn nabi_assoc_conj_fallbacks() {
     cljrt::nabi::rt_n_cell_set(&Value::Nil, &Value::Int(1));
     cljrt::nabi::rt_n_cell_get(&mut cell_out, &Value::Nil);
     assert_eq!(cell_out, Value::Int(99));
+}
+
+#[test]
+fn nabi_owned_assoc_in2_uses_the_specialized_path() {
+    let mut out = Value::Nil;
+    let mut args = [
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![1.0, 2.0],
+        ))])),
+        Value::Int(0),
+        Value::Int(1),
+        Value::Double(9.0),
+    ];
+    let op = clj_eval::native_abi::own_op("assoc-in2", 4).expect("assoc-in2 owned op");
+    assert_eq!(nabi::rt_n_assoc_in2_own4(&mut out, op, 0, &mut args), 0);
+    assert_eq!(
+        out,
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![1.0, 9.0]
+        ))]))
+    );
+    assert!(matches!(args[0], Value::Nil));
+    assert_eq!(args[3], Value::Double(9.0));
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_own4")
+    );
+}
+
+#[test]
+fn nabi_owned_assoc_in2_pair_uses_the_specialized_path() {
+    let candidate = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, 0, 0, 2), 1);
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, 0, 0, 3), 0);
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, -1, 0, 2), 0);
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_eligible(&candidate, i64::MAX, 0, 2),
+        0
+    );
+    let shared = candidate.clone();
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, 0, 0, 2), 0);
+    drop(shared);
+
+    let mut out = Value::Nil;
+    let mut args = [
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![1.0, 2.0, 3.0],
+        ))])),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Double(8.0),
+        Value::Int(2),
+        Value::Double(9.0),
+    ];
+    assert_eq!(nabi::rt_n_assoc_in2_pair_own6(&mut out, 0, &mut args), 0);
+    assert_eq!(
+        out,
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![8.0, 2.0, 9.0]
+        ))]))
+    );
+    assert_eq!(args[0], Value::Nil);
+    assert_eq!((args[3].clone(), args[5].clone()), (Value::Nil, Value::Nil));
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_pair_own6")
+    );
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_pair_eligible")
+    );
+}
+
+#[test]
+fn nabi_assoc_in2_pair_doubles_updates_only_flat_double_rows() {
+    let mut out = Value::Nil;
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 2, 9.0),
+        1
+    );
+    assert_eq!(
+        out,
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![8.0, 2.0, 9.0]
+        ))]))
+    );
+    assert_eq!(coll, Value::Nil);
+
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+        vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+    ))]));
+    let before = coll.clone();
+    let mut out = Value::Int(77);
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 2, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(out, Value::Int(77));
+
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    let before = coll.clone();
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, -1, 0, 8.0, 2, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 99, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(out, Value::Int(77));
+
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    let before = coll.clone();
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 2, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(out, Value::Int(77));
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_pair_doubles")
+    );
 }
 
 #[test]

@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 
 use clj_eval::native_abi;
-use clj_value::{FastVars, Keyword, Symbol, Value};
+use clj_value::{FastVars, Keyword, Symbol, Value, Vector};
 
 use crate::native::{self, ArityDesc, Code, items_of, settle, str_of, sym_of};
 use crate::runtime::with_active;
@@ -821,6 +821,150 @@ pub extern "C" fn rt_n_assoc_own3(out: &mut Value, k: u64, args: &mut [Value; 3]
     finish(
         out,
         with_active(|eval| native::call_core_var(eval, k as usize, moved)),
+    )
+}
+
+/// Four-argument 2-key `assoc-in` over owned slots, bypassing the
+/// generic owned-op dispatch on the common in-place update path.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_own4(
+    out: &mut Value,
+    op: u32,
+    k: u64,
+    args: &mut [Value; 4],
+) -> i32 {
+    if let Some(v) = native_abi::assoc_in2_owned(args) {
+        *out = v;
+        return 0;
+    }
+    let mut slice = CSlice {
+        ptr: args.as_mut_ptr(),
+        len: args.len(),
+    };
+    let mut moved = take_args(&mut slice);
+    native_abi::repack_own_args(op, &mut moved);
+    finish(
+        out,
+        with_active(|eval| native::call_core_var(eval, k as usize, moved)),
+    )
+}
+
+/// Non-mutating shape/ownership check used before evaluating fused values.
+/// The key arguments are integer payloads whose Value tags were checked by
+/// the AOT caller.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_pair_eligible(
+    coll: &Value,
+    row: i64,
+    col1: i64,
+    col2: i64,
+) -> i32 {
+    if native_abi::assoc_in2_pair_eligible(coll, row, col1, col2) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Update two flat-Double cells after AOT has checked the paired paths
+/// and unboxed both values. A miss leaves `coll` and `out` untouched.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_pair_doubles(
+    out: &mut Value,
+    coll: &mut Value,
+    row: i32,
+    column1: i32,
+    value1: f64,
+    column2: i32,
+    value2: f64,
+) -> i8 {
+    let Value::Vector(matrix) = coll else {
+        return 0;
+    };
+    if !matrix.assoc_nested_pair_doubles_unique(
+        row as usize,
+        column1 as usize,
+        value1,
+        column2 as usize,
+        value2,
+    ) {
+        return 0;
+    }
+    *out = std::mem::replace(coll, Value::Nil);
+    1
+}
+
+/// Apply a two-column linear Double transform over a range of rows.
+/// The matrix is left untouched when the complete fast-path preflight misses.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_matrix_pair_linear_update(
+    matrix: &mut Value,
+    start: i64,
+    step: i64,
+    count: i64,
+    column1: i64,
+    column2: i64,
+    coefficient1x: f64,
+    coefficient1y: f64,
+    subtract1: i8,
+    coefficient2x: f64,
+    coefficient2y: f64,
+    subtract2: i8,
+) -> i8 {
+    let Value::Vector(matrix) = matrix else {
+        return 0;
+    };
+    if matrix.assoc_nested_pair_linear_doubles_unique(
+        start,
+        step,
+        count,
+        [column1, column2],
+        [coefficient1x, coefficient1y, coefficient2x, coefficient2y],
+        [subtract1 != 0, subtract2 != 0],
+    ) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Two adjacent four-argument 2-key `assoc-in` calls over owned slots.
+/// The common in-bounds matrix-row case is updated in one pass; any
+/// unsupported shape falls back to the original calls in their order.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_pair_own6(out: &mut Value, k: u64, args: &mut [Value; 6]) -> i32 {
+    if let Some(v) = native_abi::assoc_in2_pair_owned(args) {
+        *out = v;
+        return 0;
+    }
+
+    let [coll, row, col1, val1, col2, val2] = args;
+    let row2 = row.clone();
+    let path1 = Value::Vector(Vector::from_vec(vec![
+        std::mem::replace(row, Value::Nil),
+        std::mem::replace(col1, Value::Nil),
+    ]));
+    let path2 = Value::Vector(Vector::from_vec(vec![
+        row2,
+        std::mem::replace(col2, Value::Nil),
+    ]));
+    let coll = std::mem::replace(coll, Value::Nil);
+    let val1 = std::mem::replace(val1, Value::Nil);
+    let val2 = std::mem::replace(val2, Value::Nil);
+    finish(
+        out,
+        with_active(|eval| {
+            let mut first_args = clj_eval::SmallArgs::new();
+            first_args.push(coll);
+            first_args.push(path1);
+            first_args.push(val1);
+            let first = native::call_core_var(eval, k as usize, first_args)?;
+            let mut second_args = clj_eval::SmallArgs::new();
+            second_args.push(first);
+            second_args.push(path2);
+            second_args.push(val2);
+            native::call_core_var(eval, k as usize, second_args)
+        }),
     )
 }
 
@@ -1732,6 +1876,11 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_op3,
         rt_n_core_own,
         rt_n_assoc_own3,
+        rt_n_assoc_in2_own4,
+        rt_n_assoc_in2_pair_eligible,
+        rt_n_assoc_in2_pair_doubles,
+        rt_n_matrix_pair_linear_update,
+        rt_n_assoc_in2_pair_own6,
         rt_n_assoc_nth_step,
         rt_n_enter_fn,
         rt_n_leave,

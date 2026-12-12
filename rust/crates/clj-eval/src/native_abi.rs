@@ -1472,6 +1472,25 @@ pub fn assoc_owned(args: &mut [Value; 3]) -> Option<Value> {
     <crate::vm_ops::Assoc as crate::vm_ops::Upd>::apply(args)
 }
 
+/// Owned four-argument 2-key `assoc-in`, shared with the AOT runtime ABI.
+#[inline]
+pub fn assoc_in2_owned(args: &mut [Value; 4]) -> Option<Value> {
+    crate::vm_ops::apply_assoc_in2(args)
+}
+
+/// Owned adjacent 2-key `assoc-in` pair, shared with the AOT runtime ABI.
+#[inline]
+pub fn assoc_in2_pair_owned(args: &mut [Value; 6]) -> Option<Value> {
+    crate::vm_ops::apply_assoc_in2_pair(args)
+}
+
+/// Whether the owned paired `assoc-in` matrix fast path is available for
+/// already-unboxed integer keys.
+#[inline]
+pub fn assoc_in2_pair_eligible(coll: &Value, row: i64, column1: i64, column2: i64) -> bool {
+    crate::vm_intrinsics::assoc_matrix_pair_eligible(coll, row, column1, column2)
+}
+
 /// Repack unboxed 2-key path arguments back into their nested vector form
 /// when [`apply_own`] falls back to the general `assoc-in`, `update-in`,
 /// or `swap!` native.
@@ -2473,6 +2492,53 @@ mod tests {
         assert_eq!(apply_own(mul3_id, &mut mul_args), None);
         let mut assoc_miss = [Value::Int(2), Value::Int(3), Value::Int(4)];
         assert_eq!(apply_own(assoc_id, &mut assoc_miss), None);
+        let mut matrix = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Double(9.0),
+        ];
+        assert_eq!(
+            assoc_in2_owned(&mut matrix),
+            Some(Value::Vector(Vector::from_vec(vec![Value::Vector(
+                Vector::from_doubles(vec![1.0, 9.0])
+            )])))
+        );
+        assert!(matches!(matrix[0], Value::Nil));
+        let pair_eligible = Value::Vector(Vector::from_vec(vec![Value::Vector(
+            Vector::from_doubles(vec![1.0, 2.0]),
+        )]));
+        assert!(assoc_in2_pair_eligible(&pair_eligible, 0, 0, 1));
+        assert!(!assoc_in2_pair_eligible(&pair_eligible, 0, 0, 2));
+        assert!(!assoc_in2_pair_eligible(&pair_eligible, -1, 0, 1));
+        assert!(!assoc_in2_pair_eligible(
+            &pair_eligible,
+            i64::from(i32::MAX) + 1,
+            0,
+            1
+        ));
+        let pair_shared = pair_eligible.clone();
+        assert!(!assoc_in2_pair_eligible(&pair_eligible, 0, 0, 1));
+        drop(pair_shared);
+        let mut matrix_pair = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Double(8.0),
+            Value::Int(1),
+            Value::Double(9.0),
+        ];
+        assert_eq!(
+            assoc_in2_pair_owned(&mut matrix_pair),
+            Some(Value::Vector(Vector::from_vec(vec![Value::Vector(
+                Vector::from_doubles(vec![8.0, 9.0])
+            )])))
+        );
+        assert!(matches!(matrix_pair[0], Value::Nil));
 
         let re_id = inline_op("re-matches", 2).expect("re-matches");
         assert!(is_re_op(re_id));

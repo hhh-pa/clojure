@@ -332,6 +332,20 @@ pub extern "C" fn rt_bc_get_in2_flat(
     i8::from(ops::get_in2_flat(out, m, k1, k2))
 }
 
+/// Read two cells from the same flat matrix row in one bitcode call.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_bc_get_in2_pair_flat(
+    out1: &mut MaybeUninit<Value>,
+    out2: &mut MaybeUninit<Value>,
+    m: &Value,
+    row: &Value,
+    col1: &Value,
+    col2: &Value,
+) -> i8 {
+    i8::from(ops::get_in2_pair_flat(out1, out2, m, row, col1, col2))
+}
+
 #[cfg(not(test))]
 bc_ops3! {
     rt_bc_3_assoc_bang => BcOp3::AssocBang,
@@ -486,6 +500,84 @@ pub extern "C" fn rt_bc_scalar_nth2(
     ))
 }
 
+/// Unboxed pair of 2D reads from one matrix row (`1` on hit).
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_bc_scalar_nth2_pair(
+    coll: &Value,
+    row: i64,
+    column1: i64,
+    column2: i64,
+    k1_out: &mut u8,
+    v1_out: &mut i64,
+    k2_out: &mut u8,
+    v2_out: &mut i64,
+    allow_fp: u8,
+) -> i8 {
+    i8::from(ops::scalar_nth2_pair(
+        coll,
+        row,
+        column1,
+        column2,
+        k1_out,
+        v1_out,
+        k2_out,
+        v2_out,
+        allow_fp != 0,
+    ))
+}
+
+/// Unboxed range reduction of a double matrix-column product (`1` on hit).
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_bc_scalar_nth2_dot_reduce(
+    out: &mut i64,
+    coll: &Value,
+    n: i64,
+    start: i64,
+    step: i64,
+    column1: i64,
+    column2: i64,
+    init_bits: i64,
+) -> i8 {
+    i8::from(ops::scalar_nth2_dot_reduce(
+        coll, n, start, step, column1, column2, init_bits, out,
+    ))
+}
+
+/// Three unboxed matrix-column dot reductions over one shared row traversal.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_bc_scalar_nth2_dot3_reduce(
+    out1: &mut i64,
+    out2: &mut i64,
+    out3: &mut i64,
+    coll: &Value,
+    n: i64,
+    start: i64,
+    step: i64,
+    c11: i64,
+    c12: i64,
+    c21: i64,
+    c22: i64,
+    c31: i64,
+    c32: i64,
+    init1: i64,
+    init2: i64,
+    init3: i64,
+) -> i8 {
+    let columns = [c11, c12, c21, c22, c31, c32];
+    let init_bits = [init1, init2, init3];
+    let mut result = [0; 3];
+    if !ops::scalar_nth2_dot3_reduce(coll, n, start, step, &columns, &init_bits, &mut result) {
+        return 0;
+    }
+    *out1 = result[0];
+    *out2 = result[1];
+    *out3 = result[2];
+    1
+}
+
 /// Unboxed effect-position `assoc!` entrypoint (`1` on hit).
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
@@ -605,9 +697,9 @@ mod tests {
     use super::*;
     use crate::ops::{apply1, apply2, apply3};
     use clj_value::{
-        Agent, Atom, BigDec, BindCounts, Delay, Future, Instant, Keyword, List, Map, Promise, Ref,
-        Set, SubVectorValue, Symbol, ThrowClass, Throwable, TransientMap, TransientSet,
-        TransientVector, Unbound, Uuid, Var, Vector, Volatile,
+        Agent, Atom, BigDec, BindCounts, Delay, Future, Instant, Keyword, List, Map, PackedStrings,
+        Promise, Ref, Set, SubVectorValue, Symbol, ThrowClass, Throwable, TransientMap,
+        TransientSet, TransientVector, Unbound, Uuid, Var, Vector, Volatile,
     };
     use num_bigint::BigInt;
     use num_rational::BigRational;
@@ -717,6 +809,82 @@ mod tests {
         assert_eq!(read(&grid, Value::Int(0), Value::Nil), None);
         assert_eq!(read(&Value::Nil, Value::Int(0), Value::Int(0)), None);
         assert_eq!(read(&ints, Value::Int(0), Value::Int(0)), None);
+    }
+
+    #[test]
+    fn get_in2_pair_flat_reads_both_cells_or_declines() {
+        let read = |m: &Value, row: Value, c1: Value, c2: Value| {
+            let mut first = None;
+            let mut second = None;
+            crate::ops::get_in2_pair_flat(&mut first, &mut second, m, &row, &c1, &c2)
+                .then(|| (first.unwrap(), second.unwrap()))
+        };
+        let grid = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![4.0, 5.0, 6.0],
+        ))]));
+        assert_eq!(
+            read(&grid, Value::Int(0), Value::Int(0), Value::Int(2)),
+            Some((Value::Double(4.0), Value::Double(6.0)))
+        );
+        assert_eq!(
+            read(&grid, Value::Int(0), Value::Int(0), Value::Int(3)),
+            None
+        );
+
+        let strings = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+            vec![Value::Str("a".into()), Value::Str("b".into())],
+        ))]));
+        assert_eq!(
+            read(&strings, Value::Int(0), Value::Int(0), Value::Int(1)),
+            None
+        );
+
+        let mut packed = PackedStrings::new();
+        assert!(packed.try_push("a"));
+        assert!(packed.try_push("b"));
+        let packed_strings = Value::Vector(Vector::from_vec(vec![Value::Vector(
+            Vector::from_packed_strs(packed),
+        )]));
+        let mut out1 = Some(Value::Int(11));
+        let mut out2 = Some(Value::Int(12));
+        assert!(!crate::ops::get_in2_pair_flat(
+            &mut out1,
+            &mut out2,
+            &packed_strings,
+            &Value::Int(0),
+            &Value::Int(0),
+            &Value::Int(1),
+        ));
+        assert_eq!((out1, out2), (Some(Value::Int(11)), Some(Value::Int(12))));
+    }
+
+    #[test]
+    fn scalar_nth2_pair_reads_numeric_cells_or_declines_atomically() {
+        let grid = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![1.5, 2.5, 3.5],
+        ))]));
+        let (mut k1, mut v1, mut k2, mut v2) = (9, 91, 8, 82);
+        assert!(crate::ops::scalar_nth2_pair(
+            &grid, 0, 0, 2, &mut k1, &mut v1, &mut k2, &mut v2, true,
+        ));
+        assert_eq!(
+            (k1, v1, k2, v2),
+            (3, 1.5_f64.to_bits() as i64, 3, 3.5_f64.to_bits() as i64)
+        );
+
+        (k1, v1, k2, v2) = (9, 91, 8, 82);
+        assert!(!crate::ops::scalar_nth2_pair(
+            &grid, 0, 0, 3, &mut k1, &mut v1, &mut k2, &mut v2, true,
+        ));
+        assert_eq!((k1, v1, k2, v2), (9, 91, 8, 82));
+
+        let generic = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+            vec![Value::Int(4), Value::Double(6.5)],
+        ))]));
+        assert!(crate::ops::scalar_nth2_pair(
+            &generic, 0, 0, 1, &mut k1, &mut v1, &mut k2, &mut v2, true,
+        ));
+        assert_eq!((k1, v1, k2, v2), (0, 4, 3, 6.5_f64.to_bits() as i64));
     }
 
     #[test]
@@ -1385,6 +1553,151 @@ mod tests {
     }
 
     #[test]
+    fn scalar_nth2_dot_reduce_uses_only_flat_double_rows() {
+        let matrix = Value::Vector(clj_value::Vector::from_vec(vec![
+            Value::Vector(clj_value::Vector::from_doubles(vec![3.0, 4.0])),
+            Value::Vector(clj_value::Vector::from_doubles(vec![5.0, 6.0])),
+        ]));
+        let mut result = 0_i64;
+        assert!(ops::scalar_nth2_dot_reduce(
+            &matrix,
+            2,
+            0,
+            1,
+            0,
+            1,
+            0.0_f64.to_bits() as i64,
+            &mut result,
+        ));
+        assert_eq!(f64::from_bits(result as u64), 42.0);
+
+        assert!(ops::scalar_nth2_dot_reduce(
+            &matrix,
+            2,
+            1,
+            -1,
+            0,
+            0,
+            1.0_f64.to_bits() as i64,
+            &mut result,
+        ));
+        assert_eq!(f64::from_bits(result as u64), 35.0);
+
+        let columns = [0, 0, 1, 1, 0, 1];
+        let init_bits = [
+            1.0_f64.to_bits() as i64,
+            2.0_f64.to_bits() as i64,
+            3.0_f64.to_bits() as i64,
+        ];
+        let mut results = [0_i64; 3];
+        assert!(ops::scalar_nth2_dot3_reduce(
+            &matrix,
+            2,
+            0,
+            1,
+            &columns,
+            &init_bits,
+            &mut results,
+        ));
+        assert_eq!(
+            results.map(|bits| f64::from_bits(bits as u64)),
+            [35.0, 54.0, 45.0]
+        );
+
+        let before = result;
+        assert!(!ops::scalar_nth2_dot_reduce(
+            &matrix,
+            2,
+            0,
+            1,
+            0,
+            2,
+            0.0_f64.to_bits() as i64,
+            &mut result,
+        ));
+        assert_eq!(result, before);
+
+        let generic_row = Value::Vector(clj_value::Vector::from_vec(vec![
+            Value::Double(3.0),
+            Value::Double(4.0),
+            Value::Bool(false),
+        ]));
+        let generic_matrix = Value::Vector(clj_value::Vector::from_vec(vec![
+            generic_row.clone(),
+            generic_row,
+        ]));
+        assert!(!ops::scalar_nth2_dot_reduce(
+            &generic_matrix,
+            2,
+            0,
+            1,
+            0,
+            1,
+            0.0_f64.to_bits() as i64,
+            &mut result,
+        ));
+
+        let integer_cell = Value::Vector(clj_value::Vector::from_vec(vec![
+            Value::Vector(clj_value::Vector::from_doubles(vec![3.0, 4.0])),
+            Value::Vector(clj_value::Vector::from_vec(vec![
+                Value::Int(5),
+                Value::Double(6.0),
+            ])),
+        ]));
+        assert!(!ops::scalar_nth2_dot_reduce(
+            &integer_cell,
+            2,
+            0,
+            1,
+            0,
+            1,
+            0.0_f64.to_bits() as i64,
+            &mut result,
+        ));
+        assert_eq!(result, before);
+        let before = results;
+        assert!(!ops::scalar_nth2_dot3_reduce(
+            &generic_matrix,
+            2,
+            0,
+            1,
+            &columns,
+            &init_bits,
+            &mut results,
+        ));
+        assert_eq!(results, before);
+
+        let trie_matrix =
+            Value::Vector((0..1100).fold(clj_value::Vector::new_sync(), |rows, row| {
+                rows.push_back(Value::Vector(clj_value::Vector::from_doubles(vec![
+                    row as f64, 1.0,
+                ])))
+            }));
+        assert!(ops::scalar_nth2_dot_reduce(
+            &trie_matrix,
+            2,
+            1098,
+            1,
+            0,
+            1,
+            0.0_f64.to_bits() as i64,
+            &mut result,
+        ));
+        assert_eq!(f64::from_bits(result as u64), 2197.0);
+        let before = results;
+        assert!(!ops::scalar_nth2_dot3_reduce(
+            &trie_matrix,
+            2,
+            1098,
+            1,
+            &columns,
+            &init_bits,
+            &mut results,
+        ));
+        assert_eq!(results, before);
+    }
+
+    #[test]
     fn scalar_nth_and_transient_paths() {
         let mut k = 99;
         let mut v = -1;
@@ -1456,6 +1769,31 @@ mod tests {
         assert!(ops::scalar_nth2(&nested, 1, 3, &mut k, &mut v, true));
         assert_eq!((k, v), (3, 1.5_f64.to_bits() as i64));
         assert!(!ops::scalar_nth2(&nested, 1, 3, &mut k, &mut v, false));
+        let packed_doubles = Value::Vector(clj_value::Vector::from_vec(vec![Value::Vector(
+            clj_value::Vector::from_doubles(vec![1.25, 2.5]),
+        )]));
+        assert!(ops::scalar_nth2(
+            &packed_doubles,
+            0,
+            1,
+            &mut k,
+            &mut v,
+            true
+        ));
+        assert_eq!((k, v), (3, 2.5_f64.to_bits() as i64));
+        assert!(!ops::scalar_nth2(
+            &packed_doubles,
+            0,
+            1,
+            &mut k,
+            &mut v,
+            false
+        ));
+        let wide_doubles = Value::Vector(clj_value::Vector::from_vec(vec![Value::Vector(
+            clj_value::Vector::from_doubles((0..40).map(f64::from).collect()),
+        )]));
+        assert!(ops::scalar_nth2(&wide_doubles, 0, 39, &mut k, &mut v, true));
+        assert_eq!((k, v), (3, 39.0_f64.to_bits() as i64));
         assert!(!ops::scalar_nth2(&nested, 0, 5, &mut k, &mut v, false));
         assert!(!ops::scalar_nth2(&nested, 2, 0, &mut k, &mut v, false));
         assert!(!ops::scalar_nth2(&nested, -1, 0, &mut k, &mut v, false));

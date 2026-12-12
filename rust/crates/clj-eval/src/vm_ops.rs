@@ -2271,6 +2271,18 @@ pub(crate) fn apply_assoc_in2(args: &mut [Value]) -> Option<Value> {
     }
 }
 
+/// Owned fast path for two adjacent 2-key `assoc-in` calls to the same
+/// matrix row, represented as `[coll, row, col1, v1, col2, v2]`.
+pub(crate) fn apply_assoc_in2_pair(args: &mut [Value]) -> Option<Value> {
+    let [coll, row, col1, v1, col2, v2] = args else {
+        return None;
+    };
+    if crate::vm_intrinsics::assoc_matrix_pair(coll, row, col1, v1, col2, v2) {
+        return Some(take(coll));
+    }
+    None
+}
+
 /// Owned fast path for 2-key `(update-in coll [k1 k2] inc/dec)` lowered as
 /// 4 args `[coll, k1, k2, f]`.
 pub(crate) fn apply_update_in2(args: &mut [Value]) -> Option<Value> {
@@ -4374,7 +4386,10 @@ mod apply_tests {
 
     #[test]
     fn owned_update_in2_and_swap_in_place_271() {
-        use super::{apply_assoc_in2, apply_update_in2, apply_update3, try_swap_in_place};
+        use super::{
+            apply_assoc_in2, apply_assoc_in2_pair, apply_update_in2, apply_update3,
+            try_swap_in_place,
+        };
         use crate::native_abi::{
             TAKE_ARGS, apply_own, own_op, repack_own_args, single_take_arg_bit, take_arg_mask,
         };
@@ -4509,6 +4524,40 @@ mod apply_tests {
             apply_update_in2(&mut [Value::Nil, ka.clone(), kb.clone(), inc_fn.clone()]),
             None
         );
+        let mut pair_args = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0, 3.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Double(8.0),
+            Value::Int(2),
+            Value::Double(9.0),
+        ];
+        assert_eq!(
+            apply_assoc_in2_pair(&mut pair_args),
+            Some(Value::Vector(Vector::from_vec(vec![Value::Vector(
+                Vector::from_doubles(vec![8.0, 2.0, 9.0]),
+            )])))
+        );
+        assert_eq!(pair_args[0], Value::Nil);
+        assert_eq!(
+            (pair_args[3].clone(), pair_args[5].clone()),
+            (Value::Nil, Value::Nil)
+        );
+        let mut pair_miss = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Double(8.0),
+            Value::Int(2),
+            Value::Double(9.0),
+        ];
+        let pair_miss_before = pair_miss.clone();
+        assert_eq!(apply_assoc_in2_pair(&mut pair_miss), None);
+        assert_eq!(pair_miss, pair_miss_before);
 
         // Outer vector in try_step_in2
         let mut owned = [
