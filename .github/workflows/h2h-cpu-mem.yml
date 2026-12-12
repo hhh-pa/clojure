@@ -63,9 +63,12 @@
 # While #271 is open, aot-ocaml is waived by default; uncheck
 # waive_ocaml on "Run workflow" to opt into strict comparison.
 #
-# Session recipe: the flags below encode the workstation h2h sweep
-# (PR225 test plan): --repeat 3 --no-alloc --no-perf --jobs 3, GNU
-# time as the cpu/maxrss signal, CPython 3.11 for the baseline legs.
+# Session recipe: interpreter/baseline legs use --repeat 3;
+# --no-alloc --no-perf --jobs 3, GNU time as the cpu/maxrss signal,
+# CPython 3.11 for the baseline legs. AOT legs use 5 runtime repeats
+# and 7 Pin repeats: randomized workloads (notably quick_sort) vary
+# substantially between process seeds, and two Pin samples can make
+# the strict 16% gate hinge on one unusually costly pivot sequence.
 #
 # Suite revisions pin to master SHAs (env defaults below); dispatch
 # inputs override either pin for bisection, mirroring the
@@ -820,12 +823,12 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 3 --timeout 300 \
             --runtime aot-from \
             --build-template "$GITHUB_WORKSPACE/aot-from-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-from-build-cache" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
-            --pin-repeat 2 --pin-timeout 1500 \
+            --pin-repeat 7 --pin-timeout 1500 \
             --shard ${{ matrix.shard }}/32 \
             --output "h2h-recipes-aot-from-shard-${{ matrix.shard }}.json" \
             --summary-file "$GITHUB_STEP_SUMMARY"
@@ -843,12 +846,12 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 3 --timeout 300 \
             --runtime aot-to \
             --build-template "$GITHUB_WORKSPACE/aot-to-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-to-build-cache" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
-            --pin-repeat 2 --pin-timeout 1500 \
+            --pin-repeat 7 --pin-timeout 1500 \
             --shard ${{ matrix.shard }}/32 \
             --output "h2h-recipes-aot-to-shard-${{ matrix.shard }}.json" \
             --summary-file "$GITHUB_STEP_SUMMARY"

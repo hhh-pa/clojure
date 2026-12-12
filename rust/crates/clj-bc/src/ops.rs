@@ -233,6 +233,26 @@ fn write_val_ref<O: OutSlot>(out: &mut O, vr: ValueRef<'_>) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PairScalar {
+    Int(i64),
+    Double(f64),
+    Char(char),
+}
+
+#[inline]
+fn pair_scalar(vr: ValueRef<'_>) -> Option<PairScalar> {
+    match vr {
+        ValueRef::Int(n) => Some(PairScalar::Int(n)),
+        ValueRef::Double(d) => Some(PairScalar::Double(d)),
+        ValueRef::Char(c) => Some(PairScalar::Char(c)),
+        ValueRef::Ref(Value::Int(n)) => Some(PairScalar::Int(*n)),
+        ValueRef::Ref(Value::Double(d)) => Some(PairScalar::Double(*d)),
+        ValueRef::Ref(Value::Char(c)) => Some(PairScalar::Char(*c)),
+        _ => None,
+    }
+}
+
 #[inline]
 fn subvec_val_ref(
     backing: &clj_value::Vector,
@@ -791,6 +811,70 @@ pub(crate) fn get_in2_flat<O: OutSlot>(out: &mut O, m: &Value, k1: &Value, k2: &
     }
 }
 
+/// Two scalar `(get-in m [row column])` reads from the same flat matrix
+/// row. `false` leaves both outputs untouched so compiled code can run
+/// the original reads in order.
+#[inline(always)]
+pub(crate) fn get_in2_pair_flat<O: OutSlot>(
+    out1: &mut O,
+    out2: &mut O,
+    m: &Value,
+    row_idx: &Value,
+    col1: &Value,
+    col2: &Value,
+) -> bool {
+    let (Value::Vector(outer), Value::Int(i), Value::Int(j), Value::Int(k)) =
+        (m, row_idx, col1, col2)
+    else {
+        return false;
+    };
+    let (Ok(i), Ok(j), Ok(k)) = (
+        usize::try_from(*i),
+        usize::try_from(*j),
+        usize::try_from(*k),
+    ) else {
+        return false;
+    };
+    let row = if let Some(ValueRef::Ref(Value::Vector(row))) = outer.flat_val_ref(i) {
+        row
+    } else {
+        return false;
+    };
+    if let Some(values) = row.as_flat_doubles() {
+        let (Some(first), Some(second)) = (values.get(j), values.get(k)) else {
+            return false;
+        };
+        out1.write_value(Value::Double(*first));
+        out2.write_value(Value::Double(*second));
+        return true;
+    }
+    if let Some(values) = row.as_flat_ints() {
+        let (Some(first), Some(second)) = (values.get(j), values.get(k)) else {
+            return false;
+        };
+        out1.write_value(Value::Int(*first));
+        out2.write_value(Value::Int(*second));
+        return true;
+    }
+    let (Some(first), Some(second)) = (row.flat_val_ref(j), row.flat_val_ref(k)) else {
+        return false;
+    };
+    let (Some(first), Some(second)) = (pair_scalar(first), pair_scalar(second)) else {
+        return false;
+    };
+    match first {
+        PairScalar::Int(n) => out1.write_value(Value::Int(n)),
+        PairScalar::Double(d) => out1.write_value(Value::Double(d)),
+        PairScalar::Char(c) => out1.write_value(Value::Char(c)),
+    }
+    match second {
+        PairScalar::Int(n) => out2.write_value(Value::Int(n)),
+        PairScalar::Double(d) => out2.write_value(Value::Double(d)),
+        PairScalar::Char(c) => out2.write_value(Value::Char(c)),
+    }
+    true
+}
+
 #[cold]
 #[inline(never)]
 fn nth_subvec<O: OutSlot>(
@@ -1166,6 +1250,59 @@ fn vec_or_subvec_ref(coll: &Value, idx: usize) -> Option<ValueRef<'_>> {
     }
 }
 
+/// Flat packed numeric row lookup for nested vectors. The general
+/// [`scalar_nth2`] path also covers tries, subvectors and generic rows;
+/// this avoids its `ValueRef` dispatch for the common flat matrix case.
+#[inline]
+fn scalar_flat_nth2(coll: &Value, row: usize, column: usize, allow_fp: bool) -> Option<(u8, i64)> {
+    let Value::Vector(rows) = coll else {
+        return None;
+    };
+    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
+        return None;
+    };
+    if let Some(value) = values.as_flat_ints().and_then(|values| values.get(column)) {
+        return Some((0, *value));
+    }
+    if allow_fp
+        && let Some(value) = values
+            .as_flat_doubles()
+            .and_then(|values| values.get(column))
+    {
+        return Some((3, value.to_bits() as i64));
+    }
+    None
+}
+
+#[inline]
+fn scalar_flat_nth2_pair(
+    coll: &Value,
+    row: usize,
+    column1: usize,
+    column2: usize,
+    allow_fp: bool,
+) -> Option<((u8, i64), (u8, i64))> {
+    let Value::Vector(rows) = coll else {
+        return None;
+    };
+    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
+        return None;
+    };
+    if let Some(values) = values.as_flat_ints() {
+        let (Some(&first), Some(&second)) = (values.get(column1), values.get(column2)) else {
+            return None;
+        };
+        return Some(((0, first), (0, second)));
+    }
+    if allow_fp && let Some(values) = values.as_flat_doubles() {
+        let (Some(&first), Some(&second)) = (values.get(column1), values.get(column2)) else {
+            return None;
+        };
+        return Some(((3, first.to_bits() as i64), (3, second.to_bits() as i64)));
+    }
+    None
+}
+
 /// Unboxed two-level vector lookup at indexes shared by `nth` and `get-in`.
 #[inline]
 pub(crate) fn scalar_nth2(
@@ -1182,6 +1319,11 @@ pub(crate) fn scalar_nth2(
     let Ok(j) = i32::try_from(item).and_then(usize::try_from) else {
         return false;
     };
+    if let Some((k, val)) = scalar_flat_nth2(coll, i, j, allow_fp) {
+        *k_out = k;
+        *v_out = val;
+        return true;
+    }
     let Some(ValueRef::Ref(inner)) = vec_or_subvec_ref(coll, i) else {
         return false;
     };
@@ -1191,6 +1333,264 @@ pub(crate) fn scalar_nth2(
     };
     *k_out = k;
     *v_out = val;
+    true
+}
+
+/// Run a scalar `reduce` of `acc + matrix[row][column1] *
+/// matrix[row][column2]` over a range, when every accessed cell is a
+/// packed double. A miss leaves `out` unchanged so the caller can retry
+/// with the general scalar or boxed path.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn scalar_nth2_dot_reduce(
+    coll: &Value,
+    n: i64,
+    start: i64,
+    step: i64,
+    column1: i64,
+    column2: i64,
+    init_bits: i64,
+    out: &mut i64,
+) -> bool {
+    let (Ok(column1), Ok(column2)) = (
+        i32::try_from(column1).and_then(usize::try_from),
+        i32::try_from(column2).and_then(usize::try_from),
+    ) else {
+        return false;
+    };
+    if n < 0 {
+        return false;
+    }
+
+    let init = f64::from_bits(init_bits as u64);
+    if n == 0 {
+        *out = init.to_bits() as i64;
+        return true;
+    }
+
+    let Some(last_row) = n
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(step))
+        .and_then(|offset| start.checked_add(offset))
+    else {
+        return false;
+    };
+    let (Ok(_start_row), Ok(_last_row)) = (
+        i32::try_from(start).and_then(usize::try_from),
+        i32::try_from(last_row).and_then(usize::try_from),
+    ) else {
+        return false;
+    };
+
+    let Value::Vector(rows) = coll else {
+        return false;
+    };
+    let mut acc = init;
+    let mut row = start;
+    for i in 0..n {
+        let row_index = row as usize;
+        let pair = if column1 == column2 {
+            scalar_flat_double_nth2(rows, row_index, column1).map(|a| (a, a))
+        } else {
+            scalar_flat_double_nth2_pair(rows, row_index, column1, column2)
+        };
+        let Some((a, b)) = pair else {
+            return false;
+        };
+        acc += a * b;
+        if i + 1 < n {
+            // Both range endpoints were checked above, so every intermediate
+            // row is representable and the step cannot overflow here.
+            row += step;
+        }
+    }
+    *out = acc.to_bits() as i64;
+    true
+}
+
+/// Run three scalar dot reductions over the same flat matrix/range in one row
+/// traversal. This is used only when AOT proves the reductions are adjacent
+/// and pure; a miss leaves all outputs unchanged for sequential fallback.
+#[inline]
+pub(crate) fn scalar_nth2_dot3_reduce(
+    coll: &Value,
+    n: i64,
+    start: i64,
+    step: i64,
+    columns: &[i64; 6],
+    init_bits: &[i64; 3],
+    out: &mut [i64; 3],
+) -> bool {
+    let mut cols = [0_usize; 6];
+    for (dst, &column) in cols.iter_mut().zip(columns) {
+        let Ok(column) = i32::try_from(column).and_then(usize::try_from) else {
+            return false;
+        };
+        *dst = column;
+    }
+    if n < 0 {
+        return false;
+    }
+
+    let mut acc = init_bits.map(|bits| f64::from_bits(bits as u64));
+    if n == 0 {
+        *out = acc.map(|value| value.to_bits() as i64);
+        return true;
+    }
+
+    let Some(last_row) = n
+        .checked_sub(1)
+        .and_then(|last| last.checked_mul(step))
+        .and_then(|offset| start.checked_add(offset))
+    else {
+        return false;
+    };
+    if i32::try_from(start).and_then(usize::try_from).is_err()
+        || i32::try_from(last_row).and_then(usize::try_from).is_err()
+    {
+        return false;
+    }
+
+    let Value::Vector(rows) = coll else {
+        return false;
+    };
+    let Some(rows) = rows.as_flat_values() else {
+        return false;
+    };
+    if start == 0 && step == 1 && usize::try_from(n).ok() == Some(rows.len()) {
+        if cols[0] == cols[1] && cols[2] == cols[3] && cols[4] == cols[0] && cols[5] == cols[2] {
+            for value in rows {
+                let Value::Vector(values) = value else {
+                    return false;
+                };
+                let Some(values) = values.as_flat_doubles() else {
+                    return false;
+                };
+                let (Some(&a), Some(&b)) = (values.get(cols[0]), values.get(cols[2])) else {
+                    return false;
+                };
+                acc[0] += a * a;
+                acc[1] += b * b;
+                acc[2] += a * b;
+            }
+        } else {
+            for value in rows {
+                let Value::Vector(values) = value else {
+                    return false;
+                };
+                let Some(values) = values.as_flat_doubles() else {
+                    return false;
+                };
+                let (Some(&a1), Some(&a2), Some(&b1), Some(&b2), Some(&c1), Some(&c2)) = (
+                    values.get(cols[0]),
+                    values.get(cols[1]),
+                    values.get(cols[2]),
+                    values.get(cols[3]),
+                    values.get(cols[4]),
+                    values.get(cols[5]),
+                ) else {
+                    return false;
+                };
+                acc[0] += a1 * a2;
+                acc[1] += b1 * b2;
+                acc[2] += c1 * c2;
+            }
+        }
+        *out = acc.map(|value| value.to_bits() as i64);
+        return true;
+    }
+
+    let mut row = start;
+    for i in 0..n {
+        let Some(Value::Vector(values)) = rows.get(row as usize) else {
+            return false;
+        };
+        let Some(values) = values.as_flat_doubles() else {
+            return false;
+        };
+        let (Some(&a1), Some(&a2), Some(&b1), Some(&b2), Some(&c1), Some(&c2)) = (
+            values.get(cols[0]),
+            values.get(cols[1]),
+            values.get(cols[2]),
+            values.get(cols[3]),
+            values.get(cols[4]),
+            values.get(cols[5]),
+        ) else {
+            return false;
+        };
+        acc[0] += a1 * a2;
+        acc[1] += b1 * b2;
+        acc[2] += c1 * c2;
+        if i + 1 < n {
+            row += step;
+        }
+    }
+    *out = acc.map(|value| value.to_bits() as i64);
+    true
+}
+
+#[inline(always)]
+fn scalar_flat_double_nth2(rows: &clj_value::Vector, row: usize, column: usize) -> Option<f64> {
+    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
+        return None;
+    };
+    values.as_flat_doubles()?.get(column).copied()
+}
+
+#[inline(always)]
+fn scalar_flat_double_nth2_pair(
+    rows: &clj_value::Vector,
+    row: usize,
+    column1: usize,
+    column2: usize,
+) -> Option<(f64, f64)> {
+    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
+        return None;
+    };
+    let doubles = values.as_flat_doubles()?;
+    Some((*doubles.get(column1)?, *doubles.get(column2)?))
+}
+
+/// Read two scalar columns from the same matrix row. Flat numeric rows
+/// share one lookup; other supported layouts use ordered scalar reads.
+/// On a miss, outputs remain unchanged for scalar-loop deopt.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn scalar_nth2_pair(
+    coll: &Value,
+    row: i64,
+    column1: i64,
+    column2: i64,
+    k1_out: &mut u8,
+    v1_out: &mut i64,
+    k2_out: &mut u8,
+    v2_out: &mut i64,
+    allow_fp: bool,
+) -> bool {
+    let (Ok(row), Ok(column1), Ok(column2)) = (
+        i32::try_from(row).and_then(usize::try_from),
+        i32::try_from(column1).and_then(usize::try_from),
+        i32::try_from(column2).and_then(usize::try_from),
+    ) else {
+        return false;
+    };
+    let (k1, v1, k2, v2) = if let Some(((k1, v1), (k2, v2))) =
+        scalar_flat_nth2_pair(coll, row, column1, column2, allow_fp)
+    {
+        (k1, v1, k2, v2)
+    } else {
+        let (mut k1, mut v1, mut k2, mut v2) = (0, 0, 0, 0);
+        if !scalar_nth2(coll, row as i64, column1 as i64, &mut k1, &mut v1, allow_fp)
+            || !scalar_nth2(coll, row as i64, column2 as i64, &mut k2, &mut v2, allow_fp)
+        {
+            return false;
+        }
+        (k1, v1, k2, v2)
+    };
+    *k1_out = k1;
+    *v1_out = v1;
+    *k2_out = k2;
+    *v2_out = v2;
     true
 }
 

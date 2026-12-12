@@ -167,10 +167,12 @@ fn front_end_inner(eval: &mut Evaluator, text: &str) -> Result<FrontEnd, SourceE
 
 /// The traversals whose fn argument the native compiler can run inline,
 /// with the arg count that fn takes (`None`: decided by the call's
-/// shape) — `reduce` folds two, `map`/`mapv` over two colls take two.
+/// shape) — `reduce`, `map-indexed`, and `map`/`mapv` over two colls take
+/// two.
 fn eta_params(name: &str, nargs: usize) -> Option<usize> {
     match (name, nargs) {
         ("reduce", 2 | 3) => Some(2),
+        ("map-indexed", 2) => Some(2),
         ("map" | "mapv", 3) => Some(2),
         ("map" | "mapv" | "filter" | "filterv" | "some" | "every?", 2) => Some(1),
         _ => None,
@@ -692,6 +694,7 @@ mod tests {
         let front = front_end(
             &mut eval,
             "(def v [1 2]) (mapv inc v) (reduce + v) (reduce max 0 v) (map + v v)
+             (map-indexed vector v)
              (filterv odd? v) (some nil? v) (every? pos? v) (mapv str v) (mapv not v)
              (mapv vector v) (mapv hash-map v v) (mapv = v v) (mapv identity v) (map v v)
              (mapv inst? v) (mapv clojure.string/blank? v) (reduce v)",
@@ -716,7 +719,8 @@ mod tests {
                 "odd?/1",
                 "pos?/1",
                 "str/1",
-                "vector/1"
+                "vector/1",
+                "vector/2"
             ]
         );
     }

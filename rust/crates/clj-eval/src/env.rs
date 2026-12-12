@@ -88,11 +88,8 @@ pub struct Namespace {
     ids: FxHashMap<Symbol, u64>,
     aliases: FxHashMap<String, (String, u64)>,
     refers: Arc<ReferTable>,
-    /// Shared copy-on-write, initialized lazily: every namespace starts
-    /// from the same default imports (see `classemu::default_import_map`),
-    /// deferred until imports are inspected or mutated so minimal AOT
-    /// startup skips instantiating default class descriptors.
-    imports: OnceLock<Arc<FxHashMap<String, Arc<ClassVal>>>>,
+    /// Explicit imports over the JVM defaults, shared copy-on-write.
+    imports: Arc<Imports>,
     /// This namespace's publics as a refer table, built on demand and
     /// dropped by every intern, unmap, and var state write (privacy
     /// is var meta).
@@ -116,18 +113,84 @@ pub struct ReaderMaps {
     pub class_map: Arc<HashMap<String, String>>,
 }
 
+/// A namespace's imports (S16 `import`, #74 default imports): the JVM
+/// defaults (`RT.DEFAULT_IMPORTS`, flat like upstream: an explicit
+/// import conflicts with a same-named default exactly as with another
+/// explicit one) less the ones unmapped here, plus explicit imports.
+/// The defaults stay in the static table and build each class on first
+/// use (#271), so neither creating a namespace nor importing into it
+/// copies or instantiates them.
+#[derive(Clone, Debug, Default)]
+struct Imports {
+    /// Explicit imports by simple name; an entry shadows a default of
+    /// the same name.
+    added: FxHashMap<String, Arc<ClassVal>>,
+    /// Bit `i`: default import `i` (`classemu::default_import_at`) is
+    /// unmapped here.
+    dropped: u128,
+}
+
+impl Imports {
+    /// Whether the table is still exactly the defaults.
+    fn is_pristine(&self) -> bool {
+        self.added.is_empty() && self.dropped == 0
+    }
+
+    /// The visible default import in `slot`, if not unmapped here.
+    fn default_at(&self, slot: usize) -> Option<(&'static str, &'static Arc<ClassVal>)> {
+        (self.dropped & (1 << slot) == 0).then(|| crate::classemu::default_import_at(slot))
+    }
+
+    /// The import mapped to `simple`, if any.
+    fn get(&self, simple: &str) -> Option<&Arc<ClassVal>> {
+        if let Some(class) = self.added.get(simple) {
+            return Some(class);
+        }
+        let slot = crate::classemu::default_import_slot(simple)?;
+        self.default_at(slot).map(|(_, class)| class)
+    }
+
+    /// Every mapping: explicit imports, then the visible defaults they
+    /// do not shadow.
+    fn iter(&self) -> impl Iterator<Item = (&str, &Arc<ClassVal>)> + '_ {
+        let added = self
+            .added
+            .iter()
+            .map(|(simple, class)| (simple.as_str(), class));
+        let defaults = (0..crate::classemu::DEFAULT_IMPORT_COUNT)
+            .filter_map(|slot| self.default_at(slot))
+            .filter(|(simple, _)| !self.added.contains_key(*simple))
+            .map(|(simple, class)| -> (&str, &Arc<ClassVal>) { (simple, class) });
+        added.chain(defaults)
+    }
+}
+
+/// The imports of a namespace that has not changed them: one shared
+/// table, so creating a namespace allocates none.
+fn pristine_imports() -> Arc<Imports> {
+    static PRISTINE: std::sync::LazyLock<Arc<Imports>> = std::sync::LazyLock::new(Arc::default);
+    Arc::clone(&PRISTINE)
+}
+
 /// The reader's class map over the default imports (shared by every
-/// namespace still holding them).
+/// namespace still holding them; built from the names alone).
 fn default_class_map() -> Arc<HashMap<String, String>> {
     static MAP: std::sync::LazyLock<Arc<HashMap<String, String>>> =
-        std::sync::LazyLock::new(|| Arc::new(class_map_of(&crate::classemu::default_import_map())));
+        std::sync::LazyLock::new(|| {
+            let names = crate::classemu::default_import_names();
+            Arc::new(
+                names
+                    .map(|(simple, fqn)| (simple.to_owned(), fqn.to_owned()))
+                    .collect(),
+            )
+        });
     Arc::clone(&MAP)
 }
 
-fn class_map_of(imports: &FxHashMap<String, Arc<ClassVal>>) -> HashMap<String, String> {
+fn class_map_of(imports: &Imports) -> HashMap<String, String> {
     imports
         .iter()
-        .map(|(simple, class)| (simple.clone(), class.name().to_owned()))
+        .map(|(simple, class)| (simple.to_owned(), class.name().to_owned()))
         .collect()
 }
 
@@ -146,7 +209,7 @@ impl Namespace {
             ids: FxHashMap::default(),
             aliases: FxHashMap::default(),
             refers: Arc::default(),
-            imports: OnceLock::new(),
+            imports: pristine_imports(),
             publics_table: None,
             meta: None,
             handle: Arc::new(NsHandle {
@@ -157,31 +220,19 @@ impl Namespace {
         }
     }
 
-    fn imports_map(&self) -> &Arc<FxHashMap<String, Arc<ClassVal>>> {
-        self.imports
-            .get_or_init(crate::classemu::default_import_map)
-    }
-
-    fn imports_mut(&mut self) -> &mut Arc<FxHashMap<String, Arc<ClassVal>>> {
-        let _ = self.imports_map();
-        self.imports.get_mut().expect("imports initialized")
-    }
-
     /// [`ReaderMaps`] for this namespace (cached until a mapping
     /// changes).
     pub fn reader_maps(&mut self) -> ReaderMaps {
         if let Some(m) = &self.reader_maps {
             return m.clone();
         }
-        let defaults = crate::classemu::default_import_map();
-        let imports = self.imports_map();
         let maps = ReaderMaps {
             aliases: Arc::new(self.alias_map()),
             refers: self.refers.clone(),
-            class_map: if Arc::ptr_eq(imports, &defaults) {
+            class_map: if self.imports.is_pristine() {
                 default_class_map()
             } else {
-                Arc::new(class_map_of(imports))
+                Arc::new(class_map_of(&self.imports))
             },
         };
         self.reader_maps = Some(maps.clone());
@@ -339,10 +390,7 @@ impl Namespace {
         let fresh = self.ids.is_empty()
             && self.refers.is_empty()
             && !publics.shadows_default_import
-            && self
-                .imports
-                .get()
-                .is_none_or(|m| Arc::ptr_eq(m, &crate::classemu::default_import_map()));
+            && self.imports.is_pristine();
         if fresh {
             self.refers = if exclude.is_empty() {
                 Arc::clone(&publics.table)
@@ -384,32 +432,37 @@ impl Namespace {
 
     /// Install an import: simple name → class (S16 `import`).
     pub fn import_class(&mut self, simple: &str, class: Arc<ClassVal>) {
-        Arc::make_mut(self.imports_mut()).insert(simple.to_owned(), class);
+        Arc::make_mut(&mut self.imports)
+            .added
+            .insert(simple.to_owned(), class);
         self.reader_maps = None;
     }
 
     /// Drop the import of a simple name (`true` when there was one),
     /// copying the shared table only then.
     fn drop_import(&mut self, name: &str) -> bool {
-        if let Some(m) = self.imports.get() {
-            if !m.contains_key(name) {
-                return false;
-            }
-        } else if !crate::classemu::is_default_import(name) {
+        let slot = crate::classemu::default_import_slot(name);
+        let default = slot.and_then(|slot| self.imports.default_at(slot));
+        if default.is_none() && !self.imports.added.contains_key(name) {
             return false;
         }
-        Arc::make_mut(self.imports_mut()).remove(name).is_some()
+        let imports = Arc::make_mut(&mut self.imports);
+        imports.added.remove(name);
+        if let Some(slot) = slot {
+            imports.dropped |= 1 << slot;
+        }
+        true
     }
 
     /// The import for a simple name, if any.
     #[must_use]
     pub fn get_import(&self, simple: &str) -> Option<Arc<ClassVal>> {
-        self.imports_map().get(simple).cloned()
+        self.imports.get(simple).cloned()
     }
 
     /// Import mappings: simple name to class.
     pub fn imports(&self) -> impl Iterator<Item = (&str, &Arc<ClassVal>)> + '_ {
-        self.imports_map().iter().map(|(n, c)| (n.as_str(), c))
+        self.imports.iter()
     }
 
     /// Interned mappings: qualified symbol to var id.
@@ -581,9 +634,9 @@ impl NamespaceRegistry {
                 table.insert(Arc::clone(sym.name_arc()), (sym.clone(), id));
             }
         }
-        let defaults = crate::classemu::default_import_map();
         let publics = PublicsTable {
-            shadows_default_import: defaults.keys().any(|k| table.contains_key(k.as_str())),
+            shadows_default_import: crate::classemu::default_import_names()
+                .any(|(simple, _)| table.contains_key(simple)),
             table: Arc::new(table),
         };
         ns.publics_table = Some(publics.clone());
@@ -2614,12 +2667,36 @@ mod tests {
         let id = reg.intern_def_target(&sym(Some("brand.new.ns"), "v"));
         assert!(reg.ns_id("brand.new.ns").is_some());
         assert_eq!(reg.lookup(&sym(Some("brand.new.ns"), "v")), Some(id));
-        // Lazy `imports`: lowercase interns skip `default_import_map`; dropping a
-        // default import (`String`) materializes it, then initialized misses stay cheap.
+        // Imports over the static defaults (#271): lowercase names never
+        // reach the default index; dropping a default (`String`) hides it,
+        // and a later import of the name maps it again.
         let mut ns = Namespace::new("lazy.imports", 1);
+        assert!(ns.imports.is_pristine());
+        let pristine = ns.reader_maps().class_map;
+        assert_eq!(pristine.len(), crate::classemu::DEFAULT_IMPORT_COUNT);
+        assert_eq!(pristine["Thread$State"], "java.lang.Thread$State");
         assert!(!ns.drop_import("lower"));
         assert!(ns.drop_import("String"));
+        assert!(!ns.drop_import("String"));
         assert!(!ns.drop_import("Missing"));
+        assert!(ns.get_import("String").is_none());
         assert!(ns.imports().any(|(n, _)| n == "Long"));
+        assert!(!ns.imports().any(|(n, _)| n == "String"));
+        let string = crate::classemu::default_import_at(
+            crate::classemu::default_import_slot("String").unwrap(),
+        )
+        .1
+        .clone();
+        ns.import_class("String", string);
+        assert_eq!(ns.imports().filter(|(n, _)| *n == "String").count(), 1);
+        let changed = ns.reader_maps().class_map;
+        assert_eq!(changed.len(), crate::classemu::DEFAULT_IMPORT_COUNT);
+        assert_eq!(changed["String"], "java.lang.String");
+        assert!(ns.drop_import("String"));
+        assert!(ns.get_import("String").is_none());
+        assert_eq!(
+            ns.imports().count(),
+            crate::classemu::DEFAULT_IMPORT_COUNT - 1
+        );
     }
 }

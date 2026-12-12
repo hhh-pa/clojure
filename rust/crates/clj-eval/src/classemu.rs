@@ -2165,7 +2165,9 @@ const STATIC_LATTICE: &[StaticRow] = &[
 ];
 
 /// A per-static-row memo (classes, supertype sets), by row name.
-type StaticCache<T> = std::collections::HashMap<&'static str, T>;
+/// Fx-hashed like [`static_row`]'s index: SipHash cost a program's
+/// first class lookups tens of thousands of instructions (#271).
+type StaticCache<T> = crate::env::FxHashMap<&'static str, T>;
 
 /// A static lattice row by binary name. Indexed once (#226): every
 /// `class`/`instance?` looks rows up — the value's class and each
@@ -2328,42 +2330,69 @@ const DEFAULT_IMPORTS: &[&str] = &[
     "clojure.lang.ExceptionInfo",
 ];
 
-/// Whether `simple` is one of [`DEFAULT_IMPORTS`]'s unqualified names (pure
-/// string check so `drop_import` on lowercase var names avoids materializing
-/// [`default_import_map`]).
-pub(crate) fn is_default_import(simple: &str) -> bool {
-    simple
+/// How many default imports there are: a namespace marks the ones it
+/// unmaps in a bit set of this width (`env::Imports`).
+pub(crate) const DEFAULT_IMPORT_COUNT: usize = DEFAULT_IMPORTS.len();
+const _: () = assert!(
+    DEFAULT_IMPORT_COUNT <= 128,
+    "env::Imports keeps a u128 of them"
+);
+
+/// A binary class name's simple name (`java.lang.Thread$State` →
+/// `Thread$State`, as `import` maps it).
+fn simple_name(fqn: &'static str) -> &'static str {
+    fqn.rsplit('.').next().unwrap_or(fqn)
+}
+
+/// The default imports as `(simple name, binary name)` pairs, in
+/// [`DEFAULT_IMPORTS`] order: the reader's class map and the
+/// shadowing check read the names without building any class.
+pub(crate) fn default_import_names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    DEFAULT_IMPORTS.iter().map(|fqn| (simple_name(fqn), *fqn))
+}
+
+/// The position in [`DEFAULT_IMPORTS`] of the default import named
+/// `simple`, if it is one. Default imports are capitalized class
+/// names, so a lowercase var name answers without the scan. The scan
+/// builds nothing: an index of the simple names, built on the first
+/// class lookup, split and hashed every entry (about 30K instructions
+/// in each program that names a class), while a scan costs a length
+/// test and a byte compare per entry (#271).
+pub(crate) fn default_import_slot(simple: &str) -> Option<usize> {
+    if !simple
         .as_bytes()
         .first()
         .is_some_and(u8::is_ascii_uppercase)
-        && DEFAULT_IMPORTS.iter().any(|fqn| {
-            // `fqn` ends in `.simple` (a suffix compare, no reverse
-            // split: every uppercase `def` asks, #271).
-            fqn.strip_suffix(simple)
-                .is_some_and(|pkg| pkg.ends_with('.'))
-        })
+        || simple.contains('.')
+    {
+        return None;
+    }
+    DEFAULT_IMPORTS
+        .iter()
+        .position(|fqn| is_simple_name_of(fqn, simple))
 }
 
-/// The default imports as `(simple-name, class)` pairs for
-/// namespace seeding. Every name resolves: a missing row is a
-/// lattice bug and fails loud here rather than seeding a
-/// divergent fallback.
-/// [`default_imports`] as a namespace's starting imports table:
-/// built once per process and shared (namespaces copy it on their
-/// first import change), so namespace creation skips ~170 class
-/// lookups.
-pub(crate) fn default_import_map() -> Arc<crate::env::FxHashMap<String, Arc<ClassVal>>> {
-    static MAP: std::sync::LazyLock<Arc<crate::env::FxHashMap<String, Arc<ClassVal>>>> =
-        std::sync::LazyLock::new(|| Arc::new(default_imports().collect()));
-    Arc::clone(&MAP)
+/// Whether `fqn` ends in `.simple`: its package, then its simple name.
+/// The byte before the suffix is tested first, so most entries fail on
+/// one compare.
+fn is_simple_name_of(fqn: &str, simple: &str) -> bool {
+    let bytes = fqn.as_bytes();
+    bytes.len() > simple.len()
+        && bytes[bytes.len() - simple.len() - 1] == b'.'
+        && fqn.ends_with(simple)
 }
 
-pub(crate) fn default_imports() -> impl Iterator<Item = (String, Arc<ClassVal>)> {
-    DEFAULT_IMPORTS.iter().map(|fqn| {
-        let simple = fqn.rsplit('.').next().unwrap_or(fqn).to_owned();
-        let class = static_class(fqn).expect("default import is tabled");
-        (simple, class)
-    })
+/// Default import `slot`'s simple name and class. Each class is
+/// built on its first use (#271): a namespace no longer materializes
+/// all of them on its first import, which cost a program that
+/// imports one class about 300K instructions. Every name resolves:
+/// a missing row is a lattice bug and fails loud here.
+pub(crate) fn default_import_at(slot: usize) -> (&'static str, &'static Arc<ClassVal>) {
+    static CLASSES: [std::sync::OnceLock<Arc<ClassVal>>; DEFAULT_IMPORT_COUNT] =
+        [const { std::sync::OnceLock::new() }; DEFAULT_IMPORT_COUNT];
+    let fqn = DEFAULT_IMPORTS[slot];
+    let class = CLASSES[slot].get_or_init(|| static_class(fqn).expect("default import is tabled"));
+    (simple_name(fqn), class)
 }
 
 /// A static lattice row as a class value.
@@ -8138,6 +8167,22 @@ pub(crate) fn surface_member_name(meth: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_import_slots_are_found_by_simple_name() {
+        for (slot, (simple, fqn)) in default_import_names().enumerate() {
+            assert_eq!(default_import_slot(simple), Some(slot), "{fqn}");
+        }
+        let string = DEFAULT_IMPORTS
+            .iter()
+            .position(|fqn| *fqn == "java.lang.String");
+        assert!(string.is_some());
+        assert_eq!(default_import_slot("String"), string);
+        assert_eq!(default_import_slot("string"), None);
+        assert_eq!(default_import_slot("Missing"), None);
+        assert_eq!(default_import_slot("lang.String"), None);
+        assert_eq!(default_import_slot(""), None);
+    }
 
     // Fence 4a: kinds with no Clojure surface (upstream has no URI
     // constructor either) — same allocation true, distinct false.

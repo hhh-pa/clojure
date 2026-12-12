@@ -81,6 +81,195 @@ fn next_vector_id() -> u64 {
     VECTOR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+fn next_vector_id_pair() -> (u64, u64) {
+    let first = VECTOR_ID.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+    (first, first.wrapping_add(1))
+}
+
+#[inline]
+fn next_vector_id_range(count: usize) -> u64 {
+    let count = u64::try_from(count).expect("vector length fits in u64");
+    VECTOR_ID.fetch_add(count + 1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Rows of one two-column transform kept in the small stack buffer, which
+/// costs little to clear; a matrix with more rows (up to
+/// `PAIR_LINEAR_STACK_ROWS`) uses the large one, and a larger matrix keeps
+/// its validated rows on the heap instead.
+const PAIR_LINEAR_SMALL_ROWS: usize = 16;
+
+/// Rows of one two-column transform kept in the large stack buffer.
+const PAIR_LINEAR_STACK_ROWS: usize = 64;
+
+/// The two-column transform itself: its columns and their coefficients.
+#[derive(Clone, Copy)]
+struct PairLinearTransform {
+    column1: usize,
+    column2: usize,
+    coefficients: [f64; 4],
+}
+
+/// One matrix row validated for a two-column transform: its identity and
+/// its flat `Double` cells, kept until the write pass.
+struct PairLinearRow<'a> {
+    id: &'a mut u64,
+    cells: &'a mut [f64],
+}
+
+// A kept row is exactly its three words (no discriminant).
+const _: () = assert!(
+    std::mem::size_of::<Option<PairLinearRow<'static>>>() == 3 * std::mem::size_of::<usize>()
+);
+
+/// Validate `value` as a uniquely held row of flat `Double`s with both
+/// columns in bounds, and borrow it for the write pass.
+#[inline(always)]
+fn pair_linear_row(value: &mut Value, transform: PairLinearTransform) -> Option<PairLinearRow<'_>> {
+    let PairLinearTransform {
+        column1, column2, ..
+    } = transform;
+    let Value::Vector(row) = value else {
+        return None;
+    };
+    let row_data = Arc::get_mut(&mut row.0)?;
+    let VectorData { id, inner, .. } = row_data;
+    let VectorInner::Doubles(packed) = inner else {
+        return None;
+    };
+    let cells: &mut [f64] = packed.unique_flat_mut()?;
+    if column1 >= cells.len() || column2 >= cells.len() {
+        return None;
+    }
+    Some(PairLinearRow { id, cells })
+}
+
+/// Apply the transform to one validated row. The two `SUBTRACT_*`
+/// constants carry the row's sign choices, so the body has no branch.
+#[inline(always)]
+fn transform_pair_linear_row<const SUBTRACT_FIRST: bool, const SUBTRACT_SECOND: bool>(
+    row: &mut PairLinearRow<'_>,
+    transform: PairLinearTransform,
+) {
+    let PairLinearTransform {
+        column1,
+        column2,
+        coefficients,
+    } = transform;
+    let first = row.cells[column1];
+    let second = row.cells[column2];
+    let first_x = coefficients[0] * first;
+    let first_y = coefficients[1] * second;
+    let second_x = coefficients[2] * first;
+    let second_y = coefficients[3] * second;
+    row.cells[column1] = if SUBTRACT_FIRST {
+        first_x - first_y
+    } else {
+        first_x + first_y
+    };
+    row.cells[column2] = if SUBTRACT_SECOND {
+        second_x - second_y
+    } else {
+        second_x + second_y
+    };
+}
+
+/// Transform every validated row, giving each the next identity of the
+/// batch `first_id` reserved for this update.
+fn write_pair_linear_rows<'a, 'row: 'a, const SUBTRACT_FIRST: bool, const SUBTRACT_SECOND: bool>(
+    rows: impl Iterator<Item = &'a mut PairLinearRow<'row>>,
+    transform: PairLinearTransform,
+    first_id: u64,
+) {
+    for (index, row) in rows.enumerate() {
+        transform_pair_linear_row::<SUBTRACT_FIRST, SUBTRACT_SECOND>(row, transform);
+        *row.id = first_id.wrapping_add(index as u64);
+    }
+}
+
+/// [`write_pair_linear_rows`] over the strided rows `start`, `start +
+/// step`, … that an earlier pass validated.
+fn write_pair_linear_strided<const SUBTRACT_FIRST: bool, const SUBTRACT_SECOND: bool>(
+    rows: &mut [Value],
+    start: i64,
+    step: i64,
+    count: usize,
+    transform: PairLinearTransform,
+    first_id: u64,
+) {
+    for i in 0..count {
+        let index = step
+            .checked_mul(i as i64)
+            .and_then(|offset| start.checked_add(offset))
+            .expect("the matrix rows were checked before the batch update");
+        let mut row = pair_linear_row(&mut rows[index as usize], transform)
+            .expect("the matrix rows were checked before the batch update");
+        transform_pair_linear_row::<SUBTRACT_FIRST, SUBTRACT_SECOND>(&mut row, transform);
+        *row.id = first_id.wrapping_add(i as u64);
+    }
+}
+
+/// [`write_pair_linear_rows`] with the two sign choices of the update
+/// dispatched once instead of once per row.
+fn write_pair_linear_rows_signed<'a, 'row: 'a>(
+    rows: impl Iterator<Item = &'a mut PairLinearRow<'row>>,
+    transform: PairLinearTransform,
+    subtract: [bool; 2],
+    first_id: u64,
+) {
+    match subtract {
+        [false, false] => write_pair_linear_rows::<false, false>(rows, transform, first_id),
+        [false, true] => write_pair_linear_rows::<false, true>(rows, transform, first_id),
+        [true, false] => write_pair_linear_rows::<true, false>(rows, transform, first_id),
+        [true, true] => write_pair_linear_rows::<true, true>(rows, transform, first_id),
+    }
+}
+
+/// Validate every row into a stack buffer of `N` slots and transform them,
+/// answering the first identity of the update's batch. Answers `None` when
+/// a row cannot take the transform in place or the rows do not fit.
+fn update_pair_linear_rows_on_stack<const N: usize>(
+    rows: &mut [Value],
+    transform: PairLinearTransform,
+    subtract: [bool; 2],
+) -> Option<u64> {
+    let count = rows.len();
+    let mut kept = [const { None }; N];
+    let slots = kept.get_mut(..count)?;
+    for (slot, value) in slots.iter_mut().zip(rows) {
+        *slot = pair_linear_row(value, transform);
+        if slot.is_none() {
+            return None;
+        }
+    }
+    let first_id = next_vector_id_range(count);
+    write_pair_linear_rows_signed(
+        slots.iter_mut().map(|slot| {
+            slot.as_mut()
+                .expect("the matrix rows were checked before the batch update")
+        }),
+        transform,
+        subtract,
+        first_id,
+    );
+    Some(first_id)
+}
+
+/// [`update_pair_linear_rows_on_stack`] with the validated rows on the heap.
+fn update_pair_linear_rows_on_heap(
+    rows: &mut [Value],
+    transform: PairLinearTransform,
+    subtract: [bool; 2],
+) -> Option<u64> {
+    let count = rows.len();
+    let mut kept = Vec::with_capacity(count);
+    for value in rows {
+        kept.push(pair_linear_row(value, transform)?);
+    }
+    let first_id = next_vector_id_range(count);
+    write_pair_linear_rows_signed(kept.iter_mut(), transform, subtract, first_id);
+    Some(first_id)
+}
+
 fn next_set_id() -> u64 {
     SET_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -1759,6 +1948,266 @@ impl Vector {
         true
     }
 
+    /// Whether a pair update would succeed without modifying this vector.
+    #[inline]
+    pub fn can_assoc_nested_pair_unique(&self, row: usize, column1: usize, column2: usize) -> bool {
+        if Arc::strong_count(&self.0) != 1 || Arc::weak_count(&self.0) != 0 {
+            return false;
+        }
+        let VectorInner::Generic(rows) = &self.0.inner else {
+            return false;
+        };
+        let Some(Value::Vector(row)) = rows.as_flat().and_then(|rows| rows.get(row)) else {
+            return false;
+        };
+        let len = row.len();
+        column1 < len && column2 < len
+    }
+
+    /// Apply two in-bounds updates to one row of a uniquely held matrix.
+    /// This is the owned fast path for adjacent `assoc-in` calls whose
+    /// paths share their row key: the intermediate matrix is unobservable,
+    /// so the row and matrix identities only need to advance once.
+    #[inline]
+    pub fn assoc_nested_pair_unique(
+        &mut self,
+        row: usize,
+        column1: usize,
+        value1: &mut Value,
+        column2: usize,
+        value2: &mut Value,
+    ) -> bool {
+        let Some(data) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        let VectorInner::Generic(rows) = &mut data.inner else {
+            return false;
+        };
+        let Some(Value::Vector(row)) = rows.unique_flat_mut().and_then(|rows| rows.get_mut(row))
+        else {
+            return false;
+        };
+
+        // The numeric matrix case stores each row as a flat `Doubles`
+        // vector. Check its storage directly, then update both cells
+        // without dispatching through `set_inner` twice.
+        let double_pair = match (&*value1, &*value2) {
+            (Value::Double(first), Value::Double(second)) => Some((*first, *second)),
+            _ => None,
+        };
+        if let Some((first, second)) = double_pair
+            && let Some(cells) = row.as_flat_doubles()
+        {
+            if column1 >= cells.len() || column2 >= cells.len() {
+                return false;
+            }
+            let row_data = Arc::make_mut(&mut row.0);
+            let VectorInner::Doubles(packed) = &mut row_data.inner else {
+                unreachable!("row storage is unchanged");
+            };
+            let Some(cells) = packed.unique_flat_mut() else {
+                unreachable!("flat row storage is unchanged");
+            };
+            cells[column1] = first;
+            cells[column2] = second;
+            *value1 = Value::Nil;
+            *value2 = Value::Nil;
+            (row_data.id, data.id) = next_vector_id_pair();
+            return true;
+        }
+
+        let len = row.len();
+        if column1 >= len || column2 >= len {
+            return false;
+        }
+
+        let row_data = Arc::make_mut(&mut row.0);
+        if let Some(inner) = set_inner(
+            &mut row_data.inner,
+            column1,
+            std::mem::replace(value1, Value::Nil),
+        ) {
+            row_data.inner = VectorInner::Generic(inner);
+        }
+        if let Some(inner) = set_inner(
+            &mut row_data.inner,
+            column2,
+            std::mem::replace(value2, Value::Nil),
+        ) {
+            row_data.inner = VectorInner::Generic(inner);
+        }
+        (row_data.id, data.id) = next_vector_id_pair();
+        true
+    }
+
+    /// Apply two `Double` writes to one row of a uniquely held matrix.
+    /// Unlike [`assoc_nested_pair_unique`](Self::assoc_nested_pair_unique),
+    /// the ABI caller already has unboxed values, so this avoids rebuilding
+    /// and dropping two temporary `Value`s. The row and matrix receive fresh
+    /// identities for the paired update.
+    #[inline]
+    pub fn assoc_nested_pair_doubles_unique(
+        &mut self,
+        row: usize,
+        column1: usize,
+        value1: f64,
+        column2: usize,
+        value2: f64,
+    ) -> bool {
+        let Some(data) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        let VectorInner::Generic(rows) = &mut data.inner else {
+            return false;
+        };
+        let Some(Value::Vector(row)) = rows.unique_flat_mut().and_then(|rows| rows.get_mut(row))
+        else {
+            return false;
+        };
+        if row.as_flat_doubles().is_none() {
+            return false;
+        }
+
+        let row_data = Arc::make_mut(&mut row.0);
+        let VectorInner::Doubles(packed) = &mut row_data.inner else {
+            unreachable!("flat double row storage is unchanged");
+        };
+        let Some(cells) = packed.unique_flat_mut() else {
+            unreachable!("flat double row storage is uniquely mutable");
+        };
+        if column1 >= cells.len() || column2 >= cells.len() {
+            return false;
+        }
+        cells[column1] = value1;
+        cells[column2] = value2;
+        (row_data.id, data.id) = next_vector_id_pair();
+        true
+    }
+
+    /// Apply a linear transform to two flat-Double columns (`columns`)
+    /// across a range of rows. The complete range is checked before the
+    /// first write, so a `false` result leaves the matrix unchanged for the
+    /// original reducer.
+    #[inline]
+    pub fn assoc_nested_pair_linear_doubles_unique(
+        &mut self,
+        start: i64,
+        step: i64,
+        count: i64,
+        columns: [i64; 2],
+        coefficients: [f64; 4],
+        subtract: [bool; 2],
+    ) -> bool {
+        let [column1, column2] = columns;
+        let (Ok(column1), Ok(column2), Ok(count)) = (
+            usize::try_from(column1),
+            usize::try_from(column2),
+            usize::try_from(count),
+        ) else {
+            return false;
+        };
+        if column1 > i32::MAX as usize || column2 > i32::MAX as usize {
+            return false;
+        }
+        if count == 0 {
+            return true;
+        }
+        if step == 0 {
+            return false;
+        }
+        let transform = PairLinearTransform {
+            column1,
+            column2,
+            coefficients,
+        };
+
+        let Some(data) = Arc::get_mut(&mut self.0) else {
+            return false;
+        };
+        let VectorInner::Generic(rows) = &mut data.inner else {
+            return false;
+        };
+        let Some(flat_rows) = rows.as_flat() else {
+            return false;
+        };
+
+        // The common `(range (count matrix))` case visits each row once:
+        // the pass validates a row and keeps its borrow, so the write that
+        // follows needs no second ownership or shape check.
+        if start == 0 && step == 1 && count == flat_rows.len() {
+            let Some(flat_rows) = rows.unique_flat_mut() else {
+                unreachable!("the matrix storage is flat");
+            };
+            let first_id = if count <= PAIR_LINEAR_SMALL_ROWS {
+                update_pair_linear_rows_on_stack::<PAIR_LINEAR_SMALL_ROWS>(
+                    flat_rows, transform, subtract,
+                )
+            } else if count <= PAIR_LINEAR_STACK_ROWS {
+                update_pair_linear_rows_on_stack::<PAIR_LINEAR_STACK_ROWS>(
+                    flat_rows, transform, subtract,
+                )
+            } else {
+                update_pair_linear_rows_on_heap(flat_rows, transform, subtract)
+            };
+            let Some(first_id) = first_id else {
+                return false;
+            };
+            data.id = first_id.wrapping_add(count as u64);
+            return true;
+        }
+
+        if count > flat_rows.len() {
+            return false;
+        }
+        for i in 0..count {
+            let Some(row_index) = step
+                .checked_mul(i as i64)
+                .and_then(|offset| start.checked_add(offset))
+            else {
+                return false;
+            };
+            let Ok(index) = usize::try_from(row_index) else {
+                return false;
+            };
+            if index > i32::MAX as usize {
+                return false;
+            }
+            let Some(Value::Vector(row)) = flat_rows.get(index) else {
+                return false;
+            };
+            if Arc::strong_count(&row.0) != 1 {
+                return false;
+            }
+            let Some(cells) = row.as_flat_doubles() else {
+                return false;
+            };
+            if column1 >= cells.len() || column2 >= cells.len() {
+                return false;
+            }
+        }
+
+        let Some(flat_rows) = rows.unique_flat_mut() else {
+            return false;
+        };
+        let first_id = next_vector_id_range(count);
+        match subtract {
+            [false, false] => write_pair_linear_strided::<false, false>(
+                flat_rows, start, step, count, transform, first_id,
+            ),
+            [false, true] => write_pair_linear_strided::<false, true>(
+                flat_rows, start, step, count, transform, first_id,
+            ),
+            [true, false] => write_pair_linear_strided::<true, false>(
+                flat_rows, start, step, count, transform, first_id,
+            ),
+            [true, true] => write_pair_linear_strided::<true, true>(
+                flat_rows, start, step, count, transform, first_id,
+            ),
+        }
+        data.id = first_id.wrapping_add(count as u64);
+        true
+    }
+
     /// `conj` in place on a uniquely held, non-empty flat vector below
     /// [`FLAT_MAX`](crate::trie::FLAT_MAX) items, within its capacity (#271 lean owned path),
     /// under [`assoc_unique`](Self::assoc_unique)'s rules: `false`
@@ -2089,7 +2538,7 @@ impl Vector {
 }
 
 /// The item count of a vector storage.
-#[inline]
+#[inline(always)]
 fn vector_inner_len(inner: &VectorInner) -> usize {
     match inner {
         VectorInner::Generic(t) => t.len(),
@@ -4623,10 +5072,12 @@ fn hash_extension<H: Hasher>(e: &Arc<dyn ExtensionValue>, state: &mut H) {
 }
 
 /// Hash of one map/set entry with a fixed seed, for the
-/// order-insensitive sums above.
+/// order-insensitive sums above. Fx like the tables themselves: a
+/// map or set used as a key (a parser's item sets, a DFA's state sets)
+/// hashes every entry on each probe, and SipHash made that a tenth of
+/// such programs' instructions (#271).
 fn entry_hash(k: &Value, v: &Value) -> u64 {
-    use std::collections::hash_map::DefaultHasher;
-    let mut h = DefaultHasher::new();
+    let mut h = rustc_hash::FxHasher::default();
     k.hash(&mut h);
     v.hash(&mut h);
     h.finish()
@@ -5018,8 +5469,8 @@ fn plain_equals_sets(s: &Set, o: &Set) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        Value, bigdec_result, find_map_dup, find_set_dup, intern_literal_strings, intern_string,
-        new_map, new_set, plain_equals,
+        PAIR_LINEAR_SMALL_ROWS, PAIR_LINEAR_STACK_ROWS, Value, bigdec_result, find_map_dup,
+        find_set_dup, intern_literal_strings, intern_string, new_map, new_set, plain_equals,
     };
     use crate::{HostDef, HostInst, HostKind, HostVal, Keyword, Symbol, Vector};
 
@@ -7192,6 +7643,356 @@ mod tests {
         assert!(!matrix.assoc_nested_unique(1, 0, &mut new));
         assert!(!matrix.clone().assoc_nested_unique(0, 0, &mut new));
         assert!(!Vector::from_flat_doubles(vec![1.0]).assoc_nested_unique(0, 0, &mut new));
+    }
+
+    #[test]
+    fn nested_pair_assoc_updates_two_cells() {
+        let row = Vector::from_flat_doubles(vec![1.0, 2.0, 3.0]);
+        let row_id = row.id();
+        let mut matrix = Vector::from_vec(vec![Value::Vector(row)]);
+        let matrix_id = matrix.id();
+        let mut first = Value::Double(8.0);
+        let mut second = Value::Double(9.0);
+        assert!(matrix.assoc_nested_pair_unique(0, 0, &mut first, 2, &mut second));
+        assert_eq!((first, second), (Value::Nil, Value::Nil));
+        assert_ne!(matrix.id(), matrix_id);
+        assert_eq!(
+            matrix.get(0),
+            Some(Value::Vector(Vector::from_flat_doubles(vec![
+                8.0, 2.0, 9.0
+            ])))
+        );
+        assert!(matches!(
+            matrix.get(0),
+            Some(Value::Vector(row)) if row.id() != row_id
+        ));
+
+        // A row shared outside the matrix is copied before both writes.
+        let shared_row = Vector::from_flat_doubles(vec![1.0, 2.0, 3.0]);
+        let mut matrix = Vector::from_vec(vec![Value::Vector(shared_row.clone())]);
+        let mut first = Value::Int(8);
+        let mut second = Value::Double(9.0);
+        assert!(matrix.assoc_nested_pair_unique(0, 0, &mut first, 2, &mut second));
+        assert_eq!(shared_row, Vector::from_flat_doubles(vec![1.0, 2.0, 3.0]));
+        assert_eq!(
+            matrix.get(0),
+            Some(Value::Vector(Vector::from_vec(vec![
+                Value::Int(8),
+                Value::Double(2.0),
+                Value::Double(9.0),
+            ])))
+        );
+
+        // Repeated indexes preserve the second assoc-in's last-write rule.
+        let mut matrix = Vector::from_vec(vec![Value::Vector(Vector::from_flat_doubles(vec![
+            1.0, 2.0,
+        ]))]);
+        let mut first = Value::Double(8.0);
+        let mut second = Value::Double(9.0);
+        assert!(matrix.assoc_nested_pair_unique(0, 1, &mut first, 1, &mut second));
+        assert_eq!(
+            matrix.get(0),
+            Some(Value::Vector(Vector::from_flat_doubles(vec![1.0, 9.0])))
+        );
+
+        let mut unchanged = Vector::from_vec(vec![Value::Vector(Vector::from_flat_doubles(vec![
+            1.0, 2.0,
+        ]))]);
+        let before = unchanged.clone();
+        let mut first = Value::Double(8.0);
+        let mut second = Value::Double(9.0);
+        assert!(!unchanged.assoc_nested_pair_unique(0, 0, &mut first, 2, &mut second));
+        assert_eq!(unchanged, before);
+        assert_eq!(
+            (first.clone(), second.clone()),
+            (Value::Double(8.0), Value::Double(9.0))
+        );
+        assert!(
+            !before
+                .clone()
+                .assoc_nested_pair_unique(0, 0, &mut first, 1, &mut second)
+        );
+    }
+
+    #[test]
+    fn nested_pair_double_assoc_copies_shared_vectors() {
+        let original = Vector::from_vec(vec![Value::Vector(Vector::from_doubles(vec![
+            1.0, 2.0, 3.0,
+        ]))]);
+        let mut updated = original.clone();
+        assert!(!updated.assoc_nested_pair_doubles_unique(0, 0, 8.0, 2, 9.0));
+        assert_eq!(original, updated);
+        assert_eq!(
+            original,
+            Vector::from_vec(vec![Value::Vector(Vector::from_doubles(vec![
+                1.0, 2.0, 3.0,
+            ]))])
+        );
+
+        let shared_row = Vector::from_doubles(vec![1.0, 2.0, 3.0]);
+        let mut updated = Vector::from_vec(vec![Value::Vector(shared_row.clone())]);
+        let matrix_id = updated.id();
+        let row_id = shared_row.id();
+        assert!(updated.assoc_nested_pair_doubles_unique(0, 1, 8.0, 1, 9.0));
+        assert_ne!(updated.id(), matrix_id);
+        assert_eq!(shared_row, Vector::from_doubles(vec![1.0, 2.0, 3.0]));
+        assert_eq!(
+            updated,
+            Vector::from_vec(vec![Value::Vector(Vector::from_doubles(vec![
+                1.0, 9.0, 3.0,
+            ]))])
+        );
+        assert!(matches!(
+            updated.get(0),
+            Some(Value::Vector(row)) if row.id() != row_id
+        ));
+    }
+
+    #[test]
+    fn nested_pair_linear_double_transform_is_all_or_nothing() {
+        let mut matrix = Vector::from_vec(vec![
+            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
+        ]);
+        let matrix_id = matrix.id();
+        let row_ids = [0, 1].map(|index| match matrix.get(index) {
+            Some(Value::Vector(row)) => row.id(),
+            _ => panic!("matrix row is a vector"),
+        });
+        assert!(matrix.assoc_nested_pair_linear_doubles_unique(
+            0,
+            1,
+            2,
+            [0, 1],
+            [2.0, 3.0, 4.0, 5.0],
+            [true, false],
+        ));
+        assert_eq!(
+            matrix,
+            Vector::from_vec(vec![
+                Value::Vector(Vector::from_doubles(vec![-4.0, 14.0])),
+                Value::Vector(Vector::from_doubles(vec![-6.0, 32.0])),
+            ])
+        );
+        assert_ne!(matrix.id(), matrix_id);
+        let updated_row_ids = [0, 1].map(|index| match matrix.get(index) {
+            Some(Value::Vector(row)) => row.id(),
+            _ => panic!("matrix row is a vector"),
+        });
+        assert_ne!(updated_row_ids[0], row_ids[0]);
+        assert_ne!(updated_row_ids[1], row_ids[1]);
+        assert_ne!(updated_row_ids[0], updated_row_ids[1]);
+        assert_ne!(matrix.id(), updated_row_ids[0]);
+        assert_ne!(matrix.id(), updated_row_ids[1]);
+
+        let mut reversed = Vector::from_vec(vec![
+            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
+        ]);
+        assert!(reversed.assoc_nested_pair_linear_doubles_unique(
+            1,
+            -1,
+            2,
+            [1, 0],
+            [2.0, 3.0, 4.0, 5.0],
+            [true, false],
+        ));
+        assert_eq!(
+            reversed,
+            Vector::from_vec(vec![
+                Value::Vector(Vector::from_doubles(vec![13.0, 1.0])),
+                Value::Vector(Vector::from_doubles(vec![31.0, -1.0])),
+            ])
+        );
+
+        let mut repeated_column =
+            Vector::from_vec(vec![Value::Vector(Vector::from_doubles(vec![2.0]))]);
+        assert!(repeated_column.assoc_nested_pair_linear_doubles_unique(
+            0,
+            1,
+            1,
+            [0, 0],
+            [2.0, 3.0, 4.0, 5.0],
+            [true, false],
+        ));
+        assert_eq!(
+            repeated_column,
+            Vector::from_vec(vec![Value::Vector(Vector::from_doubles(vec![18.0]))])
+        );
+
+        let mut larger = Vector::from_vec(
+            (0..9)
+                .map(|index| {
+                    Value::Vector(Vector::from_doubles(vec![index as f64, (index + 1) as f64]))
+                })
+                .collect(),
+        );
+        assert!(larger.assoc_nested_pair_linear_doubles_unique(
+            0,
+            1,
+            9,
+            [0, 1],
+            [2.0, 3.0, 4.0, 5.0],
+            [true, false],
+        ));
+        assert_eq!(
+            larger,
+            Vector::from_vec(
+                (0..9)
+                    .map(|index| {
+                        Value::Vector(Vector::from_doubles(vec![
+                            -(index as f64) - 3.0,
+                            9.0 * index as f64 + 5.0,
+                        ]))
+                    })
+                    .collect(),
+            )
+        );
+
+        let mut out_of_bounds = Vector::from_vec(vec![
+            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
+        ]);
+        let out_of_bounds_id = out_of_bounds.id();
+        assert!(!out_of_bounds.assoc_nested_pair_linear_doubles_unique(
+            0,
+            1,
+            2,
+            [0, 2],
+            [2.0, 3.0, 4.0, 5.0],
+            [true, false],
+        ));
+        assert_eq!(out_of_bounds.id(), out_of_bounds_id);
+        assert_eq!(
+            out_of_bounds,
+            Vector::from_vec(vec![
+                Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+                Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
+            ])
+        );
+
+        let original = Vector::from_vec(vec![
+            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
+        ]);
+        let mut shared = original.clone();
+        assert!(!shared.assoc_nested_pair_linear_doubles_unique(
+            0,
+            1,
+            2,
+            [0, 1],
+            [2.0, 3.0, 4.0, 5.0],
+            [true, false],
+        ));
+        assert_eq!(shared, original);
+
+        let row = Vector::from_doubles(vec![1.0, 2.0]);
+        let row_id = row.id();
+        let mut repeated_row =
+            Vector::from_vec(vec![Value::Vector(row.clone()), Value::Vector(row)]);
+        let repeated_row_id = repeated_row.id();
+        assert!(!repeated_row.assoc_nested_pair_linear_doubles_unique(
+            0,
+            1,
+            2,
+            [0, 1],
+            [2.0, 3.0, 4.0, 5.0],
+            [true, false],
+        ));
+        assert_eq!(repeated_row.id(), repeated_row_id);
+        assert_eq!(
+            repeated_row,
+            Vector::from_vec(vec![
+                Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+                Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+            ])
+        );
+        assert!(matches!(
+            repeated_row.get(0),
+            Some(Value::Vector(row)) if row.id() == row_id
+        ));
+
+        let mut empty = Vector::from_doubles(vec![1.0, 2.0]);
+        let before = empty.clone();
+        assert!(empty.assoc_nested_pair_linear_doubles_unique(
+            0,
+            1,
+            0,
+            [99, 100],
+            [0.0; 4],
+            [false; 2],
+        ));
+        assert_eq!(empty, before);
+    }
+
+    #[test]
+    fn nested_pair_linear_double_signs_match_on_every_row_layout() {
+        // Each sign choice applied to row `[i + 1, 2]` with coefficients
+        // `[2 3 4 5]`, as the two sequential updates give it.
+        type Cells = fn(f64) -> [f64; 2];
+        let cases: [([bool; 2], Cells); 4] = [
+            ([false, false], |first| {
+                [2.0 * first + 6.0, 4.0 * first + 10.0]
+            }),
+            ([false, true], |first| {
+                [2.0 * first + 6.0, 4.0 * first - 10.0]
+            }),
+            ([true, false], |first| {
+                [2.0 * first - 6.0, 4.0 * first + 10.0]
+            }),
+            ([true, true], |first| {
+                [2.0 * first - 6.0, 4.0 * first - 10.0]
+            }),
+        ];
+        // (rows, start, step, count): the small and the large stack buffer,
+        // the heap buffer past them, and a descending strided range over
+        // the first nine rows.
+        let layouts = [
+            (PAIR_LINEAR_SMALL_ROWS, 0, 1, PAIR_LINEAR_SMALL_ROWS as i64),
+            (PAIR_LINEAR_STACK_ROWS, 0, 1, PAIR_LINEAR_STACK_ROWS as i64),
+            (
+                PAIR_LINEAR_STACK_ROWS + 1,
+                0,
+                1,
+                (PAIR_LINEAR_STACK_ROWS + 1) as i64,
+            ),
+            (9, 8, -1, 5),
+        ];
+        for (subtract, expected) in cases {
+            for (rows, start, step, count) in layouts {
+                let mut matrix = Vector::from_vec(
+                    (0..rows)
+                        .map(|index| {
+                            Value::Vector(Vector::from_doubles(vec![index as f64 + 1.0, 2.0]))
+                        })
+                        .collect(),
+                );
+                let layout = (rows, start, step, count);
+                assert!(matrix.assoc_nested_pair_linear_doubles_unique(
+                    start,
+                    step,
+                    count,
+                    [0, 1],
+                    [2.0, 3.0, 4.0, 5.0],
+                    subtract,
+                ));
+                let last = start + step * (count - 1);
+                for index in 0..rows {
+                    let visited = (start.min(last)..=start.max(last)).contains(&(index as i64))
+                        && (index as i64 - start) % step == 0;
+                    let cells = if visited {
+                        expected(index as f64 + 1.0)
+                    } else {
+                        [index as f64 + 1.0, 2.0]
+                    };
+                    assert_eq!(
+                        matrix.get(index),
+                        Some(Value::Vector(Vector::from_doubles(cells.to_vec()))),
+                        "subtract {subtract:?}, layout {layout:?}, row {index}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -2593,7 +2593,67 @@ impl<'ctx> Lowerer<'ctx> {
         body: &[Expr],
         bound: &mut Vec<PointerValue<'ctx>>,
     ) -> Result<(), Unsupported> {
-        for (i, (pat, init)) in bindings.iter().enumerate() {
+        let mut i = 0;
+        while i < bindings.len() {
+            let (pat, init) = &bindings[i];
+            if i + 2 < bindings.len()
+                && matches!(pat, Pattern::Symbol(_))
+                && matches!(&bindings[i + 1].0, Pattern::Symbol(_))
+                && matches!(&bindings[i + 2].0, Pattern::Symbol(_))
+            {
+                let dests = [self.slot(f), self.slot(f), self.slot(f)];
+                let fused = self.try_lower_dot3_reduce_group(
+                    f,
+                    [init, &bindings[i + 1].1, &bindings[i + 2].1],
+                    dests,
+                )?;
+                if fused {
+                    for (offset, dest) in dests.into_iter().enumerate() {
+                        let env_before = f.env.len();
+                        let (pat, init) = &bindings[i + offset];
+                        self.bind_owned_slot(f, pat, dest, bound)?;
+                        self.drop_dead_after_binding(
+                            f,
+                            env_before,
+                            pat,
+                            init,
+                            &bindings[i + offset + 1..],
+                            body,
+                        );
+                    }
+                    i += 3;
+                    continue;
+                }
+                self.free_slots(f, &dests);
+            }
+
+            if i + 1 < bindings.len()
+                && matches!(pat, Pattern::Symbol(_))
+                && matches!(&bindings[i + 1].0, Pattern::Symbol(_))
+                && let Some(parts) = get_in2_pair_args(f, init, &bindings[i + 1].1)
+            {
+                let second_init = &bindings[i + 1].1;
+                let env_before = f.env.len();
+                let first = self.slot(f);
+                let second = self.slot(f);
+                self.lower_get_in2_pair(f, parts, init, second_init, first, second)?;
+                self.bind_owned_slot(f, pat, first, bound)?;
+                self.drop_dead_after_binding(f, env_before, pat, init, &bindings[i + 1..], body);
+
+                let env_before = f.env.len();
+                self.bind_owned_slot(f, &bindings[i + 1].0, second, bound)?;
+                self.drop_dead_after_binding(
+                    f,
+                    env_before,
+                    &bindings[i + 1].0,
+                    second_init,
+                    &bindings[i + 2..],
+                    body,
+                );
+                i += 2;
+                continue;
+            }
+
             let env_before = f.env.len();
             if let Pattern::Vec(vp) = pat
                 && vp.rest.is_none()
@@ -2616,6 +2676,7 @@ impl<'ctx> Lowerer<'ctx> {
                 }
             }
             self.drop_dead_after_binding(f, env_before, pat, init, &bindings[i + 1..], body);
+            i += 1;
         }
         Ok(())
     }
@@ -5125,6 +5186,165 @@ impl<'ctx> Lowerer<'ctx> {
         range_args
     }
 
+    /// Fuse a reduce whose body applies one pure 2x2 Double transform to
+    /// two columns of every row. The runtime validates the entire matrix
+    /// before writing, so any miss can run the original loop unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn try_lower_pair_linear_matrix_hof(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        hl: &HofLoop<'_>,
+        base: usize,
+        acc: PointerValue<'ctx>,
+        dest: PointerValue<'ctx>,
+        st: &LoopState<'ctx>,
+        done: BasicBlock<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        let Some(update) = pair_linear_matrix_transform(hl, base) else {
+            return Ok(false);
+        };
+        let key_supported = |e: &Expr| match e {
+            Expr::Literal(Value::Int(_)) | Expr::Quote(Value::Int(_)) => true,
+            Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
+            _ => false,
+        };
+        let coefficient_supported = |e: &Expr| match e {
+            Expr::Literal(Value::Double(_)) | Expr::Quote(Value::Double(_)) => true,
+            Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
+            _ => false,
+        };
+        if !key_supported(update.column1)
+            || !key_supported(update.column2)
+            || !update.coefficients.iter().all(|e| coefficient_supported(e))
+        {
+            return Ok(false);
+        }
+
+        let slow = self.ctx.append_basic_block(f.func, "pair_linear_slow");
+        let range = self.ctx.append_basic_block(f.func, "pair_linear_range");
+        let is_range = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.kind,
+                self.i8t.const_int(2, false),
+                "pair_linear_is_range",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_range, range, slow)
+            .expect("br");
+
+        self.builder.position_at_end(range);
+        let column1 = self.emit_pair_int_index(f, update.column1, slow);
+        let column2 = self.emit_pair_int_index(f, update.column2, slow);
+        let mut double_locals = HashMap::new();
+        let coefficients = update
+            .coefficients
+            .map(|expr| self.emit_pair_double_coefficient(f, expr, slow, &mut double_locals));
+        let status = self
+            .call(
+                "rt_n_matrix_pair_linear_update",
+                Some(self.i8t),
+                &[
+                    acc.into(),
+                    st.start.into(),
+                    st.step.into(),
+                    st.n.into(),
+                    column1.into(),
+                    column2.into(),
+                    coefficients[0].into(),
+                    coefficients[1].into(),
+                    self.i8t
+                        .const_int(if update.subtract[0] { 1 } else { 0 }, false)
+                        .into(),
+                    coefficients[2].into(),
+                    coefficients[3].into(),
+                    self.i8t
+                        .const_int(if update.subtract[1] { 1 } else { 0 }, false)
+                        .into(),
+                ],
+            )
+            .expect("pair linear matrix update status");
+        let hit = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                status,
+                self.i8t.const_zero(),
+                "pair_linear_hit",
+            )
+            .expect("cmp");
+        let fast = self.ctx.append_basic_block(f.func, "pair_linear_fast");
+        self.builder
+            .build_conditional_branch(hit, fast, slow)
+            .expect("br");
+        self.builder.position_at_end(fast);
+        self.move_v(f.func, dest, acc);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(slow);
+        Ok(true)
+    }
+
+    fn emit_pair_int_index(
+        &mut self,
+        f: &FnCtx<'ctx>,
+        expr: &Expr,
+        slow: BasicBlock<'ctx>,
+    ) -> IntValue<'ctx> {
+        let (index, is_int) = self.raw_assoc_pair_index(f, expr);
+        let ready = self
+            .ctx
+            .append_basic_block(f.func, "pair_linear_index_ready");
+        self.builder
+            .build_conditional_branch(is_int, ready, slow)
+            .expect("br");
+        self.builder.position_at_end(ready);
+        index
+    }
+
+    fn emit_pair_double_coefficient(
+        &mut self,
+        f: &FnCtx<'ctx>,
+        expr: &Expr,
+        slow: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> inkwell::values::FloatValue<'ctx> {
+        match expr {
+            Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
+                self.ctx.f64_type().const_float(*value)
+            }
+            Expr::Local(index) => {
+                if let Some(value) = locals.get(index).copied() {
+                    return value;
+                }
+                let slot = self
+                    .local_slot(f, *index)
+                    .expect("stable pair coefficient is visible");
+                let is_double = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        self.tag(slot),
+                        self.i8t.const_int(3, false),
+                        "pair_linear_coefficient_double",
+                    )
+                    .expect("cmp");
+                let ready = self
+                    .ctx
+                    .append_basic_block(f.func, "pair_linear_coefficient_ready");
+                self.builder
+                    .build_conditional_branch(is_double, ready, slow)
+                    .expect("br");
+                self.builder.position_at_end(ready);
+                let value = self.double_payload(slot);
+                locals.insert(*index, value);
+                value
+            }
+            _ => unreachable!("pair transform coefficients were validated"),
+        }
+    }
+
     fn lower_hof_loop(
         &mut self,
         f: &mut FnCtx<'ctx>,
@@ -5186,6 +5406,7 @@ impl<'ctx> Lowerer<'ctx> {
                 .expect("br");
             self.builder.position_at_end(go);
         }
+        self.try_lower_pair_linear_matrix_hof(f, hl, base, acc, dest, &state, done)?;
         self.try_lower_scalar_hof(f, hl, base, acc, &state, state2.as_ref(), dest, done)?;
         self.init_hof_acc(f.func, hl.kind, hl.init.is_some(), acc, state.n);
         self.emit_hof_direct(f, hl, base, &state, state2.as_ref(), dest)?;
@@ -6189,6 +6410,75 @@ impl<'ctx> Lowerer<'ctx> {
         Ok(())
     }
 
+    /// Two adjacent literal two-key `get-in` bindings that share their
+    /// matrix and row. Flat rows answer both reads through one bitcode call;
+    /// a miss evaluates the original reads in order.
+    fn lower_get_in2_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        parts: [&Expr; 4],
+        first: &Expr,
+        second: &Expr,
+        dest1: PointerValue<'ctx>,
+        dest2: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let mut inputs = Vec::with_capacity(parts.len());
+        let mut temps = Vec::new();
+        for expr in parts {
+            match expr {
+                Expr::Local(i) => {
+                    let src = self.local_slot(f, *i).expect("stable local is visible");
+                    inputs.push(src);
+                }
+                _ => {
+                    let slot = self.slot(f);
+                    self.lower(f, expr, slot)?;
+                    inputs.push(slot);
+                    temps.push(slot);
+                }
+            }
+        }
+
+        let func = f.func;
+        let slow = self.ctx.append_basic_block(func, "get_in2_pair_slow");
+        let done = self.ctx.append_basic_block(func, "get_in2_pair_done");
+        let hit = self
+            .call(
+                "rt_bc_get_in2_pair_flat",
+                Some(self.i8t),
+                &[
+                    dest1.into(),
+                    dest2.into(),
+                    inputs[0].into(),
+                    inputs[1].into(),
+                    inputs[2].into(),
+                    inputs[3].into(),
+                ],
+            )
+            .expect("paired get-in hit");
+        let fast = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                hit,
+                self.i8t.const_zero(),
+                "get_in2_pair_hit",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(fast, done, slow)
+            .expect("br");
+
+        self.builder.position_at_end(slow);
+        self.lower(f, first, dest1)?;
+        self.lower(f, second, dest2)?;
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(done);
+        self.free_slots(f, &temps);
+        Ok(())
+    }
+
     /// The slow path of a direct-native call: the VM's inline op over the
     /// borrowed args, else the native (args cloned only there). 1-3 args
     /// go as direct operands; more through a slice.
@@ -6259,6 +6549,9 @@ impl<'ctx> Lowerer<'ctx> {
         core_name: Option<&str>,
         dest: PointerValue<'ctx>,
     ) -> Result<(), Unsupported> {
+        if let Some(pair_args) = assoc_in2_pair_args(f, call, core_name) {
+            return self.lower_assoc_in2_pair(f, k, &pair_args, dest);
+        }
         let (op_name, arg_ptrs): (Option<&str>, Vec<&Expr>) =
             match (core_name, call.args.as_slice()) {
                 (Some("assoc-in"), [m, Expr::VecLit(ks, None), vf]) if ks.len() == 2 => {
@@ -6275,6 +6568,456 @@ impl<'ctx> Lowerer<'ctx> {
                 _ => (core_name, call.args.iter().collect()),
             };
         self.lower_own_call(f, k, op_name, &arg_ptrs, dest)
+    }
+
+    /// Extract a paired-assoc key's raw `i64` payload and an `i1` proof
+    /// that it is an integer. The keys accepted by `assoc_in2_pair_args`
+    /// are locals or literals, so extracting their tag/payload has no
+    /// observable effects.
+    fn raw_assoc_pair_index(
+        &self,
+        f: &FnCtx<'ctx>,
+        expr: &Expr,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let yes = self.ctx.bool_type().const_int(1, false);
+        let no = self.ctx.bool_type().const_zero();
+        match expr {
+            Expr::Literal(Value::Int(n)) | Expr::Quote(Value::Int(n)) => {
+                (self.i64t.const_int(*n as u64, true), yes)
+            }
+            Expr::Local(i) => {
+                let slot = self.local_slot(f, *i).expect("stable key local is visible");
+                let is_int = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        self.tag(slot),
+                        self.i8t.const_int(TAG_INT, false),
+                        "assoc_pair_key_int",
+                    )
+                    .expect("cmp");
+                (self.int_payload(slot), is_int)
+            }
+            Expr::Literal(_) | Expr::Quote(_) => (self.i64t.const_zero(), no),
+            _ => (self.i64t.const_zero(), no),
+        }
+    }
+
+    /// Fuse adjacent `assoc-in` calls on the common owned matrix shape.
+    /// The preflight runs before either value expression: a miss lowers
+    /// both original calls in order, while a hit is limited to unique,
+    /// in-bounds vectors where the intermediate update is unobservable.
+    fn lower_assoc_in2_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        k: u64,
+        args: &[&Expr; 6],
+        dest: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let [coll, row, col1, val1, col2, val2] = *args;
+        let (pair_arr, pair_slots) = self.slot_array(f, 6);
+        if let Some(src) = self.moved_local_slot(f, coll) {
+            self.move_v(f.func, pair_slots[0], src);
+        } else {
+            self.lower(f, coll, pair_slots[0])?;
+        }
+
+        let (row_index, row_is_int) = self.raw_assoc_pair_index(f, row);
+        let (column1_index, column1_is_int) = self.raw_assoc_pair_index(f, col1);
+        let (column2_index, column2_is_int) = self.raw_assoc_pair_index(f, col2);
+        let keys_are_int = self
+            .builder
+            .build_and(row_is_int, column1_is_int, "assoc_pair_keys_int01")
+            .expect("and");
+        let keys_are_int = self
+            .builder
+            .build_and(keys_are_int, column2_is_int, "assoc_pair_keys_int")
+            .expect("and");
+
+        let check = self.ctx.append_basic_block(f.func, "assoc_pair_check");
+        let fast = self.ctx.append_basic_block(f.func, "assoc_pair_fast");
+        let slow = self.ctx.append_basic_block(f.func, "assoc_pair_slow");
+        let done = self.ctx.append_basic_block(f.func, "assoc_pair_done");
+        self.builder
+            .build_conditional_branch(keys_are_int, check, slow)
+            .expect("br");
+        self.builder.position_at_end(check);
+        let eligible = self
+            .call(
+                "rt_n_assoc_in2_pair_eligible",
+                Some(self.i32t),
+                &[
+                    pair_slots[0].into(),
+                    row_index.into(),
+                    column1_index.into(),
+                    column2_index.into(),
+                ],
+            )
+            .expect("paired assoc-in eligibility");
+        let can_fuse = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                eligible,
+                self.i32t.const_zero(),
+                "assoc_pair_eligible",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(can_fuse, fast, slow)
+            .expect("br");
+
+        self.builder.position_at_end(fast);
+        if assoc_pair_double_expr(val1) && assoc_pair_double_expr(val2) {
+            self.lower_assoc_in2_pair_double_values(
+                f,
+                k,
+                val1,
+                val2,
+                dest,
+                pair_arr,
+                &pair_slots,
+                [row_index, column1_index, column2_index],
+                done,
+            )?;
+        } else {
+            self.write_int(f.func, pair_slots[1], row_index);
+            self.write_int(f.func, pair_slots[2], column1_index);
+            self.write_int(f.func, pair_slots[4], column2_index);
+            self.lower(f, val1, pair_slots[3])?;
+            self.lower(f, val2, pair_slots[5])?;
+
+            let is_double1 = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    self.tag(pair_slots[3]),
+                    self.i8t.const_int(3, false),
+                    "assoc_pair_double1",
+                )
+                .expect("cmp");
+            let is_double2 = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    self.tag(pair_slots[5]),
+                    self.i8t.const_int(3, false),
+                    "assoc_pair_double2",
+                )
+                .expect("cmp");
+            let are_doubles = self
+                .builder
+                .build_and(is_double1, is_double2, "assoc_pair_doubles")
+                .expect("and");
+            let double_try = self.ctx.append_basic_block(f.func, "assoc_pair_double_try");
+            let generic = self.ctx.append_basic_block(f.func, "assoc_pair_generic");
+            let double_done = self
+                .ctx
+                .append_basic_block(f.func, "assoc_pair_double_done");
+            self.builder
+                .build_conditional_branch(are_doubles, double_try, generic)
+                .expect("br");
+
+            self.builder.position_at_end(double_try);
+            let row_idx = self
+                .builder
+                .build_int_truncate(row_index, self.i32t, "assoc_pair_row_i32")
+                .expect("trunc");
+            let column1_idx = self
+                .builder
+                .build_int_truncate(column1_index, self.i32t, "assoc_pair_column1_i32")
+                .expect("trunc");
+            let column2_idx = self
+                .builder
+                .build_int_truncate(column2_index, self.i32t, "assoc_pair_column2_i32")
+                .expect("trunc");
+            let double_status = self.call(
+                "rt_n_assoc_in2_pair_doubles",
+                Some(self.i8t),
+                &[
+                    dest.into(),
+                    pair_slots[0].into(),
+                    row_idx.into(),
+                    column1_idx.into(),
+                    self.double_payload(pair_slots[3]).into(),
+                    column2_idx.into(),
+                    self.double_payload(pair_slots[5]).into(),
+                ],
+            );
+            let double_hit = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    double_status.expect("paired double assoc-in status"),
+                    self.i8t.const_zero(),
+                    "assoc_pair_double_hit",
+                )
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(double_hit, double_done, generic)
+                .expect("br");
+            self.builder.position_at_end(double_done);
+            self.drop_and_nil_slots(f.func, &pair_slots);
+            self.builder.build_unconditional_branch(done).expect("br");
+
+            self.builder.position_at_end(generic);
+            let st = self.call(
+                "rt_n_assoc_in2_pair_own6",
+                Some(self.i32t),
+                &[dest.into(), self.u64c(k), pair_arr.into()],
+            );
+            self.check(f, st.expect("paired assoc-in status"));
+            self.drop_and_nil_slots(f.func, &pair_slots);
+            self.builder.build_unconditional_branch(done).expect("br");
+        }
+
+        self.builder.position_at_end(slow);
+        let op = native_abi::own_op("assoc-in2", 4).expect("assoc-in2 owned op");
+        self.lower(f, row, pair_slots[1])?;
+        self.lower(f, col1, pair_slots[2])?;
+        self.lower(f, val1, pair_slots[3])?;
+        let st = self.call(
+            "rt_n_assoc_in2_own4",
+            Some(self.i32t),
+            &[
+                dest.into(),
+                self.i32t.const_int(u64::from(op), false).into(),
+                self.u64c(k),
+                pair_arr.into(),
+            ],
+        );
+        self.check(f, st.expect("first assoc-in status"));
+        self.drop_and_nil_slots(f.func, &pair_slots[..4]);
+
+        self.move_v(f.func, pair_slots[0], dest);
+        self.lower(f, row, pair_slots[1])?;
+        self.lower(f, col2, pair_slots[2])?;
+        self.lower(f, val2, pair_slots[3])?;
+        let st = self.call(
+            "rt_n_assoc_in2_own4",
+            Some(self.i32t),
+            &[
+                dest.into(),
+                self.i32t.const_int(u64::from(op), false).into(),
+                self.u64c(k),
+                pair_arr.into(),
+            ],
+        );
+        self.check(f, st.expect("second assoc-in status"));
+        self.drop_and_nil_slots(f.func, &pair_slots);
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(done);
+        f.free_arrays
+            .entry(pair_slots.len())
+            .or_default()
+            .push((pair_arr, pair_slots));
+        Ok(())
+    }
+
+    /// Evaluate known-pure arithmetic directly in Double SSA form. A
+    /// non-Double local branches to the boxed path before any update; the
+    /// checked pair preflight still precedes both value expressions.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_assoc_in2_pair_double_values(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        k: u64,
+        val1: &Expr,
+        val2: &Expr,
+        dest: PointerValue<'ctx>,
+        pair_arr: PointerValue<'ctx>,
+        pair_slots: &[PointerValue<'ctx>],
+        indices: [IntValue<'ctx>; 3],
+        done: BasicBlock<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let [row_index, column1_index, column2_index] = indices;
+        let generic_values = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_boxed_values");
+        let generic = self.ctx.append_basic_block(f.func, "assoc_pair_generic");
+        let double_fallback = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_double_fallback");
+        let double_done = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_double_done");
+
+        let mut double_locals = HashMap::new();
+        let first = self
+            .lower_assoc_pair_double_expr(f, val1, generic_values, &mut double_locals)
+            .expect("supported paired Double expression");
+        let second = self
+            .lower_assoc_pair_double_expr(f, val2, generic_values, &mut double_locals)
+            .expect("supported paired Double expression");
+
+        let row_idx = self
+            .builder
+            .build_int_truncate(row_index, self.i32t, "assoc_pair_row_i32")
+            .expect("trunc");
+        let column1_idx = self
+            .builder
+            .build_int_truncate(column1_index, self.i32t, "assoc_pair_column1_i32")
+            .expect("trunc");
+        let column2_idx = self
+            .builder
+            .build_int_truncate(column2_index, self.i32t, "assoc_pair_column2_i32")
+            .expect("trunc");
+        let double_status = self.call(
+            "rt_n_assoc_in2_pair_doubles",
+            Some(self.i8t),
+            &[
+                dest.into(),
+                pair_slots[0].into(),
+                row_idx.into(),
+                column1_idx.into(),
+                first.into(),
+                column2_idx.into(),
+                second.into(),
+            ],
+        );
+        let double_hit = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                double_status.expect("paired double assoc-in status"),
+                self.i8t.const_zero(),
+                "assoc_pair_double_hit",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(double_hit, double_done, double_fallback)
+            .expect("br");
+
+        self.builder.position_at_end(double_done);
+        // The successful Double ABI moved the matrix out of slot 0. This
+        // branch never boxed keys or values, so every other slot is still
+        // nil and the array is already safe to reuse.
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(double_fallback);
+        self.write_int(f.func, pair_slots[1], row_index);
+        self.write_int(f.func, pair_slots[2], column1_index);
+        self.write_double(f.func, pair_slots[3], first);
+        self.write_int(f.func, pair_slots[4], column2_index);
+        self.write_double(f.func, pair_slots[5], second);
+        self.builder
+            .build_unconditional_branch(generic)
+            .expect("br");
+
+        self.builder.position_at_end(generic_values);
+        self.write_int(f.func, pair_slots[1], row_index);
+        self.write_int(f.func, pair_slots[2], column1_index);
+        self.write_int(f.func, pair_slots[4], column2_index);
+        self.lower(f, val1, pair_slots[3])?;
+        self.lower(f, val2, pair_slots[5])?;
+        self.builder
+            .build_unconditional_branch(generic)
+            .expect("br");
+
+        self.builder.position_at_end(generic);
+        let st = self.call(
+            "rt_n_assoc_in2_pair_own6",
+            Some(self.i32t),
+            &[dest.into(), self.u64c(k), pair_arr.into()],
+        );
+        self.check(f, st.expect("paired assoc-in status"));
+        self.drop_and_nil_slots(f.func, pair_slots);
+        self.builder.build_unconditional_branch(done).expect("br");
+        Ok(())
+    }
+
+    fn lower_assoc_pair_double_expr(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        expr: &Expr,
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        use inkwell::values::FloatValue;
+
+        match expr {
+            Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
+                Some(self.ctx.f64_type().const_float(*value))
+            }
+            Expr::Local(index) => {
+                if let Some(value) = locals.get(index).copied() {
+                    return Some(value);
+                }
+                let slot = self.local_slot(f, *index)?;
+                let is_double = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        self.tag(slot),
+                        self.i8t.const_int(3, false),
+                        "assoc_pair_operand_double",
+                    )
+                    .expect("cmp");
+                let ready = self
+                    .ctx
+                    .append_basic_block(f.func, "assoc_pair_operand_ready");
+                self.builder
+                    .build_conditional_branch(is_double, ready, boxed)
+                    .expect("br");
+                self.builder.position_at_end(ready);
+                let value = self.double_payload(slot);
+                locals.insert(*index, value);
+                Some(value)
+            }
+            Expr::DirectNative(call) if call.var.sym.namespace() == Some("clojure.core") => {
+                let name = call.var.sym.name();
+                let mut args = Vec::with_capacity(call.args.len());
+                for arg in &call.args {
+                    args.push(self.lower_assoc_pair_double_expr(f, arg, boxed, locals)?);
+                }
+                let one = self.ctx.f64_type().const_float(1.0);
+                let fold = |builder: &inkwell::builder::Builder<'ctx>,
+                            mut acc: FloatValue<'ctx>,
+                            rest: &[FloatValue<'ctx>]| {
+                    for next in rest {
+                        acc = match name {
+                            "+" => builder.build_float_add(acc, *next, "assoc_pair_add"),
+                            "-" => builder.build_float_sub(acc, *next, "assoc_pair_sub"),
+                            "*" => builder.build_float_mul(acc, *next, "assoc_pair_mul"),
+                            "/" => builder.build_float_div(acc, *next, "assoc_pair_div"),
+                            _ => unreachable!("checked paired Double op"),
+                        }
+                        .expect("float op");
+                    }
+                    acc
+                };
+                match (name, args.as_slice()) {
+                    ("inc", [value]) => Some(
+                        self.builder
+                            .build_float_add(*value, one, "assoc_pair_inc")
+                            .expect("fadd"),
+                    ),
+                    ("dec", [value]) => Some(
+                        self.builder
+                            .build_float_sub(*value, one, "assoc_pair_dec")
+                            .expect("fsub"),
+                    ),
+                    ("+", [first, rest @ ..]) | ("*", [first, rest @ ..]) => {
+                        Some(fold(&self.builder, *first, rest))
+                    }
+                    ("-", [value]) => Some(
+                        self.builder
+                            .build_float_neg(*value, "assoc_pair_neg")
+                            .expect("fneg"),
+                    ),
+                    ("-", [first, rest @ ..]) => Some(fold(&self.builder, *first, rest)),
+                    ("/", [value]) => Some(
+                        self.builder
+                            .build_float_div(one, *value, "assoc_pair_recip")
+                            .expect("fdiv"),
+                    ),
+                    ("/", [first, rest @ ..]) => Some(fold(&self.builder, *first, rest)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn lower_own_call(
@@ -6307,18 +7050,33 @@ impl<'ctx> Lowerer<'ctx> {
             self.move_v(f.func, elems[0], src);
         }
         let lean_done = self.try_lean_own(f, op_name, n, dest, arr, &elems);
+        let op = if op_name == Some("assoc-in2") && n == 4 {
+            native_abi::own_op("assoc-in2", 4).expect("assoc-in2 owned op")
+        } else {
+            op_name
+                .and_then(|name| {
+                    native_abi::own_op(name, n).or_else(|| native_abi::inline_op(name, n))
+                })
+                .unwrap_or(u32::MAX)
+        };
         let st = if op_name == Some("assoc") && n == 3 {
             self.call(
                 "rt_n_assoc_own3",
                 Some(self.i32t),
                 &[dest.into(), self.u64c(k), arr.into()],
             )
+        } else if op_name == Some("assoc-in2") && n == 4 {
+            self.call(
+                "rt_n_assoc_in2_own4",
+                Some(self.i32t),
+                &[
+                    dest.into(),
+                    self.i32t.const_int(u64::from(op), false).into(),
+                    self.u64c(k),
+                    arr.into(),
+                ],
+            )
         } else {
-            let op = op_name
-                .and_then(|name| {
-                    native_abi::own_op(name, n).or_else(|| native_abi::inline_op(name, n))
-                })
-                .unwrap_or(u32::MAX);
             let aref = self.slots_ref(f, arr, n);
             self.call(
                 "rt_n_core_own",
@@ -9488,6 +10246,265 @@ fn is_core_global(e: &Expr, name: &str) -> bool {
     matches!(e, Expr::Global(v) if v.sym.namespace() == Some("clojure.core") && v.sym.name() == name)
 }
 
+struct PairLinearMatrixUpdate<'a> {
+    column1: &'a Expr,
+    column2: &'a Expr,
+    coefficients: [&'a Expr; 4],
+    subtract: [bool; 2],
+}
+
+fn pair_linear_matrix_transform<'a>(
+    hl: &HofLoop<'a>,
+    base: usize,
+) -> Option<PairLinearMatrixUpdate<'a>> {
+    if hl.kind != HofKind::Reduce
+        || hl.init.is_none()
+        || hl.coll2.is_some()
+        || hl.outer.is_some()
+        || range_plan_call(hl.coll).is_none()
+        || hl.arity.rest.is_some()
+        || !matches!(
+            hl.arity.fixed.as_slice(),
+            [Pattern::Symbol(_), Pattern::Symbol(_)]
+        )
+    {
+        return None;
+    }
+
+    let [Expr::Let { bindings, body }] = hl.arity.body.as_slice() else {
+        return None;
+    };
+    if bindings.len() != 2
+        || !matches!(bindings[0].0, Pattern::Symbol(_))
+        || !matches!(bindings[1].0, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    let [matrix, row, read_column1, read_column2] =
+        get_in2_pair_syntax(&bindings[0].1, &bindings[1].1)?;
+    if !matches!(matrix, Expr::Local(i) if *i == base)
+        || !matches!(row, Expr::Local(i) if *i == base + 1)
+    {
+        return None;
+    }
+
+    let [Expr::DirectNative(assoc)] = body.as_slice() else {
+        return None;
+    };
+    let [assoc_matrix, assoc_row, column1, value1, column2, value2] = assoc_in2_pair_syntax(assoc)?;
+    if !matches!(assoc_matrix, Expr::Local(i) if *i == base)
+        || !same_stable_pair_expr(row, assoc_row)
+        || !same_stable_pair_expr(read_column1, column1)
+        || !same_stable_pair_expr(read_column2, column2)
+    {
+        return None;
+    }
+
+    let cell1 = base + 2;
+    let cell2 = base + 3;
+    let (value1_coefficients, subtract1) = pair_linear_double_value(value1, cell1, cell2)?;
+    let (value2_coefficients, subtract2) = pair_linear_double_value(value2, cell1, cell2)?;
+    Some(PairLinearMatrixUpdate {
+        column1,
+        column2,
+        coefficients: [
+            value1_coefficients[0],
+            value1_coefficients[1],
+            value2_coefficients[0],
+            value2_coefficients[1],
+        ],
+        subtract: [subtract1, subtract2],
+    })
+}
+
+fn pair_linear_double_value<'a>(
+    expr: &'a Expr,
+    cell1: usize,
+    cell2: usize,
+) -> Option<([&'a Expr; 2], bool)> {
+    let (operator, terms) = core_call(expr)?;
+    let [left, right] = terms else {
+        return None;
+    };
+    let subtract = match operator {
+        "+" => false,
+        "-" => true,
+        _ => return None,
+    };
+    let parse_product = |expr: &'a Expr| -> Option<(usize, &'a Expr)> {
+        let ("*", [left, right]) = core_call(expr)? else {
+            return None;
+        };
+        match (left, right) {
+            (Expr::Local(index), coefficient) if *index == cell1 || *index == cell2 => {
+                if matches!(coefficient, Expr::Local(i) if *i == cell1 || *i == cell2) {
+                    return None;
+                }
+                Some((*index, coefficient))
+            }
+            (coefficient, Expr::Local(index)) if *index == cell1 || *index == cell2 => {
+                if matches!(coefficient, Expr::Local(i) if *i == cell1 || *i == cell2) {
+                    return None;
+                }
+                Some((*index, coefficient))
+            }
+            _ => None,
+        }
+    };
+    let (left_cell, left_coefficient) = parse_product(left)?;
+    let (right_cell, right_coefficient) = parse_product(right)?;
+    match (left_cell, right_cell) {
+        (a, b) if a == cell1 && b == cell2 => {
+            Some(([left_coefficient, right_coefficient], subtract))
+        }
+        (a, b) if a == cell2 && b == cell1 => {
+            Some(([right_coefficient, left_coefficient], subtract))
+        }
+        _ => None,
+    }
+}
+
+fn get_in2_pair_syntax<'a>(first: &'a Expr, second: &'a Expr) -> Option<[&'a Expr; 4]> {
+    let (Expr::DirectNative(first), Expr::DirectNative(second)) = (first, second) else {
+        return None;
+    };
+    if first.var.id != second.var.id
+        || first.var.sym.namespace() != Some("clojure.core")
+        || first.var.sym.name() != "get-in"
+    {
+        return None;
+    }
+    let [m1, Expr::VecLit(path1, None)] = first.args.as_slice() else {
+        return None;
+    };
+    let [m2, Expr::VecLit(path2, None)] = second.args.as_slice() else {
+        return None;
+    };
+    let [row1, col1] = path1.as_slice() else {
+        return None;
+    };
+    let [row2, col2] = path2.as_slice() else {
+        return None;
+    };
+    (matches!((m1, m2), (Expr::Local(a), Expr::Local(b)) if a == b)
+        && same_stable_pair_expr(row1, row2))
+    .then_some([m1, row1, col1, col2])
+}
+
+fn assoc_in2_pair_syntax(call: &clj_eval::expr::DirectCall) -> Option<[&Expr; 6]> {
+    if call.var.sym.namespace() != Some("clojure.core") || call.var.sym.name() != "assoc-in" {
+        return None;
+    }
+    let [Expr::DirectNative(inner), Expr::VecLit(path2, None), value2] = call.args.as_slice()
+    else {
+        return None;
+    };
+    if inner.var.id != call.var.id
+        || inner.var.sym.namespace() != Some("clojure.core")
+        || inner.var.sym.name() != "assoc-in"
+    {
+        return None;
+    }
+    let [coll, Expr::VecLit(path1, None), value1] = inner.args.as_slice() else {
+        return None;
+    };
+    let [row1, column1] = path1.as_slice() else {
+        return None;
+    };
+    let [row2, column2] = path2.as_slice() else {
+        return None;
+    };
+    (same_stable_pair_expr(row1, row2)).then_some([coll, row1, column1, value1, column2, value2])
+}
+
+fn assoc_in2_pair_args<'a>(
+    f: &FnCtx<'_>,
+    call: &'a clj_eval::expr::DirectCall,
+    core_name: Option<&str>,
+) -> Option<[&'a Expr; 6]> {
+    if core_name != Some("assoc-in") {
+        return None;
+    }
+    let [coll, row1, column1, value1, column2, value2] = assoc_in2_pair_syntax(call)?;
+    ([row1, column1, column2]
+        .into_iter()
+        .all(|e| is_stable_pair_key(f, e))
+        && is_pure_assoc_pair_value(f, value1)
+        && is_pure_assoc_pair_value(f, value2))
+    .then_some([coll, row1, column1, value1, column2, value2])
+}
+
+fn get_in2_pair_args<'a>(
+    f: &FnCtx<'_>,
+    first: &'a Expr,
+    second: &'a Expr,
+) -> Option<[&'a Expr; 4]> {
+    let [matrix, row, col1, col2] = get_in2_pair_syntax(first, second)?;
+    (is_stable_pair_local(f, matrix)
+        && [row, col1, col2]
+            .into_iter()
+            .all(|e| is_stable_pair_key(f, e)))
+    .then_some([matrix, row, col1, col2])
+}
+
+fn same_stable_pair_expr(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Local(a), Expr::Local(b)) => a == b,
+        (Expr::Literal(Value::Int(a)), Expr::Literal(Value::Int(b))) => a == b,
+        (Expr::Quote(a), Expr::Quote(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_stable_pair_key(f: &FnCtx<'_>, e: &Expr) -> bool {
+    is_stable_pair_local(f, e) || matches!(e, Expr::Literal(_) | Expr::Quote(_))
+}
+
+fn is_stable_pair_local(f: &FnCtx<'_>, e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Local(i)
+            if matches!(
+                f.env.get(*i),
+                Some(Some(LocalRef::Slot(_) | LocalRef::Captured(_)))
+            )
+    )
+}
+
+/// Values may be moved across the unobservable intermediate update only
+/// for locals/literals and direct, side-effect-free core arithmetic.
+fn is_pure_assoc_pair_value(f: &FnCtx<'_>, e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Quote(_) => true,
+        Expr::Local(_) => is_stable_pair_local(f, e),
+        Expr::DirectNative(call)
+            if call.var.sym.namespace() == Some("clojure.core")
+                && matches!(call.var.sym.name(), "+" | "-" | "*" | "/" | "inc" | "dec") =>
+        {
+            call.args.iter().all(|arg| is_pure_assoc_pair_value(f, arg))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a paired value can be evaluated as non-throwing Double
+/// arithmetic after its local operands have been checked for Double tags.
+fn assoc_pair_double_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(Value::Double(_)) | Expr::Quote(Value::Double(_)) | Expr::Local(_) => true,
+        Expr::DirectNative(call)
+            if call.var.sym.namespace() == Some("clojure.core")
+                && matches!(
+                    (call.var.sym.name(), call.args.len()),
+                    ("+" | "*", 1..) | ("-" | "/", 1..) | ("inc" | "dec", 1)
+                ) =>
+        {
+            call.args.iter().all(assoc_pair_double_expr)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn dot_product_call(
     call: &clj_eval::expr::DirectCall,
@@ -11688,6 +12705,121 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adjacent_assoc_in_calls_use_the_owned_pair_abi() {
+        let ctx = Context::create();
+        let source = "
+            (defn pair [m row c1 c2 c s a b]
+              (assoc-in (assoc-in m [row c1] (- (* c a) (* s b)))
+                        [row c2] (+ (* s a) (* c b))))
+            (defn separate-rows [m r1 r2 c1 c2 a b]
+              (assoc-in (assoc-in m [r1 c1] a) [r2 c2] b))
+            (println (pair [[1.0 2.0 3.0]] 0 0 2 0.8 0.6 8.0 9.0))
+        ";
+        let (module, _) =
+            crate::native_module_with_helpers(&ctx, source, "pair.clj", None).expect("module");
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains("@rt_n_assoc_in2_pair_own6"), "{ir}");
+        assert!(ir.contains("@rt_n_assoc_in2_pair_eligible"), "{ir}");
+        assert!(ir.contains("@rt_n_assoc_in2_pair_doubles"), "{ir}");
+        let named_comparisons = |name: &str| {
+            ir.lines()
+                .filter(|line| {
+                    line.trim_start().starts_with(&format!("%{name}"))
+                        && line.contains(" = icmp eq i8 ")
+                })
+                .count()
+        };
+        assert_eq!(named_comparisons("assoc_pair_key_int"), 3, "{ir}");
+        assert_eq!(named_comparisons("assoc_pair_operand_double"), 4, "{ir}");
+    }
+
+    #[test]
+    fn adjacent_assoc_in_pair_stays_dynamic_when_core_can_rebind() {
+        let ctx = Context::create();
+        let source = "
+            (defn pair [m row c1 c2 a b]
+              (assoc-in (assoc-in m [row c1] (+ a 1.0)) [row c2] (+ b 2.0)))
+            (with-redefs [assoc-in (fn [m _ _] m)]
+              (pair [[1.0 2.0 3.0]] 0 0 2 8.0 9.0))
+        ";
+        let (module, _) = crate::native_module_with_helpers(&ctx, source, "pair-redef.clj", None)
+            .expect("module");
+        let ir = module.print_to_string().to_string();
+        assert!(!ir.contains("@rt_n_assoc_in2_pair_own6"), "{ir}");
+        assert!(!ir.contains("@rt_n_assoc_in2_pair_eligible"), "{ir}");
+    }
+
+    #[test]
+    fn adjacent_get_in_bindings_use_the_paired_flat_read_abi() {
+        let ctx = Context::create();
+        let source = "
+            (defn pair [m row c1 c2]
+              (let [a (get-in m [row c1])
+                    b (get-in m [row c2])]
+                [a b]))
+            (println (pair [[4.0 5.0]] 0 0 1))
+        ";
+        let (module, _) = crate::native_module_with_helpers(&ctx, source, "get-in-pair.clj", None)
+            .expect("module");
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains("@rt_bc_get_in2_pair_flat"), "{ir}");
+    }
+
+    #[test]
+    fn scalar_reduce_pairs_same_row_get_in_multiplication_reads() {
+        let ctx = Context::create();
+        let source = "
+            (defn dot-column [m p q]
+              (reduce (fn [sum row]
+                        (+ sum (* (get-in m [row p])
+                                  (get-in m [row q]))))
+                      0.0 (range (count m))))
+            (println (dot-column [[1.0 2.0]] 0 1))
+        ";
+        let mut eval = clj_eval::boot();
+        let front = clj_eval::aot_front::front_end(&mut eval, source, "scalar-get-in-pair.clj")
+            .expect("front end");
+        std::mem::forget(eval);
+        let module = Lowerer::with_bitcode(&ctx, true)
+            .lower_program(&front, "scalar-get-in-pair.clj")
+            .expect("module");
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains("@rt_bc_scalar_nth2_dot_reduce"), "{ir}");
+        assert!(ir.contains("@rt_bc_scalar_nth2_pair"), "{ir}");
+    }
+
+    #[test]
+    fn adjacent_dot_reductions_share_one_matrix_row_traversal() {
+        let ctx = Context::create();
+        let source = "
+            (defn dot3 [m n p q]
+              (let [pp (reduce (fn [sum row]
+                                 (+ sum (* (get-in m [row p])
+                                           (get-in m [row p]))))
+                               0.0 (range n))
+                    qq (reduce (fn [sum row]
+                                 (+ sum (* (get-in m [row q])
+                                           (get-in m [row q]))))
+                               0.0 (range n))
+                    pq (reduce (fn [sum row]
+                                 (+ sum (* (get-in m [row p])
+                                           (get-in m [row q]))))
+                               0.0 (range n))]
+                [pp qq pq]))
+            (println (dot3 [[3.0 4.0] [5.0 6.0]] 2 0 1))
+        ";
+        let mut eval = clj_eval::boot();
+        let front =
+            clj_eval::aot_front::front_end(&mut eval, source, "dot3.clj").expect("front end");
+        std::mem::forget(eval);
+        let module = Lowerer::with_bitcode(&ctx, true)
+            .lower_program(&front, "dot3.clj")
+            .expect("module");
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains("@rt_bc_scalar_nth2_dot3_reduce"), "{ir}");
+    }
+
+    #[test]
     fn deque_shape_leaves_computed_method_names_to_general_lowering() {
         let head = Expr::Global(clj_value::Var {
             id: 0,
@@ -11715,6 +12847,18 @@ mod tests {
         let real = runtime_abi();
         assert_eq!(real["rt_n_drop"], [Exclusive]);
         assert_eq!(real["rt_n_op2"], [Exclusive, Plain, Plain, Shared, Shared]);
+        assert_eq!(
+            real["rt_n_assoc_in2_pair_eligible"],
+            [Shared, Plain, Plain, Plain]
+        );
+        assert_eq!(
+            real["rt_n_assoc_in2_pair_doubles"],
+            [Exclusive, Exclusive, Plain, Plain, Plain, Plain, Plain]
+        );
+        assert_eq!(
+            real["rt_n_assoc_in2_pair_own6"],
+            [Exclusive, Plain, Exclusive]
+        );
         assert!(real.len() >= 100, "{}", real.len());
     }
 

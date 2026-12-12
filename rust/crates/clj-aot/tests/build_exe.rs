@@ -413,6 +413,89 @@ fn native_assoc_reads_the_collection_before_consuming_it() {
 }
 
 #[test]
+fn native_scalar_array_reads_preserve_fallbacks_and_redefinitions() {
+    let source = "\
+(defn isum [xs n]
+  (loop [i 0 sum 0]
+    (if (< i n)
+      (recur (inc i) (+ sum (aget xs i)))
+      sum)))
+(defn dsum [xs n]
+  (loop [i 0 sum 0.0]
+    (if (< i n)
+      (recur (inc i) (+ sum (aget xs i)))
+      sum)))
+(let [ints (int-array [3 4 5])
+      objects (object-array [3 \"x\" 5])
+      doubles (double-array [1.25 2.5 3.75])]
+  (println [(isum ints 3)
+            (dsum doubles 3)
+            (try (isum ints 4)
+                 (catch ArrayIndexOutOfBoundsException _ :bounds))
+            (try (isum [3 4 5] 3)
+                 (catch Throwable _ :not-array))
+            (try (isum objects 3)
+                 (catch Throwable _ :object-fallback))]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("scalar-array-read", source, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[12 7.5 :bounds :not-array :object-fallback]\n", "", 0)
+    );
+
+    let rebound = source.replace(
+        "(isum ints 3)",
+        "(with-redefs [aget (fn [_ _] 7)] (isum ints 3))",
+    );
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("scalar-array-read-rebound", &rebound, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[21 7.5 :bounds :not-array :object-fallback]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_map_indexed_vector_stages_keep_indices_and_fallbacks() {
+    let source = "\
+(defn indexed [xs]
+  (vec (map-indexed (fn [i x] [i x]) xs)))
+(defn named-indexed [xs]
+  (vec (map-indexed vector xs)))
+(defn indexed-into [xs]
+  (into {} (map-indexed vector xs)))
+(println [(indexed [7 9])
+          (indexed (range 4))
+          (named-indexed [10 20])
+          [(get (indexed-into [30 40]) 0)
+           (get (indexed-into (range 3)) 2)]
+          (vec (map-indexed vector '(3 4)))
+          (count (map-indexed (fn [i x] [i x]) [1 2 3]))])
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("map-indexed-vector", source, &[]);
+    assert!(
+        report.starts_with("aot: native 3/3 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[0 7] [1 9]] [[0 0] [1 1] [2 2] [3 3]] [[0 10] [1 20]] [30 2] [[0 3] [1 4]] 3]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
 fn native_assoc_still_fuses_an_indexed_increment() {
     let source = "\
 (defn bump [v]
@@ -460,6 +543,65 @@ fn native_assoc_in_reads_and_then_moves_the_matrix() {
 }
 
 #[test]
+fn native_adjacent_assoc_in_pair_executes_fused_arithmetic_and_fallbacks() {
+    let source = "\
+(defn rotate [m row p q c s a b]
+  (assoc-in (assoc-in m [row p] (- (* c a) (* s b)))
+            [row q] (+ (* s a) (* c b))))
+(println [(assoc-in (assoc-in [[1.0 2.0 3.0]] [0 0]
+                             (- (* 0.5 2.0) (* 0.5 4.0)))
+                   [0 2] (+ (* 0.5 2.0) (* 0.5 4.0)))
+            (rotate [[1.0 2.0 3.0]] 0 0 2 0.5 0.5 2.0 4.0)
+            (let [m [[1.0 2.0 3.0]] shared m]
+              [(rotate m 0 0 2 0.5 0.5 2.0 4.0) shared])
+            (rotate [[1.0 2.0 3.0]] 0 0 2 0.5 1 2 4)
+            (rotate [[1.0 2.0]] 0 2 3 0.5 0.5 2.0 4.0)
+            (rotate [[1.0 2.0 3.0]] 0 1 1 0.5 0.5 2.0 4.0)
+            (rotate [[1 2 3]] 0 0 2 0.5 0.5 2.0 4.0)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("assoc-in-pair-arithmetic", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[-1.0 2.0 3.0]] [[-1.0 2.0 3.0]] [[[-1.0 2.0 3.0]] [[1.0 2.0 3.0]]] [[-3.0 2.0 4.0]] [[1.0 2.0 -1.0 3.0]] [[1.0 3.0 3.0]] [[-1.0 2 3.0]]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_adjacent_assoc_in_pair_keeps_order_and_fallbacks() {
+    let source = "\
+(defn pair [m row c1 c2 a b]
+  (assoc-in (assoc-in m [row c1] a) [row c2] b))
+(println [(pair [[1.0 2.0 3.0]] 0 0 2 8.0 9.0)
+          (pair [[1.0 2.0]] 0 2 3 8.0 9.0)
+          (pair [[1.0 2.0 3.0]] 0 1 1 8.0 9.0)
+          (with-redefs [assoc-in (fn [m _ _] m)]
+            (pair [[1.0 2.0 3.0]] 0 0 2 8.0 9.0))])
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("assoc-in-pair", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[8.0 2.0 9.0]] [[1.0 2.0 8.0 9.0]] [[1.0 9.0 3.0]] [[1.0 2.0 3.0]]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
 fn native_sum_reads_two_key_paths_and_preserves_get_in_fallbacks() {
     let source = "\
 (defn sum-column [m row col]
@@ -488,6 +630,143 @@ fn native_sum_reads_two_key_paths_and_preserves_get_in_fallbacks() {
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
         ("[8 8 8 8 0 1 20]\n", "", 0)
+    );
+}
+
+#[test]
+fn scalar_reduce_pairs_same_row_reads_and_falls_back_for_generic_rows() {
+    let source = "\
+(defn dot-column [m p q]
+  (reduce (fn [sum row]
+            (+ sum (* (get-in m [row p]) (get-in m [row q]))))
+          0.0 (range (count m))))
+(println [(dot-column [[3.0 4.0] [5.0 6.0]] 0 1)
+          (dot-column [[3.0 4.0] [5.0 6.0]] 0 0)
+          (dot-column {0 [3.0 4.0] 1 [5.0 6.0]} 0 1)
+          (dot-column [{:a 3.0 :b 4.0} {:a 5.0 :b 6.0}] :a :b)
+          (try (dot-column [[3.0] [5.0]] 0 1)
+               (catch Exception _ :fallback))])
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("scalar-get-in-pair", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[42.0 34.0 42.0 42.0 :fallback]\n", "", 0)
+    );
+}
+
+#[test]
+fn adjacent_scalar_dot_reductions_fuse_and_preserve_fallbacks() {
+    let source = "\
+(defn dot3 [m n p q]
+  (let [pp (reduce (fn [sum row]
+                     (+ sum (* (get-in m [row p]) (get-in m [row p]))))
+                   0.0 (range n))
+        qq (reduce (fn [sum row]
+                     (+ sum (* (get-in m [row q]) (get-in m [row q]))))
+                   0.0 (range n))
+        pq (reduce (fn [sum row]
+                     (+ sum (* (get-in m [row p]) (get-in m [row q]))))
+                   0.0 (range n))]
+    [pp qq pq]))
+(println [(dot3 [[3.0 4.0] [5.0 6.0]] 2 0 1)
+          (dot3 {0 [3.0 4.0] 1 [5.0 6.0]} 2 0 1)
+          (dot3 [{0 3.0 1 4.0} {0 5.0 1 6.0}] 2 0 1)
+          (try (dot3 [[3.0] [5.0]] 2 0 1)
+               (catch Exception _ :fallback))])
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("scalar-dot3", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[34.0 52.0 42.0] [34.0 52.0 42.0] [34.0 52.0 42.0] :fallback]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn reduce_fuses_pure_two_column_double_transforms() {
+    let source = "\
+(defn rotate-cols [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* c x) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(println [(rotate-cols [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (let [m [[1.0 2.0] [3.0 4.0]] shared m]
+            [(rotate-cols m 2 0 1 2.0 3.0) shared])
+          (rotate-cols [[1 2] [3 4]] 2 0 1 2.0 3.0)])
+";
+    let dir = tmp("pair-linear-transform-ir");
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let ir_path = dir.join("program.ll");
+    clj_aot::build_str(
+        source,
+        "f.clj",
+        &dir.join("unused"),
+        &EmitOptions {
+            emit_ir: Some(ir_path.clone()),
+            emit_obj: None,
+        },
+        &LinkOptions {
+            exe_dir: dir.clone(),
+            ..LinkOptions::default()
+        },
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("emit pair-linear transform IR");
+    let ir = std::fs::read_to_string(&ir_path).expect("read emitted IR");
+    assert!(
+        ir.matches("@rt_n_matrix_pair_linear_update(").count() >= 2,
+        "{ir}"
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+
+    let (stdout, stderr, code, report) = build_mode_and_run("pair-linear-transform", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[-4.0 7.0] [-6.0 17.0]] [[[-4.0 7.0] [-6.0 17.0]] [[1.0 2.0] [3.0 4.0]]] [[-4.0 7.0] [-6.0 17.0]]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_adjacent_get_in_reads_preserve_flat_and_general_fallbacks() {
+    let source = "\
+(defn pair [m row c1 c2]
+  (let [a (get-in m [row c1])
+        b (get-in m [row c2])]
+    [a b]))
+(println [(pair [[4.0 5.0]] 0 0 1)
+          (pair [[4.0]] 0 0 1)
+          (pair {0 {:a 6 :b 7}} 0 :a :b)])
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("get-in-pair", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[[4.0 5.0] [4.0 nil] [6 7]]\n", "", 0)
     );
 }
 

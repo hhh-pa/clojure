@@ -10,6 +10,7 @@
 //! Kept outside `cfg(test)` in `clj-bc` so `libtest` and `rlib` do not emit
 //! colliding unmangled symbols during `llvm-cov`.
 
+use clj_value::PackedStrings;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -26,12 +27,12 @@ use clj_bc::{
     rt_bc_2_rem, rt_bc_2_shl, rt_bc_2_shr, rt_bc_2_str_ends_with, rt_bc_2_str_includes,
     rt_bc_2_str_starts_with, rt_bc_2_sub, rt_bc_2_ushr, rt_bc_3_assoc_bang, rt_bc_3_assoc_bang_fx,
     rt_bc_3_get, rt_bc_3_nth, rt_bc_assoc_own3, rt_bc_clone, rt_bc_conj_own2, rt_bc_deref,
-    rt_bc_get_in2_flat, rt_bc_is_pod, rt_bc_nth_flat, rt_bc_ref_get, rt_bc_ref_nth,
-    rt_bc_scalar_assoc, rt_bc_scalar_assoc_d, rt_bc_scalar_conj, rt_bc_scalar_conj_d,
-    rt_bc_scalar_count, rt_bc_scalar_dtvec_lock, rt_bc_scalar_dvec, rt_bc_scalar_gvec,
-    rt_bc_scalar_ivec, rt_bc_scalar_nth, rt_bc_scalar_nth2, rt_bc_scalar_pop,
-    rt_bc_scalar_same_transient, rt_bc_scalar_str, rt_bc_scalar_tvec_lock,
-    rt_bc_scalar_tvec_unlock,
+    rt_bc_get_in2_flat, rt_bc_get_in2_pair_flat, rt_bc_is_pod, rt_bc_nth_flat, rt_bc_ref_get,
+    rt_bc_ref_nth, rt_bc_scalar_assoc, rt_bc_scalar_assoc_d, rt_bc_scalar_conj,
+    rt_bc_scalar_conj_d, rt_bc_scalar_count, rt_bc_scalar_dtvec_lock, rt_bc_scalar_dvec,
+    rt_bc_scalar_gvec, rt_bc_scalar_ivec, rt_bc_scalar_nth, rt_bc_scalar_nth2,
+    rt_bc_scalar_nth2_pair, rt_bc_scalar_pop, rt_bc_scalar_same_transient, rt_bc_scalar_str,
+    rt_bc_scalar_tvec_lock, rt_bc_scalar_tvec_unlock,
 };
 use clj_value::{BindCounts, FastVars, Transient, TransientKind, TransientVector, Value, Vector};
 
@@ -319,6 +320,98 @@ fn get_in2_flat_front_reads_flat_matrices_277() {
         rt_bc_get_in2_flat(&mut raw, &Value::Nil, &Value::Int(0), &Value::Int(0)),
         0
     );
+}
+
+#[test]
+fn get_in2_pair_flat_front_reads_two_cells_from_one_row() {
+    let grid = Value::Vector(Vector::from_vec(vec![Value::Vector(
+        Vector::from_flat_doubles(vec![4.0, 5.0, 6.0]),
+    )]));
+    let mut first = MaybeUninit::<Value>::uninit();
+    let mut second = MaybeUninit::<Value>::uninit();
+    assert_eq!(
+        rt_bc_get_in2_pair_flat(
+            &mut first,
+            &mut second,
+            &grid,
+            &Value::Int(0),
+            &Value::Int(0),
+            &Value::Int(2),
+        ),
+        1
+    );
+    assert_eq!(
+        // SAFETY: the hit above wrote both output slots.
+        unsafe { (first.assume_init_read(), second.assume_init_read()) },
+        (Value::Double(4.0), Value::Double(6.0))
+    );
+
+    let mut untouched1 = MaybeUninit::new(Value::Int(11));
+    let mut untouched2 = MaybeUninit::new(Value::Int(12));
+    assert_eq!(
+        rt_bc_get_in2_pair_flat(
+            &mut untouched1,
+            &mut untouched2,
+            &grid,
+            &Value::Int(0),
+            &Value::Int(0),
+            &Value::Int(3),
+        ),
+        0
+    );
+    assert_eq!(
+        // SAFETY: on a miss the shim leaves initialized inputs untouched.
+        unsafe { (untouched1.assume_init_read(), untouched2.assume_init_read()) },
+        (Value::Int(11), Value::Int(12))
+    );
+
+    let mut packed = PackedStrings::new();
+    assert!(packed.try_push("a"));
+    assert!(packed.try_push("b"));
+    let packed_strings = Value::Vector(Vector::from_vec(vec![Value::Vector(
+        Vector::from_packed_strs(packed),
+    )]));
+    let mut untouched1 = MaybeUninit::new(Value::Int(21));
+    let mut untouched2 = MaybeUninit::new(Value::Int(22));
+    assert_eq!(
+        rt_bc_get_in2_pair_flat(
+            &mut untouched1,
+            &mut untouched2,
+            &packed_strings,
+            &Value::Int(0),
+            &Value::Int(0),
+            &Value::Int(1),
+        ),
+        0
+    );
+    assert_eq!(
+        // SAFETY: the packed-string miss leaves both initialized inputs unchanged.
+        unsafe { (untouched1.assume_init_read(), untouched2.assume_init_read()) },
+        (Value::Int(21), Value::Int(22))
+    );
+}
+
+#[test]
+fn scalar_nth2_pair_front_reads_flat_matrix_cells() {
+    let grid = Value::Vector(Vector::from_vec(vec![Value::Vector(
+        Vector::from_flat_doubles(vec![1.5, 2.5, 3.5]),
+    )]));
+    let (mut k1, mut v1, mut k2, mut v2) = (9, 91, 8, 82);
+    assert_eq!(
+        rt_bc_scalar_nth2_pair(&grid, 0, 0, 2, &mut k1, &mut v1, &mut k2, &mut v2, 1,),
+        1
+    );
+    assert_eq!(
+        (k1, v1, k2, v2),
+        (3, 1.5_f64.to_bits() as i64, 3, 3.5_f64.to_bits() as i64)
+    );
+
+    (k1, v1, k2, v2) = (9, 91, 8, 82);
+    assert_eq!(
+        rt_bc_scalar_nth2_pair(&grid, 0, 0, 3, &mut k1, &mut v1, &mut k2, &mut v2, 1,),
+        0
+    );
+    assert_eq!((k1, v1, k2, v2), (9, 91, 8, 82));
 }
 
 #[test]
