@@ -121,6 +121,87 @@ const _: () = assert!(
     std::mem::size_of::<Option<PairLinearRow<'static>>>() == 3 * std::mem::size_of::<usize>()
 );
 
+/// Row index `start + step * i` of the `i`-th row of a strided pass, when a
+/// flat matrix can index it.
+fn pair_linear_row_index(start: i64, step: i64, i: usize) -> Option<usize> {
+    let row_index = step
+        .checked_mul(i as i64)
+        .and_then(|offset| start.checked_add(offset))?;
+    let index = usize::try_from(row_index).ok()?;
+    (index <= i32::MAX as usize).then_some(index)
+}
+
+/// Whether `value` is a row a pair transform may write: uniquely held flat
+/// `Double` storage with both columns in bounds.
+fn pair_linear_row_writable(value: &Value, transform: PairLinearTransform) -> bool {
+    let Value::Vector(row) = value else {
+        return false;
+    };
+    Arc::strong_count(&row.0) == 1
+        && row
+            .as_flat_doubles()
+            .is_some_and(|cells| transform.column1 < cells.len() && transform.column2 < cells.len())
+}
+
+/// Whether every row of a strided pass over `count` rows is writable. Nothing
+/// is written here, so a `false` result leaves the matrix unchanged.
+fn pair_linear_rows_writable(
+    flat_rows: &[Value],
+    start: i64,
+    step: i64,
+    count: usize,
+    transform: PairLinearTransform,
+) -> bool {
+    (0..count).all(|i| {
+        pair_linear_row_index(start, step, i)
+            .and_then(|index| flat_rows.get(index))
+            .is_some_and(|value| pair_linear_row_writable(value, transform))
+    })
+}
+
+/// Apply the transform to a matrix whose rows are all flat storage, returning
+/// the first fresh vector id.
+fn update_pair_linear_all_rows(
+    flat_rows: &mut [Value],
+    count: usize,
+    transform: PairLinearTransform,
+    subtract: [bool; 2],
+) -> Option<u64> {
+    if count <= PAIR_LINEAR_SMALL_ROWS {
+        update_pair_linear_rows_on_stack::<PAIR_LINEAR_SMALL_ROWS>(flat_rows, transform, subtract)
+    } else if count <= PAIR_LINEAR_STACK_ROWS {
+        update_pair_linear_rows_on_stack::<PAIR_LINEAR_STACK_ROWS>(flat_rows, transform, subtract)
+    } else {
+        update_pair_linear_rows_on_heap(flat_rows, transform, subtract)
+    }
+}
+
+/// Run the strided write with the subtract pattern chosen at run time.
+fn write_pair_linear_strided_for(
+    flat_rows: &mut [Value],
+    start: i64,
+    step: i64,
+    count: usize,
+    transform: PairLinearTransform,
+    subtract: [bool; 2],
+    first_id: u64,
+) {
+    match subtract {
+        [false, false] => write_pair_linear_strided::<false, false>(
+            flat_rows, start, step, count, transform, first_id,
+        ),
+        [false, true] => write_pair_linear_strided::<false, true>(
+            flat_rows, start, step, count, transform, first_id,
+        ),
+        [true, false] => write_pair_linear_strided::<true, false>(
+            flat_rows, start, step, count, transform, first_id,
+        ),
+        [true, true] => write_pair_linear_strided::<true, true>(
+            flat_rows, start, step, count, transform, first_id,
+        ),
+    }
+}
+
 /// Validate `value` as a uniquely held row of flat `Double`s with both
 /// columns in bounds, and borrow it for the write pass.
 #[inline(always)]
@@ -1995,9 +2076,7 @@ impl Vector {
             (Value::Double(first), Value::Double(second)) => Some((*first, *second)),
             _ => None,
         };
-        if let Some((first, second)) = double_pair
-            && let Some(cells) = row.as_flat_doubles()
-        {
+        if let Some(((first, second), cells)) = double_pair.zip(row.as_flat_doubles()) {
             if column1 >= cells.len() || column2 >= cells.len() {
                 return false;
             }
@@ -2138,72 +2217,24 @@ impl Vector {
             let Some(flat_rows) = rows.unique_flat_mut() else {
                 unreachable!("the matrix storage is flat");
             };
-            let first_id = if count <= PAIR_LINEAR_SMALL_ROWS {
-                update_pair_linear_rows_on_stack::<PAIR_LINEAR_SMALL_ROWS>(
-                    flat_rows, transform, subtract,
-                )
-            } else if count <= PAIR_LINEAR_STACK_ROWS {
-                update_pair_linear_rows_on_stack::<PAIR_LINEAR_STACK_ROWS>(
-                    flat_rows, transform, subtract,
-                )
-            } else {
-                update_pair_linear_rows_on_heap(flat_rows, transform, subtract)
-            };
-            let Some(first_id) = first_id else {
+            let Some(first_id) = update_pair_linear_all_rows(flat_rows, count, transform, subtract)
+            else {
                 return false;
             };
             data.id = first_id.wrapping_add(count as u64);
             return true;
         }
 
-        if count > flat_rows.len() {
+        if count > flat_rows.len()
+            || !pair_linear_rows_writable(flat_rows, start, step, count, transform)
+        {
             return false;
         }
-        for i in 0..count {
-            let Some(row_index) = step
-                .checked_mul(i as i64)
-                .and_then(|offset| start.checked_add(offset))
-            else {
-                return false;
-            };
-            let Ok(index) = usize::try_from(row_index) else {
-                return false;
-            };
-            if index > i32::MAX as usize {
-                return false;
-            }
-            let Some(Value::Vector(row)) = flat_rows.get(index) else {
-                return false;
-            };
-            if Arc::strong_count(&row.0) != 1 {
-                return false;
-            }
-            let Some(cells) = row.as_flat_doubles() else {
-                return false;
-            };
-            if column1 >= cells.len() || column2 >= cells.len() {
-                return false;
-            }
-        }
-
         let Some(flat_rows) = rows.unique_flat_mut() else {
             return false;
         };
         let first_id = next_vector_id_range(count);
-        match subtract {
-            [false, false] => write_pair_linear_strided::<false, false>(
-                flat_rows, start, step, count, transform, first_id,
-            ),
-            [false, true] => write_pair_linear_strided::<false, true>(
-                flat_rows, start, step, count, transform, first_id,
-            ),
-            [true, false] => write_pair_linear_strided::<true, false>(
-                flat_rows, start, step, count, transform, first_id,
-            ),
-            [true, true] => write_pair_linear_strided::<true, true>(
-                flat_rows, start, step, count, transform, first_id,
-            ),
-        }
+        write_pair_linear_strided_for(flat_rows, start, step, count, transform, subtract, first_id);
         data.id = first_id.wrapping_add(count as u64);
         true
     }

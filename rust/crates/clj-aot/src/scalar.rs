@@ -2145,9 +2145,12 @@ impl<'ctx> Lowerer<'ctx> {
                 Ok(self.lower_sc_op1_any(f, s, *op, ak, av))
             }
             Calc::Op2(op, a, b) => {
-                if *op == IntOp2::Mul
-                    && let Some((loc, row, column1, column2)) = scalar_nth2_pair_expr(a, b)
-                {
+                let pair = if *op == IntOp2::Mul {
+                    scalar_nth2_pair_expr(a, b)
+                } else {
+                    None
+                };
+                if let Some((loc, row, column1, column2)) = pair {
                     if same_scalar_expr(column1, column2) {
                         let (k, v) = self.lower_sc_nth2(f, s, loc, row, column1)?;
                         return Ok(self.lower_sc_op2_any(f, s, *op, k, v, k, v));
@@ -3395,87 +3398,21 @@ impl<'ctx> Lowerer<'ctx> {
         exprs: [&Expr; 3],
         dests: [PointerValue<'ctx>; 3],
     ) -> Result<bool, Unsupported> {
-        let base = f.env.len();
-        let mut loops = Vec::with_capacity(3);
-        for (offset, expr) in exprs.into_iter().enumerate() {
-            let item_base = base + offset;
-            let Expr::DirectNative(call) = expr else {
-                return Ok(false);
-            };
-            let fns = super::LoopFns {
-                lowerer: self,
-                base: item_base,
-                span: call.span,
-            };
-            let Some(hl) = super::hof_loop(call, &fns) else {
-                return Ok(false);
-            };
-            if hl.kind != HofKind::Reduce
-                || !matches!(hl.init, Some(Expr::Literal(Value::Double(_))))
-            {
-                return Ok(false);
-            }
-            loops.push((hl, item_base));
-        }
-
-        let Some(range0) = super::range_plan_call(loops[0].0.coll) else {
+        let Some(loops) = self.dot3_group_loops(f, exprs) else {
             return Ok(false);
         };
-        for (hl, _) in &loops[1..] {
-            let Some(range) = super::range_plan_call(hl.coll) else {
-                return Ok(false);
-            };
-            if range.var.id != range0.var.id
-                || range.args.len() != range0.args.len()
-                || !range.args.iter().zip(&range0.args).all(|(a, b)| {
-                    super::same_stable_pair_expr(a, b) && super::is_stable_pair_key(f, a)
-                })
-            {
-                return Ok(false);
-            }
-        }
-        if !range0
-            .args
-            .iter()
-            .all(|arg| super::is_stable_pair_key(f, arg))
-        {
+        let Some(range0) = Self::dot3_shared_range(f, &loops) else {
             return Ok(false);
-        }
-
-        let mut parsed = Vec::with_capacity(3);
-        let mut matrix_loc = None;
-        for (hl, item_base) in &loops {
-            let Some((ast, scan)) = self.scalar_hof_ast(f, hl, *item_base) else {
-                return Ok(false);
-            };
-            let Some((loc, _, _)) = scalar_dot_reduce_expr(&ast.expr) else {
-                return Ok(false);
-            };
-            if matrix_loc.is_some_and(|prev| prev != loc) {
-                return Ok(false);
-            }
-            matrix_loc = Some(loc);
-            parsed.push((ast, scan));
-        }
-        let matrix_loc = matrix_loc.expect("three parsed reductions");
-        let init_bits: [i64; 3] =
-            std::array::from_fn(|i| match loops[i].0.init.expect("checked init") {
-                Expr::Literal(Value::Double(value)) => value.to_bits() as i64,
-                _ => unreachable!("checked double init"),
-            });
+        };
+        let Some((parsed, matrix_loc)) = self.dot3_parse_reduces(f, &loops) else {
+            return Ok(false);
+        };
+        let init_bits = Self::dot3_init_bits(&loops);
 
         let slow = self.ctx.append_basic_block(f.func, "dot3_slow");
         let done = self.ctx.append_basic_block(f.func, "dot3_done");
         let enclosing_moves = f.moves.clone();
-        let mut captured = std::collections::BTreeSet::new();
-        for (hl, item_base) in &loops {
-            super::arity_free(hl.arity, *item_base, &mut captured);
-        }
-        for arg in &range0.args {
-            if let Expr::Local(i) = arg {
-                captured.insert(*i);
-            }
-        }
+        let captured = Self::dot3_captured_slots(&loops, range0);
         f.moves.retain(|m| !captured.contains(&m.1));
 
         let range_slot = self.slot(f);
@@ -3520,30 +3457,7 @@ impl<'ctx> Lowerer<'ctx> {
                 slow,
             ));
         }
-
-        let mut columns = [self.i64t.const_zero(); 6];
-        for (i, ((ast, _), session)) in parsed.iter().zip(&sessions).enumerate() {
-            let (_, column1, column2) =
-                scalar_dot_reduce_expr(&ast.expr).expect("parsed dot reduction");
-            for (j, column) in [column1, column2].into_iter().enumerate() {
-                let (kind, value) = self.lower_sc_expr(f, session, column)?;
-                let is_int = self
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::EQ,
-                        kind,
-                        self.i8t.const_zero(),
-                        "dot3_col_int",
-                    )
-                    .expect("cmp");
-                let col_ok = self.ctx.append_basic_block(f.func, "dot3_col_ok");
-                self.builder
-                    .build_conditional_branch(is_int, col_ok, slow)
-                    .expect("br");
-                self.builder.position_at_end(col_ok);
-                columns[i * 2 + j] = value;
-            }
-        }
+        let columns = self.dot3_lower_columns(f, &parsed, &sessions, slow)?;
 
         let matrix = sessions[0].colls[sessions[0].coll_idx(matrix_loc)].slot;
         let results = [
@@ -3591,12 +3505,7 @@ impl<'ctx> Lowerer<'ctx> {
 
         self.builder.position_at_end(slow);
         f.moves = enclosing_moves.clone();
-        let env_len = f.env.len();
-        for (expr, dest) in exprs.into_iter().zip(dests) {
-            self.lower(f, expr, dest)?;
-            f.env.push(Some(super::LocalRef::Slot(dest)));
-        }
-        f.env.truncate(env_len);
+        self.dot3_lower_slow(f, exprs, dests)?;
         self.builder.build_unconditional_branch(done).expect("br");
         self.builder.position_at_end(done);
         let mut cleanup = vec![acc, range_slot];
@@ -3605,6 +3514,160 @@ impl<'ctx> Lowerer<'ctx> {
         self.free_slots(f, &cleanup);
         f.moves = enclosing_moves;
         Ok(true)
+    }
+
+    /// Collect the three reductions of a dot-product group, each with its base
+    /// slot. `None` unless every one is a `reduce` with a `Double` init.
+    fn dot3_group_loops<'e>(
+        &mut self,
+        f: &FnCtx<'ctx>,
+        exprs: [&'e Expr; 3],
+    ) -> Option<Vec<(HofLoop<'e>, usize)>> {
+        let base = f.env.len();
+        let mut loops = Vec::with_capacity(3);
+        for (offset, expr) in exprs.into_iter().enumerate() {
+            let item_base = base + offset;
+            let Expr::DirectNative(call) = expr else {
+                return None;
+            };
+            let fns = super::LoopFns {
+                lowerer: self,
+                base: item_base,
+                span: call.span,
+            };
+            let hl = super::hof_loop(call, &fns)?;
+            if hl.kind != HofKind::Reduce
+                || !matches!(hl.init, Some(Expr::Literal(Value::Double(_))))
+            {
+                return None;
+            }
+            loops.push((hl, item_base));
+        }
+        Some(loops)
+    }
+
+    /// The one `range` call that all three reductions iterate, when they
+    /// agree and its arguments are stable. `None` otherwise.
+    fn dot3_shared_range<'e>(
+        f: &FnCtx<'_>,
+        loops: &[(HofLoop<'e>, usize)],
+    ) -> Option<&'e clj_eval::expr::DirectCall> {
+        let range0 = super::range_plan_call(loops[0].0.coll)?;
+        for (hl, _) in &loops[1..] {
+            let range = super::range_plan_call(hl.coll)?;
+            if range.var.id != range0.var.id
+                || range.args.len() != range0.args.len()
+                || !range.args.iter().zip(&range0.args).all(|(a, b)| {
+                    super::same_stable_pair_expr(a, b) && super::is_stable_pair_key(f, a)
+                })
+            {
+                return None;
+            }
+        }
+        range0
+            .args
+            .iter()
+            .all(|arg| super::is_stable_pair_key(f, arg))
+            .then_some(range0)
+    }
+
+    /// Parse each reduction's scalar body. All three must read one matrix
+    /// location, which is returned with the parsed bodies.
+    fn dot3_parse_reduces(
+        &self,
+        f: &FnCtx<'ctx>,
+        loops: &[(HofLoop<'_>, usize)],
+    ) -> Option<(Vec<(clj_eval::aot_scalar::ScalarFnAst, AstScan)>, Loc)> {
+        let mut parsed = Vec::with_capacity(3);
+        let mut matrix_loc = None;
+        for (hl, item_base) in loops {
+            let (ast, scan) = self.scalar_hof_ast(f, hl, *item_base)?;
+            let (loc, _, _) = scalar_dot_reduce_expr(&ast.expr)?;
+            if matrix_loc.is_some_and(|prev| prev != loc) {
+                return None;
+            }
+            matrix_loc = Some(loc);
+            parsed.push((ast, scan));
+        }
+        Some((parsed, matrix_loc.expect("three parsed reductions")))
+    }
+
+    /// The `Double` init bits of the three reductions, in group order.
+    fn dot3_init_bits(loops: &[(HofLoop<'_>, usize)]) -> [i64; 3] {
+        std::array::from_fn(|i| match loops[i].0.init.expect("checked init") {
+            Expr::Literal(Value::Double(value)) => value.to_bits() as i64,
+            _ => unreachable!("checked double init"),
+        })
+    }
+
+    /// Local slots that the fused reductions and their shared range read.
+    /// The fused path keeps them out of the enclosing move set.
+    fn dot3_captured_slots(
+        loops: &[(HofLoop<'_>, usize)],
+        range: &clj_eval::expr::DirectCall,
+    ) -> std::collections::BTreeSet<usize> {
+        let mut captured = std::collections::BTreeSet::new();
+        for (hl, item_base) in loops {
+            super::arity_free(hl.arity, *item_base, &mut captured);
+        }
+        for arg in &range.args {
+            if let Expr::Local(i) = arg {
+                captured.insert(*i);
+            }
+        }
+        captured
+    }
+
+    /// Lower the six column indexes of the three reductions. Each must be an
+    /// integer; a non-integer branches to `slow`.
+    fn dot3_lower_columns(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        parsed: &[(clj_eval::aot_scalar::ScalarFnAst, AstScan)],
+        sessions: &[ScalarSession<'ctx>],
+        slow: BasicBlock<'ctx>,
+    ) -> Result<[IntValue<'ctx>; 6], Unsupported> {
+        let mut columns = [self.i64t.const_zero(); 6];
+        for (i, ((ast, _), session)) in parsed.iter().zip(sessions).enumerate() {
+            let (_, column1, column2) =
+                scalar_dot_reduce_expr(&ast.expr).expect("parsed dot reduction");
+            for (j, column) in [column1, column2].into_iter().enumerate() {
+                let (kind, value) = self.lower_sc_expr(f, session, column)?;
+                let is_int = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        self.i8t.const_zero(),
+                        "dot3_col_int",
+                    )
+                    .expect("cmp");
+                let col_ok = self.ctx.append_basic_block(f.func, "dot3_col_ok");
+                self.builder
+                    .build_conditional_branch(is_int, col_ok, slow)
+                    .expect("br");
+                self.builder.position_at_end(col_ok);
+                columns[i * 2 + j] = value;
+            }
+        }
+        Ok(columns)
+    }
+
+    /// The slow path: lower the three reductions the ordinary way, into
+    /// `dests`.
+    fn dot3_lower_slow(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        exprs: [&Expr; 3],
+        dests: [PointerValue<'ctx>; 3],
+    ) -> Result<(), Unsupported> {
+        let env_len = f.env.len();
+        for (expr, dest) in exprs.into_iter().zip(dests) {
+            self.lower(f, expr, dest)?;
+            f.env.push(Some(super::LocalRef::Slot(dest)));
+        }
+        f.env.truncate(env_len);
+        Ok(())
     }
 
     fn scalar_hof_ast(

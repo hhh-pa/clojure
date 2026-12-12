@@ -1264,14 +1264,11 @@ fn scalar_flat_nth2(coll: &Value, row: usize, column: usize, allow_fp: bool) -> 
     if let Some(value) = values.as_flat_ints().and_then(|values| values.get(column)) {
         return Some((0, *value));
     }
-    if allow_fp
-        && let Some(value) = values
-            .as_flat_doubles()
-            .and_then(|values| values.get(column))
-    {
-        return Some((3, value.to_bits() as i64));
+    if !allow_fp {
+        return None;
     }
-    None
+    let value = values.as_flat_doubles()?.get(column)?;
+    Some((3, value.to_bits() as i64))
 }
 
 #[inline]
@@ -1294,13 +1291,14 @@ fn scalar_flat_nth2_pair(
         };
         return Some(((0, first), (0, second)));
     }
-    if allow_fp && let Some(values) = values.as_flat_doubles() {
-        let (Some(&first), Some(&second)) = (values.get(column1), values.get(column2)) else {
-            return None;
-        };
-        return Some(((3, first.to_bits() as i64), (3, second.to_bits() as i64)));
+    if !allow_fp {
+        return None;
     }
-    None
+    let values = values.as_flat_doubles()?;
+    let (Some(&first), Some(&second)) = (values.get(column1), values.get(column2)) else {
+        return None;
+    };
+    Some(((3, first.to_bits() as i64), (3, second.to_bits() as i64)))
 }
 
 /// Unboxed two-level vector lookup at indexes shared by `nth` and `get-in`.
@@ -1408,6 +1406,96 @@ pub(crate) fn scalar_nth2_dot_reduce(
     true
 }
 
+/// Columns for [`scalar_nth2_dot3_reduce`], each a valid index.
+fn dot3_columns(columns: &[i64; 6]) -> Option<[usize; 6]> {
+    let mut cols = [0_usize; 6];
+    for (dst, &column) in cols.iter_mut().zip(columns) {
+        *dst = i32::try_from(column).and_then(usize::try_from).ok()?;
+    }
+    Some(cols)
+}
+
+/// Whether a row index is one the flat matrix paths accept.
+fn dot3_index_fits(row: i64) -> bool {
+    i32::try_from(row).and_then(usize::try_from).is_ok()
+}
+
+/// The flat `Double` cells of one matrix row, if the row has that shape.
+fn dot3_row_doubles(value: &Value) -> Option<&[f64]> {
+    let Value::Vector(values) = value else {
+        return None;
+    };
+    values.as_flat_doubles()
+}
+
+/// Add one row's three products: `c0 * c1`, `c2 * c3` and `c4 * c5`.
+fn dot3_add_row(cells: &[f64], cols: &[usize; 6], acc: &mut [f64; 3]) -> Option<()> {
+    let (Some(&a1), Some(&a2), Some(&b1), Some(&b2), Some(&c1), Some(&c2)) = (
+        cells.get(cols[0]),
+        cells.get(cols[1]),
+        cells.get(cols[2]),
+        cells.get(cols[3]),
+        cells.get(cols[4]),
+        cells.get(cols[5]),
+    ) else {
+        return None;
+    };
+    acc[0] += a1 * a2;
+    acc[1] += b1 * b2;
+    acc[2] += c1 * c2;
+    Some(())
+}
+
+/// The square case, where the six columns repeat two indexes `a_col` and
+/// `b_col`: adds `a * a`, `b * b` and `a * b` for each row with two lookups.
+fn dot3_add_square_rows(
+    rows: &[Value],
+    a_col: usize,
+    b_col: usize,
+    acc: &mut [f64; 3],
+) -> Option<()> {
+    for value in rows {
+        let cells = dot3_row_doubles(value)?;
+        let (Some(&a), Some(&b)) = (cells.get(a_col), cells.get(b_col)) else {
+            return None;
+        };
+        acc[0] += a * a;
+        acc[1] += b * b;
+        acc[2] += a * b;
+    }
+    Some(())
+}
+
+/// Every row of a flat matrix, in order (the `start` 0, `step` 1 case).
+fn dot3_add_adjacent_rows(rows: &[Value], cols: &[usize; 6], acc: &mut [f64; 3]) -> Option<()> {
+    if cols[0] == cols[1] && cols[2] == cols[3] && cols[4] == cols[0] && cols[5] == cols[2] {
+        return dot3_add_square_rows(rows, cols[0], cols[2], acc);
+    }
+    for value in rows {
+        dot3_add_row(dot3_row_doubles(value)?, cols, acc)?;
+    }
+    Some(())
+}
+
+/// The `n` rows `start`, `start + step`, ... of a flat matrix.
+fn dot3_add_strided_rows(
+    rows: &[Value],
+    start: i64,
+    step: i64,
+    n: i64,
+    cols: &[usize; 6],
+    acc: &mut [f64; 3],
+) -> Option<()> {
+    let mut row = start;
+    for i in 0..n {
+        dot3_add_row(dot3_row_doubles(rows.get(row as usize)?)?, cols, acc)?;
+        if i + 1 < n {
+            row += step;
+        }
+    }
+    Some(())
+}
+
 /// Run three scalar dot reductions over the same flat matrix/range in one row
 /// traversal. This is used only when AOT proves the reductions are adjacent
 /// and pure; a miss leaves all outputs unchanged for sequential fallback.
@@ -1421,13 +1509,9 @@ pub(crate) fn scalar_nth2_dot3_reduce(
     init_bits: &[i64; 3],
     out: &mut [i64; 3],
 ) -> bool {
-    let mut cols = [0_usize; 6];
-    for (dst, &column) in cols.iter_mut().zip(columns) {
-        let Ok(column) = i32::try_from(column).and_then(usize::try_from) else {
-            return false;
-        };
-        *dst = column;
-    }
+    let Some(cols) = dot3_columns(columns) else {
+        return false;
+    };
     if n < 0 {
         return false;
     }
@@ -1445,9 +1529,7 @@ pub(crate) fn scalar_nth2_dot3_reduce(
     else {
         return false;
     };
-    if i32::try_from(start).and_then(usize::try_from).is_err()
-        || i32::try_from(last_row).and_then(usize::try_from).is_err()
-    {
+    if !dot3_index_fits(start) || !dot3_index_fits(last_row) {
         return false;
     }
 
@@ -1457,73 +1539,13 @@ pub(crate) fn scalar_nth2_dot3_reduce(
     let Some(rows) = rows.as_flat_values() else {
         return false;
     };
-    if start == 0 && step == 1 && usize::try_from(n).ok() == Some(rows.len()) {
-        if cols[0] == cols[1] && cols[2] == cols[3] && cols[4] == cols[0] && cols[5] == cols[2] {
-            for value in rows {
-                let Value::Vector(values) = value else {
-                    return false;
-                };
-                let Some(values) = values.as_flat_doubles() else {
-                    return false;
-                };
-                let (Some(&a), Some(&b)) = (values.get(cols[0]), values.get(cols[2])) else {
-                    return false;
-                };
-                acc[0] += a * a;
-                acc[1] += b * b;
-                acc[2] += a * b;
-            }
-        } else {
-            for value in rows {
-                let Value::Vector(values) = value else {
-                    return false;
-                };
-                let Some(values) = values.as_flat_doubles() else {
-                    return false;
-                };
-                let (Some(&a1), Some(&a2), Some(&b1), Some(&b2), Some(&c1), Some(&c2)) = (
-                    values.get(cols[0]),
-                    values.get(cols[1]),
-                    values.get(cols[2]),
-                    values.get(cols[3]),
-                    values.get(cols[4]),
-                    values.get(cols[5]),
-                ) else {
-                    return false;
-                };
-                acc[0] += a1 * a2;
-                acc[1] += b1 * b2;
-                acc[2] += c1 * c2;
-            }
-        }
-        *out = acc.map(|value| value.to_bits() as i64);
-        return true;
-    }
-
-    let mut row = start;
-    for i in 0..n {
-        let Some(Value::Vector(values)) = rows.get(row as usize) else {
-            return false;
-        };
-        let Some(values) = values.as_flat_doubles() else {
-            return false;
-        };
-        let (Some(&a1), Some(&a2), Some(&b1), Some(&b2), Some(&c1), Some(&c2)) = (
-            values.get(cols[0]),
-            values.get(cols[1]),
-            values.get(cols[2]),
-            values.get(cols[3]),
-            values.get(cols[4]),
-            values.get(cols[5]),
-        ) else {
-            return false;
-        };
-        acc[0] += a1 * a2;
-        acc[1] += b1 * b2;
-        acc[2] += c1 * c2;
-        if i + 1 < n {
-            row += step;
-        }
+    let swept = if start == 0 && step == 1 && usize::try_from(n).ok() == Some(rows.len()) {
+        dot3_add_adjacent_rows(rows, &cols, &mut acc)
+    } else {
+        dot3_add_strided_rows(rows, start, step, n, &cols, &mut acc)
+    };
+    if swept.is_none() {
+        return false;
     }
     *out = acc.map(|value| value.to_bits() as i64);
     true

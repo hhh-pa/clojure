@@ -2595,89 +2595,140 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         let mut i = 0;
         while i < bindings.len() {
-            let (pat, init) = &bindings[i];
-            if i + 2 < bindings.len()
-                && matches!(pat, Pattern::Symbol(_))
-                && matches!(&bindings[i + 1].0, Pattern::Symbol(_))
-                && matches!(&bindings[i + 2].0, Pattern::Symbol(_))
-            {
-                let dests = [self.slot(f), self.slot(f), self.slot(f)];
-                let fused = self.try_lower_dot3_reduce_group(
-                    f,
-                    [init, &bindings[i + 1].1, &bindings[i + 2].1],
-                    dests,
-                )?;
-                if fused {
-                    for (offset, dest) in dests.into_iter().enumerate() {
-                        let env_before = f.env.len();
-                        let (pat, init) = &bindings[i + offset];
-                        self.bind_owned_slot(f, pat, dest, bound)?;
-                        self.drop_dead_after_binding(
-                            f,
-                            env_before,
-                            pat,
-                            init,
-                            &bindings[i + offset + 1..],
-                            body,
-                        );
-                    }
-                    i += 3;
-                    continue;
+            let group = &bindings[i..];
+            let consumed = match self.lower_fused_let_group(f, group, body, bound)? {
+                Some(consumed) => consumed,
+                None => {
+                    self.lower_let_binding(f, group, body, bound)?;
+                    1
                 }
-                self.free_slots(f, &dests);
-            }
-
-            if i + 1 < bindings.len()
-                && matches!(pat, Pattern::Symbol(_))
-                && matches!(&bindings[i + 1].0, Pattern::Symbol(_))
-                && let Some(parts) = get_in2_pair_args(f, init, &bindings[i + 1].1)
-            {
-                let second_init = &bindings[i + 1].1;
-                let env_before = f.env.len();
-                let first = self.slot(f);
-                let second = self.slot(f);
-                self.lower_get_in2_pair(f, parts, init, second_init, first, second)?;
-                self.bind_owned_slot(f, pat, first, bound)?;
-                self.drop_dead_after_binding(f, env_before, pat, init, &bindings[i + 1..], body);
-
-                let env_before = f.env.len();
-                self.bind_owned_slot(f, &bindings[i + 1].0, second, bound)?;
-                self.drop_dead_after_binding(
-                    f,
-                    env_before,
-                    &bindings[i + 1].0,
-                    second_init,
-                    &bindings[i + 2..],
-                    body,
-                );
-                i += 2;
-                continue;
-            }
-
-            let env_before = f.env.len();
-            if let Pattern::Vec(vp) = pat
-                && vp.rest.is_none()
-                && vp.as_sym.is_none()
-                && !vp.fixed.is_empty()
-                && self.has_destr_vec(f, init, vp.fixed.len(), 0)
-            {
-                let dests: Vec<PointerValue<'ctx>> =
-                    (0..vp.fixed.len()).map(|_| self.slot(f)).collect();
-                self.lower_vec_destructure(f, init, &dests)?;
-                for (sub, d) in vp.fixed.iter().zip(dests) {
-                    self.bind_owned_slot(f, sub, d, bound)?;
-                }
-            } else {
-                let t = self.slot(f);
-                self.lower(f, init, t)?;
-                self.bind_owned_slot(f, pat, t, bound)?;
-                if matches!(pat, Pattern::Symbol(_)) && is_pod_expr(init) {
-                    f.pod_locals.insert(env_before);
-                }
-            }
-            self.drop_dead_after_binding(f, env_before, pat, init, &bindings[i + 1..], body);
-            i += 1;
+            };
+            i += consumed;
         }
+        Ok(())
+    }
+
+    /// Lower the bindings at the head of `group` as one fused unit: three
+    /// dot-product reductions, or a `get-in` pair. Returns how many bindings
+    /// it consumed, or `None` when neither applies.
+    fn lower_fused_let_group(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<Option<usize>, Unsupported> {
+        if let Some(consumed) = self.lower_dot3_let_group(f, group, body, bound)? {
+            return Ok(Some(consumed));
+        }
+        self.lower_get_in2_let_pair(f, group, body, bound)
+    }
+
+    /// Three adjacent symbol bindings whose inits are dot-product reductions,
+    /// lowered as one group. Returns 3 when fused; otherwise frees the slots
+    /// it reserved and returns `None`.
+    fn lower_dot3_let_group(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<Option<usize>, Unsupported> {
+        let [
+            (first, first_init),
+            (second, second_init),
+            (third, third_init),
+            ..,
+        ] = group
+        else {
+            return Ok(None);
+        };
+        if !matches!(first, Pattern::Symbol(_))
+            || !matches!(second, Pattern::Symbol(_))
+            || !matches!(third, Pattern::Symbol(_))
+        {
+            return Ok(None);
+        }
+        let dests = [self.slot(f), self.slot(f), self.slot(f)];
+        let fused =
+            self.try_lower_dot3_reduce_group(f, [first_init, second_init, third_init], dests)?;
+        if !fused {
+            self.free_slots(f, &dests);
+            return Ok(None);
+        }
+        for (offset, dest) in dests.into_iter().enumerate() {
+            let env_before = f.env.len();
+            let (pat, init) = &group[offset];
+            self.bind_owned_slot(f, pat, dest, bound)?;
+            self.drop_dead_after_binding(f, env_before, pat, init, &group[offset + 1..], body);
+        }
+        Ok(Some(3))
+    }
+
+    /// `(a (get-in m [r c1]))` and `(b (get-in m [r c2]))` lowered as one
+    /// paired read, when both bindings are symbols and the inits fuse.
+    /// Returns 2 when it consumed both bindings, `None` otherwise.
+    fn lower_get_in2_let_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<Option<usize>, Unsupported> {
+        let [(first, init), (second, second_init), ..] = group else {
+            return Ok(None);
+        };
+        if !matches!(first, Pattern::Symbol(_)) || !matches!(second, Pattern::Symbol(_)) {
+            return Ok(None);
+        }
+        let Some(parts) = get_in2_pair_args(f, init, second_init) else {
+            return Ok(None);
+        };
+        let env_before = f.env.len();
+        let first_slot = self.slot(f);
+        let second_slot = self.slot(f);
+        self.lower_get_in2_pair(f, parts, init, second_init, first_slot, second_slot)?;
+        self.bind_owned_slot(f, first, first_slot, bound)?;
+        self.drop_dead_after_binding(f, env_before, first, init, &group[1..], body);
+
+        let env_before = f.env.len();
+        self.bind_owned_slot(f, second, second_slot, bound)?;
+        self.drop_dead_after_binding(f, env_before, second, second_init, &group[2..], body);
+        Ok(Some(2))
+    }
+
+    /// Lower the single binding at the head of `group`: a destructuring vector
+    /// pattern, or one value.
+    fn lower_let_binding(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<(), Unsupported> {
+        let (pat, init) = &group[0];
+        let env_before = f.env.len();
+        if let Pattern::Vec(vp) = pat
+            && vp.rest.is_none()
+            && vp.as_sym.is_none()
+            && !vp.fixed.is_empty()
+            && self.has_destr_vec(f, init, vp.fixed.len(), 0)
+        {
+            let dests: Vec<PointerValue<'ctx>> =
+                (0..vp.fixed.len()).map(|_| self.slot(f)).collect();
+            self.lower_vec_destructure(f, init, &dests)?;
+            for (sub, d) in vp.fixed.iter().zip(dests) {
+                self.bind_owned_slot(f, sub, d, bound)?;
+            }
+        } else {
+            let t = self.slot(f);
+            self.lower(f, init, t)?;
+            self.bind_owned_slot(f, pat, t, bound)?;
+            if matches!(pat, Pattern::Symbol(_)) && is_pod_expr(init) {
+                f.pod_locals.insert(env_before);
+            }
+        }
+        self.drop_dead_after_binding(f, env_before, pat, init, &group[1..], body);
         Ok(())
     }
 
@@ -5203,19 +5254,12 @@ impl<'ctx> Lowerer<'ctx> {
         let Some(update) = pair_linear_matrix_transform(hl, base) else {
             return Ok(false);
         };
-        let key_supported = |e: &Expr| match e {
-            Expr::Literal(Value::Int(_)) | Expr::Quote(Value::Int(_)) => true,
-            Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
-            _ => false,
-        };
-        let coefficient_supported = |e: &Expr| match e {
-            Expr::Literal(Value::Double(_)) | Expr::Quote(Value::Double(_)) => true,
-            Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
-            _ => false,
-        };
-        if !key_supported(update.column1)
-            || !key_supported(update.column2)
-            || !update.coefficients.iter().all(|e| coefficient_supported(e))
+        if !pair_linear_key_supported(f, update.column1, base)
+            || !pair_linear_key_supported(f, update.column2, base)
+            || !update
+                .coefficients
+                .iter()
+                .all(|e| pair_linear_coefficient_supported(f, e, base))
         {
             return Ok(false);
         }
@@ -5256,12 +5300,12 @@ impl<'ctx> Lowerer<'ctx> {
                     coefficients[0].into(),
                     coefficients[1].into(),
                     self.i8t
-                        .const_int(if update.subtract[0] { 1 } else { 0 }, false)
+                        .const_int(u64::from(update.subtract[0]), false)
                         .into(),
                     coefficients[2].into(),
                     coefficients[3].into(),
                     self.i8t
-                        .const_int(if update.subtract[1] { 1 } else { 0 }, false)
+                        .const_int(u64::from(update.subtract[1]), false)
                         .into(),
                 ],
             )
@@ -6934,8 +6978,6 @@ impl<'ctx> Lowerer<'ctx> {
         boxed: BasicBlock<'ctx>,
         locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
     ) -> Option<inkwell::values::FloatValue<'ctx>> {
-        use inkwell::values::FloatValue;
-
         match expr {
             Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
                 Some(self.ctx.f64_type().const_float(*value))
@@ -6966,55 +7008,12 @@ impl<'ctx> Lowerer<'ctx> {
                 Some(value)
             }
             Expr::DirectNative(call) if call.var.sym.namespace() == Some("clojure.core") => {
-                let name = call.var.sym.name();
                 let mut args = Vec::with_capacity(call.args.len());
                 for arg in &call.args {
                     args.push(self.lower_assoc_pair_double_expr(f, arg, boxed, locals)?);
                 }
                 let one = self.ctx.f64_type().const_float(1.0);
-                let fold = |builder: &inkwell::builder::Builder<'ctx>,
-                            mut acc: FloatValue<'ctx>,
-                            rest: &[FloatValue<'ctx>]| {
-                    for next in rest {
-                        acc = match name {
-                            "+" => builder.build_float_add(acc, *next, "assoc_pair_add"),
-                            "-" => builder.build_float_sub(acc, *next, "assoc_pair_sub"),
-                            "*" => builder.build_float_mul(acc, *next, "assoc_pair_mul"),
-                            "/" => builder.build_float_div(acc, *next, "assoc_pair_div"),
-                            _ => unreachable!("checked paired Double op"),
-                        }
-                        .expect("float op");
-                    }
-                    acc
-                };
-                match (name, args.as_slice()) {
-                    ("inc", [value]) => Some(
-                        self.builder
-                            .build_float_add(*value, one, "assoc_pair_inc")
-                            .expect("fadd"),
-                    ),
-                    ("dec", [value]) => Some(
-                        self.builder
-                            .build_float_sub(*value, one, "assoc_pair_dec")
-                            .expect("fsub"),
-                    ),
-                    ("+", [first, rest @ ..]) | ("*", [first, rest @ ..]) => {
-                        Some(fold(&self.builder, *first, rest))
-                    }
-                    ("-", [value]) => Some(
-                        self.builder
-                            .build_float_neg(*value, "assoc_pair_neg")
-                            .expect("fneg"),
-                    ),
-                    ("-", [first, rest @ ..]) => Some(fold(&self.builder, *first, rest)),
-                    ("/", [value]) => Some(
-                        self.builder
-                            .build_float_div(one, *value, "assoc_pair_recip")
-                            .expect("fdiv"),
-                    ),
-                    ("/", [first, rest @ ..]) => Some(fold(&self.builder, *first, rest)),
-                    _ => None,
-                }
+                paired_double_op(&self.builder, one, call.var.sym.name(), &args)
             }
             _ => None,
         }
@@ -10253,50 +10252,69 @@ struct PairLinearMatrixUpdate<'a> {
     subtract: [bool; 2],
 }
 
-fn pair_linear_matrix_transform<'a>(
-    hl: &HofLoop<'a>,
-    base: usize,
-) -> Option<PairLinearMatrixUpdate<'a>> {
-    if hl.kind != HofKind::Reduce
-        || hl.init.is_none()
-        || hl.coll2.is_some()
-        || hl.outer.is_some()
-        || range_plan_call(hl.coll).is_none()
-        || hl.arity.rest.is_some()
-        || !matches!(
+/// Whether a reduce has the pair-linear shape: a plain `reduce` over one
+/// `range` with a two-symbol fn, no second collection and no rest arguments.
+fn pair_linear_reduce_shape(hl: &HofLoop<'_>) -> bool {
+    hl.kind == HofKind::Reduce
+        && hl.init.is_some()
+        && hl.coll2.is_none()
+        && hl.outer.is_none()
+        && range_plan_call(hl.coll).is_some()
+        && hl.arity.rest.is_none()
+        && matches!(
             hl.arity.fixed.as_slice(),
             [Pattern::Symbol(_), Pattern::Symbol(_)]
         )
-    {
-        return None;
-    }
+}
 
-    let [Expr::Let { bindings, body }] = hl.arity.body.as_slice() else {
-        return None;
-    };
+/// The two `get-in` reads of a pair-linear reduce, as `[matrix row column1
+/// column2]`, when they read the matrix and row bound at `base` and `base + 1`.
+fn pair_linear_reads(bindings: &[(Pattern, Expr)], base: usize) -> Option<[&Expr; 4]> {
     if bindings.len() != 2
         || !matches!(bindings[0].0, Pattern::Symbol(_))
         || !matches!(bindings[1].0, Pattern::Symbol(_))
     {
         return None;
     }
-    let [matrix, row, read_column1, read_column2] =
-        get_in2_pair_syntax(&bindings[0].1, &bindings[1].1)?;
-    if !matches!(matrix, Expr::Local(i) if *i == base)
-        || !matches!(row, Expr::Local(i) if *i == base + 1)
-    {
+    let [matrix, row, column1, column2] = get_in2_pair_syntax(&bindings[0].1, &bindings[1].1)?;
+    (matches!(matrix, Expr::Local(i) if *i == base)
+        && matches!(row, Expr::Local(i) if *i == base + 1))
+    .then_some([matrix, row, column1, column2])
+}
+
+/// Whether a pair-linear write `[matrix row column1 column2]` updates the same
+/// matrix, row and columns that the reads used.
+fn pair_linear_write_matches(write: [&Expr; 4], base: usize, reads: [&Expr; 3]) -> bool {
+    let [assoc_matrix, assoc_row, column1, column2] = write;
+    let [row, read_column1, read_column2] = reads;
+    matches!(assoc_matrix, Expr::Local(i) if *i == base)
+        && same_stable_pair_expr(row, assoc_row)
+        && same_stable_pair_expr(read_column1, column1)
+        && same_stable_pair_expr(read_column2, column2)
+}
+
+fn pair_linear_matrix_transform<'a>(
+    hl: &HofLoop<'a>,
+    base: usize,
+) -> Option<PairLinearMatrixUpdate<'a>> {
+    if !pair_linear_reduce_shape(hl) {
         return None;
     }
+
+    let [Expr::Let { bindings, body }] = hl.arity.body.as_slice() else {
+        return None;
+    };
+    let [_, row, read_column1, read_column2] = pair_linear_reads(bindings, base)?;
 
     let [Expr::DirectNative(assoc)] = body.as_slice() else {
         return None;
     };
     let [assoc_matrix, assoc_row, column1, value1, column2, value2] = assoc_in2_pair_syntax(assoc)?;
-    if !matches!(assoc_matrix, Expr::Local(i) if *i == base)
-        || !same_stable_pair_expr(row, assoc_row)
-        || !same_stable_pair_expr(read_column1, column1)
-        || !same_stable_pair_expr(read_column2, column2)
-    {
+    if !pair_linear_write_matches(
+        [assoc_matrix, assoc_row, column1, column2],
+        base,
+        [row, read_column1, read_column2],
+    ) {
         return None;
     }
 
@@ -10317,11 +10335,25 @@ fn pair_linear_matrix_transform<'a>(
     })
 }
 
-fn pair_linear_double_value<'a>(
-    expr: &'a Expr,
-    cell1: usize,
-    cell2: usize,
-) -> Option<([&'a Expr; 2], bool)> {
+/// One `(* cell coefficient)` factor of a pair-linear value: the cell it
+/// scales (`cell1` or `cell2`) and its coefficient.
+fn pair_linear_product(expr: &Expr, cell1: usize, cell2: usize) -> Option<(usize, &Expr)> {
+    let is_cell = |index: usize| index == cell1 || index == cell2;
+    let ("*", [left, right]) = core_call(expr)? else {
+        return None;
+    };
+    let (index, coefficient) = match (left, right) {
+        (Expr::Local(index), coefficient) if is_cell(*index) => (*index, coefficient),
+        (coefficient, Expr::Local(index)) if is_cell(*index) => (*index, coefficient),
+        _ => return None,
+    };
+    if matches!(coefficient, Expr::Local(i) if is_cell(*i)) {
+        return None;
+    }
+    Some((index, coefficient))
+}
+
+fn pair_linear_double_value(expr: &Expr, cell1: usize, cell2: usize) -> Option<([&Expr; 2], bool)> {
     let (operator, terms) = core_call(expr)?;
     let [left, right] = terms else {
         return None;
@@ -10331,28 +10363,8 @@ fn pair_linear_double_value<'a>(
         "-" => true,
         _ => return None,
     };
-    let parse_product = |expr: &'a Expr| -> Option<(usize, &'a Expr)> {
-        let ("*", [left, right]) = core_call(expr)? else {
-            return None;
-        };
-        match (left, right) {
-            (Expr::Local(index), coefficient) if *index == cell1 || *index == cell2 => {
-                if matches!(coefficient, Expr::Local(i) if *i == cell1 || *i == cell2) {
-                    return None;
-                }
-                Some((*index, coefficient))
-            }
-            (coefficient, Expr::Local(index)) if *index == cell1 || *index == cell2 => {
-                if matches!(coefficient, Expr::Local(i) if *i == cell1 || *i == cell2) {
-                    return None;
-                }
-                Some((*index, coefficient))
-            }
-            _ => None,
-        }
-    };
-    let (left_cell, left_coefficient) = parse_product(left)?;
-    let (right_cell, right_coefficient) = parse_product(right)?;
+    let (left_cell, left_coefficient) = pair_linear_product(left, cell1, cell2)?;
+    let (right_cell, right_coefficient) = pair_linear_product(right, cell1, cell2)?;
     match (left_cell, right_cell) {
         (a, b) if a == cell1 && b == cell2 => {
             Some(([left_coefficient, right_coefficient], subtract))
@@ -10361,6 +10373,83 @@ fn pair_linear_double_value<'a>(
             Some(([right_coefficient, left_coefficient], subtract))
         }
         _ => None,
+    }
+}
+
+/// Left-fold a paired-`Double` `+`, `-`, `*` or `/` over `first` and `rest`.
+fn fold_paired_double<'ctx>(
+    builder: &Builder<'ctx>,
+    name: &str,
+    first: inkwell::values::FloatValue<'ctx>,
+    rest: &[inkwell::values::FloatValue<'ctx>],
+) -> inkwell::values::FloatValue<'ctx> {
+    let mut acc = first;
+    for next in rest {
+        acc = match name {
+            "+" => builder.build_float_add(acc, *next, "assoc_pair_add"),
+            "-" => builder.build_float_sub(acc, *next, "assoc_pair_sub"),
+            "*" => builder.build_float_mul(acc, *next, "assoc_pair_mul"),
+            "/" => builder.build_float_div(acc, *next, "assoc_pair_div"),
+            _ => unreachable!("checked paired Double op"),
+        }
+        .expect("float op");
+    }
+    acc
+}
+
+/// One `clojure.core` arithmetic call over paired-`Double` operands, lowered
+/// to float ops. `None` for any other call or arity.
+fn paired_double_op<'ctx>(
+    builder: &Builder<'ctx>,
+    one: inkwell::values::FloatValue<'ctx>,
+    name: &str,
+    args: &[inkwell::values::FloatValue<'ctx>],
+) -> Option<inkwell::values::FloatValue<'ctx>> {
+    match (name, args) {
+        ("inc", [value]) => Some(
+            builder
+                .build_float_add(*value, one, "assoc_pair_inc")
+                .expect("fadd"),
+        ),
+        ("dec", [value]) => Some(
+            builder
+                .build_float_sub(*value, one, "assoc_pair_dec")
+                .expect("fsub"),
+        ),
+        ("+" | "*", [first, rest @ ..]) => Some(fold_paired_double(builder, name, *first, rest)),
+        ("-", [value]) => Some(
+            builder
+                .build_float_neg(*value, "assoc_pair_neg")
+                .expect("fneg"),
+        ),
+        ("-", [first, rest @ ..]) => Some(fold_paired_double(builder, name, *first, rest)),
+        ("/", [value]) => Some(
+            builder
+                .build_float_div(one, *value, "assoc_pair_recip")
+                .expect("fdiv"),
+        ),
+        ("/", [first, rest @ ..]) => Some(fold_paired_double(builder, name, *first, rest)),
+        _ => None,
+    }
+}
+
+/// Whether a pair-linear key (a row or column index) is a literal or a
+/// stable local below `base`.
+fn pair_linear_key_supported(f: &FnCtx<'_>, e: &Expr, base: usize) -> bool {
+    match e {
+        Expr::Literal(Value::Int(_)) | Expr::Quote(Value::Int(_)) => true,
+        Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
+        _ => false,
+    }
+}
+
+/// Whether a pair-linear coefficient is a literal `Double` or a stable local
+/// below `base`.
+fn pair_linear_coefficient_supported(f: &FnCtx<'_>, e: &Expr, base: usize) -> bool {
+    match e {
+        Expr::Literal(Value::Double(_)) | Expr::Quote(Value::Double(_)) => true,
+        Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
+        _ => false,
     }
 }
 
