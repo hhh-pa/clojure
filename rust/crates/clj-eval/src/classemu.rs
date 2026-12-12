@@ -77,6 +77,27 @@ struct StaticRow {
     bases: &'static [&'static str],
 }
 
+#[cfg(test)]
+mod float_reflection_tests {
+    use super::{long_arg, math_double_arg, static_bigdec_value_of, str_int_arg};
+    use clj_value::{ThrowClass, Value};
+
+    #[test]
+    fn float_reflection_arguments_and_bigdec_value_of() {
+        let value = Value::Float(3.75);
+        assert_eq!(long_arg(&value).unwrap(), 3);
+        assert_eq!(math_double_arg(&value, "abs").unwrap(), f64::from(3.75_f32));
+        assert_eq!(str_int_arg(&value).unwrap(), 3);
+        assert!(matches!(
+            static_bigdec_value_of(&[Value::Float(1.25)]).unwrap(),
+            Value::BigDec(_)
+        ));
+        let error = static_bigdec_value_of(&[Value::Float(f32::INFINITY)])
+            .expect_err("BigDecimal rejects a non-finite float");
+        assert_eq!(error.class, ThrowClass::NumberFormatException);
+    }
+}
+
 /// The static lattice: the 214 oracle rows plus the documented
 /// synthetic rows (the future/promise/iteration reifies, the
 /// nonexistent MissingFormatConversionException, and
@@ -2493,11 +2514,11 @@ fn static_field_double(field: &str) -> Option<Value> {
 fn static_field_float(field: &str) -> Option<Value> {
     match field {
         // JDK `Float/MIN_VALUE` is 1.4e-45 (subnormal), not MIN_NORMAL.
-        "MIN_VALUE" => Some(Value::Double(f64::from(f32::from_bits(1)))),
-        "MAX_VALUE" => Some(Value::Double(f64::from(f32::MAX))),
-        "POSITIVE_INFINITY" => Some(Value::Double(f64::INFINITY)),
-        "NEGATIVE_INFINITY" => Some(Value::Double(f64::NEG_INFINITY)),
-        "NaN" => Some(Value::Double(f64::NAN)),
+        "MIN_VALUE" => Some(Value::Float(f32::from_bits(1))),
+        "MAX_VALUE" => Some(Value::Float(f32::MAX)),
+        "POSITIVE_INFINITY" => Some(Value::Float(f32::INFINITY)),
+        "NEGATIVE_INFINITY" => Some(Value::Float(f32::NEG_INFINITY)),
+        "NaN" => Some(Value::Float(f32::NAN)),
         _ => None,
     }
 }
@@ -2896,6 +2917,8 @@ fn native_classp(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
 /// identical; chars in `[\u{0}, \u{7f}]` compare by value, the
 /// rest never; doubles are never identical (even same-binding
 /// `NaN`). `nil`/`Bool` are canonical (value-compared).
+/// Atom-stored boxed scalars carry a shared identity through deref
+/// (`#289`), so repeated reads of the same stored object are identical.
 ///
 /// Heap kinds compare allocation identity: strings are
 /// `Arc::ptr_eq` (literals pool through the analyzer's interner,
@@ -2920,8 +2943,9 @@ pub(crate) fn identical_values(a: &Value, b: &Value) -> bool {
         // The `Long` cache (`LongCache`, -128..127): inside, the
         // box IS the value; outside, every box is fresh.
         (Value::Int(x), Value::Int(y)) => x == y && (-128..=127).contains(x),
-        // Doubles never cache (`Double.valueOf` news).
+        // Doubles and Floats never cache (`valueOf` news wrappers).
         (Value::Double(_), Value::Double(_)) => false,
+        (Value::Float(_), Value::Float(_)) => false,
         // The `Character` cache (`\u{0}`..`\u{7f}`).
         (Value::Char(x), Value::Char(y)) => x == y && (*x as u32) < 128,
         // Literals pool (analyzer interner); constructions fresh.
@@ -3538,6 +3562,9 @@ fn static_bigdec_value_of(args: &[Value]) -> Result<Value, NativeError> {
             num_bigint::BigInt::from(*n),
         ))),
         Value::Double(d) => BigDec::value_of_f64(*d)
+            .map(bigdec_result)
+            .map_err(crate::core::number_format),
+        Value::Float(f) => BigDec::value_of_f64(f64::from(*f))
             .map(bigdec_result)
             .map_err(crate::core::number_format),
         _ => Err(crate::types::no_method(
@@ -4271,6 +4298,7 @@ pub(crate) fn long_arg(v: &Value) -> Result<i64, NativeError> {
     match v {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => Ok(*d as i64),
+        Value::Float(f) => Ok(*f as i64),
         Value::BigInt(n) | Value::BigInteger(n) => Ok(crate::core::bigint_long_value(n)),
         Value::Ratio(r) => Ok(r.to_f64().unwrap_or(f64::NAN) as i64),
         Value::BigDec(d) => Ok(crate::core::bigint_long_value(&d.to_bigint_trunc())),
@@ -4393,6 +4421,7 @@ fn static_double_parse_double(args: &[Value]) -> Result<Value, NativeError> {
 fn math_double_arg(v: &Value, member: &str) -> Result<f64, NativeError> {
     match v {
         Value::Double(d) => Ok(*d),
+        Value::Float(f) => Ok(f64::from(*f)),
         Value::Int(i) => Ok(*i as f64),
         Value::Ratio(r) => Ok(r.to_f64().unwrap_or(f64::NAN)),
         Value::BigInt(n) | Value::BigInteger(n) => Ok(n.to_f64().unwrap_or(f64::NAN)),
@@ -4771,9 +4800,7 @@ fn static_float_to_int_bits(args: &[Value]) -> Result<Value, NativeError> {
 /// the widening (bit-exact through `f32`, like the JDK).
 fn static_int_bits_to_float(args: &[Value]) -> Result<Value, NativeError> {
     match args.len() {
-        1 => Ok(Value::Double(f64::from(f32::from_bits(
-            str_int_arg(&args[0])? as u32,
-        )))),
+        1 => Ok(Value::Float(f32::from_bits(str_int_arg(&args[0])? as u32))),
         n => Err(crate::types::no_method(
             "intBitsToFloat",
             n,
@@ -5667,12 +5694,17 @@ fn native_bean(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErro
     Ok(Value::Map(map))
 }
 
-/// Whether either side of `equals` is a numeric-tower value (the
-/// Java-exact rule covers `Long`/`Double`/`BigInt`/`BigDec`/`Ratio`).
+/// Whether either side of `equals` is a boxed numeric value (the
+/// Java-exact rule requires matching wrapper classes).
 fn is_tower_value(v: &Value) -> bool {
     matches!(
         v,
-        Value::Int(_) | Value::Double(_) | Value::BigInt(_) | Value::BigDec(_) | Value::Ratio(_)
+        Value::Int(_)
+            | Value::Double(_)
+            | Value::Float(_)
+            | Value::BigInt(_)
+            | Value::BigDec(_)
+            | Value::Ratio(_)
     )
 }
 
@@ -5686,6 +5718,9 @@ fn tower_equals(a: &Value, b: &Value) -> bool {
         // canonicalizes all NaN payloads, but the port has no
         // payload constructors, so every NaN is canonical.
         (Value::Double(x), Value::Double(y)) => x.to_bits() == y.to_bits(),
+        (Value::Float(x), Value::Float(y)) => {
+            x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan())
+        }
         (Value::BigInt(x), Value::BigInt(y)) => x == y,
         (Value::BigDec(x), Value::BigDec(y)) => x == y,
         (Value::Ratio(x), Value::Ratio(y)) => x == y,
@@ -6436,6 +6471,7 @@ fn str_int_arg(v: &Value) -> Result<i32, NativeError> {
     match v {
         Value::Int(i) => Ok(*i as i32),
         Value::Double(d) => Ok(*d as i32),
+        Value::Float(f) => Ok(*f as i32),
         Value::BigInt(n) | Value::BigInteger(n) => Ok(crate::core::bigint_int_value(n)),
         Value::Ratio(r) => Ok(r.to_f64().unwrap_or(f64::NAN) as i32),
         Value::BigDec(d) => Ok(crate::core::bigint_int_value(&d.to_bigint_trunc())),

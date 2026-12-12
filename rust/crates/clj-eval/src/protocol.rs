@@ -22,10 +22,9 @@
 //! `alter-var-root` does — no lost update for disjoint types).
 //! Dispatch keys types by [`jvm_class_of`], so port types (`user.PD`)
 //! and host classes (`java.lang.String`, `null`) share one space.
-//! There is no hierarchy walk (fenced with `derive`/`isa?`): the
-//! only interface fallback is `clojure.lang.IPersistentMap` for
-//! maps and map-like hosts (records per oracle `c-map`, S12
-//! structs per the JVM).
+//! Exact class entries win; otherwise maps and map-like hosts can
+//! use `clojure.lang.IPersistentMap`, and non-nil values can use the
+//! `java.lang.Object` catch-all. Nil never dispatches through Object.
 
 use std::sync::Arc;
 
@@ -47,6 +46,17 @@ pub const PROTOCOL_NATIVES: &[(&str, NativeFnPtr)] = &[
 /// Map keys of a protocol value.
 fn on_key() -> Value {
     Value::Keyword(Keyword::new(None, "on"))
+}
+
+#[cfg(test)]
+mod type_dispatch_fallback_tests {
+    use super::type_entry;
+    use clj_value::{Value, new_map};
+
+    #[test]
+    fn map_like_value_without_protocol_or_object_entry_has_no_fallback() {
+        assert!(type_entry(&new_map(), &Value::Map(new_map())).is_none());
+    }
 }
 
 fn sigs_key() -> Value {
@@ -338,15 +348,21 @@ fn impl_at<'a>(entry: &'a Map, method: &str, argc: usize) -> Option<&'a Value> {
 }
 
 /// The impl entry for a value's type (split for budget): exact
-/// class key, else the `IPersistentMap` entry for maps and
-/// map-like hosts (oracle `c-map`; no general hierarchy walk).
+/// class key, then `IPersistentMap` for map-like values, then the
+/// JVM's `Object` catch-all for non-nil values. An exact class or
+/// `IPersistentMap` entry wins as a whole, even if it lacks a method.
 fn type_entry<'a>(impls: &'a Map, v: &Value) -> Option<&'a Value> {
     let key = Value::Str(Arc::from(jvm_class_of(v).as_str()));
     match impls.get(&key) {
         Some(e) => Some(e),
         None => {
             if is_map_like(v) {
-                impls.get(&Value::Str(Arc::from("clojure.lang.IPersistentMap")))
+                match impls.get(&Value::Str(Arc::from("clojure.lang.IPersistentMap"))) {
+                    Some(e) => Some(e),
+                    None => impls.get(&Value::Str(Arc::from("java.lang.Object"))),
+                }
+            } else if !matches!(v, Value::Nil) {
+                impls.get(&Value::Str(Arc::from("java.lang.Object")))
             } else {
                 None
             }

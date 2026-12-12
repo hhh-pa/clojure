@@ -31,6 +31,29 @@ pub(crate) struct JavaDeque {
     items: Mutex<VecDeque<Value>>,
 }
 
+#[cfg(test)]
+mod float_comparator_tests {
+    use super::comparator_order;
+    use clj_value::Value;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn float_comparator_results_use_their_sign() {
+        assert_eq!(
+            comparator_order(Value::Float(1.5)).unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            comparator_order(Value::Float(-1.5)).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            comparator_order(Value::Float(0.5)).unwrap(),
+            Ordering::Equal
+        );
+    }
+}
+
 /// An emulated `java.util.ArrayList`: identity plus the slots
 /// (nil elements welcome, like the JDK).
 #[derive(Debug)]
@@ -323,6 +346,13 @@ fn comparator_order(r: Value) -> Result<std::cmp::Ordering, NativeError> {
         Value::Double(d) => Ok(if d.trunc() > 0.0 {
             std::cmp::Ordering::Greater
         } else if d.trunc() < 0.0 {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Equal
+        }),
+        Value::Float(f) => Ok(if f.trunc() > 0.0 {
+            std::cmp::Ordering::Greater
+        } else if f.trunc() < 0.0 {
             std::cmp::Ordering::Less
         } else {
             std::cmp::Ordering::Equal

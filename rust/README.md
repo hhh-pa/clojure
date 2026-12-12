@@ -58,6 +58,43 @@ cargo test --workspace --locked
 cargo build --release --locked
 ```
 
+## Var rebinding and direct linking
+
+The evaluator resolves core-var call sites against the current var root;
+it does not emulate the JVM compiler's `:direct-linking` option. Thus
+`(with-redefs [inc dec] (inc 5))` returns `4` here, while JVM Clojure may
+return `6` for a call site compiled as a direct link. This is intentional
+interpreter behavior: `with-redefs` applies uniformly to core and
+user-defined vars.
+
+## Clojure CLI alias invocation
+
+From a project directory, `clojure-rs` accepts the common deps.edn
+execution forms:
+
+```sh
+clojure-rs -M:dev:shadow-cljs release main
+clojure-rs -X:drivers:build:build/all
+```
+
+`-M` resolves selected aliases, uses the merged `:main-opts`, and
+forwards remaining arguments as `clojure.main` arguments. `-X` resolves
+`:exec-fn`, merges alias `:exec-args` with keyword/EDN argument pairs,
+and honors `:ns-default` for unqualified function names. Both modes use
+the deps.edn basis classpath as the runtime load path. The native runtime
+does not provide JVM or JavaScript build toolchains; accepting these
+invocations does not imply compatibility with every app build.
+
+## Source-based compatibility boundary
+
+Compatibility here means Clojure-level behavior, not JVM binary
+compatibility. `clojure-rs` does not load or execute Java `.class`
+bytecode or provide Java class interoperability. Clojure libraries are
+processed from source and rebuilt by `clojure-rs`; libraries that rely on
+precompiled Java classes must be reimplemented or rebuilt for this
+runtime. CLI alias support provides invocation and source classpath
+handling, not JVM or JavaScript build toolchains.
+
 ## Layout
 
 - `src/bin/clojure-rs/` — the `clojure-rs` binary (CLI shell).

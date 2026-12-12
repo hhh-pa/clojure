@@ -12,22 +12,36 @@
 
 use crate::{HostKind, HostVal, Map, Set, Value};
 
+#[cfg(test)]
+mod primitive_class_partition_tests {
+    use super::primitive_class_of;
+    use crate::Value;
+
+    #[test]
+    #[should_panic(expected = "caller passes primitive kinds only")]
+    fn primitive_class_partition_rejects_non_primitive_values() {
+        let _ = primitive_class_of(&Value::Vector(crate::Vector::from_vec(vec![])));
+    }
+}
+
 /// The JVM class name of a value: cast sources, arity names, and
 /// `ISeq` errors (§E8). Collection names are size-dependent like
 /// the JVM's (`AFn.name = getClass().getName()`; maps mirror
 /// `canBePAM` exactly over insertion order).
 #[must_use]
 pub fn jvm_class_of(v: &Value) -> String {
+    let v = crate::unbox_atom_value(v);
     match v {
-        Value::Nil => "null".to_owned(),
-        Value::Bool(_) => "java.lang.Boolean".to_owned(),
-        Value::Int(_) => "java.lang.Long".to_owned(),
-        Value::Double(_) => "java.lang.Double".to_owned(),
+        Value::Nil
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::Double(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Char(_) => primitive_class_of(v),
         Value::BigInt(_) | Value::BigInteger(_) | Value::BigDec(_) | Value::Ratio(_) => {
             tower_class_of(v)
         }
-        Value::Str(_) => "java.lang.String".to_owned(),
-        Value::Char(_) => "java.lang.Character".to_owned(),
         Value::Symbol(_) | Value::Keyword(_) => named_class_of(v),
         Value::Uuid(_) | Value::Instant(_) | Value::Uri(_) => scalar_class_of(v),
         Value::Vector(_) => "clojure.lang.PersistentVector".to_owned(),
@@ -35,6 +49,19 @@ pub fn jvm_class_of(v: &Value) -> String {
         Value::Map(m) => map_class_of(m).to_owned(),
         Value::Set(s) => set_class_of(s).to_owned(),
         other => jvm_class_of_ref(other),
+    }
+}
+
+fn primitive_class_of(v: &Value) -> String {
+    match v {
+        Value::Nil => "null".to_owned(),
+        Value::Bool(_) => "java.lang.Boolean".to_owned(),
+        Value::Int(_) => "java.lang.Long".to_owned(),
+        Value::Double(_) => "java.lang.Double".to_owned(),
+        Value::Float(_) => "java.lang.Float".to_owned(),
+        Value::Str(_) => "java.lang.String".to_owned(),
+        Value::Char(_) => "java.lang.Character".to_owned(),
+        _ => unreachable!("caller passes primitive kinds only"),
     }
 }
 
@@ -140,6 +167,7 @@ fn jvm_class_of_host(v: &Value) -> String {
         | Value::Bool(_)
         | Value::Int(_)
         | Value::Double(_)
+        | Value::Float(_)
         | Value::BigInt(_)
         | Value::BigInteger(_)
         | Value::BigDec(_)

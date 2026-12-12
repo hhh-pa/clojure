@@ -724,6 +724,7 @@ fn apply_decimal_float_spec(spec: &FormatSpec, arg: &Value) -> Result<String, Na
     let d = match arg {
         Value::Nil => return Ok(pad("null", spec)),
         Value::Double(d) => *d,
+        Value::Float(f) => f64::from(*f),
         v => return Err(conversion_err(conv, v)),
     };
     let s = format_float(d, conv, spec.precision.unwrap_or(6), spec);
@@ -740,6 +741,7 @@ fn apply_hexfloat_spec(spec: &FormatSpec, arg: &Value) -> Result<String, NativeE
     let d = match arg {
         Value::Nil => return Ok(pad("null", spec)),
         Value::Double(d) => *d,
+        Value::Float(f) => f64::from(*f),
         v => return Err(conversion_err(conv, v)),
     };
     let s = format_hexfloat(d, spec.precision, spec);
@@ -1546,5 +1548,26 @@ fn format_time_year(year: i32) -> String {
         year.to_string()
     } else {
         format!("{year:04}")
+    }
+}
+
+#[cfg(test)]
+mod float_formatting_tests {
+    use super::{apply_decimal_float_spec, apply_hexfloat_spec, parse_spec};
+    use clj_value::Value;
+
+    #[test]
+    fn float_formatters_widen_the_rounded_f32_value() {
+        let (decimal, _) = parse_spec(".2f").unwrap();
+        assert_eq!(
+            apply_decimal_float_spec(&decimal, &Value::Float(1.25)).unwrap(),
+            "1.25"
+        );
+        let (hex, _) = parse_spec("a").unwrap();
+        assert!(
+            !apply_hexfloat_spec(&hex, &Value::Float(1.25))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

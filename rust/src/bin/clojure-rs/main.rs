@@ -15,6 +15,7 @@
 use clap::{Parser, Subcommand};
 use clj_eval::{Evaluator, SourceError, boot, compile_diagnostic};
 use clj_value::Value;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -106,7 +107,20 @@ enum Command {
 /// Exit codes per spec C8: 0 ok, 1 evaluation/compile error,
 /// 2 usage error (clap's default), 3 I/O error.
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    if let Some(token) = argv.get(1).and_then(|arg| arg.to_str()) {
+        match parse_clojure_cli_mode(token) {
+            Ok(Some((mode, aliases))) => {
+                return cmd_clojure_cli_os(mode, &aliases, &argv[2..]);
+            }
+            Err(message) => {
+                eprintln!("clojure-rs: {message}");
+                return ExitCode::from(2);
+            }
+            Ok(None) => {}
+        }
+    }
+    let cli = Cli::parse_from(argv);
     match cli.command {
         Command::Eval { form, edn } => cmd_eval(&form, edn),
         Command::Run { file, args } => cmd_run(&file, &args),
@@ -139,6 +153,160 @@ fn main() -> ExitCode {
         ),
         Command::Jit { file, args } => cmd_jit(&file, &args),
     }
+}
+
+/// Clojure CLI's two deps.edn alias execution modes.
+#[derive(Debug, Clone, Copy)]
+enum ClojureCliMode {
+    Main,
+    Exec,
+}
+
+/// Parse `-M[:alias[:alias...]]` / `-X[:alias[:alias...]]`. Other
+/// arguments stay with clap's native subcommand interface.
+fn parse_clojure_cli_mode(token: &str) -> Result<Option<(ClojureCliMode, Vec<String>)>, String> {
+    let mode = match token {
+        "-M" => return Ok(Some((ClojureCliMode::Main, Vec::new()))),
+        "-X" => return Ok(Some((ClojureCliMode::Exec, Vec::new()))),
+        _ if token.starts_with("-M:") => ClojureCliMode::Main,
+        _ if token.starts_with("-X:") => ClojureCliMode::Exec,
+        _ => return Ok(None),
+    };
+    let aliases = token[3..].split(':').map(str::to_owned).collect::<Vec<_>>();
+    if aliases.iter().any(String::is_empty) {
+        return Err(format!("invalid alias list in {token:?}"));
+    }
+    Ok(Some((mode, aliases)))
+}
+
+/// The OS-argument entry point: Clojure CLI args become strings,
+/// while a non-Unicode argument receives a concise usage error.
+fn cmd_clojure_cli_os(mode: ClojureCliMode, aliases: &[String], args: &[OsString]) -> ExitCode {
+    cmd_clojure_cli_os_with_cwd(mode, aliases, args, std::env::current_dir)
+}
+
+/// Inject the cwd lookup so its I/O-error path is testable without
+/// changing the process-wide working directory.
+fn cmd_clojure_cli_os_with_cwd(
+    mode: ClojureCliMode,
+    aliases: &[String],
+    args: &[OsString],
+    current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> ExitCode {
+    let mut strings = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(arg) = arg.to_str() else {
+            eprintln!("clojure-rs: Clojure CLI arguments must be valid UTF-8");
+            return ExitCode::from(2);
+        };
+        strings.push(arg.to_owned());
+    }
+    let cwd = match current_dir() {
+        Ok(cwd) => cwd,
+        Err(err) => {
+            eprintln!("clojure-rs: cannot read current directory: {err}");
+            return ExitCode::from(3);
+        }
+    };
+    cmd_clojure_cli(mode, aliases, &strings, &cwd)
+}
+
+/// Execute a `-M` or `-X` invocation using the selected deps.edn
+/// aliases. `create-basis` owns alias merging and classpath
+/// resolution; the resulting roots become the evaluator load path.
+fn cmd_clojure_cli(
+    mode: ClojureCliMode,
+    aliases: &[String],
+    args: &[String],
+    cwd: &Path,
+) -> ExitCode {
+    install_compile_driver();
+    let alias_vector = clj_string_vector(aliases);
+    let arg_vector = clj_string_vector(args);
+    let basis = format!(
+        "(let [basis (clojure.tools.deps/create-basis \
+            {{:dir {} :aliases (mapv keyword {})}})] \
+           (alter-var-root #'clojure.core/*load-path* \
+             (constantly (mapv \
+               #(clojure.tools.deps.util.port/canonical-path {} %) \
+               (:classpath-roots basis)))) \
+           basis)",
+        clj_eval::script::clj_string(&cwd.to_string_lossy()),
+        alias_vector,
+        clj_eval::script::clj_string(&cwd.to_string_lossy()),
+    );
+    let source = match mode {
+        ClojureCliMode::Main => format!(
+            "(do (require 'clojure.tools.deps) \
+                 (let [basis {basis}] \
+                   (apply (requiring-resolve 'clojure.main/main) \
+                     (concat (get-in basis [:argmap :main-opts]) {arg_vector}))))"
+        ),
+        ClojureCliMode::Exec => {
+            let arg_processing = format!(
+                "(let [basis {basis} \
+                       argmap (or (:argmap basis) {{}}) \
+                       all-cli-args {arg_vector} \
+                       explicit-fn (when (and (seq all-cli-args) \
+                         (not (.startsWith (first all-cli-args) \":\"))) \
+                         (first all-cli-args)) \
+                       cli-args (if explicit-fn (next all-cli-args) all-cli-args) \
+                       exec-fn (or (when explicit-fn (symbol explicit-fn)) \
+                                   (:exec-fn argmap)) \
+                       exec-fn (if (and (symbol? exec-fn) \
+                                        (nil? (namespace exec-fn)) \
+                                        (:ns-default argmap)) \
+                                 (symbol (str (:ns-default argmap)) (name exec-fn)) \
+                                 exec-fn) \
+                       alias-args (:exec-args argmap)] \
+                   (when-not (symbol? exec-fn) \
+                     (throw (ex-info \"-X requires an exec-fn or function argument\" {{}}))) \
+                   (when-not (or (nil? alias-args) (map? alias-args)) \
+                     (throw (ex-info \"-X alias :exec-args must be a map\" {{}}))) \
+                   (let [exec-args \
+                         (loop [xs cli-args out (or alias-args {{}})] \
+                           (cond \
+                             (empty? xs) out \
+                             (nil? (next xs)) \
+                             (throw (ex-info \"-X arguments must be keyword/value pairs\" {{}})) \
+                             :else \
+                             (let [k (clojure.edn/read-string (first xs)) \
+                                   v (clojure.edn/read-string (second xs))] \
+                               (when-not (keyword? k) \
+                                 (throw (ex-info \"-X argument keys must be keywords\" {{}}))) \
+                               (recur (nnext xs) (assoc out k v)))))] \
+                     ((requiring-resolve exec-fn) exec-args)))"
+            );
+            format!(
+                "(do (require 'clojure.tools.deps) \
+                         (require 'clojure.edn) \
+                         {arg_processing})"
+            )
+        }
+    };
+    let mut eval = boot();
+    let code = match eval.eval_source(&source) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", eval_diagnostic(&error));
+            ExitCode::from(1)
+        }
+    };
+    eval.join_drainers();
+    code
+}
+
+/// A vector literal of escaped Clojure strings, for forwarding argv
+/// without treating user arguments as code.
+fn clj_string_vector(strings: &[String]) -> String {
+    format!(
+        "[{}]",
+        strings
+            .iter()
+            .map(|s| clj_eval::script::clj_string(s))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
 }
 
 /// Install the linked AOT backend as `(compile ...)`'s driver
@@ -875,6 +1043,91 @@ mod tests {
     }
 
     #[test]
+    fn clojure_cli_mode_parses_alias_chains() {
+        assert!(matches!(
+            parse_clojure_cli_mode("-M:dev:shadow-cljs").unwrap(),
+            Some((ClojureCliMode::Main, aliases))
+                if aliases == ["dev".to_owned(), "shadow-cljs".to_owned()]
+        ));
+        assert!(matches!(
+            parse_clojure_cli_mode("-X:drivers:build:build/all").unwrap(),
+            Some((ClojureCliMode::Exec, aliases))
+                if aliases == ["drivers".to_owned(), "build".to_owned(), "build/all".to_owned()]
+        ));
+        assert_eq!(
+            parse_clojure_cli_mode("-M:").unwrap_err(),
+            "invalid alias list in \"-M:\""
+        );
+        assert!(parse_clojure_cli_mode("eval").unwrap().is_none());
+    }
+
+    fn cli_test_project(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("clojure-rs-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/cli_probe")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clojure_cli_main_mode_resolves_alias_and_forwards_args() {
+        let dir = cli_test_project("main");
+        std::fs::write(
+            dir.join("deps.edn"),
+            "{:paths [\"src\"] :aliases {:launch {:main-opts [\"-m\" \"cli-probe.main\"]}}}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/cli_probe/main.clj"),
+            "(ns cli-probe.main) (defn -main [& args] (spit (first args) (pr-str (rest args))))",
+        )
+        .unwrap();
+        let output = dir.join("forwarded.edn");
+        let args = [
+            output.to_string_lossy().into_owned(),
+            "release".to_owned(),
+            "main".to_owned(),
+        ];
+        assert_eq!(
+            cmd_clojure_cli(ClojureCliMode::Main, &["launch".to_owned()], &args, &dir),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            std::fs::read_to_string(&output).unwrap(),
+            "(\"release\" \"main\")"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clojure_cli_exec_mode_merges_alias_and_cli_args() {
+        let dir = cli_test_project("exec");
+        std::fs::write(
+            dir.join("deps.edn"),
+            "{:paths [\"src\"] :aliases {:run {:exec-fn cli-probe.exec/run :exec-args {:from-alias \"base\"}}}}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/cli_probe/exec.clj"),
+            "(ns cli-probe.exec) (defn run [args] (spit (:out args) (str (:from-alias args) \"|\" (:input args))))",
+        )
+        .unwrap();
+        let output = dir.join("result.txt");
+        let args = [
+            ":input".to_owned(),
+            "\"value\"".to_owned(),
+            ":out".to_owned(),
+            clj_eval::script::clj_string(&output.to_string_lossy()),
+        ];
+        assert_eq!(
+            cmd_clojure_cli(ClojureCliMode::Exec, &["run".to_owned()], &args, &dir),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "base|value");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn run_preloads_clojure_string_201() {
         // JVM `clojure.main <script>` loads `clojure.main` →
         // `clojure.spec.alpha` → `clojure.string`, so
@@ -1196,5 +1449,47 @@ mod tests {
         std::fs::write(&script, "(+ 1 2)\n").unwrap();
         assert_eq!(cmd_run(&script, &[]), ExitCode::SUCCESS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bare_clojure_cli_modes_parse_without_aliases() {
+        assert!(matches!(
+            parse_clojure_cli_mode("-M").unwrap(),
+            Some((ClojureCliMode::Main, aliases)) if aliases.is_empty()
+        ));
+        assert!(matches!(
+            parse_clojure_cli_mode("-X").unwrap(),
+            Some((ClojureCliMode::Exec, aliases)) if aliases.is_empty()
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clojure_cli_rejects_non_utf8_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = [OsString::from_vec(vec![0xff])];
+        assert_eq!(
+            cmd_clojure_cli_os(ClojureCliMode::Main, &[], &args),
+            ExitCode::from(2)
+        );
+    }
+
+    #[test]
+    fn clojure_cli_reports_current_directory_errors() {
+        let args: [OsString; 0] = [];
+        let exit = cmd_clojure_cli_os_with_cwd(ClojureCliMode::Main, &[], &args, || {
+            Err(std::io::Error::other("test current-directory failure"))
+        });
+        assert_eq!(exit, ExitCode::from(3));
+    }
+
+    #[test]
+    fn clojure_cli_exec_without_function_reports_eval_error() {
+        let dir = std::env::temp_dir().join(format!("clj-cli-no-exec-fn-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create project directory");
+        std::fs::write(dir.join("deps.edn"), "{}").expect("write deps file");
+        let exit = cmd_clojure_cli(ClojureCliMode::Exec, &[], &[], &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(exit, ExitCode::from(1));
     }
 }
