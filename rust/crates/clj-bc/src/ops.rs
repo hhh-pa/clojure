@@ -1794,3 +1794,93 @@ pub(crate) fn scalar_pop(tval: &Value) -> bool {
         false
     }
 }
+
+#[cfg(test)]
+mod get_in2_tests {
+    use super::get_in2_pair_flat;
+    use clj_value::{Value, Vector};
+
+    fn int(n: i64) -> Value {
+        Value::Int(n)
+    }
+
+    /// Both reads of `(get-in m [row c1])` and `(get-in m [row c2])`, when the
+    /// flat path takes them.
+    fn read(m: &Value, row: &Value, col1: &Value, col2: &Value) -> Option<(Value, Value)> {
+        let (mut first, mut second) = (None, None);
+        if !get_in2_pair_flat(&mut first, &mut second, m, row, col1, col2) {
+            return None;
+        }
+        Some((first?, second?))
+    }
+
+    #[test]
+    fn reads_each_row_layout() {
+        let flat_ints = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_ints(
+            vec![3, 4],
+        ))]));
+        assert_eq!(
+            read(&flat_ints, &int(0), &int(0), &int(1)),
+            Some((int(3), int(4)))
+        );
+        let flat_doubles = Value::Vector(Vector::from_vec(vec![
+            Value::Vector(Vector::from_doubles(vec![0.0, 1.0])),
+            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
+        ]));
+        assert_eq!(
+            read(&flat_doubles, &int(1), &int(0), &int(1)),
+            Some((Value::Double(1.0), Value::Double(2.0)))
+        );
+        // Generic storage with int, double and char cells, read in each order.
+        let mixed = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+            vec![int(7), Value::Double(0.5), Value::Char('c')],
+        ))]));
+        assert_eq!(
+            read(&mixed, &int(0), &int(0), &int(1)),
+            Some((int(7), Value::Double(0.5)))
+        );
+        assert_eq!(
+            read(&mixed, &int(0), &int(1), &int(2)),
+            Some((Value::Double(0.5), Value::Char('c')))
+        );
+        assert_eq!(
+            read(&mixed, &int(0), &int(2), &int(0)),
+            Some((Value::Char('c'), int(7)))
+        );
+    }
+
+    #[test]
+    fn refuses_what_the_flat_path_cannot_read() {
+        let flat_ints = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_ints(
+            vec![3, 4],
+        ))]));
+        assert_eq!(
+            read(&flat_ints, &Value::Double(0.0), &int(0), &int(1)),
+            None
+        );
+        assert_eq!(read(&flat_ints, &int(-1), &int(0), &int(1)), None);
+        assert_eq!(read(&flat_ints, &int(3), &int(0), &int(1)), None);
+        assert_eq!(read(&flat_ints, &int(0), &int(0), &int(-1)), None);
+        assert_eq!(read(&flat_ints, &int(0), &int(0), &int(5)), None);
+        assert_eq!(read(&int(1), &int(0), &int(0), &int(1)), None);
+        let flat_doubles = Value::Vector(Vector::from_vec(vec![Value::Vector(
+            Vector::from_doubles(vec![0.0, 1.0]),
+        )]));
+        assert_eq!(read(&flat_doubles, &int(0), &int(0), &int(5)), None);
+        let scalar_rows = Value::Vector(Vector::from_vec(vec![int(1), int(2)]));
+        assert_eq!(read(&scalar_rows, &int(0), &int(0), &int(1)), None);
+        let nil_row = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+            vec![int(1), Value::Nil],
+        ))]));
+        assert_eq!(read(&nil_row, &int(0), &int(0), &int(1)), None);
+        let chars = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+            vec![Value::Char('a'), Value::Char('b')],
+        ))]));
+        assert_eq!(read(&chars, &int(0), &int(0), &int(1)), None);
+        // A row past the flat run is a trie, which this read refuses.
+        let mut long_ints = Vector::from_ints((0..1024).collect());
+        long_ints = long_ints.push_back(int(1024));
+        let long = Value::Vector(Vector::from_vec(vec![Value::Vector(long_ints)]));
+        assert_eq!(read(&long, &int(0), &int(1000), &int(1024)), None);
+    }
+}

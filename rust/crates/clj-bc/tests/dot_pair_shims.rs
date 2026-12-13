@@ -259,93 +259,51 @@ fn scalar_pair_reads_flat_rows_and_refuses_misses() {
     );
 }
 
-/// Both values of `(get-in m [row c1])` and `(get-in m [row c2])`, if read.
-fn get_in2(m: &Value, row: &Value, col1: &Value, col2: &Value) -> Option<(Value, Value)> {
+/// Whether the paired flat read takes its fast path. The values it writes are
+/// checked on plain `Option` slots in `ops`, which need no raw reads here.
+fn get_in2_hits(m: &Value, row: &Value, col1: &Value, col2: &Value) -> bool {
     let mut first = MaybeUninit::<Value>::uninit();
     let mut second = MaybeUninit::<Value>::uninit();
-    if rt_bc_get_in2_pair_flat(&mut first, &mut second, m, row, col1, col2) == 0 {
-        return None;
-    }
-    // SAFETY: the shim returns 1 only after writing both outputs.
-    Some(unsafe { (first.assume_init(), second.assume_init()) })
+    rt_bc_get_in2_pair_flat(&mut first, &mut second, m, row, col1, col2) == 1
 }
 
 #[test]
-fn get_in2_reads_each_row_layout() {
+fn get_in2_takes_the_flat_paths_and_refuses_the_rest() {
     let int = Value::Int;
     let flat_ints = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_ints(
         vec![3, 4],
     ))]));
-    assert_eq!(
-        get_in2(&flat_ints, &int(0), &int(0), &int(1)),
-        Some((int(3), int(4)))
-    );
+    assert!(get_in2_hits(&flat_ints, &int(0), &int(0), &int(1)));
+    assert!(!get_in2_hits(
+        &flat_ints,
+        &Value::Double(0.0),
+        &int(0),
+        &int(1)
+    ));
+    assert!(!get_in2_hits(&flat_ints, &int(3), &int(0), &int(1)));
+    assert!(!get_in2_hits(&flat_ints, &int(0), &int(0), &int(5)));
 
-    let flat_doubles = matrix_of(&pair_rows(2));
-    assert_eq!(
-        get_in2(&flat_doubles, &int(1), &int(0), &int(1)),
-        Some((Value::Double(1.0), Value::Double(2.0)))
-    );
-
-    // Generic storage with mixed scalars, then packed chars.
+    // Generic storage with a char cell, and a char-only row (not flat numeric).
     let mixed_row = Value::Vector(Vector::from_vec(vec![
         int(7),
         Value::Double(0.5),
         Value::Char('c'),
     ]));
     let mixed = Value::Vector(Vector::from_vec(vec![mixed_row]));
-    assert_eq!(
-        get_in2(&mixed, &int(0), &int(0), &int(1)),
-        Some((int(7), Value::Double(0.5)))
-    );
-    assert_eq!(
-        get_in2(&mixed, &int(0), &int(1), &int(2)),
-        Some((Value::Double(0.5), Value::Char('c')))
-    );
-    // A char first and an int second.
-    assert_eq!(
-        get_in2(&mixed, &int(0), &int(2), &int(0)),
-        Some((Value::Char('c'), int(7)))
-    );
+    assert!(get_in2_hits(&mixed, &int(0), &int(2), &int(0)));
     let chars = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
         vec![Value::Char('a'), Value::Char('b')],
     ))]));
-    // Char-only storage is not a flat numeric row, so the read is refused.
-    assert_eq!(get_in2(&chars, &int(0), &int(0), &int(1)), None);
+    assert!(!get_in2_hits(&chars, &int(0), &int(0), &int(1)));
+
+    // A row that is a scalar, not a vector.
+    let scalar_rows = Value::Vector(Vector::from_vec(vec![int(1), int(2)]));
+    assert!(!get_in2_hits(&scalar_rows, &int(0), &int(0), &int(1)));
 
     // A row past the flat run is a trie, which this read refuses so that the
     // caller runs the ordered reads.
     let mut long_ints = Vector::from_ints((0..1024).collect());
     long_ints = long_ints.push_back(int(1024));
     let long = Value::Vector(Vector::from_vec(vec![Value::Vector(long_ints)]));
-    assert_eq!(get_in2(&long, &int(0), &int(1000), &int(1024)), None);
-}
-
-#[test]
-fn get_in2_refuses_bad_indexes_and_non_scalars() {
-    let flat_ints = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_ints(
-        vec![3, 4],
-    ))]));
-    let int = Value::Int;
-    assert_eq!(
-        get_in2(&flat_ints, &Value::Double(0.0), &int(0), &int(1)),
-        None
-    );
-    assert_eq!(get_in2(&flat_ints, &int(-1), &int(0), &int(1)), None);
-    assert_eq!(get_in2(&flat_ints, &int(3), &int(0), &int(1)), None);
-    assert_eq!(get_in2(&flat_ints, &int(0), &int(0), &int(-1)), None);
-    assert_eq!(get_in2(&flat_ints, &int(0), &int(0), &int(5)), None);
-
-    let flat_doubles = matrix_of(&pair_rows(2));
-    assert_eq!(get_in2(&flat_doubles, &int(0), &int(0), &int(5)), None);
-
-    // A row that is a scalar, not a vector.
-    let scalar_rows = Value::Vector(Vector::from_vec(vec![int(1), int(2)]));
-    assert_eq!(get_in2(&scalar_rows, &int(0), &int(0), &int(1)), None);
-
-    // Mixed storage with a nil cell is not a numeric pair.
-    let nil_row = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
-        vec![int(1), Value::Nil],
-    ))]));
-    assert_eq!(get_in2(&nil_row, &int(0), &int(0), &int(1)), None);
+    assert!(!get_in2_hits(&long, &int(0), &int(1000), &int(1024)));
 }
