@@ -1135,9 +1135,9 @@ fn go_install_and_call() {
     assert_eq!(
         run_last(
             &mut eval,
-            "(let [c (a/chan 1)] (a/go-call c (fn [] :v)) [(goo c) (a/closed? c)])"
+            "(let [c (a/chan 1)] (a/go-call c (fn [] :v)) [(goo c) (a/<!! c) (a/closed? c)])"
         ),
-        "[:v true]"
+        "[:v nil true]"
     );
     assert_eq!(
         run_last(

@@ -5487,13 +5487,14 @@ mod tests {
 
     #[test]
     fn integer_comparisons_skip_atom_unboxing_without_changing_boxed_values() {
-        let int_cmp = |a, b| a < b;
+        let float_cmp = |a: f64, b: f64| a < b;
+        let int_cmp = |a: i64, b: i64| a < b;
         assert_eq!(
             chain_cmp(
                 "clojure.core/<",
                 &[Value::Int(1), Value::Int(2)],
+                float_cmp,
                 int_cmp,
-                |a, b| a < b,
             )
             .unwrap(),
             Value::Bool(true)
@@ -5502,8 +5503,8 @@ mod tests {
             chain_cmp(
                 "clojure.core/<",
                 &[Value::Int(2), Value::Int(1)],
+                float_cmp,
                 int_cmp,
-                |a, b| a < b,
             )
             .unwrap(),
             Value::Bool(false)
@@ -5512,8 +5513,8 @@ mod tests {
             chain_cmp(
                 "clojure.core/<",
                 &[Value::Int(1), Value::Double(2.0)],
+                float_cmp,
                 int_cmp,
-                |a, b| a < b,
             )
             .unwrap(),
             Value::Bool(true)
@@ -5526,8 +5527,8 @@ mod tests {
             chain_cmp(
                 "clojure.core/<",
                 &[boxed.clone(), Value::Int(1_001)],
+                float_cmp,
                 int_cmp,
-                |a, b| a < b,
             )
             .unwrap(),
             Value::Bool(true)
