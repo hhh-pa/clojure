@@ -5508,6 +5508,16 @@ mod tests {
             .unwrap(),
             Value::Bool(false)
         );
+        assert_eq!(
+            chain_cmp(
+                "clojure.core/<",
+                &[Value::Int(1), Value::Double(2.0)],
+                int_cmp,
+                |a, b| a < b,
+            )
+            .unwrap(),
+            Value::Bool(true)
+        );
 
         let boxed = clj_value::box_atom_value(Value::Int(1_000));
         assert!(matches!(as_num(&boxed).unwrap(), Num::Int(1_000)));
