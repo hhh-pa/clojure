@@ -1258,6 +1258,24 @@ fn native_num_eq(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
 
 /// A chained numeric comparison (`<`/`>`/`<=`/`>=`, IEEE for
 /// doubles, so `NaN` orders false everywhere).
+fn chain_cmp_ints(args: &[Value], int_op: fn(i64, i64) -> bool) -> Option<bool> {
+    let mut args = args.iter();
+    let Value::Int(first) = args.next()? else {
+        return None;
+    };
+    let mut prev = *first;
+    for arg in args {
+        let Value::Int(next) = arg else {
+            return None;
+        };
+        if !int_op(prev, *next) {
+            return Some(false);
+        }
+        prev = *next;
+    }
+    Some(true)
+}
+
 fn chain_cmp(
     display: &str,
     args: &[Value],
@@ -1272,21 +1290,8 @@ fn chain_cmp(
         // fixprobe `:lt-1str`).
         return Ok(Value::Bool(true));
     }
-    if args.iter().all(|arg| matches!(arg, Value::Int(_))) {
-        let mut prev = match &args[0] {
-            Value::Int(n) => *n,
-            _ => unreachable!("all arguments were checked as integers"),
-        };
-        for arg in &args[1..] {
-            let Value::Int(next) = arg else {
-                unreachable!("all arguments were checked as integers")
-            };
-            if !int_op(prev, *next) {
-                return Ok(Value::Bool(false));
-            }
-            prev = *next;
-        }
-        return Ok(Value::Bool(true));
+    if let Some(result) = chain_cmp_ints(args, int_op) {
+        return Ok(Value::Bool(result));
     }
     let mut prev = as_num(&args[0])?;
     for arg in &args[1..] {
