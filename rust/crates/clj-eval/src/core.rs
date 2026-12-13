@@ -54,6 +54,17 @@ pub(crate) fn npe_getclass() -> NativeError {
 /// `crate::core::cce_message` caller working).
 pub(crate) use clj_value::cce_message;
 
+/// Avoid the cross-crate downcast on ordinary values; atom-boxed
+/// scalars are the only extension values that need unwrapping here.
+#[inline(always)]
+fn unbox_atom_value_if_extension(value: &Value) -> &Value {
+    if matches!(value, Value::Extension(_)) {
+        clj_value::unbox_atom_value(value)
+    } else {
+        value
+    }
+}
+
 /// A cast failure to `to_jvm` (NPEs never reach here — nils fail
 /// loudly at each call site instead).
 pub(crate) fn cce_err(v: &Value, to_jvm: &str) -> NativeError {
@@ -68,7 +79,7 @@ pub(crate) fn cce_err(v: &Value, to_jvm: &str) -> NativeError {
 /// infinities take everything-or-nothing, `nil` is the numbers
 /// NPE, anything else fails to `Number`.
 pub(crate) fn take_count(v: &Value) -> Result<i64, NativeError> {
-    match clj_value::unbox_atom_value(v) {
+    match unbox_atom_value_if_extension(v) {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => Ok(take_double(*d)),
         Value::Float(f) => Ok(take_double(f64::from(*f))),
@@ -101,7 +112,7 @@ fn take_double(d: f64) -> i64 {
 /// infinities saturate; `nil` trips the `Repeat.create`
 /// `doubleValue` NPE, anything else fails to `Number`).
 pub(crate) fn repeat_count(v: &Value) -> Result<i64, NativeError> {
-    match clj_value::unbox_atom_value(v) {
+    match unbox_atom_value_if_extension(v) {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => repeat_double(*d),
         Value::Float(f) => repeat_double(f64::from(*f)),
@@ -182,7 +193,7 @@ pub(crate) fn idrop_coerce(v: &Value) -> Result<i32, NativeError> {
 /// `Number`. Staged for `coll.rs` (S5D); shared with the `clj-rt`
 /// string fast path (same function, zero drift).
 pub fn nth_index(v: &Value) -> Result<i32, NativeError> {
-    let v = clj_value::unbox_atom_value(v);
+    let v = unbox_atom_value_if_extension(v);
     if matches!(v, Value::Nil) {
         return Err(NativeError::new(
             ThrowClass::NullPointerException,
@@ -418,7 +429,7 @@ pub(crate) enum Num {
 }
 
 pub(crate) fn as_num(v: &Value) -> Result<Num, NativeError> {
-    match clj_value::unbox_atom_value(v) {
+    match unbox_atom_value_if_extension(v) {
         Value::Int(i) => Ok(Num::Int(*i)),
         // `BigInteger` folds into `Num::BigInt`: ops absorb it
         // (results print `N` — S2 oracles `r8-add`..`r8-typeop`).
@@ -1261,6 +1272,22 @@ fn chain_cmp(
         // fixprobe `:lt-1str`).
         return Ok(Value::Bool(true));
     }
+    if args.iter().all(|arg| matches!(arg, Value::Int(_))) {
+        let mut prev = match &args[0] {
+            Value::Int(n) => *n,
+            _ => unreachable!("all arguments were checked as integers"),
+        };
+        for arg in &args[1..] {
+            let Value::Int(next) = arg else {
+                unreachable!("all arguments were checked as integers")
+            };
+            if !int_op(prev, *next) {
+                return Ok(Value::Bool(false));
+            }
+            prev = *next;
+        }
+        return Ok(Value::Bool(true));
+    }
     let mut prev = as_num(&args[0])?;
     for arg in &args[1..] {
         let n = as_num(arg)?;
@@ -1338,8 +1365,8 @@ fn native_neg(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErro
 /// `Comparable`). All probed.
 pub(crate) fn jvm_compare(x: &Value, y: &Value) -> Result<std::cmp::Ordering, NativeError> {
     let (x, y) = (
-        clj_value::unbox_atom_value(x),
-        clj_value::unbox_atom_value(y),
+        unbox_atom_value_if_extension(x),
+        unbox_atom_value_if_extension(y),
     );
     if let Some(ord) = compare_long_double(x, y) {
         return Ok(ord);
@@ -5452,6 +5479,49 @@ pub(crate) const TOWER_NATIVES: &[(&str, NativeFnPtr)] = &[("math-context", nati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_comparisons_skip_atom_unboxing_without_changing_boxed_values() {
+        let int_cmp = |a, b| a < b;
+        assert_eq!(
+            chain_cmp(
+                "clojure.core/<",
+                &[Value::Int(1), Value::Int(2)],
+                int_cmp,
+                |a, b| a < b,
+            )
+            .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            chain_cmp(
+                "clojure.core/<",
+                &[Value::Int(2), Value::Int(1)],
+                int_cmp,
+                |a, b| a < b,
+            )
+            .unwrap(),
+            Value::Bool(false)
+        );
+
+        let boxed = clj_value::box_atom_value(Value::Int(1_000));
+        assert!(matches!(as_num(&boxed).unwrap(), Num::Int(1_000)));
+        assert_eq!(nth_index(&boxed).unwrap(), 1_000);
+        assert_eq!(
+            chain_cmp(
+                "clojure.core/<",
+                &[boxed.clone(), Value::Int(1_001)],
+                int_cmp,
+                |a, b| a < b,
+            )
+            .unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            jvm_compare(&boxed, &Value::Int(1_001)).unwrap(),
+            std::cmp::Ordering::Less
+        );
+    }
 
     #[test]
     fn float_compatibility_coercions_and_tower_conversions() {
