@@ -152,11 +152,18 @@ fn pair_linear_rows_writable(
     count: usize,
     transform: PairLinearTransform,
 ) -> bool {
-    (0..count).all(|i| {
-        pair_linear_row_index(start, step, i)
-            .and_then(|index| flat_rows.get(index))
-            .is_some_and(|value| pair_linear_row_writable(value, transform))
-    })
+    for i in 0..count {
+        let Some(index) = pair_linear_row_index(start, step, i) else {
+            return false;
+        };
+        let Some(value) = flat_rows.get(index) else {
+            return false;
+        };
+        if !pair_linear_row_writable(value, transform) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Apply the transform to a matrix whose rows are all flat storage, returning
@@ -200,6 +207,14 @@ fn write_pair_linear_strided_for(
             flat_rows, start, step, count, transform, first_id,
         ),
     }
+}
+
+/// The flat run of a `Doubles` storage, when it is uniquely held.
+fn doubles_flat_mut(inner: &mut VectorInner) -> Option<&mut Vec<f64>> {
+    let VectorInner::Doubles(packed) = inner else {
+        return None;
+    };
+    packed.unique_flat_mut()
 }
 
 /// Validate `value` as a uniquely held row of flat `Double`s with both
@@ -315,7 +330,8 @@ fn update_pair_linear_rows_on_stack<const N: usize>(
 ) -> Option<u64> {
     let count = rows.len();
     let mut kept = [const { None }; N];
-    let slots = kept.get_mut(..count)?;
+    // Callers pick the buffer size from `count`, so the slice always fits.
+    let slots = &mut kept[..count];
     for (slot, value) in slots.iter_mut().zip(rows) {
         *slot = pair_linear_row(value, transform);
         if slot.is_none() {
@@ -2038,7 +2054,8 @@ impl Vector {
         let VectorInner::Generic(rows) = &self.0.inner else {
             return false;
         };
-        let Some(Value::Vector(row)) = rows.as_flat().and_then(|rows| rows.get(row)) else {
+        let row = rows.as_flat().and_then(|rows| rows.get(row));
+        let Some(Value::Vector(row)) = row else {
             return false;
         };
         let len = row.len();
@@ -2064,8 +2081,8 @@ impl Vector {
         let VectorInner::Generic(rows) = &mut data.inner else {
             return false;
         };
-        let Some(Value::Vector(row)) = rows.unique_flat_mut().and_then(|rows| rows.get_mut(row))
-        else {
+        let row = rows.unique_flat_mut().and_then(|rows| rows.get_mut(row));
+        let Some(Value::Vector(row)) = row else {
             return false;
         };
 
@@ -2081,12 +2098,7 @@ impl Vector {
                 return false;
             }
             let row_data = Arc::make_mut(&mut row.0);
-            let VectorInner::Doubles(packed) = &mut row_data.inner else {
-                unreachable!("row storage is unchanged");
-            };
-            let Some(cells) = packed.unique_flat_mut() else {
-                unreachable!("flat row storage is unchanged");
-            };
+            let cells = doubles_flat_mut(&mut row_data.inner).expect("row storage is unchanged");
             cells[column1] = first;
             cells[column2] = second;
             *value1 = Value::Nil;
@@ -2139,8 +2151,8 @@ impl Vector {
         let VectorInner::Generic(rows) = &mut data.inner else {
             return false;
         };
-        let Some(Value::Vector(row)) = rows.unique_flat_mut().and_then(|rows| rows.get_mut(row))
-        else {
+        let row = rows.unique_flat_mut().and_then(|rows| rows.get_mut(row));
+        let Some(Value::Vector(row)) = row else {
             return false;
         };
         if row.as_flat_doubles().is_none() {
@@ -2148,12 +2160,8 @@ impl Vector {
         }
 
         let row_data = Arc::make_mut(&mut row.0);
-        let VectorInner::Doubles(packed) = &mut row_data.inner else {
-            unreachable!("flat double row storage is unchanged");
-        };
-        let Some(cells) = packed.unique_flat_mut() else {
-            unreachable!("flat double row storage is uniquely mutable");
-        };
+        let cells =
+            doubles_flat_mut(&mut row_data.inner).expect("flat double row storage is unchanged");
         if column1 >= cells.len() || column2 >= cells.len() {
             return false;
         }
@@ -2177,12 +2185,13 @@ impl Vector {
         coefficients: [f64; 4],
         subtract: [bool; 2],
     ) -> bool {
-        let [column1, column2] = columns;
-        let (Ok(column1), Ok(column2), Ok(count)) = (
-            usize::try_from(column1),
-            usize::try_from(column2),
-            usize::try_from(count),
-        ) else {
+        let Ok(column1) = usize::try_from(columns[0]) else {
+            return false;
+        };
+        let Ok(column2) = usize::try_from(columns[1]) else {
+            return false;
+        };
+        let Ok(count) = usize::try_from(count) else {
             return false;
         };
         if column1 > i32::MAX as usize || column2 > i32::MAX as usize {
@@ -2206,7 +2215,9 @@ impl Vector {
         let VectorInner::Generic(rows) = &mut data.inner else {
             return false;
         };
-        let Some(flat_rows) = rows.as_flat() else {
+        // A flat run is the only storage that `unique_flat_mut` accepts, so
+        // one check covers both the read and the write below.
+        let Some(flat_rows) = rows.unique_flat_mut() else {
             return false;
         };
 
@@ -2214,11 +2225,8 @@ impl Vector {
         // the pass validates a row and keeps its borrow, so the write that
         // follows needs no second ownership or shape check.
         if start == 0 && step == 1 && count == flat_rows.len() {
-            let Some(flat_rows) = rows.unique_flat_mut() else {
-                unreachable!("the matrix storage is flat");
-            };
-            let Some(first_id) = update_pair_linear_all_rows(flat_rows, count, transform, subtract)
-            else {
+            let first_id = update_pair_linear_all_rows(flat_rows, count, transform, subtract);
+            let Some(first_id) = first_id else {
                 return false;
             };
             data.id = first_id.wrapping_add(count as u64);
@@ -2230,9 +2238,6 @@ impl Vector {
         {
             return false;
         }
-        let Some(flat_rows) = rows.unique_flat_mut() else {
-            return false;
-        };
         let first_id = next_vector_id_range(count);
         write_pair_linear_strided_for(flat_rows, start, step, count, transform, subtract, first_id);
         data.id = first_id.wrapping_add(count as u64);
@@ -5498,6 +5503,10 @@ fn plain_equals_sets(s: &Set, o: &Set) -> bool {
 }
 
 #[cfg(test)]
+#[path = "value_pair_tests.rs"]
+mod pair_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         PAIR_LINEAR_SMALL_ROWS, PAIR_LINEAR_STACK_ROWS, Value, bigdec_result, find_map_dup,
@@ -7780,180 +7789,11 @@ mod tests {
     }
 
     #[test]
-    fn nested_pair_linear_double_transform_is_all_or_nothing() {
-        let mut matrix = Vector::from_vec(vec![
-            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
-            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
-        ]);
-        let matrix_id = matrix.id();
-        let row_ids = [0, 1].map(|index| match matrix.get(index) {
-            Some(Value::Vector(row)) => row.id(),
-            _ => panic!("matrix row is a vector"),
-        });
-        assert!(matrix.assoc_nested_pair_linear_doubles_unique(
-            0,
-            1,
-            2,
-            [0, 1],
-            [2.0, 3.0, 4.0, 5.0],
-            [true, false],
-        ));
-        assert_eq!(
-            matrix,
-            Vector::from_vec(vec![
-                Value::Vector(Vector::from_doubles(vec![-4.0, 14.0])),
-                Value::Vector(Vector::from_doubles(vec![-6.0, 32.0])),
-            ])
-        );
-        assert_ne!(matrix.id(), matrix_id);
-        let updated_row_ids = [0, 1].map(|index| match matrix.get(index) {
-            Some(Value::Vector(row)) => row.id(),
-            _ => panic!("matrix row is a vector"),
-        });
-        assert_ne!(updated_row_ids[0], row_ids[0]);
-        assert_ne!(updated_row_ids[1], row_ids[1]);
-        assert_ne!(updated_row_ids[0], updated_row_ids[1]);
-        assert_ne!(matrix.id(), updated_row_ids[0]);
-        assert_ne!(matrix.id(), updated_row_ids[1]);
-
-        let mut reversed = Vector::from_vec(vec![
-            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
-            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
-        ]);
-        assert!(reversed.assoc_nested_pair_linear_doubles_unique(
-            1,
-            -1,
-            2,
-            [1, 0],
-            [2.0, 3.0, 4.0, 5.0],
-            [true, false],
-        ));
-        assert_eq!(
-            reversed,
-            Vector::from_vec(vec![
-                Value::Vector(Vector::from_doubles(vec![13.0, 1.0])),
-                Value::Vector(Vector::from_doubles(vec![31.0, -1.0])),
-            ])
-        );
-
-        let mut repeated_column =
-            Vector::from_vec(vec![Value::Vector(Vector::from_doubles(vec![2.0]))]);
-        assert!(repeated_column.assoc_nested_pair_linear_doubles_unique(
-            0,
-            1,
-            1,
-            [0, 0],
-            [2.0, 3.0, 4.0, 5.0],
-            [true, false],
-        ));
-        assert_eq!(
-            repeated_column,
-            Vector::from_vec(vec![Value::Vector(Vector::from_doubles(vec![18.0]))])
-        );
-
-        let mut larger = Vector::from_vec(
-            (0..9)
-                .map(|index| {
-                    Value::Vector(Vector::from_doubles(vec![index as f64, (index + 1) as f64]))
-                })
-                .collect(),
-        );
-        assert!(larger.assoc_nested_pair_linear_doubles_unique(
-            0,
-            1,
-            9,
-            [0, 1],
-            [2.0, 3.0, 4.0, 5.0],
-            [true, false],
-        ));
-        assert_eq!(
-            larger,
-            Vector::from_vec(
-                (0..9)
-                    .map(|index| {
-                        Value::Vector(Vector::from_doubles(vec![
-                            -(index as f64) - 3.0,
-                            9.0 * index as f64 + 5.0,
-                        ]))
-                    })
-                    .collect(),
-            )
-        );
-
-        let mut out_of_bounds = Vector::from_vec(vec![
-            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
-            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
-        ]);
-        let out_of_bounds_id = out_of_bounds.id();
-        assert!(!out_of_bounds.assoc_nested_pair_linear_doubles_unique(
-            0,
-            1,
-            2,
-            [0, 2],
-            [2.0, 3.0, 4.0, 5.0],
-            [true, false],
-        ));
-        assert_eq!(out_of_bounds.id(), out_of_bounds_id);
-        assert_eq!(
-            out_of_bounds,
-            Vector::from_vec(vec![
-                Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
-                Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
-            ])
-        );
-
-        let original = Vector::from_vec(vec![
-            Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
-            Value::Vector(Vector::from_doubles(vec![3.0, 4.0])),
-        ]);
-        let mut shared = original.clone();
-        assert!(!shared.assoc_nested_pair_linear_doubles_unique(
-            0,
-            1,
-            2,
-            [0, 1],
-            [2.0, 3.0, 4.0, 5.0],
-            [true, false],
-        ));
-        assert_eq!(shared, original);
-
-        let row = Vector::from_doubles(vec![1.0, 2.0]);
-        let row_id = row.id();
-        let mut repeated_row =
-            Vector::from_vec(vec![Value::Vector(row.clone()), Value::Vector(row)]);
-        let repeated_row_id = repeated_row.id();
-        assert!(!repeated_row.assoc_nested_pair_linear_doubles_unique(
-            0,
-            1,
-            2,
-            [0, 1],
-            [2.0, 3.0, 4.0, 5.0],
-            [true, false],
-        ));
-        assert_eq!(repeated_row.id(), repeated_row_id);
-        assert_eq!(
-            repeated_row,
-            Vector::from_vec(vec![
-                Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
-                Value::Vector(Vector::from_doubles(vec![1.0, 2.0])),
-            ])
-        );
-        assert!(matches!(
-            repeated_row.get(0),
-            Some(Value::Vector(row)) if row.id() == row_id
-        ));
-
-        let mut empty = Vector::from_doubles(vec![1.0, 2.0]);
-        let before = empty.clone();
-        assert!(empty.assoc_nested_pair_linear_doubles_unique(
-            0,
-            1,
-            0,
-            [99, 100],
-            [0.0; 4],
-            [false; 2],
-        ));
-        assert_eq!(empty, before);
+    fn doubles_flat_mut_refuses_other_storage() {
+        let mut ints = super::VectorInner::Ints(crate::trie::Packed::flat(vec![1, 2]));
+        assert!(super::doubles_flat_mut(&mut ints).is_none());
+        let mut doubles = super::VectorInner::Doubles(crate::trie::Packed::flat(vec![1.0]));
+        assert!(super::doubles_flat_mut(&mut doubles).is_some());
     }
 
     #[test]

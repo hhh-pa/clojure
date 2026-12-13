@@ -5240,26 +5240,20 @@ impl<'ctx> Lowerer<'ctx> {
     /// Fuse a reduce whose body applies one pure 2x2 Double transform to
     /// two columns of every row. The runtime validates the entire matrix
     /// before writing, so any miss can run the original loop unchanged.
-    #[allow(clippy::too_many_arguments)]
     fn try_lower_pair_linear_matrix_hof(
         &mut self,
         f: &mut FnCtx<'ctx>,
         hl: &HofLoop<'_>,
         base: usize,
-        acc: PointerValue<'ctx>,
-        dest: PointerValue<'ctx>,
+        target: PairLinearTarget<'ctx>,
         st: &LoopState<'ctx>,
-        done: BasicBlock<'ctx>,
     ) -> Result<bool, Unsupported> {
-        let Some(update) = pair_linear_matrix_transform(hl, base) else {
+        let PairLinearTarget { acc, dest, done } = target;
+        let Some(update) = pair_linear_matrix_transform(f, hl, base) else {
             return Ok(false);
         };
         if !pair_linear_key_supported(f, update.column1, base)
             || !pair_linear_key_supported(f, update.column2, base)
-            || !update
-                .coefficients
-                .iter()
-                .all(|e| pair_linear_coefficient_supported(f, e, base))
         {
             return Ok(false);
         }
@@ -5283,9 +5277,9 @@ impl<'ctx> Lowerer<'ctx> {
         let column1 = self.emit_pair_int_index(f, update.column1, slow);
         let column2 = self.emit_pair_int_index(f, update.column2, slow);
         let mut double_locals = HashMap::new();
-        let coefficients = update
-            .coefficients
-            .map(|expr| self.emit_pair_double_coefficient(f, expr, slow, &mut double_locals));
+        let coefficients = update.coefficients.map(|coefficient| {
+            self.emit_pair_double_coefficient(f, coefficient, slow, &mut double_locals)
+        });
         let status = self
             .call(
                 "rt_n_matrix_pair_linear_update",
@@ -5350,20 +5344,18 @@ impl<'ctx> Lowerer<'ctx> {
     fn emit_pair_double_coefficient(
         &mut self,
         f: &FnCtx<'ctx>,
-        expr: &Expr,
+        coefficient: PairCoefficient,
         slow: BasicBlock<'ctx>,
         locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
     ) -> inkwell::values::FloatValue<'ctx> {
-        match expr {
-            Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
-                self.ctx.f64_type().const_float(*value)
-            }
-            Expr::Local(index) => {
-                if let Some(value) = locals.get(index).copied() {
+        match coefficient {
+            PairCoefficient::Literal(value) => self.ctx.f64_type().const_float(value),
+            PairCoefficient::Local(index) => {
+                if let Some(value) = locals.get(&index).copied() {
                     return value;
                 }
                 let slot = self
-                    .local_slot(f, *index)
+                    .local_slot(f, index)
                     .expect("stable pair coefficient is visible");
                 let is_double = self
                     .builder
@@ -5382,10 +5374,9 @@ impl<'ctx> Lowerer<'ctx> {
                     .expect("br");
                 self.builder.position_at_end(ready);
                 let value = self.double_payload(slot);
-                locals.insert(*index, value);
+                locals.insert(index, value);
                 value
             }
-            _ => unreachable!("pair transform coefficients were validated"),
         }
     }
 
@@ -5450,7 +5441,13 @@ impl<'ctx> Lowerer<'ctx> {
                 .expect("br");
             self.builder.position_at_end(go);
         }
-        self.try_lower_pair_linear_matrix_hof(f, hl, base, acc, dest, &state, done)?;
+        self.try_lower_pair_linear_matrix_hof(
+            f,
+            hl,
+            base,
+            PairLinearTarget { acc, dest, done },
+            &state,
+        )?;
         self.try_lower_scalar_hof(f, hl, base, acc, &state, state2.as_ref(), dest, done)?;
         self.init_hof_acc(f.func, hl.kind, hl.init.is_some(), acc, state.n);
         self.emit_hof_direct(f, hl, base, &state, state2.as_ref(), dest)?;
@@ -6642,7 +6639,6 @@ impl<'ctx> Lowerer<'ctx> {
                     .expect("cmp");
                 (self.int_payload(slot), is_int)
             }
-            Expr::Literal(_) | Expr::Quote(_) => (self.i64t.const_zero(), no),
             _ => (self.i64t.const_zero(), no),
         }
     }
@@ -6712,17 +6708,17 @@ impl<'ctx> Lowerer<'ctx> {
             .expect("br");
 
         self.builder.position_at_end(fast);
-        if assoc_pair_double_expr(val1) && assoc_pair_double_expr(val2) {
+        if let Some((double1, double2)) = pair_double_tree(val1).zip(pair_double_tree(val2)) {
             self.lower_assoc_in2_pair_double_values(
                 f,
-                k,
-                val1,
-                val2,
-                dest,
-                pair_arr,
-                &pair_slots,
-                [row_index, column1_index, column2_index],
-                done,
+                PairAssoc {
+                    values: [(val1, &double1), (val2, &double2)],
+                    dest,
+                    pair_arr,
+                    pair_slots: &pair_slots,
+                    indices: [row_index, column1_index, column2_index],
+                    done,
+                },
             )?;
         } else {
             self.write_int(f.func, pair_slots[1], row_index);
@@ -6808,7 +6804,7 @@ impl<'ctx> Lowerer<'ctx> {
             let st = self.call(
                 "rt_n_assoc_in2_pair_own6",
                 Some(self.i32t),
-                &[dest.into(), self.u64c(k), pair_arr.into()],
+                &[dest.into(), pair_arr.into()],
             );
             self.check(f, st.expect("paired assoc-in status"));
             self.drop_and_nil_slots(f.func, &pair_slots);
@@ -6862,19 +6858,19 @@ impl<'ctx> Lowerer<'ctx> {
     /// Evaluate known-pure arithmetic directly in Double SSA form. A
     /// non-Double local branches to the boxed path before any update; the
     /// checked pair preflight still precedes both value expressions.
-    #[allow(clippy::too_many_arguments)]
     fn lower_assoc_in2_pair_double_values(
         &mut self,
         f: &mut FnCtx<'ctx>,
-        k: u64,
-        val1: &Expr,
-        val2: &Expr,
-        dest: PointerValue<'ctx>,
-        pair_arr: PointerValue<'ctx>,
-        pair_slots: &[PointerValue<'ctx>],
-        indices: [IntValue<'ctx>; 3],
-        done: BasicBlock<'ctx>,
+        pa: PairAssoc<'_, 'ctx, '_>,
     ) -> Result<(), Unsupported> {
+        let PairAssoc {
+            values: [(val1, double1), (val2, double2)],
+            dest,
+            pair_arr,
+            pair_slots,
+            indices,
+            done,
+        } = pa;
         let [row_index, column1_index, column2_index] = indices;
         let generic_values = self
             .ctx
@@ -6889,10 +6885,10 @@ impl<'ctx> Lowerer<'ctx> {
 
         let mut double_locals = HashMap::new();
         let first = self
-            .lower_assoc_pair_double_expr(f, val1, generic_values, &mut double_locals)
+            .lower_pair_double(f, double1, generic_values, &mut double_locals)
             .expect("supported paired Double expression");
         let second = self
-            .lower_assoc_pair_double_expr(f, val2, generic_values, &mut double_locals)
+            .lower_pair_double(f, double2, generic_values, &mut double_locals)
             .expect("supported paired Double expression");
 
         let row_idx = self
@@ -6963,7 +6959,7 @@ impl<'ctx> Lowerer<'ctx> {
         let st = self.call(
             "rt_n_assoc_in2_pair_own6",
             Some(self.i32t),
-            &[dest.into(), self.u64c(k), pair_arr.into()],
+            &[dest.into(), pair_arr.into()],
         );
         self.check(f, st.expect("paired assoc-in status"));
         self.drop_and_nil_slots(f.func, pair_slots);
@@ -6971,52 +6967,100 @@ impl<'ctx> Lowerer<'ctx> {
         Ok(())
     }
 
-    fn lower_assoc_pair_double_expr(
+    /// Lower a validated paired `Double` in Double SSA form. A local that is
+    /// not a `Double` at run time branches to `boxed`.
+    fn lower_pair_double(
         &mut self,
         f: &mut FnCtx<'ctx>,
-        expr: &Expr,
+        expr: &PairDouble,
         boxed: BasicBlock<'ctx>,
         locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
     ) -> Option<inkwell::values::FloatValue<'ctx>> {
         match expr {
-            Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
-                Some(self.ctx.f64_type().const_float(*value))
+            PairDouble::Literal(value) => Some(self.ctx.f64_type().const_float(*value)),
+            PairDouble::Local(index) => self.lower_pair_local(f, *index, boxed, locals),
+            PairDouble::Unary(op, arg) => self.lower_pair_unary(f, *op, arg, boxed, locals),
+            PairDouble::Fold(op, first, rest) => {
+                self.lower_pair_fold(f, *op, first, rest, boxed, locals)
             }
-            Expr::Local(index) => {
-                if let Some(value) = locals.get(index).copied() {
-                    return Some(value);
-                }
-                let slot = self.local_slot(f, *index)?;
-                let is_double = self
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::EQ,
-                        self.tag(slot),
-                        self.i8t.const_int(3, false),
-                        "assoc_pair_operand_double",
-                    )
-                    .expect("cmp");
-                let ready = self
-                    .ctx
-                    .append_basic_block(f.func, "assoc_pair_operand_ready");
-                self.builder
-                    .build_conditional_branch(is_double, ready, boxed)
-                    .expect("br");
-                self.builder.position_at_end(ready);
-                let value = self.double_payload(slot);
-                locals.insert(*index, value);
-                Some(value)
-            }
-            Expr::DirectNative(call) if call.var.sym.namespace() == Some("clojure.core") => {
-                let mut args = Vec::with_capacity(call.args.len());
-                for arg in &call.args {
-                    args.push(self.lower_assoc_pair_double_expr(f, arg, boxed, locals)?);
-                }
-                let one = self.ctx.f64_type().const_float(1.0);
-                paired_double_op(&self.builder, one, call.var.sym.name(), &args)
-            }
-            _ => None,
         }
+    }
+
+    /// A local's `Double` payload, after a tag check that branches to `boxed`
+    /// when the local does not hold a `Double` at run time.
+    fn lower_pair_local(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        index: usize,
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        if let Some(value) = locals.get(&index).copied() {
+            return Some(value);
+        }
+        let slot = self.local_slot(f, index)?;
+        let is_double = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                self.tag(slot),
+                self.i8t.const_int(3, false),
+                "assoc_pair_operand_double",
+            )
+            .expect("cmp");
+        let ready = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_operand_ready");
+        self.builder
+            .build_conditional_branch(is_double, ready, boxed)
+            .expect("br");
+        self.builder.position_at_end(ready);
+        let value = self.double_payload(slot);
+        locals.insert(index, value);
+        Some(value)
+    }
+
+    fn lower_pair_unary(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        op: PairUnary,
+        arg: &PairDouble,
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        let value = self.lower_pair_double(f, arg, boxed, locals)?;
+        let one = self.ctx.f64_type().const_float(1.0);
+        let result = match op {
+            PairUnary::Inc => self.builder.build_float_add(value, one, "assoc_pair_inc"),
+            PairUnary::Dec => self.builder.build_float_sub(value, one, "assoc_pair_dec"),
+            PairUnary::Neg => self.builder.build_float_neg(value, "assoc_pair_neg"),
+            PairUnary::Recip => self.builder.build_float_div(one, value, "assoc_pair_recip"),
+        };
+        Some(result.expect("float op"))
+    }
+
+    /// Left-fold a paired `Double` operator over `first` and `rest`.
+    fn lower_pair_fold(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        op: PairFold,
+        first: &PairDouble,
+        rest: &[PairDouble],
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        let mut acc = self.lower_pair_double(f, first, boxed, locals)?;
+        for arg in rest {
+            let next = self.lower_pair_double(f, arg, boxed, locals)?;
+            let result = match op {
+                PairFold::Add => self.builder.build_float_add(acc, next, "assoc_pair_add"),
+                PairFold::Sub => self.builder.build_float_sub(acc, next, "assoc_pair_sub"),
+                PairFold::Mul => self.builder.build_float_mul(acc, next, "assoc_pair_mul"),
+                PairFold::Div => self.builder.build_float_div(acc, next, "assoc_pair_div"),
+            };
+            acc = result.expect("float op");
+        }
+        Some(acc)
     }
 
     fn lower_own_call(
@@ -10248,8 +10292,35 @@ fn is_core_global(e: &Expr, name: &str) -> bool {
 struct PairLinearMatrixUpdate<'a> {
     column1: &'a Expr,
     column2: &'a Expr,
-    coefficients: [&'a Expr; 4],
+    coefficients: [PairCoefficient; 4],
     subtract: [bool; 2],
+}
+
+/// A validated pair-linear coefficient: a literal `Double`, or a stable local
+/// below the fn's base.
+#[derive(Clone, Copy)]
+enum PairCoefficient {
+    Literal(f64),
+    Local(usize),
+}
+
+/// Where a fused pair-linear reduce writes its result.
+struct PairLinearTarget<'ctx> {
+    acc: PointerValue<'ctx>,
+    dest: PointerValue<'ctx>,
+    done: BasicBlock<'ctx>,
+}
+
+/// One fused paired `assoc-in`: its two `(value, paired Double form)`
+/// operands, the slot array that holds the matrix and boxed keys, the key
+/// indexes and the join block.
+struct PairAssoc<'e, 'ctx, 'p> {
+    values: [(&'e Expr, &'e PairDouble); 2],
+    dest: PointerValue<'ctx>,
+    pair_arr: PointerValue<'ctx>,
+    pair_slots: &'p [PointerValue<'ctx>],
+    indices: [IntValue<'ctx>; 3],
+    done: BasicBlock<'ctx>,
 }
 
 /// Whether a reduce has the pair-linear shape: a plain `reduce` over one
@@ -10294,6 +10365,7 @@ fn pair_linear_write_matches(write: [&Expr; 4], base: usize, reads: [&Expr; 3]) 
 }
 
 fn pair_linear_matrix_transform<'a>(
+    f: &FnCtx<'_>,
     hl: &HofLoop<'a>,
     base: usize,
 ) -> Option<PairLinearMatrixUpdate<'a>> {
@@ -10322,14 +10394,15 @@ fn pair_linear_matrix_transform<'a>(
     let cell2 = base + 3;
     let (value1_coefficients, subtract1) = pair_linear_double_value(value1, cell1, cell2)?;
     let (value2_coefficients, subtract2) = pair_linear_double_value(value2, cell1, cell2)?;
+    let coefficient = |e: &Expr| pair_linear_coefficient(f, e, base);
     Some(PairLinearMatrixUpdate {
         column1,
         column2,
         coefficients: [
-            value1_coefficients[0],
-            value1_coefficients[1],
-            value2_coefficients[0],
-            value2_coefficients[1],
+            coefficient(value1_coefficients[0])?,
+            coefficient(value1_coefficients[1])?,
+            coefficient(value2_coefficients[0])?,
+            coefficient(value2_coefficients[1])?,
         ],
         subtract: [subtract1, subtract2],
     })
@@ -10376,59 +10449,76 @@ fn pair_linear_double_value(expr: &Expr, cell1: usize, cell2: usize) -> Option<(
     }
 }
 
-/// Left-fold a paired-`Double` `+`, `-`, `*` or `/` over `first` and `rest`.
-fn fold_paired_double<'ctx>(
-    builder: &Builder<'ctx>,
-    name: &str,
-    first: inkwell::values::FloatValue<'ctx>,
-    rest: &[inkwell::values::FloatValue<'ctx>],
-) -> inkwell::values::FloatValue<'ctx> {
-    let mut acc = first;
-    for next in rest {
-        acc = match name {
-            "+" => builder.build_float_add(acc, *next, "assoc_pair_add"),
-            "-" => builder.build_float_sub(acc, *next, "assoc_pair_sub"),
-            "*" => builder.build_float_mul(acc, *next, "assoc_pair_mul"),
-            "/" => builder.build_float_div(acc, *next, "assoc_pair_div"),
-            _ => unreachable!("checked paired Double op"),
-        }
-        .expect("float op");
-    }
-    acc
+/// A paired `Double` value, validated from the syntax once. Lowering matches
+/// it exhaustively, so no fallback arm is needed.
+enum PairDouble {
+    Literal(f64),
+    Local(usize),
+    Unary(PairUnary, Box<PairDouble>),
+    Fold(PairFold, Box<PairDouble>, Vec<PairDouble>),
 }
 
-/// One `clojure.core` arithmetic call over paired-`Double` operands, lowered
-/// to float ops. `None` for any other call or arity.
-fn paired_double_op<'ctx>(
-    builder: &Builder<'ctx>,
-    one: inkwell::values::FloatValue<'ctx>,
-    name: &str,
-    args: &[inkwell::values::FloatValue<'ctx>],
-) -> Option<inkwell::values::FloatValue<'ctx>> {
-    match (name, args) {
-        ("inc", [value]) => Some(
-            builder
-                .build_float_add(*value, one, "assoc_pair_inc")
-                .expect("fadd"),
-        ),
-        ("dec", [value]) => Some(
-            builder
-                .build_float_sub(*value, one, "assoc_pair_dec")
-                .expect("fsub"),
-        ),
-        ("+" | "*", [first, rest @ ..]) => Some(fold_paired_double(builder, name, *first, rest)),
-        ("-", [value]) => Some(
-            builder
-                .build_float_neg(*value, "assoc_pair_neg")
-                .expect("fneg"),
-        ),
-        ("-", [first, rest @ ..]) => Some(fold_paired_double(builder, name, *first, rest)),
-        ("/", [value]) => Some(
-            builder
-                .build_float_div(one, *value, "assoc_pair_recip")
-                .expect("fdiv"),
-        ),
-        ("/", [first, rest @ ..]) => Some(fold_paired_double(builder, name, *first, rest)),
+/// The unary paired `Double` operators: `inc`, `dec`, one-argument `-` and `/`.
+#[derive(Clone, Copy)]
+enum PairUnary {
+    Inc,
+    Dec,
+    Neg,
+    Recip,
+}
+
+/// The left-folded paired `Double` operators over two or more operands (or
+/// one, for `+` and `*`).
+#[derive(Clone, Copy)]
+enum PairFold {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// The paired `Double` shape of a `clojure.core` call with `arity` arguments.
+enum PairCall {
+    Unary(PairUnary),
+    Fold(PairFold),
+}
+
+fn pair_call(name: &str, arity: usize) -> Option<PairCall> {
+    match (name, arity) {
+        ("inc", 1) => Some(PairCall::Unary(PairUnary::Inc)),
+        ("dec", 1) => Some(PairCall::Unary(PairUnary::Dec)),
+        ("-", 1) => Some(PairCall::Unary(PairUnary::Neg)),
+        ("/", 1) => Some(PairCall::Unary(PairUnary::Recip)),
+        ("+", 1..) => Some(PairCall::Fold(PairFold::Add)),
+        ("*", 1..) => Some(PairCall::Fold(PairFold::Mul)),
+        ("-", 2..) => Some(PairCall::Fold(PairFold::Sub)),
+        ("/", 2..) => Some(PairCall::Fold(PairFold::Div)),
+        _ => None,
+    }
+}
+
+/// The paired `Double` form of `e`, or `None` when it must be boxed. Literal
+/// `Double`s, locals and the arithmetic in [`pair_call`] qualify.
+fn pair_double_tree(e: &Expr) -> Option<PairDouble> {
+    match e {
+        Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
+            Some(PairDouble::Literal(*value))
+        }
+        Expr::Local(index) => Some(PairDouble::Local(*index)),
+        Expr::DirectNative(call) if call.var.sym.namespace() == Some("clojure.core") => {
+            let shape = pair_call(call.var.sym.name(), call.args.len())?;
+            let mut args = call
+                .args
+                .iter()
+                .map(pair_double_tree)
+                .collect::<Option<Vec<_>>>()?
+                .into_iter();
+            let first = Box::new(args.next()?);
+            Some(match shape {
+                PairCall::Unary(op) => PairDouble::Unary(op, first),
+                PairCall::Fold(op) => PairDouble::Fold(op, first, args.collect()),
+            })
+        }
         _ => None,
     }
 }
@@ -10443,13 +10533,17 @@ fn pair_linear_key_supported(f: &FnCtx<'_>, e: &Expr, base: usize) -> bool {
     }
 }
 
-/// Whether a pair-linear coefficient is a literal `Double` or a stable local
-/// below `base`.
-fn pair_linear_coefficient_supported(f: &FnCtx<'_>, e: &Expr, base: usize) -> bool {
+/// The validated pair-linear coefficient for `e`: a literal `Double`, or a
+/// stable local below `base`.
+fn pair_linear_coefficient(f: &FnCtx<'_>, e: &Expr, base: usize) -> Option<PairCoefficient> {
     match e {
-        Expr::Literal(Value::Double(_)) | Expr::Quote(Value::Double(_)) => true,
-        Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
-        _ => false,
+        Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
+            Some(PairCoefficient::Literal(*value))
+        }
+        Expr::Local(i) if *i < base && is_stable_pair_local(f, e) => {
+            Some(PairCoefficient::Local(*i))
+        }
+        _ => None,
     }
 }
 
@@ -10571,24 +10665,6 @@ fn is_pure_assoc_pair_value(f: &FnCtx<'_>, e: &Expr) -> bool {
                 && matches!(call.var.sym.name(), "+" | "-" | "*" | "/" | "inc" | "dec") =>
         {
             call.args.iter().all(|arg| is_pure_assoc_pair_value(f, arg))
-        }
-        _ => false,
-    }
-}
-
-/// Whether a paired value can be evaluated as non-throwing Double
-/// arithmetic after its local operands have been checked for Double tags.
-fn assoc_pair_double_expr(e: &Expr) -> bool {
-    match e {
-        Expr::Literal(Value::Double(_)) | Expr::Quote(Value::Double(_)) | Expr::Local(_) => true,
-        Expr::DirectNative(call)
-            if call.var.sym.namespace() == Some("clojure.core")
-                && matches!(
-                    (call.var.sym.name(), call.args.len()),
-                    ("+" | "*", 1..) | ("-" | "/", 1..) | ("inc" | "dec", 1)
-                ) =>
-        {
-            call.args.iter().all(assoc_pair_double_expr)
         }
         _ => false,
     }
@@ -12944,10 +13020,7 @@ mod tests {
             real["rt_n_assoc_in2_pair_doubles"],
             [Exclusive, Exclusive, Plain, Plain, Plain, Plain, Plain]
         );
-        assert_eq!(
-            real["rt_n_assoc_in2_pair_own6"],
-            [Exclusive, Plain, Exclusive]
-        );
+        assert_eq!(real["rt_n_assoc_in2_pair_own6"], [Exclusive, Exclusive]);
         assert!(real.len() >= 100, "{}", real.len());
     }
 

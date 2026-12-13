@@ -304,7 +304,7 @@ fn nabi_owned_assoc_in2_pair_uses_the_specialized_path() {
         Value::Int(2),
         Value::Double(9.0),
     ];
-    assert_eq!(nabi::rt_n_assoc_in2_pair_own6(&mut out, 0, &mut args), 0);
+    assert_eq!(nabi::rt_n_assoc_in2_pair_own6(&mut out, &mut args), 0);
     assert_eq!(
         out,
         Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(

@@ -1505,3 +1505,405 @@ fn native_key_pair_reads_hit_and_miss_277() {
         ("2 3 nil nil nil 7\n", "", 0)
     );
 }
+
+#[test]
+fn native_assoc_in_pair_boxed_values_and_keys_fall_back_in_order() {
+    let source = "\
+(defn int-pair [m row c1 c2]
+  (assoc-in (assoc-in m [row c1] 5) [row c2] 6))
+(defn keyword-pair [m]
+  (assoc-in (assoc-in m [:a :b] 1.5) [:a :c] 2.5))
+(defn quoted-pair [m]
+  (assoc-in (assoc-in m ['a 'b] 1.0) ['a 'c] 2.0))
+(defn count-pair [m row c1 c2 a]
+  (assoc-in (assoc-in m [row c1] (count [a a])) [row c2] a))
+(defn plus-pair [m row c1 c2 a]
+  (assoc-in (assoc-in m [row c1] (+)) [row c2] a))
+(println [(int-pair [[1 2 3]] 0 0 2)
+          (int-pair [[1.0 2.0 3.0]] 0 0 2)
+          (keyword-pair {})
+          (quoted-pair {})
+          (count-pair [[1.0 2.0 3.0]] 0 0 2 4.0)
+          (plus-pair [[1.0 2.0 3.0]] 0 0 2 4.0)
+          (int-pair {} 0 0 2)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("assoc-in-pair-boxed-values", source, &[]);
+    assert!(
+        report.starts_with("aot: native 5/5 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[5 2 6]] [[5 2.0 6]] {:a {:b 1.5, :c 2.5}} {a {b 1.0, c 2.0}} [[2 2.0 4.0]] [[0 2.0 4.0]] {0 {0 5, 2 6}}]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_assoc_in_pair_unary_and_folded_double_arithmetic_fuses() {
+    let source = "\
+(defn unary-pair [m row c1 c2 a b]
+  (assoc-in (assoc-in m [row c1] (inc a)) [row c2] (dec (- b))))
+(defn recip-pair [m row c1 c2 a b]
+  (assoc-in (assoc-in m [row c1] (/ a)) [row c2] (- (/ b) (* 2.0 a) 1.0)))
+(defn fold-pair [m row c1 c2 a b]
+  (assoc-in (assoc-in m [row c1] (+ a b 1.0)) [row c2] (* a b (+ a))))
+(defn divide-pair [m row c1 c2 a b]
+  (assoc-in (assoc-in m [row c1] (/ a b 2.0)) [row c2] (- a)))
+(println [(unary-pair [[1.0 2.0 3.0]] 0 0 2 2.0 4.0)
+          (recip-pair [[1.0 2.0 3.0]] 0 0 2 2.0 4.0)
+          (fold-pair [[1.0 2.0 3.0]] 0 0 2 2.0 4.0)
+          (divide-pair [[1.0 2.0 3.0]] 0 0 2 2.0 4.0)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("assoc-in-pair-double-ops", source, &[]);
+    assert!(
+        report.starts_with("aot: native 4/4 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[3.0 2.0 -5.0]] [[0.5 2.0 -4.75]] [[7.0 2.0 16.0]] [[0.25 2.0 -2.0]]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_pair_linear_reduce_keeps_base_results_for_near_miss_shapes() {
+    let source = "\
+(defn rotate [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* c x) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn three-bindings [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])
+                  z 0.0]
+              (assoc-in (assoc-in m [row p] (- (* c x) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn extra-body-form [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              x
+              (assoc-in (assoc-in m [row p] (- (* c x) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn literal-write-columns [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row 0] (- (* c x) (* s y)))
+                        [row 1] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn literal-reads [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row 0])
+                  y (get-in m [row 1])]
+              (assoc-in (assoc-in m [row p] (- (* c x) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn literal-coefficient [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* 2.0 x) (* s y)))
+                        [row q] (+ (* s x) (* 2.0 y)))))
+          m (range rows)))
+(defn int-coefficient [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* 2 x) (* s y)))
+                        [row q] (+ (* s x) (* 2 y)))))
+          m (range rows)))
+(println [(rotate [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (three-bindings [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (extra-body-form [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (literal-write-columns [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (literal-reads [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (literal-coefficient [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (int-coefficient [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("pair-linear-base-near-misses", source, &[]);
+    assert!(
+        report.starts_with("aot: native 7/7 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[-4.0 7.0] [-6.0 17.0]] [[-4.0 7.0] [-6.0 17.0]] [[-4.0 7.0] [-6.0 17.0]] [[-4.0 7.0] [-6.0 17.0]] [[-4.0 7.0] [-6.0 17.0]] [[-4.0 7.0] [-6.0 17.0]] [[-4.0 7.0] [-6.0 17.0]]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_pair_linear_reduce_computes_its_own_values_for_rejected_arithmetic() {
+    let source = "\
+(defn three-terms [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (+ (* c x) (* s y) (* c y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn product-top [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (* (* c x) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn sum-of-cells [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (+ c x) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn constant-product [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* c s) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn cell-coefficient [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* x y) (* s y)))
+                        [row q] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn swapped-cells [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* c x) (* s y)))
+                        [row q] (+ (* s y) (* c x)))))
+          m (range rows)))
+(defn same-cell [m rows p q c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc-in (assoc-in m [row p] (- (* c x) (* s y)))
+                        [row q] (+ (* s x) (* c x)))))
+          m (range rows)))
+(defn keyword-cells [m rows c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row :a])
+                  y (get-in m [row :b])]
+              (assoc-in (assoc-in m [row :a] (- (* c x) (* s y)))
+                        [row :b] (+ (* s x) (* c y)))))
+          m (range rows)))
+(println [(three-terms [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (product-top [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (sum-of-cells [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (constant-product [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (cell-coefficient [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (swapped-cells [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (same-cell [[1.0 2.0] [3.0 4.0]] 2 0 1 2.0 3.0)
+          (keyword-cells [{:a 1.0 :b 2.0} {:a 3.0 :b 4.0}] 2 2.0 3.0)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("pair-linear-rejected-arithmetic", source, &[]);
+    assert!(
+        report.starts_with("aot: native 8/8 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[12.0 7.0] [26.0 17.0]] [[12.0 7.0] [72.0 17.0]] [[-3.0 7.0] [-7.0 17.0]] [[0.0 7.0] [-6.0 17.0]] [[-4.0 7.0] [0.0 17.0]] [[-4.0 8.0] [-6.0 18.0]] [[-4.0 5.0] [-6.0 15.0]] [{:a -4.0, :b 7.0} {:a -6.0, :b 17.0}]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_dot_reductions_and_scalar_reads_keep_their_own_results() {
+    let source = "\
+(defn dot3-ranges [m n k p q]
+  (let [pp (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row p])))) 0.0 (range n))
+        qq (reduce (fn [sum row] (+ sum (* (get-in m [row q]) (get-in m [row q])))) 0.0 (range k))
+        pq (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row q])))) 0.0 (range n))]
+    [pp qq pq]))
+(defn dot3-matrices [m m2 n p q]
+  (let [pp (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row p])))) 0.0 (range n))
+        qq (reduce (fn [sum row] (+ sum (* (get-in m2 [row q]) (get-in m2 [row q])))) 0.0 (range n))
+        pq (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row q])))) 0.0 (range n))]
+    [pp qq pq]))
+(defn dot3-int-init [m n p q]
+  (let [pp (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row p])))) 0 (range n))
+        qq (reduce (fn [sum row] (+ sum (* (get-in m [row q]) (get-in m [row q])))) 0.0 (range n))
+        pq (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row q])))) 0.0 (range n))]
+    [pp qq pq]))
+(defn single-sum [m n p]
+  (reduce (fn [sum row] (+ sum (+ (get-in m [row p]) (get-in m [row p])))) 0.0 (range n)))
+(defn row-product [m n q]
+  (reduce (fn [sum row] (+ sum (* row (get-in m [row q])))) 0.0 (range n)))
+(defn cross-matrix [m m2 n p q]
+  (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m2 [row q])))) 0.0 (range n)))
+(defn computed-column [m n p]
+  (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row (inc p)])))) 0.0 (range n)))
+(defn kst-row [m n q]
+  (reduce (fn [sum row] (+ sum (* (get-in m [0 q]) (get-in m [0 q])))) 0.0 (range n)))
+(defn loc-row [m n q]
+  (let [r 0]
+    (reduce (fn [sum row] (+ sum (* (get-in m [r q]) (get-in m [r q])))) 0.0 (range n))))
+(defn offset-product [m n p q]
+  (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (+ 1.0 (get-in m [row q]))))) 0.0 (range n)))
+(defn dot3-literal-range [m p q]
+  (let [pp (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row p])))) 0.0 (range 2))
+        qq (reduce (fn [sum row] (+ sum (* (get-in m [row q]) (get-in m [row q])))) 0.0 (range 2))
+        pq (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row q])))) 0.0 (range 2))]
+    [pp qq pq]))
+(defn dot3-map-middle [m n p q]
+  (let [pp (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row p])))) 0.0 (range n))
+        qq (mapv (fn [row] (get-in m [row q])) (range n))
+        pq (reduce (fn [sum row] (+ sum (* (get-in m [row p]) (get-in m [row q])))) 0.0 (range n))]
+    [pp qq pq]))
+(println [(dot3-map-middle [[3.0 4.0] [5.0 6.0]] 2 0 1)
+          (dot3-literal-range [[3.0 4.0] [5.0 6.0]] 0 1)
+          (dot3-ranges [[3.0 4.0] [5.0 6.0]] 2 1 0 1)
+          (dot3-matrices [[3.0 4.0] [5.0 6.0]] [[1.0 2.0] [3.0 4.0]] 2 0 1)
+          (dot3-int-init [[3.0 4.0] [5.0 6.0]] 2 0 1)
+          (single-sum [[3.0 4.0] [5.0 6.0]] 2 0)
+          (row-product [[3.0 4.0] [5.0 6.0]] 2 1)
+          (cross-matrix [[3.0 4.0] [5.0 6.0]] [[1.0 2.0] [3.0 4.0]] 2 0 1)
+          (computed-column [[3.0 4.0] [5.0 6.0]] 2 0)
+          (kst-row [[3.0 4.0] [5.0 6.0]] 2 1)
+          (loc-row [[3.0 4.0] [5.0 6.0]] 2 1)
+          (offset-product [[3.0 4.0] [5.0 6.0]] 2 0 1)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("dot-reductions-near-misses", source, &[]);
+    assert!(
+        report.starts_with("aot: native 12/12 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[34.0 [4.0 6.0] 42.0] [34.0 52.0 42.0] [34.0 16.0 42.0] [34.0 20.0 42.0] [34.0 52.0 42.0] 16.0 6.0 26.0 42.0 32.0 32.0 50.0]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_pair_linear_reduce_accepts_literal_and_quoted_keys() {
+    let source = "\
+(defn literal-keys [m rows c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row 0])
+                  y (get-in m [row 1])]
+              (assoc-in (assoc-in m [row 0] (- (* c x) (* s y)))
+                        [row 1] (+ (* s x) (* c y)))))
+          m (range rows)))
+(defn quoted-keys [m rows c s]
+  (reduce (fn [m row]
+            (let [x (get-in m [row 'a])
+                  y (get-in m [row 'b])]
+              (assoc-in (assoc-in m [row 'a] (- (* c x) (* s y)))
+                        [row 'b] (+ (* s x) (* c y)))))
+          m (range rows)))
+(println [(literal-keys [[1.0 2.0] [3.0 4.0]] 2 2.0 3.0)
+          (quoted-keys [{'a 1.0 'b 2.0} {'a 3.0 'b 4.0}] 2 2.0 3.0)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("pair-linear-literal-and-quoted-keys", source, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[-4.0 7.0] [-6.0 17.0]] [{a -4.0, b 7.0} {a -6.0, b 17.0}]]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_dot_reduce_reads_a_global_row_key() {
+    let source = "\
+(def row-index 0)
+(defn global-row [m n q]
+  (reduce (fn [sum row] (+ sum (* (get-in m [row-index q]) (get-in m [row-index q])))) 0.0 (range n)))
+(println (global-row [[3.0 4.0] [5.0 6.0]] 2 1))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("dot-reduce-global-row", source, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("32.0\n", "", 0));
+}
+
+#[test]
+fn native_assoc_and_get_in_shape_rejects_keep_the_original_calls() {
+    let source = "\
+(defn inner-not-assoc-in [m] (assoc-in (assoc m 0 [9.0 9.0]) [0 1] 5.0))
+(defn inner-key-local [m k] (assoc-in (assoc-in m k 7.0) [0 1] 2.0))
+(defn inner-path-three [] (assoc-in (assoc-in {} [:a :b :c] 7.0) [:a :b] 2.0))
+(defn outer-path-one [m] (assoc-in (assoc-in m [0 0] 7.0) [0] 2.0))
+(defn body-not-assoc-in [m rows p q]
+  (reduce (fn [m row]
+            (let [x (get-in m [row p])
+                  y (get-in m [row q])]
+              (assoc m row [y x])))
+          m (range rows)))
+(defn get-in-local-key [m k] (let [a (get-in m k) b (get-in m [0 1])] [a b]))
+(defn get-in-second-local [m k] (let [a (get-in m [0 0]) b (get-in m k)] [a b]))
+(defn get-in-path-one [m] (let [a (get-in m [0]) b (get-in m [0 1])] [a b]))
+(defn get-in-second-path-one [m] (let [a (get-in m [0 0]) b (get-in m [0])] [a b]))
+(defn literal-get-in-pair [m] (let [a (get-in m [0 1]) b (get-in m [0 2])] [a b]))
+(defn mixed-rows [m row c1 c2] (assoc-in (assoc-in m [row c1] 5.0) [0 c2] 6.0))
+(println [(inner-not-assoc-in [[1.0 2.0] [3.0 4.0]])
+          (inner-key-local [[1.0 2.0] [3.0 4.0]] [0 0])
+          (inner-path-three)
+          (outer-path-one [[1.0 2.0] [3.0 4.0]])
+          (body-not-assoc-in [[1.0 2.0] [3.0 4.0]] 2 0 1)
+          (get-in-local-key [[1.0 2.0] [3.0 4.0]] [1 1])
+          (get-in-second-local [[1.0 2.0] [3.0 4.0]] [1 0])
+          (get-in-path-one [[1.0 2.0] [3.0 4.0]])
+          (get-in-second-path-one [[1.0 2.0] [3.0 4.0]])
+          (literal-get-in-pair [[1.0 2.0 3.0]])
+          (mixed-rows [[1.0 2.0 3.0]] 0 0 2)])
+";
+    let (stdout, stderr, code, report) =
+        build_mode_and_run("assoc-get-in-shape-rejects", source, &[]);
+    assert!(
+        report.starts_with("aot: native 11/11 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[[9.0 5.0] [3.0 4.0]] [[7.0 2.0] [3.0 4.0]] {:a {:b 2.0}} [2.0 [3.0 4.0]] [[2.0 1.0] [4.0 3.0]] [4.0 2.0] [1.0 3.0] [[1.0 2.0] 2.0] [1.0 [1.0 2.0]] [2.0 3.0] [[5.0 2.0 6.0]]]\n",
+            "",
+            0
+        )
+    );
+}

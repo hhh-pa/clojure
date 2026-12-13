@@ -242,10 +242,9 @@ enum PairScalar {
 
 #[inline]
 fn pair_scalar(vr: ValueRef<'_>) -> Option<PairScalar> {
+    // Only generic storage reaches here: flat rows return first, and
+    // `flat_val_ref` never yields chars.
     match vr {
-        ValueRef::Int(n) => Some(PairScalar::Int(n)),
-        ValueRef::Double(d) => Some(PairScalar::Double(d)),
-        ValueRef::Char(c) => Some(PairScalar::Char(c)),
         ValueRef::Ref(Value::Int(n)) => Some(PairScalar::Int(*n)),
         ValueRef::Ref(Value::Double(d)) => Some(PairScalar::Double(*d)),
         ValueRef::Ref(Value::Char(c)) => Some(PairScalar::Char(*c)),
@@ -1258,8 +1257,9 @@ fn scalar_flat_nth2(coll: &Value, row: usize, column: usize, allow_fp: bool) -> 
     let Value::Vector(rows) = coll else {
         return None;
     };
-    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
-        return None;
+    let values = match rows.get_val_ref(row) {
+        Some(ValueRef::Ref(Value::Vector(values))) => values,
+        _ => return None,
     };
     if let Some(value) = values.as_flat_ints().and_then(|values| values.get(column)) {
         return Some((0, *value));
@@ -1282,8 +1282,9 @@ fn scalar_flat_nth2_pair(
     let Value::Vector(rows) = coll else {
         return None;
     };
-    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
-        return None;
+    let values = match rows.get_val_ref(row) {
+        Some(ValueRef::Ref(Value::Vector(values))) => values,
+        _ => return None,
     };
     if let Some(values) = values.as_flat_ints() {
         let (Some(&first), Some(&second)) = (values.get(column1), values.get(column2)) else {
@@ -1456,8 +1457,9 @@ fn dot3_add_square_rows(
 ) -> Option<()> {
     for value in rows {
         let cells = dot3_row_doubles(value)?;
-        let (Some(&a), Some(&b)) = (cells.get(a_col), cells.get(b_col)) else {
-            return None;
+        let (a, b) = match (cells.get(a_col), cells.get(b_col)) {
+            (Some(&a), Some(&b)) => (a, b),
+            _ => return None,
         };
         acc[0] += a * a;
         acc[1] += b * b;
@@ -1553,8 +1555,9 @@ pub(crate) fn scalar_nth2_dot3_reduce(
 
 #[inline(always)]
 fn scalar_flat_double_nth2(rows: &clj_value::Vector, row: usize, column: usize) -> Option<f64> {
-    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
-        return None;
+    let values = match rows.get_val_ref(row) {
+        Some(ValueRef::Ref(Value::Vector(values))) => values,
+        _ => return None,
     };
     values.as_flat_doubles()?.get(column).copied()
 }
@@ -1566,8 +1569,9 @@ fn scalar_flat_double_nth2_pair(
     column1: usize,
     column2: usize,
 ) -> Option<(f64, f64)> {
-    let Some(ValueRef::Ref(Value::Vector(values))) = rows.get_val_ref(row) else {
-        return None;
+    let values = match rows.get_val_ref(row) {
+        Some(ValueRef::Ref(Value::Vector(values))) => values,
+        _ => return None,
     };
     let doubles = values.as_flat_doubles()?;
     Some((*doubles.get(column1)?, *doubles.get(column2)?))

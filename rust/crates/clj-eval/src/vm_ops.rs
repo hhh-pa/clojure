@@ -2273,10 +2273,8 @@ pub(crate) fn apply_assoc_in2(args: &mut [Value]) -> Option<Value> {
 
 /// Owned fast path for two adjacent 2-key `assoc-in` calls to the same
 /// matrix row, represented as `[coll, row, col1, v1, col2, v2]`.
-pub(crate) fn apply_assoc_in2_pair(args: &mut [Value]) -> Option<Value> {
-    let [coll, row, col1, v1, col2, v2] = args else {
-        return None;
-    };
+pub(crate) fn apply_assoc_in2_pair(args: &mut [Value; 6]) -> Option<Value> {
+    let [coll, row, col1, v1, col2, v2] = args;
     if crate::vm_intrinsics::assoc_matrix_pair(coll, row, col1, v1, col2, v2) {
         return Some(take(coll));
     }
@@ -4558,6 +4556,21 @@ mod apply_tests {
         let pair_miss_before = pair_miss.clone();
         assert_eq!(apply_assoc_in2_pair(&mut pair_miss), None);
         assert_eq!(pair_miss, pair_miss_before);
+
+        // A non-integer key and a non-vector matrix both refuse, leaving the
+        // values in place for the ordered fallback.
+        let mut float_key = pair_miss_before.clone();
+        float_key[1] = Value::Double(0.0);
+        assert_eq!(apply_assoc_in2_pair(&mut float_key), None);
+        assert_eq!(float_key, {
+            let mut expected = pair_miss_before.clone();
+            expected[1] = Value::Double(0.0);
+            expected
+        });
+        let mut not_matrix = pair_miss_before.clone();
+        not_matrix[0] = Value::Nil;
+        assert_eq!(apply_assoc_in2_pair(&mut not_matrix), None);
+        assert_eq!(not_matrix[3], Value::Double(8.0));
 
         // Outer vector in try_step_in2
         let mut owned = [

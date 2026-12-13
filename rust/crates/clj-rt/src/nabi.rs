@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 
 use clj_eval::native_abi;
-use clj_value::{FastVars, Keyword, Symbol, Value, Vector};
+use clj_value::{FastVars, Keyword, Symbol, Value};
 
 use crate::native::{self, ArityDesc, Code, items_of, settle, str_of, sym_of};
 use crate::runtime::with_active;
@@ -929,43 +929,14 @@ pub extern "C" fn rt_n_matrix_pair_linear_update(
 }
 
 /// Two adjacent four-argument 2-key `assoc-in` calls over owned slots.
-/// The common in-bounds matrix-row case is updated in one pass; any
-/// unsupported shape falls back to the original calls in their order.
+/// The AOT caller has already checked the owned path's precondition (the
+/// matrix is uniquely held, the keys are in bounds), so the update is applied
+/// in place. Nothing else can refuse it.
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_n_assoc_in2_pair_own6(out: &mut Value, k: u64, args: &mut [Value; 6]) -> i32 {
-    if let Some(v) = native_abi::assoc_in2_pair_owned(args) {
-        *out = v;
-        return 0;
-    }
-
-    let [coll, row, col1, val1, col2, val2] = args;
-    let row2 = row.clone();
-    let path1 = Value::Vector(Vector::from_vec(vec![
-        std::mem::replace(row, Value::Nil),
-        std::mem::replace(col1, Value::Nil),
-    ]));
-    let path2 = Value::Vector(Vector::from_vec(vec![
-        row2,
-        std::mem::replace(col2, Value::Nil),
-    ]));
-    let coll = std::mem::replace(coll, Value::Nil);
-    let val1 = std::mem::replace(val1, Value::Nil);
-    let val2 = std::mem::replace(val2, Value::Nil);
-    finish(
-        out,
-        with_active(|eval| {
-            let mut first_args = clj_eval::SmallArgs::new();
-            first_args.push(coll);
-            first_args.push(path1);
-            first_args.push(val1);
-            let first = native::call_core_var(eval, k as usize, first_args)?;
-            let mut second_args = clj_eval::SmallArgs::new();
-            second_args.push(first);
-            second_args.push(path2);
-            second_args.push(val2);
-            native::call_core_var(eval, k as usize, second_args)
-        }),
-    )
+pub extern "C" fn rt_n_assoc_in2_pair_own6(out: &mut Value, args: &mut [Value; 6]) -> i32 {
+    *out =
+        native_abi::assoc_in2_pair_owned(args).expect("eligible paired assoc-in updates in place");
+    0
 }
 
 /// [`rt_n_core_ref`] over owned args (a local taken at its last use,

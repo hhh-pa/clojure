@@ -323,6 +323,24 @@ mod tests {
     }
 
     #[test]
+    fn native_jit_paired_assoc_in_runs_its_refused_and_boxed_paths() {
+        // A row another value still holds refuses the owned update, so the
+        // ordered calls run. A map receiver and an integer matrix take the
+        // other two paths. Each check throws through `quot` on a mismatch.
+        let code = super::run_native_str(
+            "(defn int-pair [m row c1 c2] (assoc-in (assoc-in m [row c1] 5) [row c2] 6)) \
+             (let [r [1.0 2.0 3.0] m [r [4.0 5.0 6.0]] res (int-pair m 0 0 2)] \
+               (if (= res [[5 2.0 6] [4.0 5.0 6.0]]) (if (= r [1.0 2.0 3.0]) (print \"ok\") (quot 1 0)) (quot 1 0)) \
+               (if (= (int-pair {} 0 0 2) {0 {0 5, 2 6}}) (print \"ok\") (quot 1 0)) \
+               (if (= (int-pair [[1 2 3]] 0 0 2) [[5 2 6]]) (print \"ok\") (quot 1 0)))",
+            "f.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn native_jit_exercises_lite_re_and_string_caps_271() {
         let code = super::run_native_str(
             "(require '[clojure.string :as s] 'clojure.string) \

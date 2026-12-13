@@ -314,6 +314,33 @@ impl AstScan {
     }
 }
 
+/// Where a fused scalar dot reduce writes its result, and the generic loop it
+/// falls back to.
+struct ShofDotTarget<'ctx> {
+    acc: PointerValue<'ctx>,
+    dest: PointerValue<'ctx>,
+    done: BasicBlock<'ctx>,
+    generic_bb: BasicBlock<'ctx>,
+}
+
+/// The two `(key, value)` reads of a fused pair of scalar column reads.
+type ScalarNth2Pair<'ctx> = (
+    (IntValue<'ctx>, IntValue<'ctx>),
+    (IntValue<'ctx>, IntValue<'ctx>),
+);
+
+/// The three reductions of a dot-product group, each with its base slot, and
+/// their `Double` init bits.
+type Dot3Loops<'e> = (Vec<(HofLoop<'e>, usize)>, [i64; 3]);
+
+/// The value of a `Double` literal init, or `None` for any other init.
+fn double_literal_init(init: Option<&Expr>) -> Option<f64> {
+    match init? {
+        Expr::Literal(Value::Double(value)) => Some(*value),
+        _ => None,
+    }
+}
+
 /// Per-loop scalar lowering state.
 struct ScalarSession<'ctx> {
     allow_fp: bool,
@@ -3163,7 +3190,6 @@ impl<'ctx> Lowerer<'ctx> {
         Ok((self.load_i8(s.scratch_k), self.load_i64(s.scratch_v)))
     }
 
-    #[allow(clippy::type_complexity)]
     fn lower_sc_nth2_pair(
         &mut self,
         f: &mut FnCtx<'ctx>,
@@ -3172,13 +3198,7 @@ impl<'ctx> Lowerer<'ctx> {
         row_e: &IExpr,
         column1_e: &IExpr,
         column2_e: &IExpr,
-    ) -> Result<
-        (
-            (IntValue<'ctx>, IntValue<'ctx>),
-            (IntValue<'ctx>, IntValue<'ctx>),
-        ),
-        Unsupported,
-    > {
+    ) -> Result<ScalarNth2Pair<'ctx>, Unsupported> {
         let (row_k, row_v) = self.lower_sc_expr(f, s, row_e)?;
         self.require_int(f, row_k, s.deopt_bb);
         let (column1_k, column1_v) = self.lower_sc_expr(f, s, column1_e)?;
@@ -3352,9 +3372,13 @@ impl<'ctx> Lowerer<'ctx> {
             ScalarHofKind::Reduce => {
                 if let Some((loc, column1, column2)) = scalar_dot_reduce_expr(&ast.expr) {
                     let generic_bb = self.ctx.append_basic_block(f.func, "shof_dot_generic");
-                    self.emit_shof_dot_reduce(
-                        f, &session, loc, column1, column2, acc, st1, dest, done, generic_bb,
-                    )?;
+                    let target = ShofDotTarget {
+                        acc,
+                        dest,
+                        done,
+                        generic_bb,
+                    };
+                    self.emit_shof_dot_reduce(f, &session, loc, [column1, column2], st1, target)?;
                     self.builder.position_at_end(generic_bb);
                     self.emit_shof_reduce(
                         f, &session, &ast.expr, acc, st1.n, &src1, dest, done, deopt_bb, boxed_bb,
@@ -3398,7 +3422,7 @@ impl<'ctx> Lowerer<'ctx> {
         exprs: [&Expr; 3],
         dests: [PointerValue<'ctx>; 3],
     ) -> Result<bool, Unsupported> {
-        let Some(loops) = self.dot3_group_loops(f, exprs) else {
+        let Some((loops, init_bits)) = self.dot3_group_loops(f, exprs) else {
             return Ok(false);
         };
         let Some(range0) = Self::dot3_shared_range(f, &loops) else {
@@ -3407,7 +3431,6 @@ impl<'ctx> Lowerer<'ctx> {
         let Some((parsed, matrix_loc)) = self.dot3_parse_reduces(f, &loops) else {
             return Ok(false);
         };
-        let init_bits = Self::dot3_init_bits(&loops);
 
         let slow = self.ctx.append_basic_block(f.func, "dot3_slow");
         let done = self.ctx.append_basic_block(f.func, "dot3_done");
@@ -3517,14 +3540,16 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     /// Collect the three reductions of a dot-product group, each with its base
-    /// slot. `None` unless every one is a `reduce` with a `Double` init.
+    /// slot, and the `Double` init bits of all three. `None` unless every one
+    /// is a `reduce` with a `Double` init.
     fn dot3_group_loops<'e>(
         &mut self,
         f: &FnCtx<'ctx>,
         exprs: [&'e Expr; 3],
-    ) -> Option<Vec<(HofLoop<'e>, usize)>> {
+    ) -> Option<Dot3Loops<'e>> {
         let base = f.env.len();
         let mut loops = Vec::with_capacity(3);
+        let mut init_bits = [0_i64; 3];
         for (offset, expr) in exprs.into_iter().enumerate() {
             let item_base = base + offset;
             let Expr::DirectNative(call) = expr else {
@@ -3536,14 +3561,14 @@ impl<'ctx> Lowerer<'ctx> {
                 span: call.span,
             };
             let hl = super::hof_loop(call, &fns)?;
-            if hl.kind != HofKind::Reduce
-                || !matches!(hl.init, Some(Expr::Literal(Value::Double(_))))
-            {
+            if hl.kind != HofKind::Reduce {
                 return None;
             }
+            let init = double_literal_init(hl.init)?;
+            init_bits[offset] = init.to_bits() as i64;
             loops.push((hl, item_base));
         }
-        Some(loops)
+        Some((loops, init_bits))
     }
 
     /// The one `range` call that all three reductions iterate, when they
@@ -3592,14 +3617,6 @@ impl<'ctx> Lowerer<'ctx> {
         Some((parsed, matrix_loc.expect("three parsed reductions")))
     }
 
-    /// The `Double` init bits of the three reductions, in group order.
-    fn dot3_init_bits(loops: &[(HofLoop<'_>, usize)]) -> [i64; 3] {
-        std::array::from_fn(|i| match loops[i].0.init.expect("checked init") {
-            Expr::Literal(Value::Double(value)) => value.to_bits() as i64,
-            _ => unreachable!("checked double init"),
-        })
-    }
-
     /// Local slots that the fused reductions and their shared range read.
     /// The fused path keeps them out of the enclosing move set.
     fn dot3_captured_slots(
@@ -3610,11 +3627,10 @@ impl<'ctx> Lowerer<'ctx> {
         for (hl, item_base) in loops {
             super::arity_free(hl.arity, *item_base, &mut captured);
         }
-        for arg in &range.args {
-            if let Expr::Local(i) = arg {
-                captured.insert(*i);
-            }
-        }
+        captured.extend(range.args.iter().filter_map(|arg| match arg {
+            Expr::Local(i) => Some(*i),
+            _ => None,
+        }));
         captured
     }
 
@@ -3707,20 +3723,22 @@ impl<'ctx> Lowerer<'ctx> {
         Some((ast, scan))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_shof_dot_reduce(
         &mut self,
         f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         loc: Loc,
-        column1: &IExpr,
-        column2: &IExpr,
-        acc: PointerValue<'ctx>,
+        columns: [&IExpr; 2],
         st: &LoopState<'ctx>,
-        dest: PointerValue<'ctx>,
-        done: BasicBlock<'ctx>,
-        generic_bb: BasicBlock<'ctx>,
+        target: ShofDotTarget<'ctx>,
     ) -> Result<(), Unsupported> {
+        let [column1, column2] = columns;
+        let ShofDotTarget {
+            acc,
+            dest,
+            done,
+            generic_bb,
+        } = target;
         let range_bb = self.ctx.append_basic_block(f.func, "shof_dot_range");
         let is_range = self
             .builder
