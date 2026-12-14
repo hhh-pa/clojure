@@ -508,6 +508,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hhh-pa/clojure-code-snippet
+          token: ${{ secrets.SNIPPETS_READ_TOKEN }}
           ref: ${{ needs.resolve.outputs.snippets_sha }}
           path: snippets
 
@@ -515,6 +516,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hhh-pa/python-code-snippet
+          token: ${{ secrets.SNIPPETS_READ_TOKEN }}
           ref: ${{ needs.resolve.outputs.python_snippets_sha }}
           path: pysnippets
 
@@ -522,6 +524,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hhh-pa/ocaml-code-snippet
+          token: ${{ secrets.SNIPPETS_READ_TOKEN }}
           ref: ${{ needs.resolve.outputs.ocaml_snippets_sha }}
           path: ocamlsnippets
 
