@@ -50,13 +50,21 @@ func TestExecutedFunctions(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("executedFunctions = %#v, want %#v", got, want)
 	}
+	stats, err := executedFunctionProfile(path, "prog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantInstructions := map[string]uint64{"main": 2, "callee": 4, "last": 5}
+	if !reflect.DeepEqual(stats.instructions, wantInstructions) {
+		t.Fatalf("self instructions = %#v, want %#v", stats.instructions, wantInstructions)
+	}
 }
 
 func TestProfileOrder(t *testing.T) {
 	dir := t.TempDir()
 	profile := filepath.Join(dir, "run.cg")
 	output := filepath.Join(dir, "order.ld")
-	input := "ob=./prog\nfn=first\n1 1\nfn=second\n2 2\n"
+	input := "ob=./prog\nfn=first\n1 2\nfn=second\n2 1\n"
 	if err := os.WriteFile(profile, []byte(input), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -83,8 +91,8 @@ func TestProfileOrderBreaksFrequencyTiesDeterministically(t *testing.T) {
 	outputA := filepath.Join(dir, "order-a.ld")
 	outputB := filepath.Join(dir, "order-b.ld")
 	profiles := []string{
-		"ob=./prog\nfn=zeta\n1 1\nfn=alpha\n2 1\nfn=common\n3 1\n",
-		"ob=./prog\nfn=alpha\n1 1\nfn=zeta\n2 1\nfn=common\n3 1\n",
+		"ob=./prog\nfn=zeta\n1 5\nfn=alpha\n2 1\nfn=common\n3 2\n",
+		"ob=./prog\nfn=alpha\n1 2\nfn=zeta\n2 2\nfn=common\n3 1\n",
 	}
 	for i, path := range []string{first, second} {
 		if err := os.WriteFile(path, []byte(profiles[i]), 0o644); err != nil {
@@ -109,9 +117,9 @@ func TestProfileOrderBreaksFrequencyTiesDeterministically(t *testing.T) {
 	if string(a) != string(b) {
 		t.Fatalf("profile order depends on first-seen call order:\n%s\n!=\n%s", a, b)
 	}
-	want := "    *(.text*.alpha)\n    *(.text*.common)\n    *(.text*.zeta)\n"
+	want := "    *(.text*.zeta)\n    *(.text*.alpha)\n    *(.text*.common)\n"
 	if !strings.Contains(string(a), want) {
-		t.Fatalf("frequency ties were not ordered by symbol:\n%s", a)
+		t.Fatalf("frequency ties were not ordered by aggregate instruction count:\n%s", a)
 	}
 }
 
@@ -232,13 +240,48 @@ EOF
 	}
 	text := string(data)
 	for _, want := range []string{
-		"G main 42\n",
 		"G helper 5\n",
+		"G main 42\n",
 		"P sample\nT defn map reduce\nF 0 1\n",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("layout is missing %q:\n%s", want, text)
 		}
+	}
+}
+
+func TestLayoutDBFunctionOrderDoesNotDependOnProfileOrder(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "sample.clj")
+	first := filepath.Join(dir, "first.cg")
+	second := filepath.Join(dir, "second.cg")
+	outputA := filepath.Join(dir, "layout-a.dat")
+	outputB := filepath.Join(dir, "layout-b.dat")
+	for path, content := range map[string]string{
+		source: "(defn demo [x] (map inc x) (reduce + x))\n",
+		first:  "ob=./prog\nfn=zeta\n1 1\nfn=alpha\n2 1\n",
+		second: "ob=./prog\nfn=alpha\n1 1\nfn=zeta\n2 1\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := layoutDB([]string{outputA, source + "=" + first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := layoutDB([]string{outputB, source + "=" + second}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := os.ReadFile(outputA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(outputB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(a) != string(b) {
+		t.Fatalf("layout DB depends on profile function order:\n%s\n!=\n%s", a, b)
 	}
 }
 

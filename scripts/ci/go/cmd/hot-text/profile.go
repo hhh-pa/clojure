@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -30,12 +31,17 @@ func resolveCallgrind(table map[string]string, spec string) string {
 	return "?"
 }
 
-// executedFunctions returns names with self cost for the named object,
-// ordered by first appearance in a callgrind profile.
-func executedFunctions(path, base string) ([]string, error) {
+type functionProfile struct {
+	names        []string
+	instructions map[string]uint64
+}
+
+// executedFunctionProfile returns functions with self cost for the named
+// object in first-appearance order, along with their instruction counts.
+func executedFunctionProfile(path, base string) (functionProfile, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return functionProfile{}, err
 	}
 	defer f.Close()
 	scan := bufio.NewScanner(f)
@@ -44,7 +50,7 @@ func executedFunctions(path, base string) ([]string, error) {
 	var object, function string
 	skip := false
 	seen := map[string]bool{}
-	var result []string
+	result := functionProfile{instructions: map[string]uint64{}}
 	for scan.Scan() {
 		line := strings.TrimSuffix(scan.Text(), "\r")
 		switch {
@@ -61,16 +67,38 @@ func executedFunctions(path, base string) ([]string, error) {
 		case isCallgrindCost(line):
 			if skip {
 				skip = false
-			} else if function != "" && object != "" && filepath.Base(object) == base && !seen[function] {
-				seen[function] = true
-				result = append(result, function)
+			} else if function != "" && object != "" && filepath.Base(object) == base {
+				if !seen[function] {
+					seen[function] = true
+					result.names = append(result.names, function)
+				}
+				result.instructions[function] += callgrindInstructions(line)
 			}
 		}
 	}
 	if err := scan.Err(); err != nil {
-		return nil, err
+		return functionProfile{}, err
 	}
 	return result, nil
+}
+
+func executedFunctions(path, base string) ([]string, error) {
+	profile, err := executedFunctionProfile(path, base)
+	return profile.names, err
+}
+
+// callgrindInstructions returns the first event count on a self-cost line.
+// Callgrind's first event is Ir (instructions executed) for our profiles.
+func callgrindInstructions(line string) uint64 {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return 0
+	}
+	count, err := strconv.ParseUint(strings.TrimPrefix(fields[1], "+"), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return count
 }
 
 func isCallgrindCost(line string) bool {
@@ -163,14 +191,17 @@ func profileOrderFrom(args []string, generator string) error {
 	binary, out := args[0], args[1]
 	profiles := args[2:]
 	base := filepath.Base(binary)
-	runs := map[string]int{}
+	runs, instructions := map[string]int{}, map[string]uint64{}
 	for _, path := range profiles {
-		names, err := executedFunctions(path, base)
+		profile, err := executedFunctionProfile(path, base)
 		if err != nil {
 			return fmt.Errorf("read profile %s: %w", path, err)
 		}
-		for _, name := range names {
+		for _, name := range profile.names {
 			runs[name]++
+		}
+		for name, count := range profile.instructions {
+			instructions[name] += count
 		}
 	}
 	names := make([]string, 0, len(runs))
@@ -181,10 +212,12 @@ func profileOrderFrom(args []string, generator string) error {
 		if runs[names[i]] != runs[names[j]] {
 			return runs[names[i]] > runs[names[j]]
 		}
-		// Callgrind's first-seen order can vary with randomized map
-		// iteration in a training workload. Frequency ties carry no
-		// stable hotness signal, so use the symbol as a deterministic
-		// tie-breaker instead of baking that noise into the link layout.
+		if instructions[names[i]] != instructions[names[j]] {
+			return instructions[names[i]] > instructions[names[j]]
+		}
+		// First-seen order can vary with randomized map iteration.
+		// Aggregate instruction counts retain a stable hotness signal;
+		// use the symbol only when both frequency measures tie.
 		return names[i] < names[j]
 	})
 	globs, seen := make([]string, 0, len(names)), map[string]bool{}
