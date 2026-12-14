@@ -163,16 +163,13 @@ func profileOrderFrom(args []string, generator string) error {
 	binary, out := args[0], args[1]
 	profiles := args[2:]
 	base := filepath.Base(binary)
-	runs, first := map[string]int{}, map[string]int{}
+	runs := map[string]int{}
 	for _, path := range profiles {
 		names, err := executedFunctions(path, base)
 		if err != nil {
 			return fmt.Errorf("read profile %s: %w", path, err)
 		}
 		for _, name := range names {
-			if _, ok := first[name]; !ok {
-				first[name] = len(first)
-			}
 			runs[name]++
 		}
 	}
@@ -184,7 +181,11 @@ func profileOrderFrom(args []string, generator string) error {
 		if runs[names[i]] != runs[names[j]] {
 			return runs[names[i]] > runs[names[j]]
 		}
-		return first[names[i]] < first[names[j]]
+		// Callgrind's first-seen order can vary with randomized map
+		// iteration in a training workload. Frequency ties carry no
+		// stable hotness signal, so use the symbol as a deterministic
+		// tie-breaker instead of baking that noise into the link layout.
+		return names[i] < names[j]
 	})
 	globs, seen := make([]string, 0, len(names)), map[string]bool{}
 	for _, name := range names {

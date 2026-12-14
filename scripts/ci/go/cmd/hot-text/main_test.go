@@ -76,6 +76,45 @@ func TestProfileOrder(t *testing.T) {
 	}
 }
 
+func TestProfileOrderBreaksFrequencyTiesDeterministically(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.cg")
+	second := filepath.Join(dir, "second.cg")
+	outputA := filepath.Join(dir, "order-a.ld")
+	outputB := filepath.Join(dir, "order-b.ld")
+	profiles := []string{
+		"ob=./prog\nfn=zeta\n1 1\nfn=alpha\n2 1\nfn=common\n3 1\n",
+		"ob=./prog\nfn=alpha\n1 1\nfn=zeta\n2 1\nfn=common\n3 1\n",
+	}
+	for i, path := range []string{first, second} {
+		if err := os.WriteFile(path, []byte(profiles[i]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := profileOrder([]string{"/tmp/prog", outputA, first, second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := profileOrder([]string{"/tmp/prog", outputB, second, first}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := os.ReadFile(outputA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(outputB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(a) != string(b) {
+		t.Fatalf("profile order depends on first-seen call order:\n%s\n!=\n%s", a, b)
+	}
+	want := "    *(.text*.alpha)\n    *(.text*.common)\n    *(.text*.zeta)\n"
+	if !strings.Contains(string(a), want) {
+		t.Fatalf("frequency ties were not ordered by symbol:\n%s", a)
+	}
+}
+
 func TestProfileOrderPlacesArchiveMembersBeforeFunctionGlobs(t *testing.T) {
 	dir := t.TempDir()
 	fakeBin := filepath.Join(dir, "bin")
