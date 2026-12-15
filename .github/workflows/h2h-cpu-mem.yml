@@ -64,7 +64,9 @@
 # waive_ocaml on "Run workflow" to opt into strict comparison.
 #
 # Session recipe: interpreter/baseline legs use --repeat 3;
-# --no-alloc --no-perf --jobs 3, GNU time as the cpu/maxrss signal,
+# --no-alloc --no-perf --jobs 1, GNU time as the cpu/maxrss signal (one
+# case at a time: concurrent runs of the same binary added page-cache
+# noise to peak RSS, up to 20% between repeats),
 # CPython 3.11 for the baseline legs. AOT legs use 5 runtime repeats
 # and 7 Pin repeats: randomized workloads (notably quick_sort) vary
 # substantially between process seeds, and two Pin samples can make
@@ -479,7 +481,7 @@ jobs:
     # A failed order regeneration keeps the committed order (below).
     if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 360
     permissions:
       contents: read # suite + revision checkouts
       actions: write # cargo + instrumentation caches, shard artifacts
@@ -761,7 +763,7 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime rs-from \
             --command-template "$GITHUB_WORKSPACE/cljrs-from/clojure-rs run {script}" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
@@ -783,7 +785,7 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime rs-to \
             --command-template "$GITHUB_WORKSPACE/cljrs-to/clojure-rs run {script}" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
@@ -813,7 +815,7 @@ jobs:
         working-directory: pysnippets
         run: |
           ../snippets/scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime cpython \
             --command-template "python3 {script}" \
             --script-extension .py \
@@ -836,7 +838,7 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 5 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime aot-from \
             --build-template "$GITHUB_WORKSPACE/aot-from-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-from-build-cache" \
@@ -859,7 +861,7 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 5 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime aot-to \
             --build-template "$GITHUB_WORKSPACE/aot-to-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-to-build-cache" \
@@ -882,7 +884,7 @@ jobs:
         working-directory: ocamlsnippets
         run: |
           ../snippets/scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime ocaml \
             --build-template "$RUNNER_TEMP/bin/ocaml-build {script} {out}" \
             --build-cache "$RUNNER_TEMP/ocaml-build-cache" \

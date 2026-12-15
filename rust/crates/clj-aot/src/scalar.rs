@@ -420,8 +420,7 @@ fn scalar_loop_patterns_supported(bindings: &[(Pattern, Expr)]) -> bool {
 }
 
 fn scalar_loop_allow_fp(bindings: &[(Pattern, Expr)], ast: &ScalarAst, scan: &AstScan) -> bool {
-    let read_only_index =
-        !scan.has_effects && (!scan.read_nth.is_empty() || !scan.read_aget.is_empty());
+    let read_only_index = !scan.has_effects && !scan.read_nth.is_empty();
     scan.has_fp
         || bindings
             .iter()
@@ -555,6 +554,11 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn can_lower_scalar(&self, f: &FnCtx<'ctx>, ast: &ScalarAst, scan: &AstScan) -> bool {
+        // `aget` reads stay on the ordinary loop path: the scalar lowering
+        // reads only the packed `nth` collections.
+        if !scan.read_aget.is_empty() {
+            return false;
+        }
         if !scan
             .all_locs
             .iter()
@@ -2192,9 +2196,9 @@ impl<'ctx> Lowerer<'ctx> {
             }
             Calc::Fp(fp) => self.lower_sc_calc_fp(f, s, fp),
             Calc::Count(loc) => Ok(self.lower_sc_count(f, s, *loc)),
-            // The AOT host emits scalar collection reads, plus `aget`
-            // when the index is a scalar integer.
-            Calc::Index(loc, idx, read) => self.lower_sc_nth(f, s, *loc, idx, *read),
+            // Scalar collection reads only: loops with `aget` never reach
+            // lowering (`can_lower_scalar`).
+            Calc::Index(loc, idx, _) => self.lower_sc_nth(f, s, *loc, idx),
             Calc::Nth2(loc, idx, item) => self.lower_sc_nth2(f, s, *loc, idx, item),
         }
     }
@@ -2857,37 +2861,11 @@ impl<'ctx> Lowerer<'ctx> {
         s: &ScalarSession<'ctx>,
         loc: Loc,
         idx_e: &IExpr,
-        read: IndexRead,
     ) -> Result<(IntValue<'ctx>, IntValue<'ctx>), Unsupported> {
         let (ik, iv) = self.lower_sc_expr(f, s, idx_e)?;
         self.require_int(f, ik, s.deopt_bb);
         let c = &s.colls[s.coll_idx(loc)];
         let c_slot = c.slot;
-        if matches!(read, IndexRead::Aget) {
-            let hit = self
-                .call(
-                    "rt_bc_scalar_aget",
-                    Some(self.i8t),
-                    &[
-                        c_slot.into(),
-                        iv.into(),
-                        s.scratch_k.into(),
-                        s.scratch_v.into(),
-                        self.i8t.const_int(u64::from(s.allow_fp), false).into(),
-                    ],
-                )
-                .expect("hit");
-            let ok = self
-                .builder
-                .build_int_compare(IntPredicate::NE, hit, self.i8t.const_zero(), "hit")
-                .expect("cmp");
-            let ok_bb = self.ctx.append_basic_block(f.func, "sc_aget_ok");
-            self.builder
-                .build_conditional_branch(ok, ok_bb, s.deopt_bb)
-                .expect("br");
-            self.builder.position_at_end(ok_bb);
-            return Ok((self.load_i8(s.scratch_k), self.load_i64(s.scratch_v)));
-        }
         let res_k = self.entry_alloca(f, self.i8t, "nthk");
         let res_v = self.entry_alloca(f, self.i64t, "nthv");
         let ivec_chk_bb = self.ctx.append_basic_block(f.func, "sc_nth_ichk");
