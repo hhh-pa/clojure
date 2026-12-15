@@ -5,11 +5,10 @@
 # The suite runs baseline legs (CPython, OCaml) plus four native legs
 # (`rs-from`, `rs-to` built `--no-default-features` for `clojure-rs run`,
 # and `aot-from`, `aot-to` built with default `aot` feature for
-# `clojure-rs build`), every leg instrumented in a single sweep: GNU
-# time (cpu_s) plus the RSS at exit (rss_exit_kb, read from the page
-# tables by the measure's exit-RSS launcher; GNU time's maxrss_kb lags
-# it), plus Intel Pin instruction counts. The gate compares instruction
-# counts and RSS only (16% margin):
+# `clojure-rs build`), every leg instrumented in a single sweep: the
+# measure's exit launcher (cpu_s; maxrss_kb, the program's peak RSS
+# read at exit) plus Intel Pin instruction counts. The gate compares
+# instruction counts and RSS only (16% margin):
 # cpu_s is collected but never gated, immune to the wall-time
 # wobble that reds a cpu gate on no-op changes.
 # python-code-snippet mirrors clojure-code-snippet case by case, and
@@ -66,8 +65,8 @@
 # waive_ocaml on "Run workflow" to opt into strict comparison.
 #
 # Session recipe: interpreter/baseline legs use --repeat 3;
-# --no-alloc --no-perf --jobs 1, GNU time as the cpu signal and the RSS
-# at exit (rss_exit_kb) as the memory signal (one
+# --no-alloc --no-perf --jobs 1, the launcher's rusage as the cpu signal
+# and its peak RSS as the memory signal (one
 # case at a time: concurrent runs of the same binary added page-cache
 # noise to peak RSS, up to 20% between repeats),
 # CPython 3.11 for the baseline legs. AOT legs use 5 runtime repeats
@@ -474,8 +473,8 @@ jobs:
   # rule, so every shard covers exactly the same algorithms on
   # every leg by construction, and rows join directly on
   # (label, stem, case) for the instruction and RSS medians. Pin
-  # counts instructions only: no memory tracing — RSS from GNU
-  # time is the memory signal. The three measure steps run even
+  # counts instructions only: no memory tracing — RSS is the peak
+  # from the measure's launcher (maxrss_kb). The three measure steps run even
   # when an earlier leg fails (if: always) so one bad leg never
   # hides the other two; the compare job still fails the run on
   # the missing or not-ok leg.
@@ -911,7 +910,7 @@ jobs:
   # rs-from vs rs-to on instruction counts and RSS (16% margin) —
   # any loss (or failure, missing, not-ok, drift, leg mismatch)
   # fails the PR. cpu_s is collected but never gated. Memory is
-  # RSS at exit (rss_exit_kb) only: the Pin tool counts instructions, never
+  # RSS (maxrss_kb) only: the Pin tool counts instructions, never
   # allocations. No Bencher reporting by design: this job gates,
   # it does not track history.
   h2h-compare:

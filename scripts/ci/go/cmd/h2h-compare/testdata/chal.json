@@ -34,11 +34,6 @@
      "median": 20000,
      "max": 21000
     },
-    "rss_exit_kb": {
-     "min": 19000,
-     "median": 20000,
-     "max": 21000
-    },
     "pin_instructions": {
      "min": 99000,
      "median": 100000,
@@ -71,11 +66,6 @@
      "max": 2.6
     },
     "maxrss_kb": {
-     "min": 140000,
-     "median": 150000,
-     "max": 160000
-    },
-    "rss_exit_kb": {
      "min": 140000,
      "median": 150000,
      "max": 160000
@@ -116,11 +106,6 @@
      "median": 90000,
      "max": 95000
     },
-    "rss_exit_kb": {
-     "min": 89000,
-     "median": 90000,
-     "max": 95000
-    },
     "pin_instructions": {
      "min": 2990000,
      "median": 3000000,
@@ -153,11 +138,6 @@
      "max": 0.0
     },
     "maxrss_kb": {
-     "min": 39000,
-     "median": 40000,
-     "max": 41000
-    },
-    "rss_exit_kb": {
      "min": 39000,
      "median": 40000,
      "max": 41000
@@ -198,11 +178,6 @@
      "median": 90000,
      "max": 120000
     },
-    "rss_exit_kb": {
-     "min": 89000,
-     "median": 90000,
-     "max": 120000
-    },
     "pin_instructions": {
      "min": 390000,
      "median": 400000,
@@ -235,11 +210,6 @@
      "max": 2.02
     },
     "maxrss_kb": {
-     "min": 79000,
-     "median": 80000,
-     "max": 81000
-    },
-    "rss_exit_kb": {
      "min": 79000,
      "median": 80000,
      "max": 81000
@@ -306,11 +276,6 @@
      "median": 100000,
      "max": 110000
     },
-    "rss_exit_kb": {
-     "min": 90000,
-     "median": 100000,
-     "max": 110000
-    },
     "pin_instructions": {
      "min": 990000,
      "median": 1000000,
@@ -351,11 +316,6 @@
      "median": 150000,
      "max": 160000
     },
-    "rss_exit_kb": {
-     "min": 140000,
-     "median": 150000,
-     "max": 160000
-    },
     "pin_instructions": {
      "min": 1990000,
      "median": 2000000,
@@ -388,11 +348,6 @@
      "max": 0.6
     },
     "maxrss_kb": {
-     "min": 49000,
-     "median": 50000,
-     "max": 51000
-    },
-    "rss_exit_kb": {
      "min": 49000,
      "median": 50000,
      "max": 51000

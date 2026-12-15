@@ -234,7 +234,6 @@ func writeLegReport(t *testing.T, path string, cases [][4]any) {
 			"summary": map[string]any{
 				"cpu_s":            map[string]any{"min": 0.1, "median": 0.1, "max": 0.1},
 				"maxrss_kb":        map[string]any{"min": c[2], "median": c[2], "max": c[2]},
-				"rss_exit_kb":      map[string]any{"min": c[2], "median": c[2], "max": c[2]},
 				"pin_instructions": map[string]any{"min": c[3], "median": c[3], "max": c[3]},
 			},
 		})
@@ -406,7 +405,6 @@ func writePinReport(t *testing.T, path string, cases [][4]any, reason string) {
 			"runs": []map[string]any{{"wall_s": 0.1}},
 			"summary": map[string]any{
 				"maxrss_kb":        map[string]any{"min": c[2], "median": c[2], "max": c[2]},
-				"rss_exit_kb":      map[string]any{"min": c[2], "median": c[2], "max": c[2]},
 				"pin_instructions": nil,
 			},
 		}

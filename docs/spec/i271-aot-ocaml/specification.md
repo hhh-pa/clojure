@@ -102,7 +102,7 @@ Upload merged JSONs (`merged-aot-from.json`, `merged-aot-to.json`, `merged-ocaml
 
 ## 6. Slice 2+ — Optimization Methodology
 
-Once Slice 1 yields authoritative Linux Pin (`pin_instructions`) and RSS (`rss_exit_kb`, the RSS at exit; GNU time's `maxrss_kb` lags it) distributions for `AOT` vs `OCAML`:
+Once Slice 1 yields authoritative Linux Pin (`pin_instructions`) and RSS (`maxrss_kb`) distributions for `AOT` vs `OCAML`:
 
 1. Categorize losses by:
    - small-case startup/runtime RSS floor vs OCaml (~8–10 MB OCaml floor),

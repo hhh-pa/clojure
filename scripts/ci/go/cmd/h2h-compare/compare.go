@@ -35,7 +35,7 @@ const pinKey = "pin_instructions"
 
 var metrics = map[string]metric{
 	"cpu": {key: "cpu_s", tag: "CPU", unit: "s", summary: "median cpu_s", format: fmt3},
-	"mem": {key: "rss_exit_kb", tag: "MEM", unit: "K", summary: "median rss_exit_kb", format: fmt0},
+	"mem": {key: "maxrss_kb", tag: "MEM", unit: "K", summary: "median maxrss_kb", format: fmt0},
 	"ins": {key: "instructions", tag: "INS", unit: "", summary: "median instructions", format: fmtComma},
 }
 
@@ -768,11 +768,11 @@ func compareLegs(o options, jm, rm map[caseKey]entry, jFail, rFail, jMiss, rMiss
 			}
 		}
 		if inSelected("mem") {
-			jmax, jok := boundOf(a, "rss_exit_kb", "max")
-			rmax, rok := boundOf(b, "rss_exit_kb", "max")
+			jmax, jok := boundOf(a, "maxrss_kb", "max")
+			rmax, rok := boundOf(b, "maxrss_kb", "max")
 			if jok && rok && (rmax < jmax) != (verdicts["mem"] == "win") {
 				notes = append(notes, fmt.Sprintf("rss max %s vs %s",
-					boundRaw(b, "rss_exit_kb", "max"), boundRaw(a, "rss_exit_kb", "max")))
+					boundRaw(b, "maxrss_kb", "max"), boundRaw(a, "maxrss_kb", "max")))
 			}
 		}
 		if len(notes) > 0 {

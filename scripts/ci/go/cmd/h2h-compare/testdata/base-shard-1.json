@@ -32,11 +32,6 @@
      "median": 100000,
      "max": 110000
     },
-    "rss_exit_kb": {
-     "min": 90000,
-     "median": 100000,
-     "max": 110000
-    },
     "pin_instructions": {
      "min": 490000,
      "median": 500000,
@@ -69,11 +64,6 @@
      "max": 2.1
     },
     "maxrss_kb": {
-     "min": 79000,
-     "median": 80000,
-     "max": 81000
-    },
-    "rss_exit_kb": {
      "min": 79000,
      "median": 80000,
      "max": 81000
@@ -125,11 +115,6 @@
      "median": 100000,
      "max": 110000
     },
-    "rss_exit_kb": {
-     "min": 90000,
-     "median": 100000,
-     "max": 110000
-    },
     "pin_instructions": {
      "min": 990000,
      "median": 1000000,
@@ -170,11 +155,6 @@
      "median": 200000,
      "max": 210000
     },
-    "rss_exit_kb": {
-     "min": 190000,
-     "median": 200000,
-     "max": 210000
-    },
     "pin_instructions": {
      "min": 1990000,
      "median": 2000000,
@@ -211,11 +191,6 @@
      "max": 4.1
     },
     "maxrss_kb": {
-     "min": 290000,
-     "median": 300000,
-     "max": 310000
-    },
-    "rss_exit_kb": {
      "min": 290000,
      "median": 300000,
      "max": 310000

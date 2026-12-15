@@ -5,7 +5,7 @@ common cases: 8 (jvm shards 2, rs shards 1); both-win 4/8
 | metric | rs wins | losses | ties |
 | --- | ---: | ---: | ---: |
 | CPU (median cpu_s) | 4 | 2 | 2 |
-| MEM (median rss_exit_kb) | 6 | 1 | 1 |
+| MEM (median maxrss_kb) | 6 | 1 | 1 |
 
 worst rs cpu ratio: infx (sort/bubble_sort/test_case_3); worst rs mem ratio: 1.500x (sort/bubble_sort/test_case_1)
 
