@@ -84,15 +84,15 @@ func TestProfileOrder(t *testing.T) {
 	}
 }
 
-func TestProfileOrderBreaksHotnessTiesByMeanFirstAppearance(t *testing.T) {
+func TestProfileOrderBreaksFrequencyTiesDeterministically(t *testing.T) {
 	dir := t.TempDir()
 	first := filepath.Join(dir, "first.cg")
 	second := filepath.Join(dir, "second.cg")
 	outputA := filepath.Join(dir, "order-a.ld")
 	outputB := filepath.Join(dir, "order-b.ld")
 	profiles := []string{
-		"ob=./prog\nfn=zeta\n1 2\nfn=alpha\n2 2\nfn=common\n3 2\nfn=rare\n4 100\n",
-		"ob=./prog\nfn=zeta\n1 2\nfn=common\n2 2\nfn=alpha\n3 2\n",
+		"ob=./prog\nfn=zeta\n1 5\nfn=alpha\n2 1\nfn=common\n3 2\n",
+		"ob=./prog\nfn=alpha\n1 2\nfn=zeta\n2 2\nfn=common\n3 1\n",
 	}
 	for i, path := range []string{first, second} {
 		if err := os.WriteFile(path, []byte(profiles[i]), 0o644); err != nil {
@@ -115,11 +115,11 @@ func TestProfileOrderBreaksHotnessTiesByMeanFirstAppearance(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(a) != string(b) {
-		t.Fatalf("profile order depends on input profile order:\n%s\n!=\n%s", a, b)
+		t.Fatalf("profile order depends on first-seen call order:\n%s\n!=\n%s", a, b)
 	}
-	want := "    *(.text*.zeta)\n    *(.text*.common)\n    *(.text*.alpha)\n    *(.text*.rare)\n"
+	want := "    *(.text*.zeta)\n    *(.text*.alpha)\n    *(.text*.common)\n"
 	if !strings.Contains(string(a), want) {
-		t.Fatalf("hotness ties were not ordered by mean first appearance:\n%s", a)
+		t.Fatalf("frequency ties were not ordered by aggregate instruction count:\n%s", a)
 	}
 }
 

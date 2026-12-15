@@ -177,7 +177,6 @@ func profileOrder(args []string) error {
 }
 
 func profileOrderFrom(args []string, generator string) error {
-	const positionScale = uint64(1_000_000)
 	var archives []string
 	for len(args) > 0 && args[0] == "--archive" {
 		if len(args) < 2 {
@@ -192,16 +191,14 @@ func profileOrderFrom(args []string, generator string) error {
 	binary, out := args[0], args[1]
 	profiles := args[2:]
 	base := filepath.Base(binary)
-	runs, instructions, positions := map[string]int{}, map[string]uint64{}, map[string]uint64{}
+	runs, instructions := map[string]int{}, map[string]uint64{}
 	for _, path := range profiles {
 		profile, err := executedFunctionProfile(path, base)
 		if err != nil {
 			return fmt.Errorf("read profile %s: %w", path, err)
 		}
-		profileLength := uint64(len(profile.names))
-		for position, name := range profile.names {
+		for _, name := range profile.names {
 			runs[name]++
-			positions[name] += uint64(position) * positionScale / profileLength
 		}
 		for name, count := range profile.instructions {
 			instructions[name] += count
@@ -218,12 +215,9 @@ func profileOrderFrom(args []string, generator string) error {
 		if instructions[names[i]] != instructions[names[j]] {
 			return instructions[names[i]] > instructions[names[j]]
 		}
-		// Earlier mean normalized first appearance across the generic
-		// profiles is a locality signal when both hotness measures tie.
-		if positions[names[i]] != positions[names[j]] {
-			return positions[names[i]] < positions[names[j]]
-		}
-		// The symbol is the final tie-break for identical profile positions.
+		// First-seen order can vary with randomized map iteration.
+		// Aggregate instruction counts retain a stable hotness signal;
+		// use the symbol only when both frequency measures tie.
 		return names[i] < names[j]
 	})
 	globs, seen := make([]string, 0, len(names)), map[string]bool{}
