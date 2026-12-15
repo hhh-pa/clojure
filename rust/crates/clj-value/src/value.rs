@@ -4415,7 +4415,13 @@ impl Hash for Value {
     /// its frame cost several times the two hasher writes).
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match crate::unbox_atom_value(self) {
+        // Most values are not atom-boxed. Keep those on the original
+        // direct path; only inspect an Extension for an atom scalar.
+        let value = match self {
+            Value::Extension(_) => crate::unbox_atom_value(self),
+            other => other,
+        };
+        match value {
             Value::Int(i) => {
                 state.write_u8(2);
                 state.write_i64(*i);
@@ -5566,6 +5572,7 @@ mod tests {
             let boxed = crate::box_atom_value(value.clone());
             assert_eq!(boxed, value);
             assert_eq!(value, boxed);
+            assert_eq!(hash_of(&boxed), hash_of(&value));
         }
     }
 
