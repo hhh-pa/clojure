@@ -1,7 +1,8 @@
 // Command h2h-compare is the head-to-head gate: reference leg vs
-// challenger leg on cpu_s + maxrss_kb (+ pin_instructions via
-// --metrics ins). Memory is RSS only; the Pin tool counts
-// instructions, never allocations.
+// challenger leg on cpu_s + rss_exit_kb (+ pin_instructions via
+// --metrics ins). rss_exit_kb is the RSS at exit (page tables, read by the
+// measure's exit-RSS launcher), not GNU time's maxrss_kb, which lags it.
+// Memory is RSS only; the Pin tool counts instructions, never allocations.
 //
 // Usage:
 //
