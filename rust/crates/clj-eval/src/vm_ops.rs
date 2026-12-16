@@ -33,7 +33,7 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::error::Signal;
 use crate::eval::Evaluator;
-use crate::expr::DirectCall;
+use crate::expr::{DirectCall, DirectSite};
 use crate::vm::{Code, Exec, Frame, Loc, Operand, direct_slow_values, local, next_site};
 
 /// A three-argument op's inline answer (`None` runs the native).
@@ -182,11 +182,11 @@ fn shape(op: Operand) -> Shape {
 /// A specialized call site: its validation slot and record.
 pub(crate) struct Site {
     sid: usize,
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
 }
 
 impl Site {
-    pub(crate) fn new(call: Arc<DirectCall>) -> Self {
+    pub(crate) fn new(call: Arc<DirectSite>) -> Self {
         Self {
             sid: next_site(),
             call,
@@ -1016,7 +1016,7 @@ pub(crate) enum Ctor<T: 'static> {
 
 impl<T: 'static> Ctor<T> {
     /// The code over the call's operands (one per argument).
-    pub(crate) fn code(self, site: Arc<DirectCall>, ops: Vec<Operand>) -> Code<T> {
+    pub(crate) fn code(self, site: Arc<DirectSite>, ops: Vec<Operand>) -> Code<T> {
         let site = Site::new(site);
         let mut ops = ops.into_iter();
         let mut next = || ops.next().expect("one operand per argument");
@@ -1336,7 +1336,7 @@ fn lookup_matrix_cell(coll: &Value, row: &Value, col: &Value) -> Option<Value> {
 /// A two-key lookup whose collection and keys are readable in place.
 /// Only a redefined `get-in` needs the original path vector.
 pub(crate) fn get_in_pair(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Operand,
     row: Operand,
     col: Operand,
@@ -1369,7 +1369,7 @@ pub(crate) fn get_in_pair(
 /// path vector is built or stepped per call. A redefined `get-in` (an
 /// invalid site) gets its vector and is called through the var.
 pub(crate) fn get_in_literal(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Exec,
     keys: Vec<Exec>,
     nf: Option<Exec>,
@@ -1469,7 +1469,7 @@ fn pair_update(
 /// collection runs first, as in [`assoc_in_literal`]; a redefined
 /// `assoc-in` gets its path vector and is called through the var.
 pub(crate) fn assoc_in_pair(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Operand,
     row: Operand,
     col: Operand,
@@ -1505,7 +1505,7 @@ pub(crate) fn assoc_in_pair(
 /// is built or stepped per call. A redefined `assoc-in` (an invalid site)
 /// gets its vector and is called through the var.
 pub(crate) fn assoc_in_literal(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Operand,
     keys: Vec<Exec>,
     val: Exec,
@@ -1596,7 +1596,7 @@ pub(crate) fn update_order(call: &DirectCall) -> bool {
 
 /// An update op's code over its compiled operands (the collection
 /// operand a last-use register moves out).
-pub(crate) fn update_code(ctor: UpdCtor, site: Arc<DirectCall>, mut ops: Vec<Operand>) -> Exec {
+pub(crate) fn update_code(ctor: UpdCtor, site: Arc<DirectSite>, mut ops: Vec<Operand>) -> Exec {
     let rest = ops.split_off(1);
     let coll = Coll::from(ops.pop().expect("the collection operand"));
     ctor(Site::new(site), coll, rest)

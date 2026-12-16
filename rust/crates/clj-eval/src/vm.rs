@@ -37,6 +37,7 @@ use smallvec::SmallVec;
 use crate::env::{Env, SharedRegistry};
 use crate::error::{NativeError, Signal};
 use crate::eval::Evaluator;
+use crate::expr::DirectSite;
 use crate::expr::{
     Arity, CaseTest, Catch, DirectCall, Expr, FunExpr, InlineCall, Pattern, VecPattern,
     pattern_count,
@@ -13182,7 +13183,7 @@ pub(crate) struct Argmin<'e> {
     pub(crate) elem_vecs: Vec<&'e Expr>,
     pub(crate) k: Vec<crate::vm_ops::ArgminElem>,
     pub(crate) b_elems: Vec<crate::vm_ops::ArgminElem>,
-    sites: Vec<Arc<DirectCall>>,
+    sites: Vec<Arc<DirectSite>>,
 }
 
 /// A best-index loop's head: the inits, the bound, the skip test,
@@ -13211,7 +13212,7 @@ fn argmin_head<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
     i: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<ArgminHead<'e>> {
     let b = i + 1;
     let [(ipat, i_init), (bpat, b_init)] = bindings else {
@@ -13271,7 +13272,7 @@ fn argmin_head<'e>(
 fn argmin_skip<'e>(
     skip: &'e Expr,
     i: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<(&'e Expr, &'e Expr, &'e Expr, usize)> {
     let (a, b, gg) = fill_or_shape(skip)?;
     (gg != i && gg != i + 1).then_some(())?;
@@ -13321,7 +13322,7 @@ fn argmin_recurs(
     keep_b: &Expr,
     i: usize,
     b: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<()> {
     let [inc1, ii] = recur_args::<2>(take_i)?;
     let inc = fill_step_call(inc1, "inc", i)?;
@@ -13355,7 +13356,7 @@ fn argmin_better<'e>(
     i: usize,
     b: usize,
     g_skip: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<(&'e Expr, bool)> {
     let (neg_b, neg_cmp, gg) = fill_or_shape(better)?;
     (gg != i && gg != b).then_some(())?;
@@ -13419,7 +13420,7 @@ fn argmin_select_shape<'e>(
     i: usize,
     b: usize,
     g_skip: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<(Vec<ArgminRaw<'e>>, Vec<ArgminRaw<'e>>)> {
     let Expr::Let {
         bindings: lets,
@@ -13575,7 +13576,7 @@ struct SomePrefixOps {
     v2: Operand,
     n1: Operand,
     n2: Operand,
-    site: Arc<DirectCall>,
+    site: Arc<DirectSite>,
     span: Span,
     parts: usize,
     part: usize,
@@ -13700,7 +13701,7 @@ pub(crate) fn argmin_shape<'e>(
     i: usize,
 ) -> Option<Argmin<'e>> {
     inits_below(bindings, i)?;
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let mut sites: Vec<Arc<DirectSite>> = Vec::new();
     let head = argmin_head(bindings, body, i, &mut sites)?;
     let (done, arrs, now, g_skip) = argmin_skip(head.skip, i, &mut sites)?;
     let (k_raw, b_raw) = argmin_select_shape(head.select, i, head.b, g_skip, &mut sites)?;
@@ -13745,7 +13746,7 @@ pub(crate) struct Bfs<'e> {
     pub(crate) q_init: &'e Expr,
     pub(crate) d_init: &'e Expr,
     pub(crate) adj: &'e Expr,
-    sites: Vec<Arc<DirectCall>>,
+    sites: Vec<Arc<DirectSite>>,
 }
 
 /// A BFS loop's head: the inits and the reduce.
@@ -13776,7 +13777,7 @@ fn bfs_head<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
     q: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<BfsHead<'e>> {
     let d = q + 1;
     let u = q + 2;
@@ -13846,7 +13847,7 @@ fn step_adj<'e>(
     q: usize,
     d: usize,
     u: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<&'e Expr> {
     let call = core_call(red, "reduce", 3)?;
     sites.push(site_of(call));
@@ -13873,7 +13874,7 @@ fn step_adj<'e>(
 }
 
 /// A BFS neighbor test: `(neg? (nth d w))`.
-fn bfs_rfn_test(test: &Expr, rd: usize, rw: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn bfs_rfn_test(test: &Expr, rd: usize, rw: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<()> {
     let neg = core_call(test, "neg?", 1)?;
     sites.push(site_of(neg));
     let (dd, dw, nth_dw) = fill_nth_call(&neg.args[0])?;
@@ -13891,7 +13892,7 @@ fn bfs_take_conj(
     conj_qw: &Expr,
     rq: usize,
     rw: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<()> {
     let conj = core_call(conj_qw, "conj", 2)?;
     sites.push(site_of(conj));
@@ -13909,7 +13910,7 @@ fn bfs_take_assoc<'e>(
     assoc_dw: &'e Expr,
     rd: usize,
     rw: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<&'e Expr> {
     let assoc = core_call(assoc_dw, "assoc", 3)?;
     sites.push(site_of(assoc));
@@ -13927,7 +13928,7 @@ fn bfs_take_inc(
     inc_du: &Expr,
     rd: usize,
     u: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<()> {
     let inc = core_call(inc_du, "inc", 1)?;
     sites.push(site_of(inc));
@@ -13945,7 +13946,7 @@ fn bfs_rfn_take(
     rd: usize,
     rw: usize,
     u: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<()> {
     let Expr::VecLit(take, None) = then else {
         return None;
@@ -13961,7 +13962,7 @@ fn bfs_rfn_take(
 /// A BFS neighbor fn: `(fn [[q d] w] (if (neg? (nth d w))
 /// [(conj q w) (assoc d w (inc (nth d u)))] [q d]))` with params
 /// right past `u` (no closed lets between, so no reuse).
-fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn bfs_rfn(rfn: &Expr, u: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<()> {
     let Expr::Fn(fun) = rfn else {
         return None;
     };
@@ -14022,7 +14023,7 @@ pub(crate) struct MatRow<'e> {
     pub(crate) op2: crate::vm_ops::MatOp,
     pub(crate) a_first: bool,
     pub(crate) f_first: bool,
-    sites: Vec<Arc<DirectCall>>,
+    sites: Vec<Arc<DirectSite>>,
 }
 
 /// A matrix-row loop's compiled operands (see `try_matrix_row`):
@@ -14267,7 +14268,7 @@ fn mat_row_test<'e>(
     only: &'e Expr,
     j: usize,
     r: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<(&'e Expr, &'e Expr)> {
     let Expr::If { test, then, els } = only else {
         return None;
@@ -14314,7 +14315,7 @@ fn mat_row_assoc<'e>(
     assoc: &'e Expr,
     j: usize,
     r: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<(&'e Expr, MatVal<'e>)> {
     let assoc_call = core_call(assoc, "assoc-in", 3)?;
     sites.push(site_of(assoc_call));
@@ -14372,7 +14373,7 @@ pub(crate) fn mat_row_shape<'e>(
 ) -> Option<MatRow<'e>> {
     inits_below(bindings, j)?;
     let r = j + 1;
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let mut sites: Vec<Arc<DirectSite>> = Vec::new();
     let (j_init, seed) = mat_row_binds(bindings)?;
     let [only] = body else {
         return None;
@@ -14413,7 +14414,7 @@ pub(crate) fn mat_row_shape<'e>(
 struct RedGw {
     advance_var: Var,
     arrive_var: Var,
-    conj: Arc<DirectCall>,
+    conj: Arc<DirectSite>,
 }
 
 /// The RED fields by role, as indices into the program's own
@@ -14436,7 +14437,7 @@ const RL_ENQ: usize = 1;
 /// field is a different program and declines).
 #[derive(Default)]
 struct RedCx {
-    sites: Vec<Arc<DirectCall>>,
+    sites: Vec<Arc<DirectSite>>,
     keys: [Option<Value>; 12],
     lines: [Option<Value>; 2],
     lcg: Option<(i64, i64)>,
@@ -14598,7 +14599,7 @@ fn redgw_pair(pat: &Pattern) -> Option<()> {
 /// `st2`, `line` follow consecutively). A call argument always
 /// analyzes natively (no `fn` destructure expansion), so only this
 /// shape reaches the hook.
-fn redgw_driver_shape(fun: &FunExpr) -> Option<(Var, Var, Arc<DirectCall>)> {
+fn redgw_driver_shape(fun: &FunExpr) -> Option<(Var, Var, Arc<DirectSite>)> {
     let inner = redgw_driver_head(fun)?;
     let ((advance, arrive), st, ret) = redgw_driver_call(inner)?;
     let conj = redgw_driver_ret(ret, st)?;
@@ -14664,7 +14665,7 @@ fn redgw_driver_call(inner: &Expr) -> Option<((Var, Var), usize, &Expr)> {
 }
 
 /// The driver's `[st2 (conj o line)]` return (the `conj` site).
-fn redgw_driver_ret(ret: &Expr, st: usize) -> Option<Arc<DirectCall>> {
+fn redgw_driver_ret(ret: &Expr, st: usize) -> Option<Arc<DirectSite>> {
     let Expr::VecLit(pair, None) = ret else {
         return None;
     };
@@ -15492,7 +15493,7 @@ fn cmp_test<'e>(
     e: &'e Expr,
     base: usize,
     parts: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<CmpTest<'e>> {
     if let Some(call) = core_call(e, "not", 1) {
         sites.push(site_of(call));
@@ -15742,7 +15743,7 @@ fn some_compare_shape<'e>(
     &'e FunExpr,
     &'e Expr,
     CmpTest<'e>,
-    Vec<Arc<DirectCall>>,
+    Vec<Arc<DirectSite>>,
     usize,
 )> {
     let ([pred, coll], Some("some")) = (call.args.as_slice(), crate::vm_ops::core_name(call))
@@ -15780,7 +15781,7 @@ fn some_compare_shape<'e>(
     let [body] = arity.body.as_slice() else {
         return None;
     };
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let mut sites: Vec<Arc<DirectSite>> = Vec::new();
     let test = cmp_test(body, base, parts, &mut sites)?;
     sites.push(site_of(call));
     Some((fun, coll, test, sites, parts))
@@ -16326,7 +16327,7 @@ pub(crate) struct TsLevel<'e> {
     pub(crate) q_init: &'e Expr,
     pub(crate) acc_init: &'e Expr,
     pub(crate) tomb: Value,
-    sites: Vec<Arc<DirectCall>>,
+    sites: Vec<Arc<DirectSite>>,
 }
 
 /// Match `(loop [q Q acc A] (if (empty? q) acc (let [u (peek q)]
@@ -16340,7 +16341,7 @@ pub(crate) fn ts_shape<'e>(
     base: usize,
 ) -> Option<TsLevel<'e>> {
     inits_below(bindings, base)?;
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let mut sites: Vec<Arc<DirectSite>> = Vec::new();
     let head = ts_head(bindings, body, base, &mut sites)?;
     let inner = ts_peek(head.inner, base, &mut sites)?;
     let (drop, node) = ts_nil(inner, base, &mut sites)?;
@@ -16366,7 +16367,7 @@ fn ts_head<'e>(
     bindings: &'e [(Pattern, Expr)],
     body: &'e [Expr],
     base: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<TsHead<'e>> {
     let [(qp, q_init), (ap, acc_init)] = bindings else {
         return None;
@@ -16395,7 +16396,7 @@ fn ts_head<'e>(
 }
 
 /// The peek let: `(let [u (peek q)] ?)`.
-fn ts_peek<'e>(inner: &'e Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<&'e Expr> {
+fn ts_peek<'e>(inner: &'e Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<&'e Expr> {
     let Expr::Let { bindings, body } = inner else {
         return None;
     };
@@ -16422,7 +16423,7 @@ fn ts_peek<'e>(inner: &'e Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -
 fn ts_nil<'e>(
     ife: &'e Expr,
     base: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<(&'e Expr, &'e Expr)> {
     let Expr::If { test, then, els } = ife else {
         return None;
@@ -16439,7 +16440,7 @@ fn ts_nil<'e>(
 
 /// The nil arm: `(recur (pop q) (conj acc TOMB))` (binds the
 /// tombstone literal).
-fn ts_drop(drop: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Value> {
+fn ts_drop(drop: &Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<Value> {
     let Expr::Recur(args) = drop else {
         return None;
     };
@@ -16468,7 +16469,7 @@ fn ts_drop(drop: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option
 
 /// The node arm: `(recur (conj (pop q) (nth u 1) (nth u 2))
 /// (conj acc (str (nth u 0))))`.
-fn ts_node(node: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn ts_node(node: &Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<()> {
     let Expr::Recur(args) = node else {
         return None;
     };
@@ -16491,7 +16492,7 @@ fn ts_node(node: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option
 }
 
 /// The node arm's `(conj (pop q) (nth u 1) (nth u 2))` queue step.
-fn ts_queue_step(q_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn ts_queue_step(q_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<()> {
     let conj = core_call(q_e, "conj", 3)?;
     sites.push(site_of(conj));
     // `core_call` pinned three args.
@@ -16508,7 +16509,7 @@ fn ts_queue_step(q_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> O
 }
 
 /// An `(nth u IDX)` child/value read.
-fn ts_nth(nth_e: &Expr, base: usize, idx: i64, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn ts_nth(nth_e: &Expr, base: usize, idx: i64, sites: &mut Vec<Arc<DirectSite>>) -> Option<()> {
     let nth = core_call(nth_e, "nth", 2)?;
     sites.push(site_of(nth));
     // `core_call` pinned two args.
@@ -16525,7 +16526,7 @@ fn ts_nth(nth_e: &Expr, base: usize, idx: i64, sites: &mut Vec<Arc<DirectCall>>)
 
 /// A preorder tree build's matched parts (see [`ts_build_shape`]).
 pub(crate) struct TsBuild {
-    sites: Vec<Arc<DirectCall>>,
+    sites: Vec<Arc<DirectSite>>,
     pub(crate) self_var: Var,
     static_var: Var,
     /// The null token the source compares each token against.
@@ -16550,7 +16551,7 @@ pub(crate) fn ts_build_shape(arity: &Arity, base: usize) -> Option<TsBuild> {
     let Expr::If { test, then, els } = body else {
         return None;
     };
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let mut sites: Vec<Arc<DirectSite>> = Vec::new();
     let null_tok = ts_build_null(test, then, base, &mut sites)?;
     let (self_var, static_var) = ts_build_node(els, base, &mut sites)?;
     Some(TsBuild {
@@ -16567,7 +16568,7 @@ fn ts_build_null(
     test: &Expr,
     then: &Expr,
     base: usize,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<Arc<str>> {
     let eq = core_call(test, "=", 2)?;
     sites.push(site_of(eq));
@@ -16597,7 +16598,7 @@ fn ts_build_null(
 }
 
 /// An `(nth toks pos)` token read.
-fn ts_build_nth(nth_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<()> {
+fn ts_build_nth(nth_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<()> {
     let nth = core_call(nth_e, "nth", 2)?;
     sites.push(site_of(nth));
     // `core_call` pinned two args.
@@ -16610,7 +16611,7 @@ fn ts_build_nth(nth_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> 
 
 /// The node arm: the parse plus the two self-calls (binds the
 /// self var and the static head var).
-fn ts_build_node(els: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<(Var, Var)> {
+fn ts_build_node(els: &Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<(Var, Var)> {
     let Expr::Let { bindings, body } = els else {
         return None;
     };
@@ -16652,7 +16653,7 @@ fn ts_build_node(els: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> O
 
 /// The `(Long/parseLong (nth toks pos))` value (binds the static
 /// head var).
-fn ts_build_parse(parse_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+fn ts_build_parse(parse_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<Var> {
     let Expr::Invoke { head, args, .. } = parse_e else {
         return None;
     };
@@ -16676,7 +16677,7 @@ fn ts_build_parse(parse_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>)
 }
 
 /// The left self-call: `(SELF toks (inc pos))` (binds SELF).
-fn ts_build_left(left_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectCall>>) -> Option<Var> {
+fn ts_build_left(left_e: &Expr, base: usize, sites: &mut Vec<Arc<DirectSite>>) -> Option<Var> {
     let Expr::Invoke { head, args, .. } = left_e else {
         return None;
     };
@@ -16704,7 +16705,7 @@ fn ts_build_right(
     right_e: &Expr,
     base: usize,
     self_var: &Var,
-    sites: &mut Vec<Arc<DirectCall>>,
+    sites: &mut Vec<Arc<DirectSite>>,
 ) -> Option<()> {
     let _ = sites;
     let Expr::Invoke { head, args, .. } = right_e else {
@@ -16731,7 +16732,7 @@ pub(crate) fn bfs_shape<'e>(
     q: usize,
 ) -> Option<Bfs<'e>> {
     inits_below(bindings, q)?;
-    let mut sites: Vec<Arc<DirectCall>> = Vec::new();
+    let mut sites: Vec<Arc<DirectSite>> = Vec::new();
     let head = bfs_head(bindings, body, q, &mut sites)?;
     let adj = step_adj(head.red, head.q, head.d, head.u, &mut sites)?;
     if fill_local(adj)? >= q {
@@ -17141,7 +17142,7 @@ fn eval_operands(
 fn direct_slow(
     ev: &mut Evaluator,
     f: &mut Frame<'_>,
-    site: &DirectCall,
+    site: &DirectSite,
     ops: &[Operand],
 ) -> Result<Value, Signal> {
     let callee = ev.deref_var_cached(site.var.id, &site.var.sym);
@@ -17158,7 +17159,7 @@ fn direct_slow(
 fn call_seeded(
     ev: &mut Evaluator,
     f: &mut Frame<'_>,
-    site: &DirectCall,
+    site: &DirectSite,
     pre: &[Operand],
     rest: impl IntoIterator<Item = Value>,
 ) -> Result<Value, Signal> {
@@ -17169,7 +17170,7 @@ fn call_seeded(
     call_value(ev, &callee, &mut values, site.span)
 }
 
-fn direct_general(site: Arc<DirectCall>, ops: Vec<Operand>) -> Exec {
+fn direct_general(site: Arc<DirectSite>, ops: Vec<Operand>) -> Exec {
     let sid = next_site();
     Box::new(move |ev, f| {
         if !ev.site_direct_valid(sid, &site) {
@@ -17759,7 +17760,7 @@ fn cond_dispatch_head(test: &Expr) -> Option<(&DirectCall, usize, &Expr, &Arc<st
 
 /// Snapshot owned direct-call sites for a fused shape (a
 /// rebound op falls back).
-fn shape_sites(sites: &[Arc<DirectCall>]) -> Vec<crate::vm_ops::Site> {
+fn shape_sites(sites: &[Arc<DirectSite>]) -> Vec<crate::vm_ops::Site> {
     sites
         .iter()
         .map(|c| crate::vm_ops::Site::new(Arc::clone(c)))
@@ -17786,24 +17787,16 @@ fn freeze_regs(f: &mut Frame<'_>, frozen: &[(usize, usize, usize)]) {
     }
 }
 
-/// A direct call's site record (the analyzed call minus its
-/// argument forms, which compile to operands).
-fn site_of(call: &DirectCall) -> Arc<DirectCall> {
-    Arc::new(DirectCall {
-        var: call.var.clone(),
-        expect: Arc::clone(&call.expect),
-        func: call.func.clone(),
-        owned: call.owned.clone(),
-        fast: call.fast,
-        args: Vec::new(),
-        span: call.span,
-    })
+/// A direct call's site record: its shared head (the argument forms
+/// compile to operands and stay with the analyzed call).
+fn site_of(call: &DirectCall) -> Arc<crate::expr::DirectSite> {
+    Arc::clone(&call.site)
 }
 
 /// [`direct_slow`] over already-evaluated args.
 pub(crate) fn direct_slow_values(
     ev: &mut Evaluator,
-    site: &DirectCall,
+    site: &DirectSite,
     mut values: SmallVec<[Value; 4]>,
 ) -> Result<Value, Signal> {
     let callee = ev.deref_var_cached(site.var.id, &site.var.sym);
@@ -21118,24 +21111,26 @@ mod tests {
         let func: std::sync::Arc<crate::ext::NativeImpl> =
             std::sync::Arc::new(|_, _| Ok(Value::Nil));
         let call = crate::expr::DirectCall {
-            var: clj_value::Var {
-                id: 7,
-                sym: clj_value::Symbol::new(Some("user"), "foo"),
-            },
-            expect: std::sync::Arc::new(crate::ext::NativeFn {
-                id: 7,
-                display: crate::ext::DisplayName::shared("user/foo"),
-                func: crate::ext::NativeTarget::Dyn(std::sync::Arc::clone(&func)),
+            site: std::sync::Arc::new(crate::expr::DirectSite {
+                var: clj_value::Var {
+                    id: 7,
+                    sym: clj_value::Symbol::new(Some("user"), "foo"),
+                },
+                expect: std::sync::Arc::new(crate::ext::NativeFn {
+                    id: 7,
+                    display: crate::ext::DisplayName::shared("user/foo"),
+                    func: crate::ext::NativeTarget::Dyn(std::sync::Arc::clone(&func)),
+                    owned: None,
+                    meta: None,
+                    fast: crate::ext::FastArith::None,
+                    compiled: None,
+                }),
+                func: crate::ext::NativeTarget::Dyn(func),
                 owned: None,
-                meta: None,
                 fast: crate::ext::FastArith::None,
-                compiled: None,
+                span: clj_reader::Span::new(1, 1),
             }),
-            func: crate::ext::NativeTarget::Dyn(func),
-            owned: None,
-            fast: crate::ext::FastArith::None,
             args: Vec::new(),
-            span: clj_reader::Span::new(1, 1),
         };
         let mut w = super::MemoWalk {
             sites: Vec::new(),

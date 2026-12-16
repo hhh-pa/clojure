@@ -2144,9 +2144,9 @@ fn prefix_rewrite(eval: &mut Evaluator, e: &Expr, vis: usize) -> Option<Expr> {
         return None;
     };
     let shape = some_prefix_shape(call, vis)?;
-    let mut again = (**call).clone();
+    let mut again = call.clone();
     again.args = vec![shifted_from(shape.pred, vis, 1)?, Expr::Local(vis)];
-    let again = Expr::DirectNative(Box::new(again));
+    let again = Expr::DirectNative(again);
     let mut out = template_body(
         eval,
         "(fn* [] (clojure.core/__k-prefix :coll :v2 :n1 :n2 :part :parts (fn* [c] :again)))",
@@ -2370,7 +2370,7 @@ fn trim_rewrite(eval: &mut Evaluator, call: &crate::expr::DirectCall) -> Option<
         &[
             ("p", pred.clone()),
             ("v", input.clone()),
-            ("orig", Expr::DirectNative(Box::new(call.clone()))),
+            ("orig", Expr::DirectNative(call.clone())),
         ],
     );
     Some(out)

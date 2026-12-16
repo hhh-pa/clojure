@@ -772,11 +772,11 @@ fn dec_pattern(v: &Value, defaults: &mut std::slice::Iter<'_, Value>) -> crate::
             Some(Value::Nil) | None => None,
             Some(p) => Some(Box::new(dec_pattern(p, defaults))),
         };
-        return Pattern::Vec(VecPattern {
+        return Pattern::Vec(Box::new(VecPattern {
             fixed,
             rest,
             as_sym: dec_str(items.get(3)),
-        });
+        }));
     }
     let entries = dec_items(items.get(1))
         .iter()
@@ -806,7 +806,7 @@ fn dec_pattern(v: &Value, defaults: &mut std::slice::Iter<'_, Value>) -> crate::
             )
         })
         .collect();
-    Pattern::Map(MapPattern {
+    Pattern::Map(Box::new(MapPattern {
         entries,
         keys,
         extra_keys: dec_items(items.get(3)),
@@ -816,7 +816,7 @@ fn dec_pattern(v: &Value, defaults: &mut std::slice::Iter<'_, Value>) -> crate::
         all: dec_str(items.get(7)),
         excess: dec_str(items.get(8)),
         missing: dec_str(items.get(9)),
-    })
+    }))
 }
 
 /// Destructure `value` against an [`encode_pattern`]-encoded pattern

@@ -214,7 +214,7 @@ fn eta_call(fun: &Expr, n: usize) -> Option<DirectCall> {
         [Expr::DirectNative(call)]
             if a.rest.is_none() && a.fixed.len() == n && params_in_order(&call.args, n) =>
         {
-            Some((**call).clone())
+            Some(call.clone())
         }
         _ => None,
     }

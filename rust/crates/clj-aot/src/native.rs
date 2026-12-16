@@ -1991,9 +1991,7 @@ impl<'ctx> Lowerer<'ctx> {
             return None;
         };
         (self.inline_arith && self.use_bitcode && call.var.sym.namespace() == Some("clojure.core"))
-            .then(|| {
-                clj_bc::bc_fx_symbol(call.var.sym.name(), call.args.len()).map(|s| (&**call, s))
-            })
+            .then(|| clj_bc::bc_fx_symbol(call.var.sym.name(), call.args.len()).map(|s| (call, s)))
             .flatten()
     }
 
@@ -4537,8 +4535,11 @@ impl<'ctx> Lowerer<'ctx> {
         } else {
             let mut call = self.eta.get(&(name.to_owned(), n))?.clone();
             call.args = (base..base + n).map(Expr::Local).collect();
-            call.span = span;
-            Expr::DirectNative(Box::new(call))
+            call.site = std::sync::Arc::new(clj_eval::expr::DirectSite {
+                span,
+                ..(*call.site).clone()
+            });
+            Expr::DirectNative(call)
         };
         Some(eta_wrap(format!("clojure.core/{name}--eta"), n, body))
     }

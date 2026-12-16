@@ -27,8 +27,8 @@ use crate::coll::native_nth;
 use crate::env::{Bindings, Env, FxHashMap, SharedRegistry};
 use crate::error::{CompileError, NativeError, Signal, jvm_class_of, span_of};
 use crate::expr::{
-    Analyzer, CaseTest, Catch, DirectCall, Expr, InlineCall, MapPattern, NsClause, Pattern,
-    pattern_names,
+    Analyzer, CaseTest, Catch, DirectCall, DirectSite, Expr, InlineCall, MapPattern, NsClause,
+    Pattern, pattern_names,
 };
 use crate::ext::{
     Closure, DisplayName, FastArith, NativeFn, NativeTarget, NsHandle, OwnedTarget, as_closure,
@@ -1470,7 +1470,7 @@ impl Evaluator {
     /// The cached verdict checks inline; a miss re-validates out of
     /// line.
     #[inline(always)]
-    pub(crate) fn site_direct_valid(&mut self, site: usize, call: &DirectCall) -> bool {
+    pub(crate) fn site_direct_valid(&mut self, site: usize, call: &DirectSite) -> bool {
         self.site_root_valid(site, &call.var, &call.expect)
     }
 
@@ -3006,7 +3006,7 @@ impl Evaluator {
     /// entries — owned-args loopers take the buffer).
     pub(crate) fn call_direct_values(
         &mut self,
-        call: &DirectCall,
+        call: &DirectSite,
         values: &mut SmallVec<[Value; 4]>,
     ) -> Result<Value, Signal> {
         let saved = self.native_call_span.replace(call.span);

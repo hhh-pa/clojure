@@ -2480,7 +2480,7 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
     }
 
     fn site(&self, call: &DirectCall) -> Site {
-        Site::new(Arc::new(call.clone()))
+        Site::new(Arc::clone(&call.site))
     }
 
     fn can_defer_row_read(&self) -> bool {
@@ -3543,7 +3543,7 @@ impl<'h> Builder<'h> {
             return None;
         };
         let own = self.inner.is_none() && *idx < self.body_base;
-        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, &**call, op))
+        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, call, op))
     }
 
     /// A `recur`'s operands (`None` for a passthrough variable).

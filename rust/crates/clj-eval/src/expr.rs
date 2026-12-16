@@ -79,8 +79,10 @@ pub struct VecPattern {
 #[derive(Clone, Debug)]
 pub enum Pattern {
     Symbol(String),
-    Vec(VecPattern),
-    Map(MapPattern),
+    /// Boxed: an inline `MapPattern` made every pattern, every `let`
+    /// binding and every fn parameter 216 bytes.
+    Vec(Box<VecPattern>),
+    Map(Box<MapPattern>),
 }
 
 /// One `fn` arity: parameters plus the desugared body (leading
@@ -335,8 +337,8 @@ pub enum Expr {
     /// validation miss (or non-`Int`/overflowing fast-path
     /// operand) takes the ordinary `Invoke` road, so redefs,
     /// `binding`, and `with-redefs` behave exactly as before.
-    /// Boxed so the `Expr` footprint stays flat.
-    DirectNative(Box<DirectCall>),
+    /// Inline (the head is an `Arc`, see [`DirectCall`]).
+    DirectNative(DirectCall),
     /// An inlined closure call (#277): the head analyzed to a
     /// global whose root is a small single-arity VM closure, so
     /// analysis copied its body with the locals shifted into the
@@ -351,9 +353,20 @@ pub enum Expr {
 }
 
 /// A direct-threaded native call site (see
-/// [`Expr::DirectNative`]).
+/// [`Expr::DirectNative`]): the shared [`DirectSite`] head plus the
+/// call's argument forms.
 #[derive(Clone)]
 pub struct DirectCall {
+    /// The head, shared with the VM's site record (one copy per
+    /// call site, not one per record).
+    pub site: Arc<DirectSite>,
+    /// The call's argument forms.
+    pub args: Vec<Expr>,
+}
+
+/// The head of a direct call (everything but the argument forms).
+#[derive(Clone)]
+pub struct DirectSite {
     /// The head var (the id validates, the sym re-resolves on the
     /// slow road).
     pub var: Var,
@@ -364,9 +377,14 @@ pub struct DirectCall {
     pub owned: Option<OwnedTarget>,
     /// The inline integer op (`None` for non-arith natives).
     pub fast: FastArith,
-    /// The call's argument forms and site.
-    pub args: Vec<Expr>,
     pub span: Span,
+}
+
+impl std::ops::Deref for DirectCall {
+    type Target = DirectSite;
+    fn deref(&self) -> &DirectSite {
+        &self.site
+    }
 }
 
 impl std::fmt::Debug for DirectCall {
@@ -673,7 +691,7 @@ fn shift_direct(
     let args = shift_inline(&call.args, base, fresh, budget, ops)?;
     let mut out = (*call).clone();
     out.args = args;
-    Some(Expr::DirectNative(Box::new(out)))
+    Some(Expr::DirectNative(out))
 }
 
 /// [`shift_one`]'s already-inlined call (split for the complexity
@@ -1541,15 +1559,17 @@ impl<'a> Analyzer<'a> {
             };
         };
         if let Some(native) = expect.as_any().downcast_ref::<NativeFn>() {
-            return Expr::DirectNative(Box::new(DirectCall {
-                var: var.clone(),
-                expect: Arc::clone(&expect),
-                func: native.func.clone(),
-                owned: native.owned.clone(),
-                fast: native.fast,
+            return Expr::DirectNative(DirectCall {
+                site: Arc::new(DirectSite {
+                    var: var.clone(),
+                    expect: Arc::clone(&expect),
+                    func: native.func.clone(),
+                    owned: native.owned.clone(),
+                    fast: native.fast,
+                    span,
+                }),
                 args,
-                span,
-            }));
+            });
         }
         if self.inline_calls {
             if let Some(inlined) = inline_call(var, &expect, &args, span) {
@@ -4782,11 +4802,11 @@ impl<'a> Analyzer<'a> {
                 rest = tail;
             }
         }
-        Ok(Pattern::Vec(VecPattern {
+        Ok(Pattern::Vec(Box::new(VecPattern {
             fixed,
             rest: rest_pat,
             as_sym,
-        }))
+        })))
     }
 
     /// Build a validated map pattern, analyzing `:or` defaults.
@@ -4796,7 +4816,7 @@ impl<'a> Analyzer<'a> {
             self.build_map_pair(k, v, span, &mut acc)?;
         }
         let or = self.build_or(m, span)?;
-        Ok(Pattern::Map(MapPattern {
+        Ok(Pattern::Map(Box::new(MapPattern {
             entries: acc.entries,
             keys: acc.keys,
             extra_keys: acc.extra_keys,
@@ -4806,7 +4826,7 @@ impl<'a> Analyzer<'a> {
             all: acc.all,
             excess: acc.excess,
             missing: acc.missing,
-        }))
+        })))
     }
 
     /// One map-pattern pair: outlet directive, key-list
