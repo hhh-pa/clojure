@@ -1,9 +1,7 @@
 // Command h2h-compare is the head-to-head gate: reference leg vs
 // challenger leg on cpu_s + maxrss_kb (+ pin_instructions via
-// --metrics ins). maxrss_kb is the peak RSS: on linux/amd64 the measure
-// reports the program's VmHWM, read at exit, not the RSS at exit (which
-// undercounts a runtime that frees its heap before exit). Memory is RSS
-// only; the Pin tool counts instructions, never allocations.
+// --metrics ins). Memory is RSS only; the Pin tool counts
+// instructions, never allocations.
 //
 // Usage:
 //
