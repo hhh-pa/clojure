@@ -451,12 +451,7 @@ impl<'ctx> Lowerer<'ctx> {
         };
         let mut counts: HashMap<(String, String), usize> = HashMap::new();
         for u in units {
-            let defined = match &u.expr {
-                Expr::Def(d) => Some(&d.sym),
-                Expr::DefMacro(d) => Some(&d.sym),
-                _ => None,
-            };
-            if let Some(sym) = defined {
+            if let Some(sym) = defined_sym(&u.expr) {
                 *counts.entry(key(sym)).or_default() += 1;
             }
             if let Expr::Declare { syms, .. } = &u.expr {
@@ -469,13 +464,7 @@ impl<'ctx> Lowerer<'ctx> {
             if self.dead.contains(&ui) {
                 continue;
             }
-            let Expr::Def(d) = &u.expr else {
-                continue;
-            };
-            let (sym, Some(init)) = (&d.sym, d.init.as_ref()) else {
-                continue;
-            };
-            let Expr::Fn(fun) = init.as_ref() else {
+            let Some((sym, fun)) = def_fn(&u.expr) else {
                 continue;
             };
             if counts.get(&key(sym)) != Some(&1) {
@@ -11882,6 +11871,27 @@ fn arity_free(arity: &Arity, base: usize, out: &mut BTreeSet<usize>) {
 /// at its place in program order), it is not `^:dynamic`, and the
 /// program never `set!`s it or takes it as a var object (`#'v`) outside
 /// the inert units `defn` itself emits.
+/// The var a top-level `def` or `defmacro` names (each counts toward
+/// the var's definitions).
+fn defined_sym(e: &Expr) -> Option<&Symbol> {
+    match e {
+        Expr::Def(d) => Some(&d.sym),
+        Expr::DefMacro(d) => Some(&d.sym),
+        _ => None,
+    }
+}
+
+/// A top-level `(def name (fn …))`: the var and its fn.
+fn def_fn(e: &Expr) -> Option<(&Symbol, &FunExpr)> {
+    let Expr::Def(d) = e else {
+        return None;
+    };
+    match d.init.as_deref()? {
+        Expr::Fn(fun) => Some((&d.sym, fun)),
+        _ => None,
+    }
+}
+
 fn stable_vars(units: &[TopUnit]) -> HashMap<(String, String), (usize, StableKind)> {
     debug_assert!(!units.iter().any(|u| mentions_rebinding(&u.expr)));
     let key = |sym: &Symbol| {
