@@ -422,11 +422,7 @@ fn walk_scoped(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usize) -> 
         xs.iter_mut().for_each(|x| walk_scoped(x, vis, f));
     };
     match e {
-        Expr::Def(d) if d.init.is_some() => {
-            if let Some(x) = d.init.as_mut() {
-                walk_scoped(x, vis, f);
-            }
-        }
+        Expr::Def(d) => d.init.iter_mut().for_each(|x| walk_scoped(x, vis, f)),
         Expr::Throw(x) => walk_scoped(x, vis, f),
         Expr::Do(xs) | Expr::VecLit(xs, _) | Expr::SetLit(xs, _) | Expr::Recur(xs) => all(xs, f),
         Expr::MapLit(pairs, _) => {
@@ -3092,7 +3088,7 @@ mod tests {
         let mut eval = boot();
         let mut e = analyze(
             &mut eval,
-            "(fn* [x] (do (def wq :a) (let [y :b] (loop [z :c] (if :d [:e] ((fn* [] :f) (str :g))))) (try :h (catch Exception e :i) (finally :j))))",
+            "(fn* [x] (do (def wq :a) (let [y :b] (loop [z :c] (if :d [:e] ((fn* [] :f) (str :g))))) (bound-fn [] :k) (try :h (catch Exception e :i) (finally :j))))",
         )
         .expect("analyzed");
         let mut seen = Vec::new();
@@ -3103,7 +3099,10 @@ mod tests {
             false
         });
         seen.sort();
-        assert_eq!(seen, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]);
+        assert_eq!(
+            seen,
+            ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
+        );
         let mut e = analyze(
             &mut eval,
             "(fn* [x] (do (def ^{:m (str x :k)} wq2 :l) (lazy-seq [:n]) (binding [*out* :o] :p) (locking :q :r) (assert :s :t) (assert :u) (time :v) (throw :w)))",

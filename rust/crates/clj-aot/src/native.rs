@@ -12097,19 +12097,14 @@ fn is_dead_def<V>(
     reads: &HashSet<(String, String)>,
     longs: &HashSet<(String, String)>,
 ) -> bool {
-    let Expr::Def(d) = e else {
-        return false;
-    };
-    let Some(init) = d.init.as_deref() else {
-        return false;
-    };
-    stable.contains_key(&var_key(&d.sym))
+    matches!(e, Expr::Def(d)
+    if stable.contains_key(&var_key(&d.sym))
         && !reads.contains(&var_key(&d.sym))
-        && is_pure_total(init, longs)
+        && d.init.as_deref().is_some_and(|init| is_pure_total(init, longs))
         && d.meta.as_deref().is_none_or(|ps| {
             ps.iter()
                 .all(|(k, v)| is_pure_total(k, longs) && is_pure_total(v, longs))
-        })
+        }))
 }
 
 /// Report every var `e` reads, binds, sets, declares or takes as an
