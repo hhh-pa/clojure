@@ -187,11 +187,22 @@ fn default_class_map() -> Arc<HashMap<String, String>> {
     Arc::clone(&MAP)
 }
 
+/// The reader's class map: the explicit imports, then the visible
+/// defaults they do not shadow (the mappings of [`Imports::iter`]). A
+/// default maps to its own binary name, which
+/// `classemu::default_import_names` gives without building its class.
 fn class_map_of(imports: &Imports) -> HashMap<String, String> {
-    imports
+    let explicit = imports
+        .added
         .iter()
-        .map(|(simple, class)| (simple.to_owned(), class.name().to_owned()))
-        .collect()
+        .map(|(simple, class)| (simple.to_owned(), class.name().to_owned()));
+    let defaults = crate::classemu::default_import_names()
+        .enumerate()
+        .filter(|&(slot, _)| imports.dropped & (1 << slot) == 0)
+        .map(|(_, pair)| pair)
+        .filter(|(simple, _)| !imports.added.contains_key(*simple))
+        .map(|(simple, fqn)| (simple.to_owned(), fqn.to_owned()));
+    explicit.chain(defaults).collect()
 }
 
 impl Namespace {
