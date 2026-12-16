@@ -451,7 +451,12 @@ impl<'ctx> Lowerer<'ctx> {
         };
         let mut counts: HashMap<(String, String), usize> = HashMap::new();
         for u in units {
-            if let Expr::Def { sym, .. } | Expr::DefMacro { sym, .. } = &u.expr {
+            let defined = match &u.expr {
+                Expr::Def(d) => Some(&d.sym),
+                Expr::DefMacro(d) => Some(&d.sym),
+                _ => None,
+            };
+            if let Some(sym) = defined {
                 *counts.entry(key(sym)).or_default() += 1;
             }
             if let Expr::Declare { syms, .. } = &u.expr {
@@ -464,12 +469,10 @@ impl<'ctx> Lowerer<'ctx> {
             if self.dead.contains(&ui) {
                 continue;
             }
-            let Expr::Def {
-                sym,
-                init: Some(init),
-                ..
-            } = &u.expr
-            else {
+            let Expr::Def(d) = &u.expr else {
+                continue;
+            };
+            let (sym, Some(init)) = (&d.sym, d.init.as_ref()) else {
                 continue;
             };
             let Expr::Fn(fun) = init.as_ref() else {
@@ -2123,19 +2126,13 @@ impl<'ctx> Lowerer<'ctx> {
                 self.make_closure(f, fun, base, dest)
             }
             Expr::LetFn { fns, body } => self.lower_letfn(f, fns, body, dest),
-            Expr::Def {
-                sym,
-                doc,
-                init,
-                meta,
-                span,
-            } => self.lower_def(
+            Expr::Def(d) => self.lower_def(
                 f,
-                sym,
-                doc.as_deref(),
-                init.as_deref(),
-                meta.as_deref(),
-                *span,
+                &d.sym,
+                d.doc.as_deref(),
+                d.init.as_deref(),
+                d.meta.as_deref(),
+                d.span,
                 dest,
             ),
             Expr::Throw(e) => self.lower_throw(f, e, dest),
@@ -2149,21 +2146,11 @@ impl<'ctx> Lowerer<'ctx> {
                 );
                 Ok(())
             }
-            Expr::Try {
-                body,
-                catches,
-                finally_body,
-            } => self.lower_try(f, body, catches, finally_body, dest),
+            Expr::Try(t) => self.lower_try(f, &t.body, &t.catches, &t.finally_body, dest),
             Expr::Set { var, val } => self.lower_set(f, var, val, dest),
-            Expr::CaseStar {
-                expr,
-                shift,
-                mask,
-                default,
-                cases,
-                skip,
-                test,
-            } => self.lower_case(f, expr, *shift, *mask, default, cases, skip, *test, dest),
+            Expr::CaseStar(c) => self.lower_case(
+                f, &c.expr, c.shift, c.mask, &c.default, &c.cases, &c.skip, c.test, dest,
+            ),
             other => self.lower_scope_form(f, other, dest),
         }
     }
@@ -2214,12 +2201,14 @@ impl<'ctx> Lowerer<'ctx> {
         match expr {
             Expr::Binding { pairs, body } => self.lower_binding(f, pairs, body, dest),
             Expr::Declare { syms, span } => self.lower_declare(syms, *span, dest),
-            Expr::Ns {
-                name,
-                doc,
-                attr,
-                clauses,
-            } => self.lower_ns(f, name, doc.as_deref(), attr.as_ref(), clauses, dest),
+            Expr::Ns(n) => self.lower_ns(
+                f,
+                &n.name,
+                n.doc.as_deref(),
+                n.attr.as_ref(),
+                &n.clauses,
+                dest,
+            ),
             Expr::WithRedefs { pairs, body } => self.lower_with_redefs(f, pairs, body, dest),
             Expr::WithBindings { map, body } => self.lower_with_bindings(f, map, body, dest),
             Expr::Time { expr } => {
@@ -2425,22 +2414,15 @@ impl<'ctx> Lowerer<'ctx> {
         match expr {
             Expr::LazySeqStar { body } => self.wrap_body(f, 0, "clojure.core/fn", body, dest),
             Expr::DelayStar { display, body } => self.wrap_body(f, 1, display, body, dest),
-            Expr::BoundFn { name, fun } => self.lower_bound_fn(f, name.as_deref(), fun, dest),
-            Expr::DefMacro {
-                sym,
-                doc,
-                attr,
-                arglists,
-                fun,
-                span,
-            } => self.lower_defmacro(
+            Expr::BoundFn(b) => self.lower_bound_fn(f, b.name.as_deref(), &b.fun, dest),
+            Expr::DefMacro(d) => self.lower_defmacro(
                 f,
-                sym,
-                doc.as_deref(),
-                attr.as_ref(),
-                arglists,
-                fun,
-                *span,
+                &d.sym,
+                d.doc.as_deref(),
+                d.attr.as_ref(),
+                &d.arglists,
+                &d.fun,
+                d.span,
                 dest,
             ),
             Expr::Assert {
@@ -11642,12 +11624,9 @@ fn walk_moves(
             later.insert(*i);
         }
         Expr::If { test, then, els } => walk_if_moves(test, then, els, slots, min_slot, later, out),
-        Expr::CaseStar {
-            expr,
-            default,
-            cases,
-            ..
-        } => walk_case_moves(expr, default, cases, slots, min_slot, later, out),
+        Expr::CaseStar(c) => {
+            walk_case_moves(&c.expr, &c.default, &c.cases, slots, min_slot, later, out)
+        }
         Expr::Let { bindings, body } => walk_let_moves(bindings, body, slots, min_slot, later, out),
         Expr::Loop { bindings, body } => {
             walk_loop_moves(bindings, body, slots, min_slot, later, out);
@@ -11841,11 +11820,11 @@ fn walk_extent_moves(
     let depth = slots.len();
     match e {
         Expr::Fn(_)
-        | Expr::BoundFn { .. }
-        | Expr::DefMacro { .. }
+        | Expr::BoundFn(_)
+        | Expr::DefMacro(_)
         | Expr::LazySeqStar { .. }
         | Expr::DelayStar { .. }
-        | Expr::Try { .. }
+        | Expr::Try(_)
         | Expr::Sync { .. }
         | Expr::Io { .. }
         | Expr::Time { .. }
@@ -11927,17 +11906,16 @@ fn stable_vars(units: &[TopUnit]) -> HashMap<(String, String), (usize, StableKin
         .iter()
         .enumerate()
         .filter_map(|(i, u)| match &u.expr {
-            Expr::Def {
-                sym,
-                init: Some(init),
-                meta,
-                ..
-            } if !is_dynamic_def(sym, meta.as_deref())
-                && defs.get(&key(sym)) == Some(&1)
-                && !tainted.contains(&key(sym)) =>
-            {
-                Some((key(sym), (i, stable_kind(init))))
-            }
+            Expr::Def(d) => match d.init.as_deref() {
+                Some(init)
+                    if !is_dynamic_def(&d.sym, d.meta.as_deref())
+                        && defs.get(&key(&d.sym)) == Some(&1)
+                        && !tainted.contains(&key(&d.sym)) =>
+                {
+                    Some((key(&d.sym), (i, stable_kind(init))))
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect()
@@ -12048,11 +12026,7 @@ fn drops_unit(e: &Expr, var_meta: bool) -> bool {
 
 fn record_unit_var_reads(u: &TopUnit, reads: &mut HashSet<(String, String)>) {
     let own = match &u.expr {
-        Expr::Def {
-            sym,
-            init: Some(init),
-            ..
-        } if matches!(init.as_ref(), Expr::Fn(_)) => Some(var_key(sym)),
+        Expr::Def(d) if matches!(d.init.as_deref(), Some(Expr::Fn(_))) => Some(var_key(&d.sym)),
         _ => None,
     };
     visit_var_reads(&u.expr, &mut |sym| {
@@ -12113,13 +12087,19 @@ fn is_dead_def<V>(
     reads: &HashSet<(String, String)>,
     longs: &HashSet<(String, String)>,
 ) -> bool {
-    matches!(e, Expr::Def { sym, init: Some(init), meta, .. }
-    if stable.contains_key(&var_key(sym))
-        && !reads.contains(&var_key(sym))
+    let Expr::Def(d) = e else {
+        return false;
+    };
+    let Some(init) = d.init.as_deref() else {
+        return false;
+    };
+    stable.contains_key(&var_key(&d.sym))
+        && !reads.contains(&var_key(&d.sym))
         && is_pure_total(init, longs)
-        && meta.as_deref().is_none_or(|ps| {
-            ps.iter().all(|(k, v)| is_pure_total(k, longs) && is_pure_total(v, longs))
-        }))
+        && d.meta.as_deref().is_none_or(|ps| {
+            ps.iter()
+                .all(|(k, v)| is_pure_total(k, longs) && is_pure_total(v, longs))
+        })
 }
 
 /// Report every var `e` reads, binds, sets, declares or takes as an
@@ -12173,14 +12153,11 @@ fn finds_vars_by_name(e: &Expr) -> bool {
 fn long_vars(units: &[TopUnit]) -> HashSet<(String, String)> {
     let mut longs = HashSet::new();
     for u in units {
-        if let Expr::Def {
-            sym,
-            init: Some(init),
-            ..
-        } = &u.expr
+        if let Expr::Def(d) = &u.expr
+            && let Some(init) = d.init.as_deref()
             && is_long_expr(init, &longs)
         {
-            longs.insert(var_key(sym));
+            longs.insert(var_key(&d.sym));
         }
     }
     longs
@@ -12420,9 +12397,7 @@ fn is_long_expr(e: &Expr, longs: &HashSet<(String, String)>) -> bool {
 /// unit), recursively.
 fn visit_var_uses(e: &Expr, inert: bool, report: &mut dyn FnMut(&Symbol, bool)) {
     match e {
-        Expr::Def {
-            sym, init: Some(_), ..
-        } => report(sym, true),
+        Expr::Def(d) if d.init.is_some() => report(&d.sym, true),
         Expr::Set { var, .. } => report(&var.sym, false),
         Expr::VarRef(v) if !inert => report(&v.sym, false),
         _ => {}
@@ -12486,9 +12461,9 @@ fn mentions_rebinding(e: &Expr) -> bool {
         Expr::DirectNative(c) => core_rebind(&c.var),
         // Redefining a `clojure.string` var only conflicts with a Lite
         // native that serves it (a spliced definition has none, #271).
-        Expr::Def { sym, .. } => match sym.namespace() {
+        Expr::Def(d) => match d.sym.namespace() {
             Some("clojure.core") => true,
-            Some("clojure.string") => clj_eval::aot_boot::is_lite_string_var(sym.name()),
+            Some("clojure.string") => clj_eval::aot_boot::is_lite_string_var(d.sym.name()),
             _ => false,
         },
         _ => false,
@@ -12628,7 +12603,7 @@ fn holds_var_object(e: &Expr) -> bool {
 fn defines_name(forms: &[Expr], name: &str) -> bool {
     forms
         .iter()
-        .any(|f| matches!(f, Expr::Def { sym, .. } if sym.name() == name))
+        .any(|f| matches!(f, Expr::Def(d) if d.sym.name() == name))
 }
 
 fn collect_var_refs(e: &Expr, out: &mut Vec<(String, String)>) {
@@ -12757,8 +12732,8 @@ fn without_inert_def_meta(
 
 fn collect_lite_defs(e: &Expr, defined: &mut BTreeSet<(String, String)>) {
     match e {
-        Expr::Def { sym, .. } => {
-            defined.insert(sym_key(sym));
+        Expr::Def(d) => {
+            defined.insert(sym_key(&d.sym));
         }
         Expr::Declare { syms, .. } => {
             for sym in syms {
@@ -12843,8 +12818,8 @@ fn expr_lite_ok(e: &Expr, scope: &LiteScope<'_>) -> bool {
         return true;
     }
     let here = match e {
-        Expr::DefMacro { .. } => false,
-        Expr::Ns { clauses, .. } => clauses.iter().all(|c| ns_clause_lite_ok(c, scope.libs)),
+        Expr::DefMacro(_) => false,
+        Expr::Ns(n) => n.clauses.iter().all(|c| ns_clause_lite_ok(c, scope.libs)),
         Expr::Global(v) | Expr::VarRef(v) | Expr::Set { var: v, .. } => {
             var_lite_ok(&v.sym, &scope.defined)
         }

@@ -46,6 +46,7 @@ use crate::error::NativeError;
 use crate::eval::Evaluator;
 use crate::expr::Pattern;
 use crate::expr::{Arity, Expr, FunExpr};
+use crate::expr::{CaseStarNode, DefNode, TryNode};
 use crate::vm::{
     BwAccCtx, BwXisCtx, KdArmRt, KernBody, MemoRecTable, NqBase, PtCtx, QueenKey, QueenOp,
     RedNames, TsDrain, argmin_shape, bfs_shape, bw_accumulate_run, bw_accumulate_shape,
@@ -142,19 +143,17 @@ type ProgramFns = HashMap<u64, Arc<[Arity]>>;
 fn program_fns(eval: &mut Evaluator, front: &FrontEnd) -> (HashMap<u64, usize>, ProgramFns) {
     let mut defs: HashMap<u64, usize> = HashMap::new();
     for u in &front.units {
-        if let Expr::Def { sym, .. } = &u.expr {
-            let id = eval.registry.intern(sym);
+        if let Expr::Def(d) = &u.expr {
+            let id = eval.registry.intern(&d.sym);
             *defs.entry(id).or_default() += 1;
         }
     }
     let mut fns: ProgramFns = HashMap::new();
     for u in &front.units[front.lib_units..] {
-        let Expr::Def {
-            sym,
-            init: Some(init),
-            ..
-        } = &u.expr
-        else {
+        let Expr::Def(d) = &u.expr else {
+            continue;
+        };
+        let (sym, Some(init)) = (&d.sym, d.init.as_ref()) else {
             continue;
         };
         let id = eval.registry.intern(sym);
@@ -175,12 +174,10 @@ fn rewrite_defs(
 ) -> usize {
     let mut n = 0;
     for u in &mut front.units[front.lib_units..] {
-        let Expr::Def {
-            sym,
-            init: Some(init),
-            ..
-        } = &mut u.expr
-        else {
+        let Expr::Def(d) = &mut u.expr else {
+            continue;
+        };
+        let (sym, Some(init)) = (&d.sym, d.init.as_mut()) else {
             continue;
         };
         let id = eval.registry.intern(sym);
@@ -246,7 +243,8 @@ fn walk_mut(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
         xs.iter_mut().for_each(|x| walk_mut(x, f));
     };
     match e {
-        Expr::Def { init, meta, .. } => {
+        Expr::Def(node) => {
+            let DefNode { init, meta, .. } = &mut **node;
             if let Some(x) = init {
                 walk_mut(x, f);
             }
@@ -299,12 +297,15 @@ fn walk_mut_forms(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
             fns.iter_mut().for_each(|(_, fun)| walk_fun(fun, f));
             all(body, f);
         }
-        Expr::Fn(fun) | Expr::BoundFn { fun, .. } | Expr::DefMacro { fun, .. } => walk_fun(fun, f),
-        Expr::Try {
-            body,
-            catches,
-            finally_body,
-        } => {
+        Expr::Fn(fun) => walk_fun(fun, f),
+        Expr::BoundFn(node) => walk_fun(&mut node.fun, f),
+        Expr::DefMacro(node) => walk_fun(&mut node.fun, f),
+        Expr::Try(node) => {
+            let TryNode {
+                body,
+                catches,
+                finally_body,
+            } = &mut **node;
             all(body, f);
             for c in catches {
                 all(&mut c.body, f);
@@ -337,12 +338,13 @@ fn walk_mut_rest(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> bool) {
                 walk_mut(m, f);
             }
         }
-        Expr::CaseStar {
-            expr,
-            default,
-            cases,
-            ..
-        } => {
+        Expr::CaseStar(node) => {
+            let CaseStarNode {
+                expr,
+                default,
+                cases,
+                ..
+            } = &mut **node;
             walk_mut(expr, f);
             walk_mut(default, f);
             for (_, test, then) in cases {
@@ -420,7 +422,12 @@ fn walk_scoped(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usize) -> 
         xs.iter_mut().for_each(|x| walk_scoped(x, vis, f));
     };
     match e {
-        Expr::Def { init: Some(x), .. } | Expr::Throw(x) => walk_scoped(x, vis, f),
+        Expr::Def(d) if d.init.is_some() => {
+            if let Some(x) = d.init.as_mut() {
+                walk_scoped(x, vis, f);
+            }
+        }
+        Expr::Throw(x) => walk_scoped(x, vis, f),
         Expr::Do(xs) | Expr::VecLit(xs, _) | Expr::SetLit(xs, _) | Expr::Recur(xs) => all(xs, f),
         Expr::MapLit(pairs, _) => {
             for (k, v) in pairs {
@@ -471,9 +478,10 @@ fn walk_scoped_forms(e: &mut Expr, vis: usize, f: &mut dyn FnMut(&mut Expr, usiz
             }
             fun.arities = arities.into();
         }
-        Expr::Try {
-            body, finally_body, ..
-        } => {
+        Expr::Try(node) => {
+            let TryNode {
+                body, finally_body, ..
+            } = &mut **node;
             body.iter_mut()
                 .chain(finally_body.iter_mut())
                 .for_each(|x| walk_scoped(x, vis, f));

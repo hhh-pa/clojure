@@ -30,6 +30,7 @@ use crate::expr::{
     Analyzer, CaseTest, Catch, DirectCall, DirectSite, Expr, InlineCall, MapPattern, NsClause,
     Pattern, pattern_names,
 };
+use crate::expr::{BoundFnNode, CaseStarNode, DefMacroNode, DefNode, NsNode, TryNode};
 use crate::ext::{
     Closure, DisplayName, FastArith, NativeFn, NativeTarget, NsHandle, OwnedTarget, as_closure,
     as_native,
@@ -1703,20 +1704,23 @@ impl Evaluator {
             Expr::SetLit(elems, meta) => self.eval_set_lit(elems, meta.clone(), env),
             Expr::Fn(fun) => Ok(Value::Extension(Arc::new(self.make_closure(fun, env)))),
             Expr::LetFn { fns, body } => self.eval_letfn(fns, body, env),
-            Expr::Def {
-                sym,
-                doc,
-                init,
-                meta,
-                span,
-            } => self.eval_def(
-                sym,
-                doc.clone(),
-                init.as_deref(),
-                meta.as_deref(),
-                *span,
-                env,
-            ),
+            Expr::Def(node) => {
+                let DefNode {
+                    sym,
+                    doc,
+                    init,
+                    meta,
+                    span,
+                } = &**node;
+                self.eval_def(
+                    sym,
+                    doc.clone(),
+                    init.as_deref(),
+                    meta.as_deref(),
+                    *span,
+                    env,
+                )
+            }
             Expr::Set { var, val } => self.eval_set(var, val, env),
             Expr::Throw(inner) => self.eval_throw(inner, env),
             Expr::NewThrowable { class, message } => Ok(Value::Throwable(Arc::new(Throwable {
@@ -1726,11 +1730,14 @@ impl Evaluator {
                 data: None,
                 cause: None,
             }))),
-            Expr::Try {
-                body,
-                catches,
-                finally_body,
-            } => self.eval_try(body, catches, finally_body, env),
+            Expr::Try(node) => {
+                let TryNode {
+                    body,
+                    catches,
+                    finally_body,
+                } = &**node;
+                self.eval_try(body, catches, finally_body, env)
+            }
             other => self.eval_scope_form(other, env),
         }
     }
@@ -1742,15 +1749,19 @@ impl Evaluator {
             Expr::Binding { pairs, body } => self.eval_binding(pairs, body, env),
             Expr::WithRedefs { pairs, body } => self.eval_with_redefs(pairs, body, env),
             Expr::WithBindings { map, body } => self.eval_with_bindings(map, body, env),
-            Expr::BoundFn { name, fun } => self.eval_bound_fn(name.as_deref(), fun, env),
-            Expr::DefMacro {
-                sym,
-                doc,
-                attr,
-                arglists,
-                fun,
-                span,
-            } => {
+            Expr::BoundFn(node) => {
+                let BoundFnNode { name, fun } = &**node;
+                self.eval_bound_fn(name.as_deref(), fun, env)
+            }
+            Expr::DefMacro(node) => {
+                let DefMacroNode {
+                    sym,
+                    doc,
+                    attr,
+                    arglists,
+                    fun,
+                    span,
+                } = &**node;
                 let parts = DefMacroParts {
                     sym,
                     doc: doc.as_deref(),
@@ -1762,12 +1773,15 @@ impl Evaluator {
                 self.eval_defmacro(&parts, env)
             }
             Expr::Declare { syms, span } => self.eval_declare(syms, *span, env),
-            Expr::Ns {
-                name,
-                doc,
-                attr,
-                clauses,
-            } => self.eval_ns_hook(name, doc.as_deref(), attr.as_ref(), clauses),
+            Expr::Ns(node) => {
+                let NsNode {
+                    name,
+                    doc,
+                    attr,
+                    clauses,
+                } = &**node;
+                self.eval_ns_hook(name, doc.as_deref(), attr.as_ref(), clauses)
+            }
             Expr::Assert {
                 test,
                 message,
@@ -1808,15 +1822,18 @@ impl Evaluator {
             Expr::Sync { body } | Expr::Io { body } => {
                 crate::stm::eval_sync_or_io(self, expr, body, env)
             }
-            Expr::CaseStar {
-                expr,
-                shift,
-                mask,
-                default,
-                cases,
-                skip,
-                test,
-            } => self.eval_case_star(expr, *shift, *mask, default, cases, skip, *test, env),
+            Expr::CaseStar(node) => {
+                let CaseStarNode {
+                    expr,
+                    shift,
+                    mask,
+                    default,
+                    cases,
+                    skip,
+                    test,
+                } = &**node;
+                self.eval_case_star(expr, *shift, *mask, default, cases, skip, *test, env)
+            }
             _ => unreachable!("eval_tail_form partition"),
         }
     }

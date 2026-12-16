@@ -3757,9 +3757,7 @@ mod tests {
         let front = front_end(&mut ev, &src, "t.clj").expect("plan");
         let callees = HashMap::new();
         let body = front.units.iter().find_map(|u| match &u.expr {
-            Expr::Def {
-                init: Some(init), ..
-            } => match init.as_ref() {
+            Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
                 Expr::Fn(fun) => match &fun.arities[0].body[0] {
                     Expr::Loop { body, .. } => Some(body.clone()),
                     _ => None,
@@ -3862,12 +3860,10 @@ mod tests {
         let mut callees = HashMap::new();
         let mut ast = None;
         for u in &front.units {
-            if let Expr::Def {
-                sym,
-                init: Some(init),
-                ..
-            } = &u.expr
-            {
+            if let Some((sym, init)) = match &u.expr {
+                Expr::Def(d) => d.init.as_ref().map(|init| (&d.sym, init)),
+                _ => None,
+            } {
                 if let Expr::Fn(fun) = init.as_ref() {
                     let ns = sym.namespace().unwrap_or("user").to_owned();
                     callees.insert((ns, sym.name().to_owned()), Arc::clone(&fun.arities));
@@ -4060,9 +4056,7 @@ mod tests {
             .units
             .iter()
             .find_map(|unit| match &unit.expr {
-                Expr::Def {
-                    init: Some(init), ..
-                } => match init.as_ref() {
+                Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
                     Expr::Fn(fun) => match &fun.arities[0].body[0] {
                         Expr::Loop { body, .. } => Some(body),
                         _ => None,
@@ -4333,9 +4327,7 @@ mod tests {
             let front = front_end(ev, src, "p.clj").expect("front");
             let callees = HashMap::new();
             let body = front.units.iter().find_map(|u| match &u.expr {
-                Expr::Def {
-                    init: Some(init), ..
-                } => match init.as_ref() {
+                Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
                     Expr::Fn(fun) => match &fun.arities[0].body[0] {
                         Expr::Loop { body, .. } => Some(body.clone()),
                         _ => None,

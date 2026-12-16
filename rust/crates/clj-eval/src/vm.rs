@@ -42,6 +42,7 @@ use crate::expr::{
     Arity, CaseTest, Catch, DirectCall, Expr, FunExpr, InlineCall, Pattern, VecPattern,
     pattern_count,
 };
+use crate::expr::{CaseStarNode, DefNode, TryNode};
 use crate::ext::{Closure, FastArith};
 use clj_reader::Span;
 
@@ -6389,7 +6390,8 @@ fn retail(e: &mut Expr, n: usize, hits: &mut usize) {
                 retail(last, n, hits);
             }
         }
-        Expr::CaseStar { default, cases, .. } => {
+        Expr::CaseStar(node) => {
+            let CaseStarNode { default, cases, .. } = &mut **node;
             retail(default, n, hits);
             for (_, _, then) in cases.iter_mut() {
                 retail(then, n, hits);
@@ -8731,11 +8733,14 @@ impl Compiler {
             Expr::LetFn { fns, body } => self.compile_letfn(fns, body),
             Expr::LazySeqStar { body } => self.compile_lazy_seq(body),
             Expr::DelayStar { display, body } => self.compile_delay(display, body),
-            Expr::Try {
-                body,
-                catches,
-                finally_body,
-            } => self.compile_try(body, catches, finally_body),
+            Expr::Try(node) => {
+                let TryNode {
+                    body,
+                    catches,
+                    finally_body,
+                } = &**node;
+                self.compile_try(body, catches, finally_body)
+            }
             _ => self.compile_data_form(expr),
         }
     }
@@ -8754,22 +8759,26 @@ impl Compiler {
                     Err(ev.throw_value(v))
                 })
             }
-            Expr::Def {
-                sym,
-                doc,
-                init,
-                meta,
-                span,
-            } => self.compile_def(sym, doc.clone(), init.as_deref(), meta.as_deref(), *span),
-            Expr::CaseStar {
-                expr,
-                shift,
-                mask,
-                default,
-                cases,
-                skip,
-                test,
-            } => {
+            Expr::Def(node) => {
+                let DefNode {
+                    sym,
+                    doc,
+                    init,
+                    meta,
+                    span,
+                } = &**node;
+                self.compile_def(sym, doc.clone(), init.as_deref(), meta.as_deref(), *span)
+            }
+            Expr::CaseStar(node) => {
+                let CaseStarNode {
+                    expr,
+                    shift,
+                    mask,
+                    default,
+                    cases,
+                    skip,
+                    test,
+                } = &**node;
                 let shape = CaseShape {
                     shift: *shift,
                     mask: *mask,
@@ -17593,26 +17602,29 @@ fn mapv_inl_ctx(e: &Expr, nested: bool) -> Option<(bool, bool)> {
             mapv_inlineable(body, nested),
         )),
         Expr::Sync { body } | Expr::Io { body } => Some(mapv_inlineable(body, nested)),
-        Expr::CaseStar {
-            expr,
-            default,
-            cases,
-            ..
-        } => Some(both(
-            mapv_inlineable_one(expr, nested),
-            both(
-                mapv_inlineable_one(default, nested),
-                cases
-                    .iter()
-                    .map(|(_, test, then)| {
-                        both(
-                            mapv_inlineable_one(test, nested),
-                            mapv_inlineable_one(then, nested),
-                        )
-                    })
-                    .fold(ok(), both),
-            ),
-        )),
+        Expr::CaseStar(node) => {
+            let CaseStarNode {
+                expr,
+                default,
+                cases,
+                ..
+            } = &**node;
+            Some(both(
+                mapv_inlineable_one(expr, nested),
+                both(
+                    mapv_inlineable_one(default, nested),
+                    cases
+                        .iter()
+                        .map(|(_, test, then)| {
+                            both(
+                                mapv_inlineable_one(test, nested),
+                                mapv_inlineable_one(then, nested),
+                            )
+                        })
+                        .fold(ok(), both),
+                ),
+            ))
+        }
         _ => None,
     }
 }

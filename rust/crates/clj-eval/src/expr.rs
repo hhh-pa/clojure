@@ -143,16 +143,7 @@ pub enum Expr {
     /// A local slot index.
     Local(usize),
     /// `(def sym doc? init?)` (created in the ns at analyze time).
-    Def {
-        sym: Symbol,
-        doc: Option<String>,
-        init: Option<Box<Expr>>,
-        /// The name's metadata pairs when they hold forms to evaluate
-        /// (`^{:arglists '([x])}`, `^String` — the JVM's `DefExpr`
-        /// evaluates the map; constant maps stay on `sym`).
-        meta: Option<Vec<(Expr, Expr)>>,
-        span: Span,
-    },
+    Def(Box<DefNode>),
     If {
         test: Box<Expr>,
         then: Box<Expr>,
@@ -186,11 +177,7 @@ pub enum Expr {
         class: clj_value::ThrowClass,
         message: String,
     },
-    Try {
-        body: Vec<Expr>,
-        catches: Vec<Catch>,
-        finally_body: Vec<Expr>,
-    },
+    Try(Box<TryNode>),
     /// `(set! global init)` (locals rejected at analyze time;
     /// the captured `Var`).
     Set {
@@ -216,21 +203,11 @@ pub enum Expr {
     },
     /// `(bound-fn name? argv body…)` (S5B: like `fn`, snapshots
     /// the thread bindings at creation).
-    BoundFn {
-        name: Option<String>,
-        fun: FunExpr,
-    },
+    BoundFn(Box<BoundFnNode>),
     /// `(defmacro name doc? attr? fdecl)` (S5C: like `def` of a
     /// `fn` with `&form`/`&env` prepended, plus `:macro` and
     /// `:arglists` meta).
-    DefMacro {
-        sym: Symbol,
-        doc: Option<String>,
-        attr: Option<Map>,
-        arglists: Vec<Value>,
-        fun: FunExpr,
-        span: Span,
-    },
+    DefMacro(Box<DefMacroNode>),
     /// `(declare name…)` (S5C: per-name `def`-with-no-init plus
     /// `:declared`, returning the last var).
     Declare {
@@ -239,12 +216,7 @@ pub enum Expr {
     },
     /// `(ns name doc? attr? clause…)` (S5C: `in-ns`, `resetMeta`,
     /// `refer-clojure`, `:require`/`:use` clauses, mark loaded).
-    Ns {
-        name: String,
-        doc: Option<String>,
-        attr: Option<Map>,
-        clauses: Vec<NsClause>,
-    },
+    Ns(Box<NsNode>),
     /// `(assert x)` / `(assert x message)` (S5D analyzer builtin):
     /// `*assert*` was truthy at analysis (else analysis emits
     /// `Literal(Nil)` without touching `test`). `form` is the
@@ -313,15 +285,7 @@ pub enum Expr {
     /// analyzed expr, evaluated on a hash hit like the JVM
     /// `test.emit`); `skip` holds case ints whose `then` is already
     /// a collision-`condp` (no post-check).
-    CaseStar {
-        expr: Box<Expr>,
-        shift: i32,
-        mask: i32,
-        default: Box<Expr>,
-        cases: Vec<(i32, Expr, Expr)>,
-        skip: Vec<i32>,
-        test: CaseTest,
-    },
+    CaseStar(Box<CaseStarNode>),
     Invoke {
         head: Box<Expr>,
         args: Vec<Expr>,
@@ -350,6 +314,67 @@ pub enum Expr {
     /// AOT planning analyzes with inlining off and keeps its own
     /// static inliner. Boxed so the `Expr` footprint stays flat.
     InlineCall(Box<InlineCall>),
+}
+
+/// The payload of [`Expr::Def`] (boxed, so the variant does not set
+/// the size of every `Expr`).
+#[derive(Clone, Debug)]
+pub struct DefNode {
+    pub sym: Symbol,
+    pub doc: Option<String>,
+    pub init: Option<Box<Expr>>,
+    /// The name's metadata pairs when they hold forms to evaluate
+    /// (`^{:arglists '([x])}`, `^String` — the JVM's `DefExpr`
+    /// evaluates the map; constant maps stay on `sym`).
+    pub meta: Option<Vec<(Expr, Expr)>>,
+    pub span: Span,
+}
+
+/// The payload of [`Expr::DefMacro`].
+#[derive(Clone, Debug)]
+pub struct DefMacroNode {
+    pub sym: Symbol,
+    pub doc: Option<String>,
+    pub attr: Option<Map>,
+    pub arglists: Vec<Value>,
+    pub fun: FunExpr,
+    pub span: Span,
+}
+
+/// The payload of [`Expr::Ns`].
+#[derive(Clone, Debug)]
+pub struct NsNode {
+    pub name: String,
+    pub doc: Option<String>,
+    pub attr: Option<Map>,
+    pub clauses: Vec<NsClause>,
+}
+
+/// The payload of [`Expr::CaseStar`].
+#[derive(Clone, Debug)]
+pub struct CaseStarNode {
+    pub expr: Box<Expr>,
+    pub shift: i32,
+    pub mask: i32,
+    pub default: Box<Expr>,
+    pub cases: Vec<(i32, Expr, Expr)>,
+    pub skip: Vec<i32>,
+    pub test: CaseTest,
+}
+
+/// The payload of [`Expr::Try`].
+#[derive(Clone, Debug)]
+pub struct TryNode {
+    pub body: Vec<Expr>,
+    pub catches: Vec<Catch>,
+    pub finally_body: Vec<Expr>,
+}
+
+/// The payload of [`Expr::BoundFn`].
+#[derive(Clone, Debug)]
+pub struct BoundFnNode {
+    pub name: Option<String>,
+    pub fun: FunExpr,
 }
 
 /// A direct-threaded native call site (see
@@ -2390,13 +2415,13 @@ impl<'a> Analyzer<'a> {
                 self.analyze(form, span, false).map(Box::new)
             })
             .transpose()?;
-        Ok(Expr::Def {
+        Ok(Expr::Def(Box::new(DefNode {
             sym: qualified,
             doc,
             init,
             meta,
             span,
-        })
+        })))
     }
 
     /// `def` arity shapes: bare, init, or docstring + init (a
@@ -2844,11 +2869,11 @@ impl<'a> Analyzer<'a> {
         }
         self.no_recur = saved_recur;
         self.recur = saved_target;
-        Ok(Expr::Try {
+        Ok(Expr::Try(Box::new(TryNode {
             body,
             catches,
             finally_body,
-        })
+        })))
     }
 
     /// One `(catch class binding body*)`. Shape errors blame the
@@ -3204,7 +3229,7 @@ impl<'a> Analyzer<'a> {
     fn parse_bound_fn(&mut self, items: &[&Value], span: Span) -> Result<Expr, CompileError> {
         let (name, raw) = self.parse_fn_front(&items[1..], span)?;
         let (fun, _) = self.build_fun(name.clone(), None, &raw, span)?;
-        Ok(Expr::BoundFn { name, fun })
+        Ok(Expr::BoundFn(Box::new(BoundFnNode { name, fun })))
     }
 
     /// `(defmacro name doc? attr? fdecl)`: the name must be an
@@ -3290,14 +3315,14 @@ impl<'a> Analyzer<'a> {
         let qualified =
             Symbol::new(Some(&cur), name_sym.name()).with_meta(name_sym.meta().cloned());
         self.eval.registry.intern_def_target(&qualified);
-        Ok(Expr::DefMacro {
+        Ok(Expr::DefMacro(Box::new(DefMacroNode {
             sym: qualified,
             doc,
             attr,
             arglists,
             fun,
             span,
-        })
+        })))
     }
 
     /// `(declare name…)`: every name must be a symbol (else the
@@ -3379,12 +3404,12 @@ impl<'a> Analyzer<'a> {
                 _ => return Err(spec()),
             }
         }
-        Ok(Expr::Ns {
+        Ok(Expr::Ns(Box::new(NsNode {
             name: name_sym.name().to_owned(),
             doc,
             attr,
             clauses,
-        })
+        })))
     }
 }
 
@@ -4374,7 +4399,7 @@ impl<'a> Analyzer<'a> {
         let expr = self.analyze(items[1], span, false)?;
         let default = self.analyze(items[4], span, tail)?;
         let cases = self.parse_case_star_cases(imap, span, tail)?;
-        Ok(Expr::CaseStar {
+        Ok(Expr::CaseStar(Box::new(CaseStarNode {
             expr: Box::new(expr),
             shift,
             mask,
@@ -4382,7 +4407,7 @@ impl<'a> Analyzer<'a> {
             cases,
             skip,
             test,
-        })
+        })))
     }
 
     /// A `case*` integer slot (`i32`-ranged `Int`, else `None`).

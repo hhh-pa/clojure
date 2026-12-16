@@ -243,7 +243,7 @@ pub(crate) fn native_module_with_helpers<'ctx>(
     // The program's own definitions (spliced library units aside, #271).
     let defns = front.units[front.lib_units..]
         .iter()
-        .filter(|u| matches!(&u.expr, clj_eval::expr::Expr::Def { init: Some(_), .. }))
+        .filter(|u| matches!(&u.expr, clj_eval::expr::Expr::Def(d) if d.init.is_some()))
         .count();
     // The build evaluator is torn down by leaking, like `run` does.
     std::mem::forget(eval);
