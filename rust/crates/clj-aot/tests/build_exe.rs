@@ -771,6 +771,27 @@ fn native_adjacent_get_in_reads_preserve_flat_and_general_fallbacks() {
 }
 
 #[test]
+fn native_adjacent_get_in_reads_follow_the_current_root() {
+    let source = "\
+(defn pair [m]
+  (let [a (get-in m [0 0]) b (get-in m [0 1])] [a b]))
+(let [m [[4.0 5.0]]]
+  (prn [(pair m)
+        (with-redefs [get-in (fn [_ path] (last path))] (pair m))
+        (pair m)]))
+";
+    let (stdout, stderr, code, report) = build_mode_and_run("get-in-pair-redefs", source, &[]);
+    assert!(
+        report.starts_with("aot: native 1/1 defns, embedded 0 top-level forms, "),
+        "{report}"
+    );
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("[[4.0 5.0] [0 1] [4.0 5.0]]\n", "", 0)
+    );
+}
+
+#[test]
 fn native_deque_members_preserve_other_receivers_and_errors() {
     let source = "\
 (defn empty-member [x] (.isEmpty x))

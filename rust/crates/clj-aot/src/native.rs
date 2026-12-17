@@ -2587,6 +2587,11 @@ impl<'ctx> Lowerer<'ctx> {
         body: &[Expr],
         bound: &mut Vec<PointerValue<'ctx>>,
     ) -> Result<Option<usize>, Unsupported> {
+        // Both fusions call bitcode helpers and bypass the core var roots.
+        // MCJIT links no helpers; rebinding needs the original calls in order.
+        if !self.use_bitcode || !self.inline_arith {
+            return Ok(None);
+        }
         if let Some(consumed) = self.lower_dot3_let_group(f, group, body, bound)? {
             return Ok(Some(consumed));
         }
@@ -12895,9 +12900,20 @@ mod tests {
         assert!(!ir.contains("@rt_n_assoc_in2_pair_eligible"), "{ir}");
     }
 
+    // Inspect calls before linking and inlining the bitcode helpers.
+    fn bitcode_ir(source: &str, path: &str) -> String {
+        let ctx = Context::create();
+        let mut eval = clj_eval::boot();
+        let front = clj_eval::aot_front::front_end(&mut eval, source, path).expect("front end");
+        std::mem::forget(eval);
+        let module = Lowerer::with_bitcode(&ctx, true)
+            .lower_program(&front, path)
+            .expect("module");
+        module.print_to_string().to_string()
+    }
+
     #[test]
     fn adjacent_get_in_bindings_use_the_paired_flat_read_abi() {
-        let ctx = Context::create();
         let source = "
             (defn pair [m row c1 c2]
               (let [a (get-in m [row c1])
@@ -12905,15 +12921,12 @@ mod tests {
                 [a b]))
             (println (pair [[4.0 5.0]] 0 0 1))
         ";
-        let (module, _) = crate::native_module_with_helpers(&ctx, source, "get-in-pair.clj", None)
-            .expect("module");
-        let ir = module.print_to_string().to_string();
+        let ir = bitcode_ir(source, "get-in-pair.clj");
         assert!(ir.contains("@rt_bc_get_in2_pair_flat"), "{ir}");
     }
 
     #[test]
     fn scalar_reduce_pairs_same_row_get_in_multiplication_reads() {
-        let ctx = Context::create();
         let source = "
             (defn dot-column [m p q]
               (reduce (fn [sum row]
@@ -12922,21 +12935,13 @@ mod tests {
                       0.0 (range (count m))))
             (println (dot-column [[1.0 2.0]] 0 1))
         ";
-        let mut eval = clj_eval::boot();
-        let front = clj_eval::aot_front::front_end(&mut eval, source, "scalar-get-in-pair.clj")
-            .expect("front end");
-        std::mem::forget(eval);
-        let module = Lowerer::with_bitcode(&ctx, true)
-            .lower_program(&front, "scalar-get-in-pair.clj")
-            .expect("module");
-        let ir = module.print_to_string().to_string();
+        let ir = bitcode_ir(source, "scalar-get-in-pair.clj");
         assert!(ir.contains("@rt_bc_scalar_nth2_dot_reduce"), "{ir}");
         assert!(ir.contains("@rt_bc_scalar_nth2_pair"), "{ir}");
     }
 
     #[test]
     fn adjacent_dot_reductions_share_one_matrix_row_traversal() {
-        let ctx = Context::create();
         let source = "
             (defn dot3 [m n p q]
               (let [pp (reduce (fn [sum row]
@@ -12954,14 +12959,7 @@ mod tests {
                 [pp qq pq]))
             (println (dot3 [[3.0 4.0] [5.0 6.0]] 2 0 1))
         ";
-        let mut eval = clj_eval::boot();
-        let front =
-            clj_eval::aot_front::front_end(&mut eval, source, "dot3.clj").expect("front end");
-        std::mem::forget(eval);
-        let module = Lowerer::with_bitcode(&ctx, true)
-            .lower_program(&front, "dot3.clj")
-            .expect("module");
-        let ir = module.print_to_string().to_string();
+        let ir = bitcode_ir(source, "dot3.clj");
         assert!(ir.contains("@rt_bc_scalar_nth2_dot3_reduce"), "{ir}");
     }
 

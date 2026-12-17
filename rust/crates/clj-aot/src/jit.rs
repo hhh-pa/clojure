@@ -337,6 +337,19 @@ mod tests {
     }
 
     #[test]
+    fn native_jit_reads_adjacent_get_in_bindings_without_bitcode() {
+        let _guard = native_jit_test_lock();
+        let code = super::run_native_str(
+            "(let [m [[4.0 5.0]] a (get-in m [0 0]) b (get-in m [0 1])]
+               (if (= [a b] [4.0 5.0]) (print \"ok\") (quot 1 0)))",
+            "get-in-pair.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn native_jit_paired_assoc_in_runs_its_refused_and_boxed_paths() {
         let _guard = native_jit_test_lock();
         // A row another value still holds refuses the owned update, so the
