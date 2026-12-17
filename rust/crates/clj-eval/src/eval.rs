@@ -158,7 +158,7 @@ pub(crate) fn split_top_do(form: &Value) -> Option<Vec<&Value>> {
 /// `Int` truncates; `Double` narrows exactly like Java (`as`
 /// saturates and maps `NaN` to 0, same as `(int)`).
 pub(crate) fn case_int_value(v: &Value) -> Option<i32> {
-    match v {
+    match clj_value::unbox_atom_value(v) {
         Value::Int(i) => Some(*i as i32),
         Value::Double(d) => Some(*d as i32),
         Value::Float(f) => Some(*f as i32),

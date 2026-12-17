@@ -634,29 +634,19 @@ fn expand_doseq(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeErr
     comprehension(eval, &args[0], &rest[0], &rest[1..], Comp::Doseq)
 }
 
-/// `[x form & more]`: each step is a `clojure.core/__meth*` call
-/// (a seq form calls its head with its args; a symbol is a 0-arg
-/// member), chaining through `clojure.core/..` while forms remain.
-fn expand_dotdot(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
+/// `[x form & more]`: the JVM expansion. `(.. x form)` is `(. x form)`
+/// (a seq form's head is the member, with its args; a symbol is a 0-arg
+/// member), and each further form nests: `(.. (. x form) more…)`. The
+/// nested head is unqualified, as on the JVM (syntax-quote leaves a
+/// dotted symbol unqualified).
+fn expand_dotdot(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     let rest = user_args("clojure.core/..", args, 2)?;
     let (x, form, more) = (&rest[0], &rest[1], &rest[2..]);
-    let one = match seq_form_items(eval, form)? {
-        Some(items) => {
-            let mut items = items.into_iter();
-            let member = items.next().unwrap_or(Value::Nil);
-            let mut call = vec![ucall("quote", vec![member]), x.clone()];
-            call.extend(items);
-            qcall("__meth*", call)
-        }
-        None => qcall(
-            "__meth*",
-            vec![ucall("quote", vec![form.clone()]), x.clone()],
-        ),
-    };
+    let one = ucall(".", vec![x.clone(), form.clone()]);
     if more.is_empty() {
         return Ok(one);
     }
     let mut chain = vec![one];
     chain.extend(more.iter().cloned());
-    Ok(qcall("..", chain))
+    Ok(ucall("..", chain))
 }

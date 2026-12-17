@@ -2065,6 +2065,7 @@ pred1!(
 /// `doubleValue` NPE, anything else CCEs to `Number` (probes
 /// `p-nan-*` / `p-inf-*`).
 fn double_predicate(v: &Value, test: fn(f64) -> bool) -> Result<bool, NativeError> {
+    let v = unbox_atom_value_if_extension(v);
     match v {
         Value::Double(d) => Ok(test(*d)),
         Value::Float(f) => Ok(test(f64::from(*f))),
@@ -3668,7 +3669,8 @@ fn native_denominator(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, Na
 fn native_math_context(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     check_arity("clojure.core/math-context", args, &[1, 2])?;
     let mode = args.get(1);
-    let ctx = match &args[0] {
+    let arg0 = unbox_atom_value_if_extension(&args[0]);
+    let ctx = match arg0 {
         Value::Int(i) => {
             let p = int_exact_long(*i)?;
             if p < 0 {
@@ -3684,7 +3686,7 @@ fn native_math_context(eval: &mut Evaluator, args: &[Value]) -> Result<Value, Na
             // lands on `(int, RoundingMode)` and the unbox CCEs
             // to `Number` (oracles `r7-strmode`/`r8-strmodedirect`).
             if mode.is_some() {
-                return Err(cce_err(&args[0], "java.lang.Number"));
+                return Err(cce_err(arg0, "java.lang.Number"));
             }
             clj_value::MathContext::parse(s)
                 .map_err(|m| NativeError::new(ThrowClass::IllegalArgumentException, m))?
@@ -4576,6 +4578,7 @@ fn native_throw_npe(eval: &mut Evaluator, args: &[Value]) -> Result<Value, Nativ
 /// negatives work. Anything else is `Argument must be an
 /// integer: <str>`.
 fn odd_even_bit(v: &Value) -> Option<bool> {
+    let v = unbox_atom_value_if_extension(v);
     match v {
         Value::Int(n) => Some((n & 1) == 1),
         Value::BigInt(n) | Value::BigInteger(n) => Some(n.bit(0)),
@@ -4700,6 +4703,7 @@ fn mul_prime(eval: &mut Evaluator, a: Num, b: Num) -> Result<Num, NativeError> {
 /// java.lang.Number` (oracles `ap-ar1s`, `ap-ar1nil`,
 /// `a2-addchar`, `g-mulnil`).
 fn cast_to_number(v: &Value) -> Result<Value, NativeError> {
+    let v = unbox_atom_value_if_extension(v);
     match v {
         Value::Int(_)
         | Value::Double(_)
@@ -4888,6 +4892,7 @@ fn native_unchecked_negate(eval: &mut Evaluator, args: &[Value]) -> Result<Value
 /// everything else fail to `Number` (chars do NOT convert
 /// here, unlike `int` — oracle `xi-char`).
 pub(crate) fn intcast(v: &Value) -> Result<i32, NativeError> {
+    let v = unbox_atom_value_if_extension(v);
     match v {
         Value::Int(i) => int_exact_long(*i),
         Value::Double(d) => int_cast_double(*d),

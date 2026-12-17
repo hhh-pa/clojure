@@ -1495,9 +1495,9 @@
 ;; with the JVM's 106 default imports (#74; the old class-name string
 ;; stub vars are retired). The `import` macro validates each spec (an
 ;; unqualified symbol, or a package list of 2+ unqualified symbols)
-;; and fans out to the hidden `__import*` native; `..`/`memfn`
-;; expand to the hidden `__meth*`/`__field*` calls the dot-forms
-;; read as.
+;; and fans out to the hidden `__import*` native; `..` expands to the
+;; bare `.` forms (the analyzer lowers each to `__meth*`/`__static*`)
+;; and `memfn` to the hidden `__meth*` call.
 (defmacro import
   [& specs]
   (let [strip (fn [s] (if (and (seq? s) (= 'quote (first s))) (second s) s))
@@ -1515,21 +1515,20 @@
     (list* 'do (mapcat emit-one specs))))
 
 (defmacro .. [x form & more]
-  ;; Expansions build lists (never `list*` conses): nested conses
-  ;; print elided and `macroexpand` only loops over lists.
-  ;; A symbol form is a 0-arg `__meth*`: upstream
-  ;; `Reflector/invokeNoArgInstanceMember` tries the METHOD first,
-  ;; then the field (JVM oracle: `(.. "a" toString)` answers "a",
-  ;; and upstream `clojure.string/trim` ends
-  ;; `(.. s (subSequence l r) toString)`). Double misses report the
-  ;; field shape, like the JVM. (List-form 0-arg misses keep the
-  ;; field shape too — the JVM reports a method miss there — a
-  ;; pinned pre-existing divergence, out of scope.)
-  (let [one (if (seq? form)
-              (apply list 'clojure.core/__meth* (list 'quote (first form)) x (next form))
-              (list 'clojure.core/__meth* (list 'quote form) x))]
+  ;; The JVM expansion: `(.. x form)` is `(. x form)`, and each further
+  ;; form nests: `(.. (. x form) more...)`. Expansions build lists
+  ;; (never `list*` conses): nested conses print elided and
+  ;; `macroexpand` only loops over lists. The bare `.` is the
+  ;; host-expression special form (see the analyzer): a symbol member
+  ;; is a 0-arg `__meth*`, which tries the METHOD first, then the
+  ;; field (JVM oracle: `(.. "a" toString)` answers "a", and upstream
+  ;; `clojure.string/trim` ends `(.. s (subSequence l r) toString)`).
+  ;; Double misses report the field shape, like the JVM. (List-form
+  ;; 0-arg misses keep the field shape too — the JVM reports a method
+  ;; miss there — a pinned pre-existing divergence, out of scope.)
+  (let [one (list '. x form)]
     (if more
-      (apply list 'clojure.core/.. one more)
+      (apply list '.. one more)
       one)))
 
 (defmacro memfn [name & args]
