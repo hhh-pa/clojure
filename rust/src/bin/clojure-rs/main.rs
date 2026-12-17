@@ -106,6 +106,29 @@ enum Command {
 /// Exit codes per spec C8: 0 ok, 1 evaluation/compile error,
 /// 2 usage error (clap's default), 3 I/O error.
 fn main() -> ExitCode {
+    if let Some(file) = plain_run() {
+        return cmd_run(&file, &[]);
+    }
+    cli()
+}
+
+/// Plain `run FILE` needs no argument parser. Leave flags, `--`, script
+/// arguments and usage errors to clap, and keep the path in OS encoding.
+fn plain_run() -> Option<PathBuf> {
+    let mut args = std::env::args_os().skip(1);
+    if args.len() != 2 || args.next()? != "run" {
+        return None;
+    }
+    let file = args.next()?;
+    if file.is_empty() || file.as_encoded_bytes().starts_with(b"-") {
+        return None;
+    }
+    Some(file.into())
+}
+
+// Keep clap's command construction off the plain-run path even under LTO.
+#[inline(never)]
+fn cli() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
         Command::Eval { form, edn } => cmd_eval(&form, edn),

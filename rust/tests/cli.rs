@@ -219,6 +219,19 @@ fn eval_edn_accepts_discard() {
 }
 
 #[test]
+fn run_keeps_help_and_usage_errors_distinct_from_file_errors() {
+    let help = run(["run", "--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    assert!(stdout(&help).contains("run <FILE>"));
+    for arg in ["", "--unknown"] {
+        assert_eq!(run(["run", arg]).status.code(), Some(2));
+    }
+    let escaped = run(["run", "--", "--unknown"]);
+    assert_eq!(escaped.status.code(), Some(3));
+    assert!(stderr(&escaped).contains("no such file: --unknown"));
+}
+
+#[test]
 fn run_missing_file_is_io_error() {
     // Spec C8: I/O errors exit 3 and name the file.
     let out = run(["run", "nope-missing.clj"]);
