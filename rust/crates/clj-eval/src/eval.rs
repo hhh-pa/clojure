@@ -1260,7 +1260,7 @@ impl Evaluator {
 
     /// Snapshot `__static*`'s fn pointer at install (see
     /// [`static_fp`](Self::static_fp)).
-    fn note_static_fp(&mut self, ns: &str, name: &str, f: crate::ns::NativeFnPtr) {
+    pub(crate) fn note_static_fp(&mut self, ns: &str, name: &str, f: crate::ns::NativeFnPtr) {
         if ns == "clojure.core" && name == "__static*" {
             self.static_fp = Some(f);
         }
