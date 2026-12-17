@@ -3690,7 +3690,10 @@ impl<'ctx> Lowerer<'ctx> {
         })?;
         let mut scan = AstScan::default();
         scan.scan_expr(&ast.expr);
-        if scan.has_effects
+        // The scalar collection probes implement `nth`, which also
+        // accepts vectors and strings. `aget` must reject those inputs.
+        if !scan.read_aget.is_empty()
+            || scan.has_effects
             || !scan
                 .all_locs
                 .iter()

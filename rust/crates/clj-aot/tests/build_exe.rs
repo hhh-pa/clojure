@@ -413,6 +413,29 @@ fn native_assoc_reads_the_collection_before_consuming_it() {
 }
 
 #[test]
+fn native_hof_array_reads_require_an_array() {
+    let source = r#"
+(defn values [xs n] (mapv (fn [i] (aget xs i)) (range n)))
+(defn total [xs n] (reduce (fn [a i] (+ a (aget xs i))) 0 (range n)))
+(doseq [xs [[3 7] "37" (int-array [3 7]) (double-array [3.0 7.0])]]
+  (println (try (values xs 2) (catch IllegalArgumentException _ :not-array))
+           (try (total xs 2) (catch IllegalArgumentException _ :not-array))))
+(println (try (values (long-array [3]) 2)
+              (catch ArrayIndexOutOfBoundsException _ :bounds)))
+"#;
+    let (stdout, stderr, code, report) = build_mode_and_run("hof-array-read", source, &[]);
+    assert!(
+        report.starts_with("aot: native 2/2 defns, embedded 0 "),
+        "{report}"
+    );
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(
+        stdout,
+        ":not-array :not-array\n:not-array :not-array\n[3 7] 10\n[3.0 7.0] 10.0\n:bounds\n"
+    );
+}
+
+#[test]
 fn native_scalar_array_reads_preserve_fallbacks_and_redefinitions() {
     let source = "\
 (defn isum [xs n]
