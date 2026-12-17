@@ -288,6 +288,9 @@ pub struct Lowerer<'ctx> {
     /// Top-level units [`dead_defs`] drops (a Lite program's unread,
     /// pure `def`s).
     dead: HashSet<usize>,
+    /// Top-level functions whose only observable binding is the compiled
+    /// root cache. Their definitions need no second copy in the registry.
+    cached_fns: HashSet<usize>,
     /// The index of the unit being lowered: code in a unit after a
     /// stable var's `def` runs only once that `def` has run, so it reads
     /// the cache without checking it is set.
@@ -361,6 +364,7 @@ impl<'ctx> Lowerer<'ctx> {
             consts_base: consts_base.as_pointer_value(),
             stable: HashMap::new(),
             dead: HashSet::new(),
+            cached_fns: HashSet::new(),
             unit: 0,
         }
     }
@@ -389,6 +393,9 @@ impl<'ctx> Lowerer<'ctx> {
         self.reserve_defns(units);
         if let Some(candidates) = stable {
             self.reserve_stable(candidates);
+            if !self.var_meta {
+                self.cached_fns = cache_only_fns(units, &self.stable);
+            }
         }
         let mut tops = Vec::with_capacity(units.len());
         for (ui, unit) in units.iter().enumerate() {
@@ -1340,7 +1347,14 @@ impl<'ctx> Lowerer<'ctx> {
         }
         f.moves = collect_body_moves(std::slice::from_ref(expr), 0, &f.env, &[]);
         let result = self.slot(&mut f);
-        self.lower(&mut f, expr, result)?;
+        if self.cached_fns.contains(&self.unit) {
+            let (sym, fun) = def_fn(expr).expect("top-level fn");
+            let sr = self.stable[&var_key(sym)];
+            self.make_closure(&mut f, fun, 0, sr.root)?;
+            self.publish_root(sr);
+        } else {
+            self.lower(&mut f, expr, result)?;
+        }
         Ok(self.end_fn(f, result))
     }
 
@@ -3904,7 +3918,7 @@ impl<'ctx> Lowerer<'ctx> {
             return self.inline_callee_into(f, &arity, args, InlineDest::Single(dest));
         }
         let (var, k, code) = self.direct_target(head, args.len()).expect("checked");
-        let vk = self.var_of(&var);
+        let cached = self.stable_of(&var).filter(|sr| self.unit >= sr.unit);
         // Plain locals ride in the argument array as bitwise aliases (the
         // callee only reads its args); they are cleared, never dropped,
         // right after the call. Computed args are owned there.
@@ -3936,9 +3950,10 @@ impl<'ctx> Lowerer<'ctx> {
         // run, and a direct call can run no earlier from its own unit (the
         // init is the `fn` itself) or any later one: only the call depth
         // needs checking there (#271).
-        let entered = if self.stable_of(&var).is_some_and(|sr| self.unit >= sr.unit) {
+        let entered = if cached.is_some() {
             self.call("rt_n_enter", Some(self.i8t), &[])
         } else {
+            let vk = self.var_of(&var);
             self.call(
                 "rt_n_enter_fn",
                 Some(self.i8t),
@@ -3978,8 +3993,17 @@ impl<'ctx> Lowerer<'ctx> {
         self.check(f, st);
         self.builder.build_unconditional_branch(done).expect("br");
         self.builder.position_at_end(slow_b);
-        let h = self.slot(f);
-        self.emit_deref(f.func, h, vk);
+        // A depth/stack fallback still invokes the very same closure.
+        // Only a forward or rebindable call has to consult the registry.
+        let h = match cached {
+            Some(sr) => sr.root,
+            None => {
+                let h = self.slot(f);
+                let vk = self.var_of(&var);
+                self.emit_deref(f.func, h, vk);
+                h
+            }
+        };
         let aref = self.slots_ref(f, arr, args.len());
         let st = self
             .call(
@@ -7435,6 +7459,14 @@ impl<'ctx> Lowerer<'ctx> {
         self.unit > sr.unit
     }
 
+    fn publish_root(&self, sr: StableRoot<'ctx>) {
+        self.builder
+            .build_store(sr.set, self.i8t.const_int(1, false))
+            .expect("store")
+            .set_atomic_ordering(AtomicOrdering::Release)
+            .expect("release");
+    }
+
     /// `sr`'s set flag (acquire: the root's bytes are visible once set).
     fn stable_is_set(&self, sr: StableRoot<'ctx>) -> IntValue<'ctx> {
         let flag = self
@@ -9256,15 +9288,15 @@ impl<'ctx> Lowerer<'ctx> {
             .expect("st");
         self.check(f, st);
         let ns = sym.namespace().unwrap_or("user").to_owned();
-        if let Some(sr) = self.stable.get(&(ns, sym.name().to_owned())).copied() {
+        // A bare `(def name)` leaves an existing root untouched. Its
+        // null init is not a value to clone into a stable slot.
+        if init.is_some()
+            && let Some(sr) = self.stable.get(&(ns, sym.name().to_owned())).copied()
+        {
             // The root is the init value itself (`def_finish` stores a
             // clone of it): fill the cache from the slot, no var lookup.
             self.clone_v(f.func, sr.root, value);
-            self.builder
-                .build_store(sr.set, self.i8t.const_int(1, false))
-                .expect("store")
-                .set_atomic_ordering(AtomicOrdering::Release)
-                .expect("release");
+            self.publish_root(sr);
         }
         Ok(())
     }
@@ -11936,6 +11968,47 @@ fn stable_vars(units: &[TopUnit]) -> HashMap<(String, String), (usize, StableKin
         .collect()
 }
 
+/// In a closed Lite program a stable top-level `fn` can be built straight
+/// into its global slot. The unit's return value is discarded, all value
+/// reads go through the slot, and even a recursive call runs only after
+/// publication. Keep the registry for forward references (including
+/// declared functions), explicit Var operations and evaluated metadata.
+fn cache_only_fns(
+    units: &[TopUnit],
+    stable: &HashMap<(String, String), StableRoot<'_>>,
+) -> HashSet<usize> {
+    let mut cached = HashSet::new();
+    if units.iter().any(|u| finds_vars_by_name(&u.expr)) {
+        return cached;
+    }
+    for sr in stable.values() {
+        if plain_user_fn(&units[sr.unit].expr) {
+            cached.insert(sr.unit);
+        }
+    }
+    for (i, u) in units.iter().enumerate() {
+        if !drops_unit(&u.expr, false) {
+            visit_var_reads(&u.expr, &mut |sym, explicit| {
+                if let Some(sr) = stable.get(&var_key(sym))
+                    && (explicit || i < sr.unit)
+                {
+                    cached.remove(&sr.unit);
+                }
+            });
+        }
+    }
+    cached
+}
+
+fn plain_user_fn(expr: &Expr) -> bool {
+    matches!(expr, Expr::Def(d)
+    if d.sym.namespace() == Some("user")
+        && matches!(d.init.as_deref(), Some(Expr::Fn(_)))
+        && d.meta.as_deref().is_none_or(|pairs| {
+            pairs.iter().all(|(k, v)| is_inert_meta_pair(k, v))
+        }))
+}
+
 fn expr_has_loop(e: &Expr) -> bool {
     if matches!(e, Expr::Loop { .. }) {
         return true;
@@ -12044,7 +12117,7 @@ fn record_unit_var_reads(u: &TopUnit, reads: &mut HashSet<(String, String)>) {
         Expr::Def(d) if matches!(d.init.as_deref(), Some(Expr::Fn(_))) => Some(var_key(&d.sym)),
         _ => None,
     };
-    visit_var_reads(&u.expr, &mut |sym| {
+    visit_var_reads(&u.expr, &mut |sym, _| {
         let k = var_key(sym);
         if own.as_ref() != Some(&k) {
             reads.insert(k);
@@ -12113,15 +12186,21 @@ fn is_dead_def<V>(
 }
 
 /// Report every var `e` reads, binds, sets, declares or takes as an
-/// object, recursively (a `def`'s own name is not a read).
-fn visit_var_reads(e: &Expr, report: &mut dyn FnMut(&Symbol)) {
+/// object, recursively. A plain value read (`false`) can use a cached
+/// root; other operations (`true`) require the Var itself.
+fn visit_var_reads(e: &Expr, report: &mut dyn FnMut(&Symbol, bool)) {
     match e {
-        Expr::Global(v) | Expr::VarRef(v) | Expr::Set { var: v, .. } => report(&v.sym),
-        Expr::DirectNative(call) => report(&call.var.sym),
+        Expr::Global(v) => report(&v.sym, false),
+        Expr::VarRef(v)
+        | Expr::Set { var: v, .. }
+        | Expr::Literal(Value::Var(v))
+        | Expr::Quote(Value::Var(v)) => report(&v.sym, true),
+        Expr::DirectNative(call) => report(&call.var.sym, true),
         Expr::Binding { pairs, .. } | Expr::WithRedefs { pairs, .. } => {
-            pairs.iter().for_each(|(v, _)| report(&v.sym));
+            pairs.iter().for_each(|(v, _)| report(&v.sym, true));
         }
-        Expr::Declare { syms, .. } => syms.iter().for_each(&mut *report),
+        Expr::Declare { syms, .. } => syms.iter().for_each(|s| report(s, true)),
+        Expr::Def(d) if d.init.is_none() => report(&d.sym, true),
         _ => {}
     }
     for_each_child(e, &mut |c| visit_var_reads(c, report));
@@ -12154,7 +12233,7 @@ fn finds_vars_by_name(e: &Expr) -> bool {
             )
     };
     let mut found = false;
-    visit_var_reads(e, &mut |sym| found |= finder(sym));
+    visit_var_reads(e, &mut |sym, _| found |= finder(sym));
     found
 }
 

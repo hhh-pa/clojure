@@ -1359,6 +1359,29 @@ fn scalar_row_reads_keep_early_errors_and_results() {
 }
 
 #[test]
+fn native_cached_functions_preserve_identity_recursion_and_var_observers() {
+    let source = r#"
+(defn descend [n] (if (zero? n) descend (descend (dec n))))
+(defn twice [f x] (f (f x)))
+(defn step [x] (inc x))
+(println (identical? descend (descend 2000)) (twice step 5) (mapv step [1 2]))
+(def step)
+(println (step 9))
+"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("cached-functions", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("true 7 [2 3]\n10\n", "", 0)
+    );
+    let observed = "(defn f [x] (inc x)) (println (identical? f (var-get #'f)) (f 5))";
+    let (stdout, stderr, code, _) = build_mode_and_run("observed-function", observed, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("true 6\n", "", 0)
+    );
+}
+
+#[test]
 fn native_stable_lookups_and_scalars_match_boxed_values() {
     let source = "(def table {:a 3})
                   (def chars (zipmap \"éx\" (range)))

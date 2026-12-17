@@ -1228,6 +1228,14 @@ fn native_emit_ir_caches_stable_var_roots_271() {
     for needle in ["@rt_n_enter()", "@rt_n_enter_fn("] {
         assert!(text.contains(needle), "missing {needle}:\n{text}");
     }
+    // Only the forward-declared `later` also needs a registry root.
+    assert_eq!(text.matches("call i32 @rt_n_def_finish_var(").count(), 1);
+    let cached = emit(
+        "(defn f [x] (if (pos? x) (f (dec x)) x)) (println (f 10) (mapv f [1 2]))",
+        "cached-fn.ll",
+    );
+    assert!(cached.contains("@rt_n_make_fn("), "{cached}");
+    assert!(!cached.contains("@rt_n_def_begin"), "{cached}");
     // Inline traversals (#271 Slice 4c): `doseq`, `mapv`, `vec`/`into []`
     // of `map`, and `reduce` over literal `fn`s plan a direct loop with a
     // general fallback; other shapes keep the plain call.

@@ -539,7 +539,9 @@ mod tests {
         let summary = helpers_summary();
         assert!(summary.contains("rustc LLVM "));
 
-        let src = "(def a \"hello\")\n(defn f [v x] (if (= a \"hello\") (if (nil? x) (recur v :k) (conj v x)) (count v)))\n(defn g [m] (loop [i 0 total 0.0] (if (< i 4) (recur (inc i) (+ total (get-in m [i 0]))) total)))\n(defn h [m i] (assoc-in m [i 0] 1.0))\n(println (f [1] :k))\n(println (g [[1.0] [2.0]]))\n(println (h [[0.0]] 0))\n";
+        // A dynamic binding still needs a deref even when all the program's
+        // own fn calls can use their compiled roots directly.
+        let src = "(def a \"hello\")\n(defn f [v x] (if (= a \"hello\") (if (nil? x) (recur v :k) (conj v x)) (count v)))\n(defn g [m] (loop [i 0 total 0.0] (if (< i 4) (recur (inc i) (+ total (get-in m [i 0]))) total)))\n(defn h [m i] (assoc-in m [i 0] 1.0))\n(println (f [1] :k) *command-line-args*)\n(println (g [[1.0] [2.0]]))\n(println (h [[0.0]] 0))\n";
         let ctx = Context::create();
         let (out_mod, _) =
             native_module_with_helpers(&ctx, src, "t.clj", None).expect("out-of-line");
