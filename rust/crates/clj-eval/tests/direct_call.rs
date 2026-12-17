@@ -212,6 +212,26 @@ fn slow_road_with_redefs_ptr_mismatch() {
 }
 
 #[test]
+fn with_redefs_core_call_sites_remain_dynamic_288() {
+    let mut eval = boot();
+    // The evaluator honors the active root at a core-var call site.
+    // Unlike a JVM-compiled direct-linked call, this intentionally sees
+    // the temporary `inc` -> `dec` replacement.
+    assert_eq!(run_last(&mut eval, "(with-redefs [inc dec] (inc 5))"), "4");
+    // User vars use the same root-swap semantics, and the original core
+    // root is restored after the scope exits.
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(do (defn user-step [x] (inc x)) \
+                 (with-redefs [user-step dec] (user-step 5)))"
+        ),
+        "4"
+    );
+    assert_eq!(run_last(&mut eval, "(inc 5)"), "6");
+}
+
+#[test]
 fn slow_road_with_redefs_non_fn() {
     let mut eval = boot();
     assert_eq!(

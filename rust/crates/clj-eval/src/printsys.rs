@@ -43,6 +43,7 @@ use crate::xform::Eduction;
 pub(crate) const TOK_BOOLEAN: &str = "java.lang.Boolean";
 pub(crate) const TOK_LONG: &str = "java.lang.Long";
 pub(crate) const TOK_DOUBLE: &str = "java.lang.Double";
+pub(crate) const TOK_FLOAT: &str = "java.lang.Float";
 pub(crate) const TOK_BIGINT: &str = "clojure.lang.BigInt";
 pub(crate) const TOK_BIGDEC: &str = "java.math.BigDecimal";
 pub(crate) const TOK_RATIO: &str = "clojure.lang.Ratio";
@@ -114,6 +115,7 @@ fn num_str_token(v: &Value) -> Option<&'static str> {
         Value::Bool(_) => Some(TOK_BOOLEAN),
         Value::Int(_) => Some(TOK_LONG),
         Value::Double(_) => Some(TOK_DOUBLE),
+        Value::Float(_) => Some(TOK_FLOAT),
         Value::BigInt(_) => Some(TOK_BIGINT),
         Value::BigDec(_) => Some(TOK_BIGDEC),
         Value::Ratio(_) => Some(TOK_RATIO),
@@ -1325,6 +1327,7 @@ const METHOD_TABLE: &[(&str, NativeFnPtr)] = &[
     (TOK_BOOLEAN, scalar_default),
     (TOK_LONG, scalar_default),
     (TOK_DOUBLE, scalar_default),
+    (TOK_FLOAT, scalar_default),
     (TOK_BIGINT, scalar_default),
     (TOK_BIGDEC, scalar_default),
     (TOK_RATIO, scalar_default),
@@ -1374,6 +1377,7 @@ const DUP_TABLE: &[(&str, NativeFnPtr)] = &[
     (TOK_BOOLEAN, dup_delegate),
     (TOK_LONG, dup_delegate),
     (TOK_DOUBLE, dup_delegate),
+    (TOK_FLOAT, dup_delegate),
     (TOK_BIGINT, dup_delegate),
     (TOK_BIGDEC, dup_delegate),
     (TOK_RATIO, dup_delegate),

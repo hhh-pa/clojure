@@ -6,7 +6,8 @@
 // the terms of this license.
 
 //! CLI contract tests: help/version/usage codes (slice S1 shell) plus
-//! the S7A `eval`/`run` wiring (spec 1.3/1.4, pins P4/P5/P7).
+//! the S7A `eval`/`run` wiring (spec 1.3/1.4, pins P4/P5/P7), and
+//! deps.edn `-M`/`-X` alias execution (#286).
 //! `repl` landed in S7B/C, `build` in S8. The `build` tests here
 //! stay hermetic (emit flags + error exits, no linking); the S8D
 //! corpus replay (`build_corpus.rs`) covers full link + execute.
@@ -15,7 +16,7 @@
 
 mod common;
 
-use common::{run, run_with_stdin, stderr, stdout};
+use common::{bin, run, run_with_stdin, stderr, stdout};
 
 #[test]
 fn help_lists_all_subcommands() {
@@ -392,8 +393,90 @@ fn repl_streaming_ignores_history_flags() {
     assert_eq!(stdout(&out), "3\n");
 }
 
-/// A scratch dir for one `build` CLI test (pid-suffixed, removed
-/// by the test).
+#[test]
+fn cli_main_mode_uses_deps_alias_and_forwards_arguments() {
+    let dir = build_tmp("deps-main");
+    std::fs::create_dir_all(dir.join("src/cli_probe")).expect("create project paths");
+    std::fs::write(
+        dir.join("deps.edn"),
+        "{:paths [\"src\"] :aliases {:launch {:main-opts [\"-m\" \"cli-probe.main\"]}}}",
+    )
+    .expect("write deps.edn");
+    std::fs::write(
+        dir.join("src/cli_probe/main.clj"),
+        "(ns cli-probe.main) (defn -main [& args] (spit (first args) (pr-str (rest args))))",
+    )
+    .expect("write main namespace");
+    let output = dir.join("forwarded.edn");
+    let result = bin()
+        .current_dir(&dir)
+        .arg("-M:launch")
+        .arg(&output)
+        .args(["release", "main"])
+        .output()
+        .expect("run -M alias");
+    assert_eq!(result.status.code(), Some(0), "stderr: {}", stderr(&result));
+    assert_eq!(
+        std::fs::read_to_string(&output).expect("read forwarded args"),
+        "(\"release\" \"main\")"
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
+fn cli_exec_mode_merges_alias_and_edn_arguments() {
+    let dir = build_tmp("deps-exec");
+    std::fs::create_dir_all(dir.join("src/cli_probe")).expect("create project paths");
+    std::fs::write(
+        dir.join("deps.edn"),
+        "{:paths [\"src\"] :aliases {:run {:exec-fn cli-probe.exec/run :exec-args {:from-alias \"base\"}}}}",
+    )
+    .expect("write deps.edn");
+    std::fs::write(
+        dir.join("src/cli_probe/exec.clj"),
+        "(ns cli-probe.exec) (defn run [args] (spit (:out args) (str (:from-alias args) \"|\" (:input args))))",
+    )
+    .expect("write exec namespace");
+    let output = dir.join("result.txt");
+    let output_arg = format!("{:?}", output.to_string_lossy().as_ref());
+    let result = bin()
+        .current_dir(&dir)
+        .arg("-X:run")
+        .args([":input", "\"value\"", ":out"])
+        .arg(output_arg)
+        .output()
+        .expect("run -X alias");
+    assert_eq!(result.status.code(), Some(0), "stderr: {}", stderr(&result));
+    assert_eq!(
+        std::fs::read_to_string(&output).expect("read exec result"),
+        "base|value"
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[test]
+fn malformed_deps_alias_list_is_a_usage_error() {
+    let out = run(["-M:launch:"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("invalid alias list"));
+}
+
+#[test]
+fn cli_exec_mode_without_a_function_reports_evaluation_error() {
+    let dir = build_tmp("deps-exec-missing-fn");
+    std::fs::create_dir(&dir).expect("create project directory");
+    std::fs::write(dir.join("deps.edn"), "{}").expect("write deps file");
+    let out = bin().current_dir(&dir).arg("-X").output().expect("run -X");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("-X requires an exec-fn or function argument"),
+        "stderr:\n{}",
+        stderr(&out)
+    );
+}
+
+/// A scratch dir for one CLI test (pid-suffixed, removed by the test).
 fn build_tmp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("clj-rs-cli-{}-{name}", std::process::id()))
 }

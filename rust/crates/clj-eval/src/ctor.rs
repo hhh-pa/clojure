@@ -687,6 +687,9 @@ pub(crate) fn build_bigdecimal(args: &[Value]) -> Result<Value, NativeError> {
         [Value::Double(d)] => clj_value::BigDec::from_f64_exact(*d)
             .map(|d| Value::BigDec(Arc::new(d)))
             .map_err(crate::core::number_format),
+        [Value::Float(f)] => clj_value::BigDec::from_f64_exact(f64::from(*f))
+            .map(|d| Value::BigDec(Arc::new(d)))
+            .map_err(crate::core::number_format),
         [Value::Int(n)] => Ok(Value::BigDec(Arc::new(clj_value::BigDec::from_bigint(
             num_bigint::BigInt::from(*n),
         )))),
@@ -971,8 +974,19 @@ fn encode_utf32_words(s: &str, little: bool, bom: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::build_mathcontext;
+    use super::{build_bigdecimal, build_mathcontext};
     use crate::eval::Evaluator;
+    use clj_value::{ThrowClass, Value};
+
+    #[test]
+    fn bigdecimal_float_constructor_accepts_finite_and_rejects_non_finite() {
+        let value = 0.1_f32;
+        let result = build_bigdecimal(&[Value::Float(value)]).expect("finite float");
+        assert!(matches!(result, Value::BigDec(_)));
+
+        let error = build_bigdecimal(&[Value::Float(f32::NAN)]).expect_err("NaN is invalid");
+        assert_eq!(error.class, ThrowClass::NumberFormatException);
+    }
 
     #[test]
     fn mathcontext_arity_miss() {

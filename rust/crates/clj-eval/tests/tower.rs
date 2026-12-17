@@ -541,11 +541,11 @@ fn tower_lattice_rows() {
     // `±Infinity`, underflow `±0.0`, exactly like the JVM.
     assert_eq!(
         run_last(&mut eval, "(str (double 1E+2000000000M))"),
-        "\"##Inf\""
+        "\"Infinity\""
     );
     assert_eq!(
         run_last(&mut eval, "(str (double -1E+2000000000M))"),
-        "\"##-Inf\""
+        "\"-Infinity\""
     );
     assert_eq!(run_last(&mut eval, "(double 0M)"), "0.0");
     assert_eq!(run_last(&mut eval, "(str (double 1E-2000000M))"), "\"0.0\"");
@@ -698,11 +698,9 @@ fn tower_conv_rows() {
         ),
         "[-1 -3 5]"
     );
-    // In-range tower floats keep the exact `double` (past-`f32`
-    // fails with the exact digits — oracle `float-huge`; the
-    // `Float`-vs-`Double` printing gap for lossy values is a
-    // documented pre-existing limitation, so the tests pin
-    // tower/`double` consistency instead of the digits).
+    // In-range tower values convert through doubleValue, are checked
+    // against Float's range, then round to f32 (oracle `float-huge`).
+    // This power of two is exactly representable at both precisions.
     assert_eq!(
         run_last(
             &mut eval,

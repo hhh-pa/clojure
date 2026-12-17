@@ -222,13 +222,18 @@ fn throwable_map_nil_message_data() {
     assert_eq!(run_last(&mut eval, &format!("(:data {m})")), "{}");
 }
 
-/// The documented seam (spec): the S20 fns apply the alpha10 nil→`{}`
-/// rule at the `:data` projection, while the port's own `ex-data`
-/// still answers nil (converging `ex-info` is out of the S20 fence).
+/// `ex-info` normalizes nil data to the empty persistent map, so both
+/// `ex-data` and `Throwable->map` expose the same value.
 #[test]
-fn throwable_map_nil_data_seam() {
+fn ex_info_nil_data_normalized() {
     let mut eval = boot();
-    assert_eq!(run_last(&mut eval, "(ex-data (ex-info \"m\" nil))"), "nil");
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [e (ex-info \"m\" nil)] [(ex-data e) (map? (ex-data e))])"
+        ),
+        "[{} true]"
+    );
     assert_eq!(
         run_last(&mut eval, "(:data (Throwable->map (ex-info \"m\" nil)))"),
         "{}"

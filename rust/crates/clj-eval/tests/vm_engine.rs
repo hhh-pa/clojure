@@ -430,6 +430,7 @@ const PORT_ROWS: &[(&str, &str)] = &[
         r#"(try (inc 1 2) (catch clojure.lang.ArityException e :arity))"#,
         r#":arity"#,
     ),
+    // #288: no JVM direct-linking here; the interpreter sees the new root.
     (r#"(with-redefs [inc dec] (t-inc 5))"#, r#"4"#),
     (
         r#"(try (case (range) :x :a :b) (catch UnsupportedOperationException e :unsupported))"#,

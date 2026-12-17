@@ -5118,8 +5118,8 @@ fn static_field_reads_201() {
     assert_eq!(run(&mut eval, "Byte/MIN_VALUE"), "-128");
     assert_eq!(run(&mut eval, "Byte/MAX_VALUE"), "127");
     // JDK oracle: MIN_VALUE is the subnormal minimum (the old pin held
-    // MIN_NORMAL). Exact shortest round-trip literals; in-eval `=`
-    // avoids printer-format dependence.
+    // MIN_NORMAL). It remains a Float, and Float uses its own
+    // single-precision rendering.
     assert_eq!(
         run(&mut eval, "(= Float/MIN_VALUE 1.401298464324817E-45)"),
         "true"
@@ -5128,7 +5128,9 @@ fn static_field_reads_201() {
         run(&mut eval, "(= Double/MIN_VALUE 4.9406564584124654E-324)"),
         "true"
     );
-    assert_eq!(run(&mut eval, "Float/MAX_VALUE"), "3.4028234663852886E38");
+    assert_eq!(run(&mut eval, "(class Float/MIN_VALUE)"), "java.lang.Float");
+    assert_eq!(run(&mut eval, "Float/MIN_VALUE"), "1.4E-45");
+    assert_eq!(run(&mut eval, "Float/MAX_VALUE"), "3.4028235E38");
     assert_eq!(run(&mut eval, "Float/POSITIVE_INFINITY"), "##Inf");
     assert_eq!(run(&mut eval, "Float/NEGATIVE_INFINITY"), "##-Inf");
     assert_eq!(run(&mut eval, "Float/NaN"), "##NaN");

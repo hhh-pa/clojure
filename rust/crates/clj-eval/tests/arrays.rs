@@ -860,6 +860,16 @@ fn to_arrays() {
         run_last(&mut eval, "(seq (to-array (map inc [1 2])))"),
         "(2 3)"
     );
+    // #283: iteration is seqable even though it is not itself a seq.
+    // Each conversion starts from :initk and sees the :vf-transformed
+    // values, just like converting (seq iteration).
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [it (iteration (fn [k] (when (< k 3) (inc k))) :initk 0 :vf #(* % 10))] [(seqable? it) (vec it) (seq (to-array it))])"
+        ),
+        "[true [10 20 30] (10 20 30)]"
+    );
     // d-set 2.
     assert_eq!(run_last(&mut eval, "(count (to-array #{1 2}))"), "2");
     // d-map2 2.
@@ -1222,14 +1232,14 @@ fn aset_direct() {
         uncaught(&mut eval, "(aset (int-array [1]) 0 9999999999)"),
         "java.lang.ArithmeticException | integer overflow"
     );
-    // e-direct-float-huge DIVERGES (D3): the JVM literal rule
-    // narrows to `Inf`; the port stores the exact `f64`.
+    // e-direct-float-huge: the value returned by `aset` stays Double,
+    // while storing into float[] narrows to `Inf`.
     assert_eq!(
         run_last(
             &mut eval,
             "(let [a (float-array [1.0])] [(aset a 0 1e300) (seq a)])"
         ),
-        "[1.0E300 (1.0E300)]"
+        "[1.0E300 (##Inf)]"
     );
     // The `No-match` value list (`edge.out` §E: `a-int-bigint`,
     // `a-long-bigint`, `a-double-bigdec`, `a-double-intcall`,
@@ -2454,11 +2464,11 @@ fn descriptors() {
         run_last(&mut eval, "(integer? (aget (short-array [7]) 0))"),
         "true"
     );
-    // b-float-inf DIVERGES (D3): the JVM narrows out-of-`f32`
-    // magnitudes to `Inf`; the port keeps the exact `f64`.
+    // b-float-inf: Float-array fills narrow out-of-`f32` magnitudes
+    // to `Inf`.
     assert_eq!(
         run_last(&mut eval, "(seq (float-array [1e300]))"),
-        "(1.0E300)"
+        "(##Inf)"
     );
     // b-long-huge / b-int-hugedbl: fills saturate.
     assert_eq!(
@@ -3254,7 +3264,7 @@ fn ctor_tower_fills() {
         run_last(&mut eval, "(seq (long-array [5N 7/2 2.9M]))"),
         "(5 3 2)"
     );
-    // `floatValue`/`doubleValue` fills take the exact `f64`.
+    // Float-array fills round to f32; double-array fills preserve f64.
     assert_eq!(run_last(&mut eval, "(seq (double-array [5N]))"), "(5.0)");
     assert_eq!(run_last(&mut eval, "(seq (double-array [1/2]))"), "(0.5)");
     assert_eq!(run_last(&mut eval, "(seq (double-array [2.5M]))"), "(2.5)");
@@ -3511,6 +3521,20 @@ fn aset_raw_primitive_tails() {
     assert_eq!(
         uncaught(&mut eval, "(aset (make-array :float 2 2) 0 0 1.5)"),
         "java.lang.IllegalArgumentException | argument type mismatch"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (make-array :float 1 1)] (aset a 0 0 (float 16777217)) (aget a 0 0))"
+        ),
+        "1.6777216E7"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [a (make-array :double 1 1)] (aset a 0 0 (float 0.1)) (aget a 0 0))"
+        ),
+        "0.10000000149011612"
     );
     // `double` tails widen everything below them.
     assert_eq!(

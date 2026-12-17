@@ -189,6 +189,8 @@ pub fn run_native_str(source: &str, source_path: &str, args: &[String]) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard};
+
     use clj_eval::plan_source;
     use cljrt::prim_symbol;
     use inkwell::OptimizationLevel;
@@ -196,6 +198,17 @@ mod tests {
 
     use super::{JitError, mappings, run_str};
     use crate::lower::{PRIM_ORDER, to_module, to_module_jit};
+
+    // The native runtime publishes its frozen program tables and active
+    // evaluator through process-global/thread-local state. Keep every test
+    // that executes native JIT code in this binary from overlapping.
+    static NATIVE_JIT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn native_jit_test_lock() -> MutexGuard<'static, ()> {
+        NATIVE_JIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// Lower `source` in JIT return mode and return verified IR.
     fn compile_ir_jit(source: &str) -> String {
@@ -310,6 +323,7 @@ mod tests {
 
     #[test]
     fn native_jit_runs_two_arg_moving_recur_259() {
+        let _guard = native_jit_test_lock();
         let code = super::run_native_str(
             "(defn f [a b] (loop [x a i b] (if (zero? i) x (recur (min x i) (dec i))))) \
              (print (f 5 2)) \
@@ -324,6 +338,7 @@ mod tests {
 
     #[test]
     fn native_jit_exercises_lite_re_and_string_caps_271() {
+        let _guard = native_jit_test_lock();
         let code = super::run_native_str(
             "(require '[clojure.string :as s] 'clojure.string) \
              (println (re-matches #\"[a-z]+\" \"abc\") (s/trim \" hi \") (clojure.string/join 0 [1 2]))",
@@ -346,6 +361,7 @@ mod tests {
 
     #[test]
     fn native_jit_sorts_pure_keys_cached_small_and_throwing_277() {
+        let _guard = native_jit_test_lock();
         let big = super::run_native_str(
             "(let [xs (vec (range 100 0 -1)) \
                    values (vec (map (fn [i] [(rem i 7) (quot i 11)]) (range 101))) \

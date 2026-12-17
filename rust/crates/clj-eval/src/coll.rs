@@ -41,6 +41,17 @@ pub(crate) fn is_transient(v: &Value) -> bool {
     matches!(v, Value::Transient(_))
 }
 
+#[cfg(test)]
+mod float_index_tests {
+    use super::num_index;
+    use clj_value::Value;
+
+    #[test]
+    fn float_string_index_truncates_like_number_int_value() {
+        assert_eq!(num_index(&Value::Float(3.75)), Some(3));
+    }
+}
+
 /// A `TransientError` as a native error (exact JVM class + text).
 fn transient_err(e: TransientError) -> NativeError {
     let class = match e {
@@ -66,6 +77,7 @@ fn num_index(k: &Value) -> Option<i32> {
     match k {
         Value::Int(i) => Some(*i as i32),
         Value::Double(d) => Some(*d as i32),
+        Value::Float(f) => Some(*f as i32),
         _ => None,
     }
 }

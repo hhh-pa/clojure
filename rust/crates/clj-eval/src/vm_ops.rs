@@ -2169,7 +2169,11 @@ pub(crate) fn matrix_row_update(inp: &MatRowIn) -> Option<Value> {
 }
 
 fn fast_inc_dec_delta(f: &Value) -> Option<i64> {
-    match crate::ext::as_native(f)?.fast {
+    fast_inc_dec_delta_for(crate::ext::as_native(f)?.fast)
+}
+
+fn fast_inc_dec_delta_for(fast: crate::ext::FastArith) -> Option<i64> {
+    match fast {
         crate::ext::FastArith::Inc => Some(1),
         crate::ext::FastArith::Dec => Some(-1),
         _ => None,
@@ -2305,8 +2309,22 @@ fn finish_swap(val: &mut Value, res: Result<Value, Value>, keep_ret: bool) -> Op
     }
 }
 
+/// Apply an integer step to an atom value; the caller reboxes a
+/// successful result before publishing it.
+fn try_swap_int_delta(val: &mut Value, delta: i64, keep_ret: bool) -> Option<Value> {
+    if let Some(result) = clj_value::step_atom_int_if_unique(val, delta, keep_ret) {
+        return Some(result);
+    }
+    let Value::Int(old) = clj_value::unbox_atom_value(val) else {
+        return None;
+    };
+    let new = Value::Int(old.checked_add(delta)?);
+    *val = new.clone();
+    Some(if keep_ret { new } else { Value::Nil })
+}
+
 /// In-place `swap!` fast path for unwatched, unvalidated atoms with
-/// pure core update functions (`assoc`, 2-key `assoc-in`, `+`).
+/// pure core update functions (`assoc`, 2-key `assoc-in`, `+`, `inc`, `dec`).
 pub(crate) fn try_swap_in_place(
     val: &mut Value,
     f: &Value,
@@ -2314,6 +2332,13 @@ pub(crate) fn try_swap_in_place(
     keep_ret: bool,
 ) -> Option<Value> {
     let nat = crate::ext::as_native(f)?;
+    if extra.is_empty() {
+        if let Some(delta) = fast_inc_dec_delta_for(nat.fast) {
+            if let Some(result) = try_swap_int_delta(val, delta, keep_ret) {
+                return Some(result);
+            }
+        }
+    }
     match (&*nat.display, extra) {
         ("clojure.core/assoc", [k, v]) => {
             let mut kc = k.clone();
@@ -2331,7 +2356,9 @@ pub(crate) fn try_swap_in_place(
             finish_swap(val, res, keep_ret)
         }
         ("clojure.core/+", [Value::Int(d)]) => {
-            let Value::Int(old) = *val else { return None };
+            let Value::Int(old) = clj_value::unbox_atom_value(val) else {
+                return None;
+            };
             let new = Value::Int(old.checked_add(*d)?);
             *val = new.clone();
             Some(if keep_ret { new } else { Value::Nil })
@@ -2350,7 +2377,11 @@ pub(crate) fn apply_swap_fx(args: &mut [Value]) -> Option<Value> {
     if state.validator.is_some() || !state.watches.is_empty() {
         return None;
     }
-    try_swap_in_place(&mut state.value, f, extra, false)
+    let result = try_swap_in_place(&mut state.value, f, extra, false);
+    if result.is_some() {
+        state.value = clj_value::box_atom_value(state.value.clone());
+    }
+    result
 }
 
 /// Owned fast path for 2-key `(swap! atom assoc-in [k1 k2] v)` lowered as
@@ -4570,11 +4601,44 @@ mod apply_tests {
         // try_swap_in_place branches
         let mut v = Value::Int(10);
         assert_eq!(try_swap_in_place(&mut v, &Value::Nil, &[], true), None);
-        assert_eq!(try_swap_in_place(&mut v, &inc_fn, &[], true), None);
+        assert_eq!(
+            try_swap_in_place(&mut v, &inc_fn, &[], true),
+            Some(Value::Int(11))
+        );
+        assert_eq!(v, Value::Int(11));
+        v = Value::Int(10);
         assert_eq!(
             try_swap_in_place(&mut v, &add_fn, &[Value::Int(5)], true),
             Some(Value::Int(15))
         );
+        let mut v_boxed = clj_value::box_atom_value(Value::Int(1_000));
+        assert_eq!(
+            try_swap_in_place(&mut v_boxed, &inc_fn, &[], true),
+            Some(Value::Int(1_001))
+        );
+        assert_eq!(v_boxed, Value::Int(1_001));
+        let mut v_dec = clj_value::box_atom_value(Value::Int(1_000));
+        assert_eq!(
+            try_swap_in_place(&mut v_dec, &dec_fn, &[], false),
+            Some(Value::Nil)
+        );
+        assert_eq!(v_dec, Value::Int(999));
+        let mut v_boxed_max = clj_value::box_atom_value(Value::Int(i64::MAX));
+        assert_eq!(
+            try_swap_in_place(&mut v_boxed_max, &inc_fn, &[], true),
+            None
+        );
+        assert_eq!(
+            clj_value::unbox_atom_value(&v_boxed_max),
+            &Value::Int(i64::MAX)
+        );
+        assert_eq!(
+            try_swap_in_place(&mut v_boxed_max, &add_fn, &[Value::Int(1)], true),
+            None
+        );
+        let mut v_double = Value::Double(1.0);
+        assert_eq!(try_swap_in_place(&mut v_double, &inc_fn, &[], true), None);
+        assert_eq!(v_double, Value::Double(1.0));
         let mut v_max = Value::Int(i64::MAX);
         assert_eq!(
             try_swap_in_place(&mut v_max, &add_fn, &[Value::Int(1)], true),
