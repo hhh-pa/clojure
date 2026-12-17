@@ -17086,8 +17086,16 @@ pub(crate) fn next_site() -> usize {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A global-read site's id, from its own sequence: `Evaluator::vm_sites`
+/// holds one entry per such site and nothing else, so the direct-call
+/// and group ids (which never read it) leave no holes in that table.
+pub(crate) fn next_global_site() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn global(var: Var) -> Exec {
-    let site = next_site();
+    let site = next_global_site();
     Box::new(move |ev, _| Ok(ev.site_global(site, &var)))
 }
 
