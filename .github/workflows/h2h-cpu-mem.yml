@@ -33,7 +33,8 @@
 #   - aot-ocaml    (`OCAML` vs `AOT`, allowing Clojure-only scripts)
 #   - aot-run      (`run` vs `AOT`: `rs-from` vs `aot-from`, the same
 #                   revision interpreted vs compiled)
-# Any loss fails the PR unless waived.
+# Any loss fails the PR unless waived. For aot-ocaml, ties also fail:
+# AOT must beat OCaml on both metrics in every common case.
 #
 # Triggering (rust.yml is the prerequisite): this gate runs on
 # pull_request, but every leg waits behind the wait-rust job,
@@ -58,11 +59,10 @@
 #
 # This is a gate, not a tracker: it reports no Bencher history.
 # Triage mode: dispatch with report_only=true, tag '[waive-h2h]' in PR
-# title or commit message, or add PR label 'waive-h2h' (or 'waive-recipes'
+# title, body or commit message, or add PR label 'waive-h2h' (or 'waive-recipes'
 # for CPython only, 'waive-ocaml' for AOT vs OCaml only, 'waive-aot-run'
 # for AOT vs run only) and click "Re-run failed jobs" on the compare step.
-# While #271 is open, aot-ocaml is waived by default; uncheck
-# waive_ocaml on "Run workflow" to opt into strict comparison.
+# On dispatch, waive_ocaml=true makes only aot-ocaml report-only.
 #
 # Session recipe: interpreter/baseline legs use --repeat 3;
 # --no-alloc --no-perf --jobs 1, the launcher's rusage as the cpu signal
@@ -122,9 +122,9 @@ on:
         default: false
         type: boolean
       waive_ocaml:
-        description: 'Triage mode: print AOT vs OCaml verdicts without failing (uncheck to enforce)'
+        description: 'Triage mode: print AOT vs OCaml verdicts without failing'
         required: false
-        default: true
+        default: false
         type: boolean
 
 # One run per event/branch at a time, like rust.yml: a new push
@@ -961,17 +961,14 @@ jobs:
           # Determine whether any check is manually waived
           waive_all=false
           waive_recipes=false
-          # Issue #271 is still in optimization bring-up: keep AOT-vs-OCaml
-          # report-only unless a manual dispatch explicitly opts into strict
-          # enforcement (waive_ocaml=false).
-          waive_ocaml=true
+          waive_ocaml=false
           waive_aot_run=false
 
           if [ "$REPORT_ONLY" = "true" ]; then
             waive_all=true
           fi
-          if [ "$WAIVE_OCAML_INPUT" = "false" ]; then
-            waive_ocaml=false
+          if [ "$WAIVE_OCAML_INPUT" = "true" ]; then
+            waive_ocaml=true
           fi
 
           # Inspect PR title, body, and commit message for tags
