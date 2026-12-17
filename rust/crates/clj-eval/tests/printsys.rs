@@ -1483,6 +1483,7 @@ fn print_tables_keys() {
         "java.lang.Character",
         "java.lang.Class",
         "java.lang.Double",
+        "java.lang.Float",
         "java.lang.Long",
         "java.lang.Object",
         "java.lang.String",
@@ -1508,8 +1509,8 @@ fn print_tables_keys() {
         ),
         want
     );
-    assert_eq!(run_last(&mut eval, "(count (methods print-method))"), "45");
-    // 27 string tokens + `nil`, no `:default`.
+    assert_eq!(run_last(&mut eval, "(count (methods print-method))"), "46");
+    // 28 string tokens + `nil`, no `:default`.
     let mut dup_keys = vec![
         "",
         "clojure.lang.BigInt",
@@ -1535,6 +1536,7 @@ fn print_tables_keys() {
         "java.lang.Character",
         "java.lang.Class",
         "java.lang.Double",
+        "java.lang.Float",
         "java.lang.Long",
         "java.lang.String",
         "java.math.BigDecimal",
@@ -1558,7 +1560,7 @@ fn print_tables_keys() {
         ),
         want
     );
-    assert_eq!(run_last(&mut eval, "(count (methods print-dup))"), "28");
+    assert_eq!(run_last(&mut eval, "(count (methods print-dup))"), "29");
 }
 
 /// The converged `*print-dup*` atom rows (§1i): `false` prints the

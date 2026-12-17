@@ -393,6 +393,7 @@ fn append_canon_body(out: &mut String, v: &Value, print_meta: bool) {
         Value::Nil
         | Value::Bool(_)
         | Value::Int(_)
+        | Value::Float(_)
         | Value::Double(_)
         | Value::BigInt(_)
         | Value::BigInteger(_)

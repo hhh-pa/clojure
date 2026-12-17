@@ -78,16 +78,13 @@
 # inputs override either pin for bisection, mirroring the
 # clojure_rs_sha pattern of the snippet repos.
 #
-# REQUIRED SECRET: RESOURCES_IMAGE_PASSPHRASE, the organization
-# secret the snippet repos share. The case bundle ships in the
-# RESOURCES_IMAGE Docker Hub image (/tests/resources.tar.xz.asc,
-# since clojure-code-snippet#71); every shard decrypts it with that
-# secret and fails loud without it. DOCKERHUB_USERNAME /
-# DOCKERHUB_TOKEN are optional (an authenticated pull avoids Docker
-# Hub's anonymous rate limit).
-# SNIPPETS_READ_TOKEN: a read-only token (Contents: read) for the three
-# private snippet repos. The resolve job and the suite checkouts use it;
-# without it they fall back to the workflow token, which cannot read them.
+# REQUIRED SECRETS: SNIPPETS_READ_TOKEN, which resolves and checks out
+# the private snippet suites, and RESOURCES_IMAGE_PASSPHRASE, which
+# decrypts the case bundle shared by those repos. The bundle ships in
+# the RESOURCES_IMAGE Docker Hub image (/tests/resources.tar.xz.asc,
+# since clojure-code-snippet#71); every shard fails loud without the
+# passphrase. DOCKERHUB_USERNAME / DOCKERHUB_TOKEN are optional (an
+# authenticated pull avoids Docker Hub's anonymous rate limit).
 
 name: h2h-cpu-mem
 
@@ -232,7 +229,7 @@ jobs:
     steps:
       - id: resolve
         env:
-          SNIPPETS_TOKEN: ${{ secrets.SNIPPETS_READ_TOKEN || github.token }}
+          SNIPPETS_READ_TOKEN: ${{ secrets.SNIPPETS_READ_TOKEN }}
         run: |
           snippets="${{ inputs.snippets_sha }}"
           pysnippets="${{ inputs.python_snippets_sha }}"
@@ -250,17 +247,24 @@ jobs:
               to="master"
             fi
           fi
-          git_auth() {
-            # github.com basic auth as actions/checkout sends it: the read-only
-            # snippet token reaches the private snippet repos.
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$SNIPPETS_TOKEN" | base64 | tr -d '\n')" "$@"
-          }
           to_sha() {
             # Print the 40-char SHA for a SHA-or-ref input.
             if printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; then
               printf '%s' "$1"
             else
-              git_auth ls-remote "$2" "$1" | awk '{print $1}' | head -n 1
+              case "$2" in
+                https://github.com/hhh-pa/clojure-code-snippet|https://github.com/hhh-pa/python-code-snippet|https://github.com/hhh-pa/ocaml-code-snippet)
+                  if [ -z "$SNIPPETS_READ_TOKEN" ]; then
+                    echo "error: SNIPPETS_READ_TOKEN is required to resolve private snippet refs" >&2
+                    return 1
+                  fi
+                  auth="$(printf 'x-access-token:%s' "$SNIPPETS_READ_TOKEN" | base64 -w 0)"
+                  git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" ls-remote "$2" "$1" | awk '{print $1}' | head -n 1
+                  ;;
+                *)
+                  git ls-remote "$2" "$1" | awk '{print $1}' | head -n 1
+                  ;;
+              esac
             fi
           }
           snippets_sha="$(to_sha "$snippets" https://github.com/hhh-pa/clojure-code-snippet)"
@@ -525,25 +529,25 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: hhh-pa/clojure-code-snippet
+          token: ${{ secrets.SNIPPETS_READ_TOKEN }}
           ref: ${{ needs.resolve.outputs.snippets_sha }}
           path: snippets
-          token: ${{ secrets.SNIPPETS_READ_TOKEN || github.token }}
 
       - name: Check out python suite
         uses: actions/checkout@v5
         with:
           repository: hhh-pa/python-code-snippet
+          token: ${{ secrets.SNIPPETS_READ_TOKEN }}
           ref: ${{ needs.resolve.outputs.python_snippets_sha }}
           path: pysnippets
-          token: ${{ secrets.SNIPPETS_READ_TOKEN || github.token }}
 
       - name: Check out ocaml suite
         uses: actions/checkout@v5
         with:
           repository: hhh-pa/ocaml-code-snippet
+          token: ${{ secrets.SNIPPETS_READ_TOKEN }}
           ref: ${{ needs.resolve.outputs.ocaml_snippets_sha }}
           path: ocamlsnippets
-          token: ${{ secrets.SNIPPETS_READ_TOKEN || github.token }}
 
       - name: Set up Go
         uses: actions/setup-go@v6
