@@ -443,6 +443,7 @@ fn oor_val(kind: &str, v: &Value) -> NativeError {
 /// to `Character`; oracles `f-into-typed`,
 /// `f-into-typemismatch`, `a-into-huge`, `m4-*`, `m3-idx1dbl`).
 fn intcast_value(v: &Value) -> Result<i32, NativeError> {
+    let v = clj_value::unbox_atom_value(v);
     match v {
         Value::Int(i) => int_exact_long(*i),
         Value::Double(d) => int_cast_double(*d),

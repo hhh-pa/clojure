@@ -3485,35 +3485,33 @@ fn normboth(s: &str) -> String {
     out
 }
 
-// m-expand-1/2/full/field, m-expand-arity0/1, m-arity1: the port
-// emits `__meth*`/`__field*` calls (never the JVM's `.` forms),
-// and arity failures use the standard macro-arity shape naming
-// `clojure.core/..` (counts are the port's actual args).
+// m-expand-1/2/full/field, m-expand-arity0/1, m-arity1: `..` expands
+// to the JVM's bare `.` forms, nested as the JVM nests them (shapes
+// checked against Clojure 1.13.0-alpha11), and arity failures use the
+// standard macro-arity shape naming `clojure.core/..` (counts are the
+// port's actual args).
 #[test]
 fn dotdot_expansions() {
     let mut eval = boot();
     assert_eq!(
         run(&mut eval, "(macroexpand-1 '(.. System (getProperties)))"),
-        "(clojure.core/__meth* (quote getProperties) System)"
+        "(. System (getProperties))"
     );
     assert_eq!(
         run(
             &mut eval,
             "(macroexpand-1 '(.. System (getProperties) (get \"os.name\")))"
         ),
-        "(clojure.core/.. (clojure.core/__meth* (quote getProperties) System) (get \"os.name\"))"
+        "(.. (. System (getProperties)) (get \"os.name\"))"
     );
     assert_eq!(
         run(&mut eval, "(macroexpand '(.. \"a\" (toString) (length)))"),
-        "(clojure.core/__meth* (quote length) (clojure.core/__meth* (quote toString) \"a\"))"
+        "(. (. \"a\" (toString)) (length))"
     );
-    // Bare symbols lower to `__meth*` (method-first per
-    // `Reflector/invokeNoArgInstanceMember` — the JVM answers "a"
-    // for `(.. "a" toString)`), never to a field-only read.
-    assert_eq!(
-        run(&mut eval, "(macroexpand-1 '(.. rect p))"),
-        "(clojure.core/__meth* (quote p) rect)"
-    );
+    // Bare symbols lower to a 0-arg member: `__meth*` (method-first per
+    // `Reflector/invokeNoArgInstanceMember` — the JVM answers "a" for
+    // `(.. "a" toString)`), never a field-only read.
+    assert_eq!(run(&mut eval, "(macroexpand-1 '(.. rect p))"), "(. rect p)");
     assert_eq!(
         uncaught(&mut eval, "(macroexpand-1 '(.. x))"),
         "clojure.lang.ArityException | Wrong number of args (1) passed to: clojure.core/.."
@@ -5712,5 +5710,37 @@ fn string_optimizations_coverage() {
             "(let [a (into-array Object [10 20]) b a] (vec a))"
         ),
         "[10 20]"
+    );
+}
+
+/// The `.method` shorthand on a class symbol is an instance call on the
+/// `Class` object (the JVM wraps the symbol in `identity`), so the `System`
+/// statics that `..` reaches do not resolve there: the JVM throws, and so
+/// does the port. `..` still answers them as statics.
+#[test]
+fn class_shorthand_misses_system_statics_like_the_jvm() {
+    let mut eval = boot();
+    // The JVM words the 0-arg symbol form as "No matching field found";
+    // the class miss arm reads method-shape at every arity for every class
+    // target (a message divergence that predates this test), so pin the
+    // class, the member and the receiver rather than the wording.
+    let miss = uncaught(&mut eval, "(.lineSeparator System)");
+    assert!(
+        miss.starts_with("java.lang.IllegalArgumentException | ")
+            && miss.contains("lineSeparator")
+            && miss.ends_with("for class java.lang.Class"),
+        "{miss}"
+    );
+    assert_eq!(
+        uncaught(&mut eval, "(let [o [1 2]] (.identityHashCode System o))"),
+        "java.lang.IllegalArgumentException | No matching method identityHashCode found taking 1 args for class java.lang.Class"
+    );
+    assert_eq!(run(&mut eval, "(.. System (lineSeparator))"), "\"\\n\"");
+    assert_eq!(
+        run(
+            &mut eval,
+            "(let [o [1 2]] (= (System/identityHashCode o) (.. System (identityHashCode o))))"
+        ),
+        "true"
     );
 }

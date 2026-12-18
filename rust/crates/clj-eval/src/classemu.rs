@@ -3183,7 +3183,7 @@ fn static_arities_lpv(member: &str) -> Option<&'static [usize]> {
 fn static_arities_long(member: &str) -> Option<&'static [usize]> {
     match member {
         // #205: `lempel_ziv` parses binary with a radix.
-        "parseLong" => Some(&[1, 2]),
+        "parseLong" | "valueOf" => Some(&[1, 2]),
         "remainderUnsigned" => Some(&[2]),
         // #205: bit-string formatting and population counts.
         "toBinaryString" | "toHexString" | "bitCount" | "numberOfTrailingZeros" => Some(&[1]),
@@ -3365,7 +3365,15 @@ pub(crate) fn native_static(eval: &mut Evaluator, args: &[Value]) -> Result<Valu
     let Value::Str(member) = &args[1] else {
         return Err(crate::core::cce_err(&args[1], "java.lang.String"));
     };
-    let rest = &args[2..];
+    // Numeric and char members read their arguments by value, so boxed
+    // atom scalars unwrap here. Collection and identity-bearing classes
+    // (System, Class, Arrays, Collections) keep the box.
+    let rest_unboxed = if is_numeric_static_class(fqn.as_ref()) {
+        clj_value::unboxed_args(&args[2..])
+    } else {
+        std::borrow::Cow::Borrowed(&args[2..])
+    };
+    let rest: &[Value] = &rest_unboxed;
     // Two-level dispatch (complexity ratchet): one arm per class,
     // then a per-class member match below (Math's 21 members ride
     // a name table); the later classes live in the mid/tail
@@ -3381,6 +3389,24 @@ pub(crate) fn native_static(eval: &mut Evaluator, args: &[Value]) -> Result<Valu
         "java.lang.Boolean" => static_call_boolean(member.as_ref(), rest),
         _ => native_static_mid(eval, fqn.as_ref(), member.as_ref(), rest),
     }
+}
+
+/// Classes whose members read their arguments as numbers or chars.
+fn is_numeric_static_class(fqn: &str) -> bool {
+    matches!(
+        fqn,
+        "java.lang.Math"
+            | "java.lang.StrictMath"
+            | "java.lang.Long"
+            | "java.lang.Integer"
+            | "java.lang.Short"
+            | "java.lang.Byte"
+            | "java.lang.Double"
+            | "java.lang.Float"
+            | "java.lang.Character"
+            | "java.math.BigInteger"
+            | "java.math.BigDecimal"
+    )
 }
 
 /// The middle third of [`native_static`]'s class dispatch.
@@ -3488,6 +3514,7 @@ fn static_call_lpv(member: &str, rest: &[Value]) -> Result<Value, NativeError> {
 fn static_call_long(member: &str, rest: &[Value]) -> Result<Value, NativeError> {
     match member {
         "parseLong" => static_long_parse_long(rest),
+        "valueOf" => static_long_value_of(rest),
         "toBinaryString" => static_long_to_binary_string(rest),
         "toHexString" => static_long_to_hex_string(rest),
         "bitCount" => static_long_bit_count(rest),
@@ -4232,6 +4259,27 @@ fn static_long_parse_long(args: &[Value]) -> Result<Value, NativeError> {
     }
 }
 
+/// `Long.valueOf`: the `long` overload (an integer argument is already a
+/// `Long`), and the `String` and `(String, int radix)` overloads, which
+/// parse exactly as `parseLong` does. Any other shape has no matching
+/// overload, as the JVM reflector reports it.
+fn static_long_value_of(args: &[Value]) -> Result<Value, NativeError> {
+    match args {
+        [Value::Int(i)] => Ok(Value::Int(*i)),
+        [Value::Str(_) | Value::Nil] | [Value::Str(_) | Value::Nil, _] => {
+            static_long_parse_long(args)
+        }
+        // The reflector's static miss names no class (the JVM text).
+        _ => Err(NativeError::new(
+            ThrowClass::IllegalArgumentException,
+            format!(
+                "No matching method valueOf found taking {} args",
+                args.len()
+            ),
+        )),
+    }
+}
+
 /// Parse `text` in `radix` (the JDK's negative-accumulation
 /// algorithm, so `MIN_VALUE` parses): `None` on empty input,
 /// lone signs, bad digits, overflow, and out-of-range radixes
@@ -4295,6 +4343,7 @@ fn parse_radix_nfe(text: &str, radix: i32) -> NativeError {
 /// every `Number` truncates, nil NPEs on the primitive, the
 /// rest miss the param).
 pub(crate) fn long_arg(v: &Value) -> Result<i64, NativeError> {
+    let v = clj_value::unbox_atom_value(v);
     match v {
         Value::Int(i) => Ok(*i),
         Value::Double(d) => Ok(*d as i64),
@@ -4419,6 +4468,7 @@ fn static_double_parse_double(args: &[Value]) -> Result<Value, NativeError> {
 /// overload): ints convert exactly when small, ratios/bigints
 /// through f64 (NaN stays NaN).
 fn math_double_arg(v: &Value, member: &str) -> Result<f64, NativeError> {
+    let v = clj_value::unbox_atom_value(v);
     match v {
         Value::Double(d) => Ok(*d),
         Value::Float(f) => Ok(f64::from(*f)),
@@ -5925,13 +5975,22 @@ fn surface_class_member(
     }
 }
 
-/// Statics resolvable through instance position on class values
-/// (oracle `dotdot-static`); `Class` and `System` have tabled
-/// statics, so anything else is `None` (the caller falls through
-/// to the reflection members and their miss arm, like any
+/// Statics answered through instance position on class values
+/// (oracle `dotdot-static`). `Class` and `System` table their
+/// statics here, so anything else is `None` (the caller falls
+/// through to the reflection members and their miss arm, like any
 /// non-class target misses through). Split out so both halves
 /// stay under the complexity ratchet; the arm sets are disjoint
 /// by method name, so checking statics first is order-irrelevant.
+///
+/// Only `Class.forName` and `System.getProperty` are tabled. The
+/// JVM rejects both in instance position, since `(.getProperty
+/// System "x")` is an instance call on the `Class` object, so these
+/// arms are a known divergence that `host_system.rs` and
+/// `host_static.rs` pin. `System.lineSeparator` and
+/// `System.identityHashCode` are not tabled: the JVM misses them in
+/// instance position too, and a class symbol's `..` form lowers to
+/// the static call before it reaches this function.
 fn surface_class_static(
     eval: &mut Evaluator,
     meth: &str,
@@ -5941,10 +6000,6 @@ fn surface_class_static(
     match (meth, rest.len()) {
         ("forName", 1..=3) if c.name() == "java.lang.Class" => Some(static_forname(eval, rest)),
         ("getProperty", 1..=2) if c.name() == "java.lang.System" => Some(static_getproperty(rest)),
-        ("lineSeparator", 0) if c.name() == "java.lang.System" => Some(static_lineseparator(rest)),
-        ("identityHashCode", 1) if c.name() == "java.lang.System" => {
-            Some(static_identity_hashcode(rest))
-        }
         _ => None,
     }
 }

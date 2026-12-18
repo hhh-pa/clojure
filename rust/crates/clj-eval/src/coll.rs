@@ -65,7 +65,7 @@ fn transient_err(e: TransientError) -> NativeError {
 /// `Util.isInteger`: only our `Int` (doubles — even integral ones —
 /// are not integers, probed).
 fn int_key(k: &Value) -> Option<i64> {
-    match k {
+    match clj_value::unbox_atom_value(k) {
         Value::Int(i) => Some(*i),
         _ => None,
     }
@@ -74,7 +74,7 @@ fn int_key(k: &Value) -> Option<i64> {
 /// A string index: any `Number` truncated (`intValue`; NaN → 0,
 /// out-of-range saturates, like the JVM cast).
 fn num_index(k: &Value) -> Option<i32> {
-    match k {
+    match clj_value::unbox_atom_value(k) {
         Value::Int(i) => Some(*i as i32),
         Value::Double(d) => Some(*d as i32),
         Value::Float(f) => Some(*f as i32),

@@ -1610,14 +1610,18 @@ impl<'a> Analyzer<'a> {
     /// `Expr::Invoke` of the hidden native with the name quoted, so
     /// no new `Expr` variant is needed; resolution (and its errors)
     /// happens at call time through ordinary vars. `..` is the
-    /// threading macro (expanded later) and bare `.` keeps its
-    /// unresolvable error, so neither is intercepted. `Some` when a
-    /// form parsed, `None` to continue to specials.
+    /// threading macro (expanded later, to nested bare `.` forms).
+    /// Bare `.` is the host-expression special form (see
+    /// [`Self::try_host_expr`]). `Some` when a form parsed, `None` to
+    /// continue to specials.
     fn try_dot_form(&mut self, items: &[&Value], span: Span) -> Result<Option<Expr>, CompileError> {
         let Value::Symbol(sym) = items[0] else {
             return Ok(None);
         };
         let name = sym.name();
+        if name == "." && sym.namespace().is_none() {
+            return self.try_host_expr(items, span).map(Some);
+        }
         if name.len() < 2 || name == ".." {
             return Ok(None);
         }
@@ -1639,6 +1643,86 @@ impl<'a> Analyzer<'a> {
         }
         let expr = self.dot_call_str("__meth*", &name[1..], &items[1..], span)?;
         Ok(Some(expr))
+    }
+
+    /// The JVM host-expression form `(. target member & args)` (a
+    /// special form on the JVM, so it never macro-expands; `..` nests
+    /// it). The member is a symbol (a field or zero-arg method, with
+    /// any trailing args) or a list `(method args…)`. A class target (a
+    /// simple, non-local symbol naming a class) lowers to the static
+    /// member call when that class has the static member; every other
+    /// case is the instance dispatch on the target's value.
+    fn try_host_expr(&mut self, items: &[&Value], span: Span) -> Result<Expr, CompileError> {
+        let (member, member_args) = self.host_member(items, span)?;
+        let target = items[1];
+        if let Some(class) = self.host_class_target(target) {
+            // The JVM takes a static member when the class has one with
+            // this name and arity (or a static field, read with no args);
+            // otherwise the member is an instance member of the class
+            // object (`(. Comparable getSuperclass)`).
+            if Self::known_static_member(class.name(), member, member_args.len()) {
+                return self.static_call(class.name(), member, &member_args, span);
+            }
+        }
+        let mut call_args = Vec::with_capacity(member_args.len() + 1);
+        call_args.push(target);
+        call_args.extend(member_args);
+        self.dot_call_str("__meth*", member, &call_args, span)
+    }
+
+    /// The member of a host expression and its arguments: a symbol (with any
+    /// trailing args), or a `(method args…)` list.
+    fn host_member<'v>(
+        &self,
+        items: &[&'v Value],
+        span: Span,
+    ) -> Result<(&'v str, Vec<&'v Value>), CompileError> {
+        if items.len() < 3 {
+            return Err(self.malformed_member(span));
+        }
+        match items[2] {
+            Value::Symbol(m) if m.namespace().is_none() => Ok((m.name(), items[3..].to_vec())),
+            Value::List(l) => match l.first() {
+                Some(Value::Symbol(m)) if m.namespace().is_none() => {
+                    Ok((m.name(), l.iter().skip(1).collect()))
+                }
+                _ => Err(self.malformed_member(span)),
+            },
+            _ => Err(self.malformed_member(span)),
+        }
+    }
+
+    /// The class a host expression's target names: a simple, non-local
+    /// symbol that resolves to a class.
+    fn host_class_target(&self, target: &Value) -> Option<Arc<ClassVal>> {
+        let Value::Symbol(t) = target else {
+            return None;
+        };
+        if t.namespace().is_some() || self.local_idx(t.name()).is_some() {
+            return None;
+        }
+        self.static_head_class(&self.current_ns(), t.name())
+    }
+
+    /// Whether the class has a static member `member` callable with `argc`
+    /// arguments, or (with none) a static field of that name. The known-static
+    /// tables decide, as they do for `Class/member` heads.
+    fn known_static_member(fqn: &str, member: &str, argc: usize) -> bool {
+        crate::classemu::static_member_arities(fqn, member)
+            .is_some_and(|arities| arities.contains(&argc))
+            || (argc == 0 && crate::classemu::static_field_value(fqn, member).is_some())
+    }
+
+    /// The error for a host expression without a member (the JVM's
+    /// `Malformed member expression`).
+    fn malformed_member(&self, span: Span) -> CompileError {
+        self.err(
+            class::ILLEGAL_ARG,
+            "Malformed member expression, expecting (. target member ...)".to_owned(),
+            span,
+            Verb::Compiling,
+            None,
+        )
     }
 
     /// Intercept static calls (`Class/forName`,

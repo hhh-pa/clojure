@@ -28,12 +28,26 @@ use crate::{ExtensionValue, Map, PrintOpts, Value};
 mod boxed_scalar_tests {
     use super::{
         BoxedAtomScalar, box_atom_value, reset_atom_scalar_if_unique, step_atom_int_if_unique,
-        unbox_atom_value, unique_boxed_atom_scalar,
+        unbox_atom_value, unboxed_args, unique_boxed_atom_scalar,
     };
     use crate::{ExtensionValue, Value};
     use std::collections::hash_map::DefaultHasher;
     use std::hash::Hasher;
     use std::sync::Arc;
+
+    #[test]
+    fn unboxed_args_borrow_unless_an_argument_is_boxed() {
+        let plain = [Value::Int(1), Value::Int(2)];
+        assert!(matches!(
+            unboxed_args(&plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+
+        let boxed = [box_atom_value(Value::Int(1_000)), Value::Int(2)];
+        let args = unboxed_args(&boxed);
+        assert!(matches!(args, std::borrow::Cow::Owned(_)));
+        assert_eq!(args.as_ref(), &[Value::Int(1_000), Value::Int(2)]);
+    }
 
     #[test]
     fn boxed_atom_scalar_updates_preserve_value_interfaces() {
@@ -238,6 +252,18 @@ pub fn unbox_atom_value(value: &Value) -> &Value {
             .downcast_ref::<BoxedAtomScalar>()
             .map_or(value, |boxed| &boxed.value),
         _ => value,
+    }
+}
+
+/// A call's argument list with atom-boxed immediates unwrapped. Borrows
+/// when no argument is boxed, so ordinary calls never allocate. Only
+/// for value-based natives: identity-sensitive callers keep the box.
+#[must_use]
+pub fn unboxed_args(args: &[Value]) -> std::borrow::Cow<'_, [Value]> {
+    if args.iter().any(|v| matches!(v, Value::Extension(_))) {
+        std::borrow::Cow::Owned(args.iter().map(|v| unbox_atom_value(v).clone()).collect())
+    } else {
+        std::borrow::Cow::Borrowed(args)
     }
 }
 

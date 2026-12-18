@@ -1822,6 +1822,7 @@ pub(crate) fn drop_value(eval: &mut Evaluator, n: &Value, coll: Value) -> Result
 /// coll dispatch; nil is the `getClass` NPE, non-numbers the
 /// `Number` CCE).
 fn nthrest_count(eval: &mut Evaluator, n: &Value) -> Result<f64, Signal> {
+    let n = clj_value::unbox_atom_value(n);
     match n {
         Value::Int(i) => Ok(*i as f64),
         Value::Double(d) => Ok(*d),

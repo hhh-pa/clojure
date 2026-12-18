@@ -47,6 +47,10 @@ pub(crate) fn native_format(eval: &mut Evaluator, args: &[Value]) -> Result<Valu
     if args.is_empty() {
         return Err(NativeError::arity("clojure.core/format", 0));
     }
+    // Conversions read their arguments by value, so a boxed atom
+    // scalar formats exactly as the number or char it holds.
+    let args = clj_value::unboxed_args(args);
+    let args: &[Value] = &args;
     let fmt = format_first_arg(args)?;
     let mut out = String::new();
     let mut rest = fmt.as_str();

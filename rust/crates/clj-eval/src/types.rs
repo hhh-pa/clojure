@@ -966,8 +966,16 @@ pub(crate) fn native_meth(eval: &mut Evaluator, args: &[Value]) -> Result<Value,
         Value::Symbol(s) => s.name(),
         _ => return Err(cce_err(&args[0], "java.lang.String")),
     };
-    let target = &args[1];
-    let rest = &args[2..];
+    // A boxed atom scalar receiver unwraps to its value. Scalar receivers
+    // (numbers, chars, strings) also take unwrapped arguments, since their
+    // methods are value-based; collection receivers keep argument boxes.
+    let target = clj_value::unbox_atom_value(&args[1]);
+    let rest_unboxed = if is_scalar_receiver(target) {
+        clj_value::unboxed_args(&args[2..])
+    } else {
+        std::borrow::Cow::Borrowed(&args[2..])
+    };
+    let rest: &[Value] = &rest_unboxed;
     if matches!(target, Value::Nil) {
         return Err(npe_target());
     }
@@ -990,6 +998,22 @@ pub(crate) fn native_meth(eval: &mut Evaluator, args: &[Value]) -> Result<Value,
             meth_miss(method, rest, &class)
         }
     }
+}
+
+/// Receivers whose methods are value-based (numbers, chars, strings).
+fn is_scalar_receiver(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Int(_)
+            | Value::Double(_)
+            | Value::Float(_)
+            | Value::Char(_)
+            | Value::Str(_)
+            | Value::BigInt(_)
+            | Value::BigInteger(_)
+            | Value::Ratio(_)
+            | Value::BigDec(_)
+    )
 }
 
 /// The non-host miss report (split from [`native_meth`] for the
