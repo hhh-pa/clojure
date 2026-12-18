@@ -5,8 +5,8 @@
 // By using this software in any fashion, you are agreeing to be bound by
 // the terms of this license.
 
-//! A per-thread size-class allocator (#277), the Linux `clojure-rs`
-//! binary's global allocator.
+//! A per-thread size-class allocator (#277) shared by the Linux
+//! `clojure-rs` binary and the compiled-program runtime.
 //!
 //! Small blocks (1 to 1024 bytes, alignment at most 16) come from
 //! per-thread free lists, one per size class, else are bumped out of

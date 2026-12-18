@@ -11,14 +11,21 @@
 //! `docs/spec/t1174/evaluator-contract.md` shape rules; [`Evaluator`]
 //! runs them. Single namespace (`user`), no prelude yet (S5).
 
+/// Both `run` and the `clj-rt` static archive allocate many small,
+/// short-lived values. Share the Linux allocator (#277) so compiled
+/// programs also reuse those blocks without per-block malloc headers.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: clj_value::alloc::ClassAlloc = clj_value::alloc::ClassAlloc;
+
 /// mimalloc (#226) off Linux, for every artifact that links the
 /// interpreter — the `clojure-rs` binary and the `clj-rt` runtime
 /// archive AOT binaries link alike (#258: the archive used the
 /// platform allocator, so AOT binaries paid more per allocation
 /// than `run`): the interpreter allocates many small,
 /// short-lived blocks (reader lists, analyzed forms, seq steps), where
-/// it is markedly cheaper than the platform allocators. Linux keeps
-/// glibc's allocator for peak RSS: under the default `madvise`
+/// it is markedly cheaper than the platform allocators. Linux uses
+/// glibc for slabs and large allocations: under the default `madvise`
 /// transparent-huge-page mode mimalloc's arenas take huge pages (a
 /// trivial run peaked at 19 MB instead of 9), and even without them a
 /// trivial run peaks 0.7 MB higher and data-heavy runs 20-30% higher.
