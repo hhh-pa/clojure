@@ -2480,7 +2480,7 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
     }
 
     fn site(&self, call: &DirectCall) -> Site {
-        Site::new(Arc::new(call.clone()))
+        Site::new(Arc::clone(&call.site))
     }
 
     fn can_defer_row_read(&self) -> bool {
@@ -2488,7 +2488,7 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
     }
 
     fn supports_array_read(&self) -> bool {
-        false
+        true
     }
 
     fn callee(&self, var: &Var, argc: usize) -> Option<Callee> {
@@ -3543,7 +3543,7 @@ impl<'h> Builder<'h> {
             return None;
         };
         let own = self.inner.is_none() && *idx < self.body_base;
-        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, &**call, op))
+        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, call, op))
     }
 
     /// A `recur`'s operands (`None` for a passthrough variable).
@@ -3757,9 +3757,7 @@ mod tests {
         let front = front_end(&mut ev, &src, "t.clj").expect("plan");
         let callees = HashMap::new();
         let body = front.units.iter().find_map(|u| match &u.expr {
-            Expr::Def {
-                init: Some(init), ..
-            } => match init.as_ref() {
+            Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
                 Expr::Fn(fun) => match &fun.arities[0].body[0] {
                     Expr::Loop { body, .. } => Some(body.clone()),
                     _ => None,
@@ -3862,12 +3860,10 @@ mod tests {
         let mut callees = HashMap::new();
         let mut ast = None;
         for u in &front.units {
-            if let Expr::Def {
-                sym,
-                init: Some(init),
-                ..
-            } = &u.expr
-            {
+            if let Some((sym, init)) = match &u.expr {
+                Expr::Def(d) => d.init.as_ref().map(|init| (&d.sym, init)),
+                _ => None,
+            } {
                 if let Expr::Fn(fun) = init.as_ref() {
                     let ns = sym.namespace().unwrap_or("user").to_owned();
                     callees.insert((ns, sym.name().to_owned()), Arc::clone(&fun.arities));
@@ -4047,7 +4043,95 @@ mod tests {
     }
 
     #[test]
-    fn aot_scalar_loop_keeps_array_reads_on_its_general_path() {
+    fn aot_scalar_loop_compiles_array_argument_reads() {
+        let src = "(identity 1)
+                    (def not-fn 1)
+                    (defn not-loop [] 1)
+                    (def isum (fn [xs n]
+                      (loop [i 0 sum 0]
+                        (if (< i n) (recur (inc i) (+ sum (aget xs i))) sum))))";
+        let mut ev = boot();
+        let front = front_end(&mut ev, src, "array-param-loop.clj").expect("plan");
+        let body = front
+            .units
+            .iter()
+            .find_map(|unit| match &unit.expr {
+                Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
+                    Expr::Fn(fun) => match &fun.arities[0].body[0] {
+                        Expr::Loop { body, .. } => Some(body),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("parameter array loop");
+        let ast = compile_aot_loop(body, &[2, 3], 4, &HashMap::new(), |_| true)
+            .expect("array argument loop should scalarize");
+
+        assert!(is_scalar_aget(&ast.node), "expected scalar Aget AST");
+    }
+
+    fn is_scalar_aget(node: &Node) -> bool {
+        matches!(
+            node,
+            Node::If(
+                _,
+                then_node,
+                _
+            ) if matches!(
+                then_node.as_ref(),
+                Node::Leaf(super::Leaf::Recur(args))
+                    if matches!(
+                        args.get(1),
+                        Some(Some(super::IExpr::Calc(add)))
+                            if matches!(
+                                add.as_ref(),
+                                super::Calc::Op2(
+                                    _,
+                                    _,
+                                    super::IExpr::Calc(read)
+                                ) if matches!(
+                                    read.as_ref(),
+                                    super::Calc::Index(
+                                        _,
+                                        _,
+                                        super::IndexRead::Aget
+                                    )
+                                )
+                            )
+                    )
+            )
+        )
+    }
+
+    #[test]
+    fn aot_scalar_loop_keeps_non_aget_reads_boxed() {
+        let nth_read = super::Calc::Index(
+            super::Loc::Reg(0),
+            super::IExpr::Kst(super::Sv::int(0)),
+            super::IndexRead::Nth,
+        );
+        let non_aget_ast = Node::If(
+            super::Cond::Leaf(super::Cmp::Truthy(super::IExpr::Kst(super::Sv::int(1)))),
+            Box::new(Node::Leaf(super::Leaf::Recur(
+                vec![
+                    None,
+                    Some(super::IExpr::Calc(Box::new(super::Calc::Op2(
+                        super::IntOp2::Add,
+                        super::IExpr::Kst(super::Sv::int(0)),
+                        super::IExpr::Calc(Box::new(nth_read)),
+                    )))),
+                ]
+                .into_boxed_slice(),
+            ))),
+            Box::new(Node::Deopt),
+        );
+        assert!(!is_scalar_aget(&non_aget_ast));
+    }
+
+    #[test]
+    fn aot_scalar_loop_compiles_global_array_reads() {
         let src = "(def xs (int-array [3 4 5]))
                    (loop [i 0 sum 0]
                      (if (< i 3) (recur (inc i) (+ sum (aget xs i))) sum))";
@@ -4061,7 +4145,7 @@ mod tests {
                 _ => None,
             })
             .expect("array loop");
-        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_none());
+        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_some());
     }
 
     #[test]
@@ -4243,9 +4327,7 @@ mod tests {
             let front = front_end(ev, src, "p.clj").expect("front");
             let callees = HashMap::new();
             let body = front.units.iter().find_map(|u| match &u.expr {
-                Expr::Def {
-                    init: Some(init), ..
-                } => match init.as_ref() {
+                Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
                     Expr::Fn(fun) => match &fun.arities[0].body[0] {
                         Expr::Loop { body, .. } => Some(body.clone()),
                         _ => None,

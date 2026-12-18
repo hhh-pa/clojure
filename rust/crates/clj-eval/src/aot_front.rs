@@ -27,6 +27,7 @@ use clj_value::{Symbol, Value};
 use crate::error::span_of;
 use crate::eval::{Evaluator, SourceError, split_top_do};
 use crate::expr::{Arity, DirectCall, Expr, FunExpr, NsClause, Pattern};
+use crate::expr::{CaseStarNode, DefNode, NsNode, TryNode};
 
 /// Core fns whose top-level calls change what later forms read or
 /// resolve (evaluated at build time as well as compiled).
@@ -167,10 +168,12 @@ fn front_end_inner(eval: &mut Evaluator, text: &str) -> Result<FrontEnd, SourceE
 
 /// The traversals whose fn argument the native compiler can run inline,
 /// with the arg count that fn takes (`None`: decided by the call's
-/// shape) — `reduce` folds two, `map`/`mapv` over two colls take two.
+/// shape) — `reduce`, `map-indexed`, and `map`/`mapv` over two colls take
+/// two.
 fn eta_params(name: &str, nargs: usize) -> Option<usize> {
     match (name, nargs) {
         ("reduce", 2 | 3) => Some(2),
+        ("map-indexed", 2) => Some(2),
         ("map" | "mapv", 3) => Some(2),
         ("map" | "mapv" | "filter" | "filterv" | "some" | "every?", 2) => Some(1),
         _ => None,
@@ -212,7 +215,7 @@ fn eta_call(fun: &Expr, n: usize) -> Option<DirectCall> {
         [Expr::DirectNative(call)]
             if a.rest.is_none() && a.fixed.len() == n && params_in_order(&call.args, n) =>
         {
-            Some((**call).clone())
+            Some(call.clone())
         }
         _ => None,
     }
@@ -363,7 +366,8 @@ fn select_units(
     }
     let mut kept = Vec::new();
     for mut u in units {
-        if let Expr::Ns { clauses, .. } = &mut u.expr {
+        if let Expr::Ns(node) = &mut u.expr {
+            let NsNode { clauses, .. } = &mut **node;
             clauses.clear();
             kept.push(u);
         } else if forms.contains(&u.form) {
@@ -375,15 +379,16 @@ fn select_units(
 
 /// Whether `e` defines `lib/name`.
 fn defines(e: &Expr, lib: &str, name: &str) -> bool {
-    matches!(e, Expr::Def { sym, .. } if sym.namespace() == Some(lib) && sym.name() == name)
+    matches!(e, Expr::Def(d) if d.sym.namespace() == Some(lib) && d.sym.name() == name)
 }
 
 /// Whether the program's first unit is an `ns` form whose `:require`
 /// names `lib`.
 fn leading_ns_requires(front: &FrontEnd, lib: &str) -> bool {
-    let Some(Expr::Ns { clauses, .. }) = front.units.first().map(|u| &u.expr) else {
+    let Some(Expr::Ns(node)) = front.units.first().map(|u| &u.expr) else {
         return false;
     };
+    let clauses = &node.clauses;
     clauses.iter().any(|c| match c {
         NsClause::Require(specs) => specs.iter().any(|s| names_lib(s, lib)),
         _ => false,
@@ -444,7 +449,8 @@ pub fn is_env_effect(expr: &Expr) -> bool {
         Expr::Ns { .. } | Expr::DefMacro { .. } | Expr::Declare { .. } => true,
         // A plain fn definition whose name metadata is side-effect
         // free: macros may call it during later expansions.
-        Expr::Def { init, meta, .. } => {
+        Expr::Def(node) => {
+            let DefNode { init, meta, .. } = &**node;
             init.as_deref().is_none_or(|e| matches!(e, Expr::Fn(_)))
                 && meta.iter().flatten().all(|(k, v)| is_pure(k) && is_pure(v))
         }
@@ -555,7 +561,8 @@ fn for_each_binding_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) -> bo
             visit_expr_pairs(pairs, f);
             true
         }
-        Expr::Def { init, meta, .. } => {
+        Expr::Def(node) => {
+            let DefNode { init, meta, .. } = &**node;
             if let Some(e) = init.as_deref() {
                 f(e);
             }
@@ -579,8 +586,16 @@ fn for_each_binding_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) -> bo
             body.iter().for_each(f);
             true
         }
-        Expr::Fn(fun) | Expr::BoundFn { fun, .. } | Expr::DefMacro { fun, .. } => {
+        Expr::Fn(fun) => {
             fun_children(fun, f);
+            true
+        }
+        Expr::BoundFn(node) => {
+            fun_children(&node.fun, f);
+            true
+        }
+        Expr::DefMacro(node) => {
+            fun_children(&node.fun, f);
             true
         }
         _ => false,
@@ -590,11 +605,12 @@ fn for_each_binding_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) -> bo
 /// Dynamic-scope, try/catch, assert, and `case*` forms.
 fn for_each_scope_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
     match expr {
-        Expr::Try {
-            body,
-            catches,
-            finally_body,
-        } => {
+        Expr::Try(node) => {
+            let TryNode {
+                body,
+                catches,
+                finally_body,
+            } = &**node;
             body.iter().for_each(&mut *f);
             for catch in catches {
                 catch.body.iter().for_each(&mut *f);
@@ -619,12 +635,13 @@ fn for_each_scope_child<'a>(expr: &'a Expr, f: &mut dyn FnMut(&'a Expr)) {
                 f(m);
             }
         }
-        Expr::CaseStar {
-            expr,
-            default,
-            cases,
-            ..
-        } => {
+        Expr::CaseStar(node) => {
+            let CaseStarNode {
+                expr,
+                default,
+                cases,
+                ..
+            } = &**node;
             f(expr);
             f(default);
             for (_, test, then) in cases {
@@ -692,6 +709,7 @@ mod tests {
         let front = front_end(
             &mut eval,
             "(def v [1 2]) (mapv inc v) (reduce + v) (reduce max 0 v) (map + v v)
+             (map-indexed vector v)
              (filterv odd? v) (some nil? v) (every? pos? v) (mapv str v) (mapv not v)
              (mapv vector v) (mapv hash-map v v) (mapv = v v) (mapv identity v) (map v v)
              (mapv inst? v) (mapv clojure.string/blank? v) (reduce v)",
@@ -716,7 +734,8 @@ mod tests {
                 "odd?/1",
                 "pos?/1",
                 "str/1",
-                "vector/1"
+                "vector/1",
+                "vector/2"
             ]
         );
     }
@@ -759,10 +778,10 @@ mod tests {
         )
         .expect("front");
         assert_eq!(front.libs, ["clojure.set"]);
-        assert!(matches!(&front.units[0].expr, Expr::Ns { name, .. } if name == "clojure.set"));
+        assert!(matches!(&front.units[0].expr, Expr::Ns(n) if n.name == "clojure.set"));
         assert!(matches!(
             &front.units[front.lib_units].expr,
-            Expr::Ns { name, .. } if name == "t"
+            Expr::Ns(n) if n.name == "t"
         ));
         // Only a leading `ns` form's `:require` splices.
         for src in [
@@ -795,8 +814,8 @@ mod tests {
             let names: Vec<String> = front.units[..front.lib_units]
                 .iter()
                 .filter_map(|u| match &u.expr {
-                    Expr::Def { sym, .. } => Some(sym.name().to_owned()),
-                    Expr::Ns { name, clauses, .. } => Some(format!("ns {name} {}", clauses.len())),
+                    Expr::Def(d) => Some(d.sym.name().to_owned()),
+                    Expr::Ns(n) => Some(format!("ns {} {}", n.name, n.clauses.len())),
                     _ => None,
                 })
                 .collect();

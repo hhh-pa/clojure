@@ -243,7 +243,7 @@ pub(crate) fn native_module_with_helpers<'ctx>(
     // The program's own definitions (spliced library units aside, #271).
     let defns = front.units[front.lib_units..]
         .iter()
-        .filter(|u| matches!(&u.expr, clj_eval::expr::Expr::Def { init: Some(_), .. }))
+        .filter(|u| matches!(&u.expr, clj_eval::expr::Expr::Def(d) if d.init.is_some()))
         .count();
     // The build evaluator is torn down by leaking, like `run` does.
     std::mem::forget(eval);
@@ -322,12 +322,19 @@ fn should_inline_hint(name: &str) -> bool {
         )
 }
 
+fn should_always_inline(name: &str) -> bool {
+    name == "rt_bc_scalar_nth2"
+}
+
 /// Small fronts compiled code tries before a general helper at many call
 /// sites: one shared out-of-line copy (#271: inlined, the `nth` front
 /// added ~450 bytes of code per site, and its failed check slowed the
 /// general helper's inlined reads of strings and transients).
 fn should_not_inline(name: &str) -> bool {
-    name == "rt_bc_nth_flat"
+    matches!(
+        name,
+        "rt_bc_nth_flat" | "rt_bc_scalar_nth2_dot_reduce" | "rt_bc_scalar_nth2_dot3_reduce"
+    )
 }
 
 fn mark_internal_inline<'ctx>(
@@ -341,7 +348,7 @@ fn mark_internal_inline<'ctx>(
             0,
         )
     };
-    let (hint, never) = (attr("inlinehint"), attr("noinline"));
+    let (always, hint, never) = (attr("alwaysinline"), attr("inlinehint"), attr("noinline"));
     for name in names {
         let Some(func) = module.get_function(name) else {
             continue;
@@ -349,6 +356,8 @@ fn mark_internal_inline<'ctx>(
         func.set_linkage(inkwell::module::Linkage::Internal);
         if should_not_inline(name) {
             func.add_attribute(inkwell::attributes::AttributeLoc::Function, never);
+        } else if should_always_inline(name) {
+            func.add_attribute(inkwell::attributes::AttributeLoc::Function, always);
         } else if should_inline_hint(name) {
             func.add_attribute(inkwell::attributes::AttributeLoc::Function, hint);
         }
@@ -503,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn get_in2_falls_back_without_bitcode_277() {
+    fn get_in2_borrows_both_keys_without_bitcode() {
         let src = "(defn g [m a b] (get-in m [a b]))\n(println (g [[1 2] [3 4]] 0 1))\n";
         let ctx = Context::create();
         let (out_mod, _) =
@@ -514,7 +523,8 @@ mod tests {
             .split("\ndefine ")
             .find(|d| d.contains("user_g("))
             .expect("g fn");
-        assert!(body.contains("@rt_n_vec_lit"), "{body}");
+        assert!(body.contains("@rt_n_nth2"), "{body}");
+        assert!(!body.contains("@rt_n_vec_lit"), "{body}");
     }
 
     #[test]
@@ -530,7 +540,9 @@ mod tests {
         let summary = helpers_summary();
         assert!(summary.contains("rustc LLVM "));
 
-        let src = "(def a \"hello\")\n(defn f [v x] (if (= a \"hello\") (if (nil? x) (recur v :k) (conj v x)) (count v)))\n(println (f [1] :k))\n";
+        // A dynamic binding still needs a deref even when all the program's
+        // own fn calls can use their compiled roots directly.
+        let src = "(def a \"hello\")\n(defn f [v x] (if (= a \"hello\") (if (nil? x) (recur v :k) (conj v x)) (count v)))\n(defn g [m] (loop [i 0 total 0.0] (if (< i 4) (recur (inc i) (+ total (get-in m [i 0]))) total)))\n(defn h [m i] (assoc-in m [i 0] 1.0))\n(println (f [1] :k) *command-line-args*)\n(println (g [[1.0] [2.0]]))\n(println (h [[0.0]] 0))\n";
         let ctx = Context::create();
         let (out_mod, _) =
             native_module_with_helpers(&ctx, src, "t.clj", None).expect("out-of-line");
@@ -547,11 +559,13 @@ mod tests {
             native_module_with_helpers(&ctx, src, "t.clj", Some(bc)).expect("bitcode-lto");
         let lto_ir = lto_mod.print_to_string().to_string();
         assert!(lto_ir.contains("@rt_n_fast_vars"), "{lto_ir}");
+        assert!(lto_ir.contains("@rt_n_assoc_in2_own4"), "{lto_ir}");
         assert!(!lto_ir.contains("declare i8 @rt_bc_"), "{lto_ir}");
         // Small bitcode ops inline completely into the caller and strip away.
         assert!(!lto_ir.contains("@rt_bc_is_pod"), "{lto_ir}");
         assert!(!lto_ir.contains("@rt_bc_1_count"), "{lto_ir}");
         assert!(!lto_ir.contains("@rt_bc_2_eq"), "{lto_ir}");
+        assert!(!lto_ir.contains("@rt_bc_scalar_nth2("), "{lto_ir}");
         // Shared multi-site clone/deref helpers are internalized cleanly.
         assert!(!lto_ir.contains("define i8 @rt_bc_"), "{lto_ir}");
         assert!(!lto_ir.contains("panicking"), "{lto_ir}");

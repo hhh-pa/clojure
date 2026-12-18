@@ -288,6 +288,9 @@ pub struct Lowerer<'ctx> {
     /// Top-level units [`dead_defs`] drops (a Lite program's unread,
     /// pure `def`s).
     dead: HashSet<usize>,
+    /// Top-level functions whose only observable binding is the compiled
+    /// root cache. Their definitions need no second copy in the registry.
+    cached_fns: HashSet<usize>,
     /// The index of the unit being lowered: code in a unit after a
     /// stable var's `def` runs only once that `def` has run, so it reads
     /// the cache without checking it is set.
@@ -361,6 +364,7 @@ impl<'ctx> Lowerer<'ctx> {
             consts_base: consts_base.as_pointer_value(),
             stable: HashMap::new(),
             dead: HashSet::new(),
+            cached_fns: HashSet::new(),
             unit: 0,
         }
     }
@@ -389,6 +393,9 @@ impl<'ctx> Lowerer<'ctx> {
         self.reserve_defns(units);
         if let Some(candidates) = stable {
             self.reserve_stable(candidates);
+            if !self.var_meta {
+                self.cached_fns = cache_only_fns(units, &self.stable);
+            }
         }
         let mut tops = Vec::with_capacity(units.len());
         for (ui, unit) in units.iter().enumerate() {
@@ -451,7 +458,7 @@ impl<'ctx> Lowerer<'ctx> {
         };
         let mut counts: HashMap<(String, String), usize> = HashMap::new();
         for u in units {
-            if let Expr::Def { sym, .. } | Expr::DefMacro { sym, .. } = &u.expr {
+            if let Some(sym) = defined_sym(&u.expr) {
                 *counts.entry(key(sym)).or_default() += 1;
             }
             if let Expr::Declare { syms, .. } = &u.expr {
@@ -464,15 +471,7 @@ impl<'ctx> Lowerer<'ctx> {
             if self.dead.contains(&ui) {
                 continue;
             }
-            let Expr::Def {
-                sym,
-                init: Some(init),
-                ..
-            } = &u.expr
-            else {
-                continue;
-            };
-            let Expr::Fn(fun) = init.as_ref() else {
+            let Some((sym, fun)) = def_fn(&u.expr) else {
                 continue;
             };
             if counts.get(&key(sym)) != Some(&1) {
@@ -1348,7 +1347,14 @@ impl<'ctx> Lowerer<'ctx> {
         }
         f.moves = collect_body_moves(std::slice::from_ref(expr), 0, &f.env, &[]);
         let result = self.slot(&mut f);
-        self.lower(&mut f, expr, result)?;
+        if self.cached_fns.contains(&self.unit) {
+            let (sym, fun) = def_fn(expr).expect("top-level fn");
+            let sr = self.stable[&var_key(sym)];
+            self.make_closure(&mut f, fun, 0, sr.root)?;
+            self.publish_root(sr);
+        } else {
+            self.lower(&mut f, expr, result)?;
+        }
         Ok(self.end_fn(f, result))
     }
 
@@ -1991,9 +1997,7 @@ impl<'ctx> Lowerer<'ctx> {
             return None;
         };
         (self.inline_arith && self.use_bitcode && call.var.sym.namespace() == Some("clojure.core"))
-            .then(|| {
-                clj_bc::bc_fx_symbol(call.var.sym.name(), call.args.len()).map(|s| (&**call, s))
-            })
+            .then(|| clj_bc::bc_fx_symbol(call.var.sym.name(), call.args.len()).map(|s| (call, s)))
             .flatten()
     }
 
@@ -2125,19 +2129,13 @@ impl<'ctx> Lowerer<'ctx> {
                 self.make_closure(f, fun, base, dest)
             }
             Expr::LetFn { fns, body } => self.lower_letfn(f, fns, body, dest),
-            Expr::Def {
-                sym,
-                doc,
-                init,
-                meta,
-                span,
-            } => self.lower_def(
+            Expr::Def(d) => self.lower_def(
                 f,
-                sym,
-                doc.as_deref(),
-                init.as_deref(),
-                meta.as_deref(),
-                *span,
+                &d.sym,
+                d.doc.as_deref(),
+                d.init.as_deref(),
+                d.meta.as_deref(),
+                d.span,
                 dest,
             ),
             Expr::Throw(e) => self.lower_throw(f, e, dest),
@@ -2151,21 +2149,11 @@ impl<'ctx> Lowerer<'ctx> {
                 );
                 Ok(())
             }
-            Expr::Try {
-                body,
-                catches,
-                finally_body,
-            } => self.lower_try(f, body, catches, finally_body, dest),
+            Expr::Try(t) => self.lower_try(f, &t.body, &t.catches, &t.finally_body, dest),
             Expr::Set { var, val } => self.lower_set(f, var, val, dest),
-            Expr::CaseStar {
-                expr,
-                shift,
-                mask,
-                default,
-                cases,
-                skip,
-                test,
-            } => self.lower_case(f, expr, *shift, *mask, default, cases, skip, *test, dest),
+            Expr::CaseStar(c) => self.lower_case(
+                f, &c.expr, c.shift, c.mask, &c.default, &c.cases, &c.skip, c.test, dest,
+            ),
             other => self.lower_scope_form(f, other, dest),
         }
     }
@@ -2216,12 +2204,14 @@ impl<'ctx> Lowerer<'ctx> {
         match expr {
             Expr::Binding { pairs, body } => self.lower_binding(f, pairs, body, dest),
             Expr::Declare { syms, span } => self.lower_declare(syms, *span, dest),
-            Expr::Ns {
-                name,
-                doc,
-                attr,
-                clauses,
-            } => self.lower_ns(f, name, doc.as_deref(), attr.as_ref(), clauses, dest),
+            Expr::Ns(n) => self.lower_ns(
+                f,
+                &n.name,
+                n.doc.as_deref(),
+                n.attr.as_ref(),
+                &n.clauses,
+                dest,
+            ),
             Expr::WithRedefs { pairs, body } => self.lower_with_redefs(f, pairs, body, dest),
             Expr::WithBindings { map, body } => self.lower_with_bindings(f, map, body, dest),
             Expr::Time { expr } => {
@@ -2427,22 +2417,15 @@ impl<'ctx> Lowerer<'ctx> {
         match expr {
             Expr::LazySeqStar { body } => self.wrap_body(f, 0, "clojure.core/fn", body, dest),
             Expr::DelayStar { display, body } => self.wrap_body(f, 1, display, body, dest),
-            Expr::BoundFn { name, fun } => self.lower_bound_fn(f, name.as_deref(), fun, dest),
-            Expr::DefMacro {
-                sym,
-                doc,
-                attr,
-                arglists,
-                fun,
-                span,
-            } => self.lower_defmacro(
+            Expr::BoundFn(b) => self.lower_bound_fn(f, b.name.as_deref(), &b.fun, dest),
+            Expr::DefMacro(d) => self.lower_defmacro(
                 f,
-                sym,
-                doc.as_deref(),
-                attr.as_ref(),
-                arglists,
-                fun,
-                *span,
+                &d.sym,
+                d.doc.as_deref(),
+                d.attr.as_ref(),
+                &d.arglists,
+                &d.fun,
+                d.span,
                 dest,
             ),
             Expr::Assert {
@@ -2593,30 +2576,147 @@ impl<'ctx> Lowerer<'ctx> {
         body: &[Expr],
         bound: &mut Vec<PointerValue<'ctx>>,
     ) -> Result<(), Unsupported> {
-        for (i, (pat, init)) in bindings.iter().enumerate() {
-            let env_before = f.env.len();
-            if let Pattern::Vec(vp) = pat
-                && vp.rest.is_none()
-                && vp.as_sym.is_none()
-                && !vp.fixed.is_empty()
-                && self.has_destr_vec(f, init, vp.fixed.len(), 0)
-            {
-                let dests: Vec<PointerValue<'ctx>> =
-                    (0..vp.fixed.len()).map(|_| self.slot(f)).collect();
-                self.lower_vec_destructure(f, init, &dests)?;
-                for (sub, d) in vp.fixed.iter().zip(dests) {
-                    self.bind_owned_slot(f, sub, d, bound)?;
+        let mut i = 0;
+        while i < bindings.len() {
+            let group = &bindings[i..];
+            let consumed = match self.lower_fused_let_group(f, group, body, bound)? {
+                Some(consumed) => consumed,
+                None => {
+                    self.lower_let_binding(f, group, body, bound)?;
+                    1
                 }
-            } else {
-                let t = self.slot(f);
-                self.lower(f, init, t)?;
-                self.bind_owned_slot(f, pat, t, bound)?;
-                if matches!(pat, Pattern::Symbol(_)) && is_pod_expr(init) {
-                    f.pod_locals.insert(env_before);
-                }
-            }
-            self.drop_dead_after_binding(f, env_before, pat, init, &bindings[i + 1..], body);
+            };
+            i += consumed;
         }
+        Ok(())
+    }
+
+    /// Lower the bindings at the head of `group` as one fused unit: three
+    /// dot-product reductions, or a `get-in` pair. Returns how many bindings
+    /// it consumed, or `None` when neither applies.
+    fn lower_fused_let_group(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<Option<usize>, Unsupported> {
+        // Both fusions call bitcode helpers and bypass the core var roots.
+        // MCJIT links no helpers; rebinding needs the original calls in order.
+        if !self.use_bitcode || !self.inline_arith {
+            return Ok(None);
+        }
+        if let Some(consumed) = self.lower_dot3_let_group(f, group, body, bound)? {
+            return Ok(Some(consumed));
+        }
+        self.lower_get_in2_let_pair(f, group, body, bound)
+    }
+
+    /// Three adjacent symbol bindings whose inits are dot-product reductions,
+    /// lowered as one group. Returns 3 when fused; otherwise frees the slots
+    /// it reserved and returns `None`.
+    fn lower_dot3_let_group(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<Option<usize>, Unsupported> {
+        let [
+            (first, first_init),
+            (second, second_init),
+            (third, third_init),
+            ..,
+        ] = group
+        else {
+            return Ok(None);
+        };
+        if !matches!(first, Pattern::Symbol(_))
+            || !matches!(second, Pattern::Symbol(_))
+            || !matches!(third, Pattern::Symbol(_))
+        {
+            return Ok(None);
+        }
+        let dests = [self.slot(f), self.slot(f), self.slot(f)];
+        let fused =
+            self.try_lower_dot3_reduce_group(f, [first_init, second_init, third_init], dests)?;
+        if !fused {
+            self.free_slots(f, &dests);
+            return Ok(None);
+        }
+        for (offset, dest) in dests.into_iter().enumerate() {
+            let env_before = f.env.len();
+            let (pat, init) = &group[offset];
+            self.bind_owned_slot(f, pat, dest, bound)?;
+            self.drop_dead_after_binding(f, env_before, pat, init, &group[offset + 1..], body);
+        }
+        Ok(Some(3))
+    }
+
+    /// `(a (get-in m [r c1]))` and `(b (get-in m [r c2]))` lowered as one
+    /// paired read, when both bindings are symbols and the inits fuse.
+    /// Returns 2 when it consumed both bindings, `None` otherwise.
+    fn lower_get_in2_let_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<Option<usize>, Unsupported> {
+        let [(first, init), (second, second_init), ..] = group else {
+            return Ok(None);
+        };
+        if !matches!(first, Pattern::Symbol(_)) || !matches!(second, Pattern::Symbol(_)) {
+            return Ok(None);
+        }
+        let Some(parts) = get_in2_pair_args(f, init, second_init) else {
+            return Ok(None);
+        };
+        let env_before = f.env.len();
+        let first_slot = self.slot(f);
+        let second_slot = self.slot(f);
+        self.lower_get_in2_pair(f, parts, init, second_init, first_slot, second_slot)?;
+        self.bind_owned_slot(f, first, first_slot, bound)?;
+        self.drop_dead_after_binding(f, env_before, first, init, &group[1..], body);
+
+        let env_before = f.env.len();
+        self.bind_owned_slot(f, second, second_slot, bound)?;
+        self.drop_dead_after_binding(f, env_before, second, second_init, &group[2..], body);
+        Ok(Some(2))
+    }
+
+    /// Lower the single binding at the head of `group`: a destructuring vector
+    /// pattern, or one value.
+    fn lower_let_binding(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        group: &[(Pattern, Expr)],
+        body: &[Expr],
+        bound: &mut Vec<PointerValue<'ctx>>,
+    ) -> Result<(), Unsupported> {
+        let (pat, init) = &group[0];
+        let env_before = f.env.len();
+        if let Pattern::Vec(vp) = pat
+            && vp.rest.is_none()
+            && vp.as_sym.is_none()
+            && !vp.fixed.is_empty()
+            && self.has_destr_vec(f, init, vp.fixed.len(), 0)
+        {
+            let dests: Vec<PointerValue<'ctx>> =
+                (0..vp.fixed.len()).map(|_| self.slot(f)).collect();
+            self.lower_vec_destructure(f, init, &dests)?;
+            for (sub, d) in vp.fixed.iter().zip(dests) {
+                self.bind_owned_slot(f, sub, d, bound)?;
+            }
+        } else {
+            let t = self.slot(f);
+            self.lower(f, init, t)?;
+            self.bind_owned_slot(f, pat, t, bound)?;
+            if matches!(pat, Pattern::Symbol(_)) && is_pod_expr(init) {
+                f.pod_locals.insert(env_before);
+            }
+        }
+        self.drop_dead_after_binding(f, env_before, pat, init, &group[1..], body);
         Ok(())
     }
 
@@ -3818,7 +3918,7 @@ impl<'ctx> Lowerer<'ctx> {
             return self.inline_callee_into(f, &arity, args, InlineDest::Single(dest));
         }
         let (var, k, code) = self.direct_target(head, args.len()).expect("checked");
-        let vk = self.var_of(&var);
+        let cached = self.stable_of(&var).filter(|sr| self.unit >= sr.unit);
         // Plain locals ride in the argument array as bitwise aliases (the
         // callee only reads its args); they are cleared, never dropped,
         // right after the call. Computed args are owned there.
@@ -3850,9 +3950,10 @@ impl<'ctx> Lowerer<'ctx> {
         // run, and a direct call can run no earlier from its own unit (the
         // init is the `fn` itself) or any later one: only the call depth
         // needs checking there (#271).
-        let entered = if self.stable_of(&var).is_some_and(|sr| self.unit >= sr.unit) {
+        let entered = if cached.is_some() {
             self.call("rt_n_enter", Some(self.i8t), &[])
         } else {
+            let vk = self.var_of(&var);
             self.call(
                 "rt_n_enter_fn",
                 Some(self.i8t),
@@ -3892,8 +3993,17 @@ impl<'ctx> Lowerer<'ctx> {
         self.check(f, st);
         self.builder.build_unconditional_branch(done).expect("br");
         self.builder.position_at_end(slow_b);
-        let h = self.slot(f);
-        self.emit_deref(f.func, h, vk);
+        // A depth/stack fallback still invokes the very same closure.
+        // Only a forward or rebindable call has to consult the registry.
+        let h = match cached {
+            Some(sr) => sr.root,
+            None => {
+                let h = self.slot(f);
+                let vk = self.var_of(&var);
+                self.emit_deref(f.func, h, vk);
+                h
+            }
+        };
         let aref = self.slots_ref(f, arr, args.len());
         let st = self
             .call(
@@ -4425,8 +4535,11 @@ impl<'ctx> Lowerer<'ctx> {
         } else {
             let mut call = self.eta.get(&(name.to_owned(), n))?.clone();
             call.args = (base..base + n).map(Expr::Local).collect();
-            call.span = span;
-            Expr::DirectNative(Box::new(call))
+            call.site = std::sync::Arc::new(clj_eval::expr::DirectSite {
+                span,
+                ..(*call.site).clone()
+            });
+            Expr::DirectNative(call)
         };
         Some(eta_wrap(format!("clojure.core/{name}--eta"), n, body))
     }
@@ -5125,6 +5238,149 @@ impl<'ctx> Lowerer<'ctx> {
         range_args
     }
 
+    /// Fuse a reduce whose body applies one pure 2x2 Double transform to
+    /// two columns of every row. The runtime validates the entire matrix
+    /// before writing, so any miss can run the original loop unchanged.
+    fn try_lower_pair_linear_matrix_hof(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        hl: &HofLoop<'_>,
+        base: usize,
+        target: PairLinearTarget<'ctx>,
+        st: &LoopState<'ctx>,
+    ) -> Result<bool, Unsupported> {
+        let PairLinearTarget { acc, dest, done } = target;
+        let Some(update) = pair_linear_matrix_transform(f, hl, base) else {
+            return Ok(false);
+        };
+        if !pair_linear_key_supported(f, update.column1, base)
+            || !pair_linear_key_supported(f, update.column2, base)
+        {
+            return Ok(false);
+        }
+
+        let slow = self.ctx.append_basic_block(f.func, "pair_linear_slow");
+        let range = self.ctx.append_basic_block(f.func, "pair_linear_range");
+        let is_range = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.kind,
+                self.i8t.const_int(2, false),
+                "pair_linear_is_range",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_range, range, slow)
+            .expect("br");
+
+        self.builder.position_at_end(range);
+        let column1 = self.emit_pair_int_index(f, update.column1, slow);
+        let column2 = self.emit_pair_int_index(f, update.column2, slow);
+        let mut double_locals = HashMap::new();
+        let coefficients = update.coefficients.map(|coefficient| {
+            self.emit_pair_double_coefficient(f, coefficient, slow, &mut double_locals)
+        });
+        let status = self
+            .call(
+                "rt_n_matrix_pair_linear_update",
+                Some(self.i8t),
+                &[
+                    acc.into(),
+                    st.start.into(),
+                    st.step.into(),
+                    st.n.into(),
+                    column1.into(),
+                    column2.into(),
+                    coefficients[0].into(),
+                    coefficients[1].into(),
+                    self.i8t
+                        .const_int(u64::from(update.subtract[0]), false)
+                        .into(),
+                    coefficients[2].into(),
+                    coefficients[3].into(),
+                    self.i8t
+                        .const_int(u64::from(update.subtract[1]), false)
+                        .into(),
+                ],
+            )
+            .expect("pair linear matrix update status");
+        let hit = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                status,
+                self.i8t.const_zero(),
+                "pair_linear_hit",
+            )
+            .expect("cmp");
+        let fast = self.ctx.append_basic_block(f.func, "pair_linear_fast");
+        self.builder
+            .build_conditional_branch(hit, fast, slow)
+            .expect("br");
+        self.builder.position_at_end(fast);
+        self.move_v(f.func, dest, acc);
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(slow);
+        Ok(true)
+    }
+
+    fn emit_pair_int_index(
+        &mut self,
+        f: &FnCtx<'ctx>,
+        expr: &Expr,
+        slow: BasicBlock<'ctx>,
+    ) -> IntValue<'ctx> {
+        let (index, is_int) = self.raw_assoc_pair_index(f, expr);
+        let ready = self
+            .ctx
+            .append_basic_block(f.func, "pair_linear_index_ready");
+        self.builder
+            .build_conditional_branch(is_int, ready, slow)
+            .expect("br");
+        self.builder.position_at_end(ready);
+        index
+    }
+
+    fn emit_pair_double_coefficient(
+        &mut self,
+        f: &FnCtx<'ctx>,
+        coefficient: PairCoefficient,
+        slow: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> inkwell::values::FloatValue<'ctx> {
+        match coefficient {
+            PairCoefficient::Literal(value) => self.ctx.f64_type().const_float(value),
+            PairCoefficient::Local(index) => {
+                if let Some(value) = locals.get(&index).copied() {
+                    return value;
+                }
+                let slot = self
+                    .local_slot(f, index)
+                    .expect("stable pair coefficient is visible");
+                let is_double = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        self.tag(slot),
+                        self.i8t.const_int(3, false),
+                        "pair_linear_coefficient_double",
+                    )
+                    .expect("cmp");
+                let ready = self
+                    .ctx
+                    .append_basic_block(f.func, "pair_linear_coefficient_ready");
+                self.builder
+                    .build_conditional_branch(is_double, ready, slow)
+                    .expect("br");
+                self.builder.position_at_end(ready);
+                let value = self.double_payload(slot);
+                locals.insert(index, value);
+                value
+            }
+        }
+    }
+
     fn lower_hof_loop(
         &mut self,
         f: &mut FnCtx<'ctx>,
@@ -5186,6 +5442,13 @@ impl<'ctx> Lowerer<'ctx> {
                 .expect("br");
             self.builder.position_at_end(go);
         }
+        self.try_lower_pair_linear_matrix_hof(
+            f,
+            hl,
+            base,
+            PairLinearTarget { acc, dest, done },
+            &state,
+        )?;
         self.try_lower_scalar_hof(f, hl, base, acc, &state, state2.as_ref(), dest, done)?;
         self.init_hof_acc(f.func, hl.kind, hl.init.is_some(), acc, state.n);
         self.emit_hof_direct(f, hl, base, &state, state2.as_ref(), dest)?;
@@ -5773,12 +6036,15 @@ impl<'ctx> Lowerer<'ctx> {
         if !self.inline_arith {
             return self.lower_direct_owned(f, call, dest);
         }
-        let k = self.var_of(&call.var);
         let n = call.args.len();
         let fast = fast_op(call.fast, n);
         let ns = call.var.sym.namespace();
         let name = call.var.sym.name();
         let core_name = (ns == Some("clojure.core")).then(|| name.to_owned());
+        if self.try_lower_get_in2_call(f, call, core_name.as_deref(), dest)? {
+            return Ok(());
+        }
+        let k = self.var_of(&call.var);
         let bc_sym = bc_override.or_else(|| {
             (fast.is_none() && self.use_bitcode)
                 .then(|| clj_bc::bc_ns_op_symbol(ns, name, n))
@@ -5789,9 +6055,6 @@ impl<'ctx> Lowerer<'ctx> {
         }
         if bc_sym.is_none() && fast.is_none() && is_direct_moving(f, call, core_name.as_deref()) {
             return self.lower_direct_moving(f, call, k, core_name.as_deref(), dest);
-        }
-        if self.try_lower_get_in2_call(f, call, k, core_name.as_deref(), dest)? {
-            return Ok(());
         }
         let (refs, temps, moved, borrowed) =
             self.direct_arg_refs(f, core_name.as_deref(), &call.args, dest)?;
@@ -6038,7 +6301,6 @@ impl<'ctx> Lowerer<'ctx> {
         &mut self,
         f: &mut FnCtx<'ctx>,
         call: &clj_eval::expr::DirectCall,
-        k: u64,
         core_name: Option<&str>,
         dest: PointerValue<'ctx>,
     ) -> Result<bool, Unsupported> {
@@ -6049,10 +6311,7 @@ impl<'ctx> Lowerer<'ctx> {
         let [k1, k2] = ks.as_slice() else {
             return Ok(false);
         };
-        if !self.use_bitcode {
-            return Ok(false);
-        }
-        self.lower_get_in2(f, k, m, k1, k2, dest)?;
+        self.lower_get_in2(f, [m, k1, k2], dest)?;
         Ok(true)
     }
 
@@ -6116,76 +6375,124 @@ impl<'ctx> Lowerer<'ctx> {
         Ok(())
     }
 
-    /// `(get-in m [k1 k2])` with a literal key pair (#277): the keys stay
-    /// borrowed (no key vector is built) while a flat vector of flat
-    /// vectors answers through `rt_bc_get_in2_flat`; anything else falls
-    /// to the general read over a key vector built from the borrowed keys.
+    /// `(get-in m [k1 k2])`: evaluate the source and both keys in order,
+    /// then borrow them even on a flat-probe miss. `NONE` selects `get-in`
+    /// semantics in the nested read helper instead of two `nth` calls.
     fn lower_get_in2(
         &mut self,
         f: &mut FnCtx<'ctx>,
-        k: u64,
-        m: &Expr,
-        k1: &Expr,
-        k2: &Expr,
+        parts: [&Expr; 3],
         dest: PointerValue<'ctx>,
     ) -> Result<(), Unsupported> {
-        let parts = [m, k1, k2];
         let (refs, temps, moved) = self.arg_refs(f, parts.into_iter(), dest)?;
         let func = f.func;
-        let flat = self.ctx.append_basic_block(func, "get_in2_flat");
-        let general = self.ctx.append_basic_block(func, "get_in2_general");
-        let slow = self.ctx.append_basic_block(func, "native_slow");
-        let slow_done = self.ctx.append_basic_block(func, "get_in2_slow_done");
-        let done = self.ctx.append_basic_block(func, "native_done");
-        self.drop_v(func, dest);
-        let is_vec = self
-            .builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                self.tag(refs[0]),
-                self.i8t.const_int(TAG_VECTOR, false),
-                "is_vec",
-            )
-            .expect("cmp");
-        self.builder
-            .build_conditional_branch(is_vec, flat, general)
-            .expect("br");
-        self.builder.position_at_end(flat);
-        let ok = self
+        let done = self.ctx.append_basic_block(func, "get_in2_done");
+        if self.use_bitcode {
+            let general = self.ctx.append_basic_block(func, "get_in2_general");
+            self.drop_v(func, dest);
+            let ok = self
+                .call(
+                    "rt_bc_get_in2_flat",
+                    Some(self.i8t),
+                    &[dest.into(), refs[0].into(), refs[1].into(), refs[2].into()],
+                )
+                .expect("ok");
+            let hit = self
+                .builder
+                .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "flat")
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(hit, done, general)
+                .expect("br");
+            self.builder.position_at_end(general);
+        }
+        let st = self
             .call(
-                "rt_bc_get_in2_flat",
-                Some(self.i8t),
-                &[dest.into(), refs[0].into(), refs[1].into(), refs[2].into()],
+                "rt_n_nth2",
+                Some(self.i32t),
+                &[
+                    dest.into(),
+                    self.u64c(NONE),
+                    refs[0].into(),
+                    refs[1].into(),
+                    refs[2].into(),
+                ],
             )
-            .expect("ok");
-        let hit = self
-            .builder
-            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "flat")
-            .expect("cmp");
-        self.builder
-            .build_conditional_branch(hit, done, general)
-            .expect("br");
-        self.builder.position_at_end(general);
-        let keyslot = self.slot(f);
-        let (arr, elems) = self.slot_array(f, 2);
-        self.clone_v(func, elems[0], refs[1]);
-        self.clone_v(func, elems[1], refs[2]);
-        let aref = self.slots_ref(f, arr, 2);
-        let mk = self.meta_const(None)?;
-        self.call(
-            "rt_n_vec_lit",
-            None,
-            &[keyslot.into(), aref.into(), self.u64c(mk)],
-        );
-        self.builder.build_unconditional_branch(slow).expect("br");
-        let key_refs = vec![refs[0], keyslot];
-        self.emit_direct_slow(f, &key_refs, k, 2, Some("get-in"), dest, slow, slow_done);
-        self.builder.position_at_end(slow_done);
-        self.free_slots(f, &[keyslot]);
+            .expect("get-in status");
+        self.check(f, st);
         self.builder.build_unconditional_branch(done).expect("br");
         self.builder.position_at_end(done);
         self.free_slots(f, &temps);
         self.drop_and_nil_slots(func, &moved);
+        Ok(())
+    }
+
+    /// Two adjacent literal two-key `get-in` bindings that share their
+    /// matrix and row. Flat rows answer both reads through one bitcode call;
+    /// a miss evaluates the original reads in order.
+    fn lower_get_in2_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        parts: [&Expr; 4],
+        first: &Expr,
+        second: &Expr,
+        dest1: PointerValue<'ctx>,
+        dest2: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let mut inputs = Vec::with_capacity(parts.len());
+        let mut temps = Vec::new();
+        for expr in parts {
+            match expr {
+                Expr::Local(i) => {
+                    let src = self.local_slot(f, *i).expect("stable local is visible");
+                    inputs.push(src);
+                }
+                _ => {
+                    let slot = self.slot(f);
+                    self.lower(f, expr, slot)?;
+                    inputs.push(slot);
+                    temps.push(slot);
+                }
+            }
+        }
+
+        let func = f.func;
+        let slow = self.ctx.append_basic_block(func, "get_in2_pair_slow");
+        let done = self.ctx.append_basic_block(func, "get_in2_pair_done");
+        let hit = self
+            .call(
+                "rt_bc_get_in2_pair_flat",
+                Some(self.i8t),
+                &[
+                    dest1.into(),
+                    dest2.into(),
+                    inputs[0].into(),
+                    inputs[1].into(),
+                    inputs[2].into(),
+                    inputs[3].into(),
+                ],
+            )
+            .expect("paired get-in hit");
+        let fast = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                hit,
+                self.i8t.const_zero(),
+                "get_in2_pair_hit",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(fast, done, slow)
+            .expect("br");
+
+        self.builder.position_at_end(slow);
+        self.lower(f, first, dest1)?;
+        self.lower(f, second, dest2)?;
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(done);
+        self.free_slots(f, &temps);
         Ok(())
     }
 
@@ -6259,6 +6566,9 @@ impl<'ctx> Lowerer<'ctx> {
         core_name: Option<&str>,
         dest: PointerValue<'ctx>,
     ) -> Result<(), Unsupported> {
+        if let Some(pair_args) = assoc_in2_pair_args(f, call, core_name) {
+            return self.lower_assoc_in2_pair(f, k, &pair_args, dest);
+        }
         let (op_name, arg_ptrs): (Option<&str>, Vec<&Expr>) =
             match (core_name, call.args.as_slice()) {
                 (Some("assoc-in"), [m, Expr::VecLit(ks, None), vf]) if ks.len() == 2 => {
@@ -6275,6 +6585,458 @@ impl<'ctx> Lowerer<'ctx> {
                 _ => (core_name, call.args.iter().collect()),
             };
         self.lower_own_call(f, k, op_name, &arg_ptrs, dest)
+    }
+
+    /// Extract a paired-assoc key's raw `i64` payload and an `i1` proof
+    /// that it is an integer. The keys accepted by `assoc_in2_pair_args`
+    /// are locals or literals, so extracting their tag/payload has no
+    /// observable effects.
+    fn raw_assoc_pair_index(
+        &self,
+        f: &FnCtx<'ctx>,
+        expr: &Expr,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let yes = self.ctx.bool_type().const_int(1, false);
+        let no = self.ctx.bool_type().const_zero();
+        match expr {
+            Expr::Literal(Value::Int(n)) | Expr::Quote(Value::Int(n)) => {
+                (self.i64t.const_int(*n as u64, true), yes)
+            }
+            Expr::Local(i) => {
+                let slot = self.local_slot(f, *i).expect("stable key local is visible");
+                let is_int = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        self.tag(slot),
+                        self.i8t.const_int(TAG_INT, false),
+                        "assoc_pair_key_int",
+                    )
+                    .expect("cmp");
+                (self.int_payload(slot), is_int)
+            }
+            _ => (self.i64t.const_zero(), no),
+        }
+    }
+
+    /// Fuse adjacent `assoc-in` calls on the common owned matrix shape.
+    /// The preflight runs before either value expression: a miss lowers
+    /// both original calls in order, while a hit is limited to unique,
+    /// in-bounds vectors where the intermediate update is unobservable.
+    fn lower_assoc_in2_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        k: u64,
+        args: &[&Expr; 6],
+        dest: PointerValue<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let [coll, row, col1, val1, col2, val2] = *args;
+        let (pair_arr, pair_slots) = self.slot_array(f, 6);
+        if let Some(src) = self.moved_local_slot(f, coll) {
+            self.move_v(f.func, pair_slots[0], src);
+        } else {
+            self.lower(f, coll, pair_slots[0])?;
+        }
+
+        let (row_index, row_is_int) = self.raw_assoc_pair_index(f, row);
+        let (column1_index, column1_is_int) = self.raw_assoc_pair_index(f, col1);
+        let (column2_index, column2_is_int) = self.raw_assoc_pair_index(f, col2);
+        let keys_are_int = self
+            .builder
+            .build_and(row_is_int, column1_is_int, "assoc_pair_keys_int01")
+            .expect("and");
+        let keys_are_int = self
+            .builder
+            .build_and(keys_are_int, column2_is_int, "assoc_pair_keys_int")
+            .expect("and");
+
+        let check = self.ctx.append_basic_block(f.func, "assoc_pair_check");
+        let fast = self.ctx.append_basic_block(f.func, "assoc_pair_fast");
+        let slow = self.ctx.append_basic_block(f.func, "assoc_pair_slow");
+        let done = self.ctx.append_basic_block(f.func, "assoc_pair_done");
+        self.builder
+            .build_conditional_branch(keys_are_int, check, slow)
+            .expect("br");
+        self.builder.position_at_end(check);
+        let eligible = self
+            .call(
+                "rt_n_assoc_in2_pair_eligible",
+                Some(self.i32t),
+                &[
+                    pair_slots[0].into(),
+                    row_index.into(),
+                    column1_index.into(),
+                    column2_index.into(),
+                ],
+            )
+            .expect("paired assoc-in eligibility");
+        let can_fuse = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                eligible,
+                self.i32t.const_zero(),
+                "assoc_pair_eligible",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(can_fuse, fast, slow)
+            .expect("br");
+
+        self.builder.position_at_end(fast);
+        if let Some((double1, double2)) = pair_double_tree(val1).zip(pair_double_tree(val2)) {
+            self.lower_assoc_in2_pair_double_values(
+                f,
+                PairAssoc {
+                    values: [(val1, &double1), (val2, &double2)],
+                    dest,
+                    pair_arr,
+                    pair_slots: &pair_slots,
+                    indices: [row_index, column1_index, column2_index],
+                    done,
+                },
+            )?;
+        } else {
+            self.write_int(f.func, pair_slots[1], row_index);
+            self.write_int(f.func, pair_slots[2], column1_index);
+            self.write_int(f.func, pair_slots[4], column2_index);
+            self.lower(f, val1, pair_slots[3])?;
+            self.lower(f, val2, pair_slots[5])?;
+
+            let is_double1 = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    self.tag(pair_slots[3]),
+                    self.i8t.const_int(3, false),
+                    "assoc_pair_double1",
+                )
+                .expect("cmp");
+            let is_double2 = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    self.tag(pair_slots[5]),
+                    self.i8t.const_int(3, false),
+                    "assoc_pair_double2",
+                )
+                .expect("cmp");
+            let are_doubles = self
+                .builder
+                .build_and(is_double1, is_double2, "assoc_pair_doubles")
+                .expect("and");
+            let double_try = self.ctx.append_basic_block(f.func, "assoc_pair_double_try");
+            let generic = self.ctx.append_basic_block(f.func, "assoc_pair_generic");
+            let double_done = self
+                .ctx
+                .append_basic_block(f.func, "assoc_pair_double_done");
+            self.builder
+                .build_conditional_branch(are_doubles, double_try, generic)
+                .expect("br");
+
+            self.builder.position_at_end(double_try);
+            let row_idx = self
+                .builder
+                .build_int_truncate(row_index, self.i32t, "assoc_pair_row_i32")
+                .expect("trunc");
+            let column1_idx = self
+                .builder
+                .build_int_truncate(column1_index, self.i32t, "assoc_pair_column1_i32")
+                .expect("trunc");
+            let column2_idx = self
+                .builder
+                .build_int_truncate(column2_index, self.i32t, "assoc_pair_column2_i32")
+                .expect("trunc");
+            let double_status = self.call(
+                "rt_n_assoc_in2_pair_doubles",
+                Some(self.i8t),
+                &[
+                    dest.into(),
+                    pair_slots[0].into(),
+                    row_idx.into(),
+                    column1_idx.into(),
+                    self.double_payload(pair_slots[3]).into(),
+                    column2_idx.into(),
+                    self.double_payload(pair_slots[5]).into(),
+                ],
+            );
+            let double_hit = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    double_status.expect("paired double assoc-in status"),
+                    self.i8t.const_zero(),
+                    "assoc_pair_double_hit",
+                )
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(double_hit, double_done, generic)
+                .expect("br");
+            self.builder.position_at_end(double_done);
+            self.drop_and_nil_slots(f.func, &pair_slots);
+            self.builder.build_unconditional_branch(done).expect("br");
+
+            self.builder.position_at_end(generic);
+            let st = self.call(
+                "rt_n_assoc_in2_pair_own6",
+                Some(self.i32t),
+                &[dest.into(), pair_arr.into()],
+            );
+            self.check(f, st.expect("paired assoc-in status"));
+            self.drop_and_nil_slots(f.func, &pair_slots);
+            self.builder.build_unconditional_branch(done).expect("br");
+        }
+
+        self.builder.position_at_end(slow);
+        let op = native_abi::own_op("assoc-in2", 4).expect("assoc-in2 owned op");
+        self.lower(f, row, pair_slots[1])?;
+        self.lower(f, col1, pair_slots[2])?;
+        self.lower(f, val1, pair_slots[3])?;
+        let st = self.call(
+            "rt_n_assoc_in2_own4",
+            Some(self.i32t),
+            &[
+                dest.into(),
+                self.i32t.const_int(u64::from(op), false).into(),
+                self.u64c(k),
+                pair_arr.into(),
+            ],
+        );
+        self.check(f, st.expect("first assoc-in status"));
+        self.drop_and_nil_slots(f.func, &pair_slots[..4]);
+
+        self.move_v(f.func, pair_slots[0], dest);
+        self.lower(f, row, pair_slots[1])?;
+        self.lower(f, col2, pair_slots[2])?;
+        self.lower(f, val2, pair_slots[3])?;
+        let st = self.call(
+            "rt_n_assoc_in2_own4",
+            Some(self.i32t),
+            &[
+                dest.into(),
+                self.i32t.const_int(u64::from(op), false).into(),
+                self.u64c(k),
+                pair_arr.into(),
+            ],
+        );
+        self.check(f, st.expect("second assoc-in status"));
+        self.drop_and_nil_slots(f.func, &pair_slots);
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(done);
+        f.free_arrays
+            .entry(pair_slots.len())
+            .or_default()
+            .push((pair_arr, pair_slots));
+        Ok(())
+    }
+
+    /// Evaluate known-pure arithmetic directly in Double SSA form. A
+    /// non-Double local branches to the boxed path before any update; the
+    /// checked pair preflight still precedes both value expressions.
+    fn lower_assoc_in2_pair_double_values(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        pa: PairAssoc<'_, 'ctx, '_>,
+    ) -> Result<(), Unsupported> {
+        let PairAssoc {
+            values: [(val1, double1), (val2, double2)],
+            dest,
+            pair_arr,
+            pair_slots,
+            indices,
+            done,
+        } = pa;
+        let [row_index, column1_index, column2_index] = indices;
+        let generic_values = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_boxed_values");
+        let generic = self.ctx.append_basic_block(f.func, "assoc_pair_generic");
+        let double_fallback = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_double_fallback");
+        let double_done = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_double_done");
+
+        let mut double_locals = HashMap::new();
+        let first = self
+            .lower_pair_double(f, double1, generic_values, &mut double_locals)
+            .expect("supported paired Double expression");
+        let second = self
+            .lower_pair_double(f, double2, generic_values, &mut double_locals)
+            .expect("supported paired Double expression");
+
+        let row_idx = self
+            .builder
+            .build_int_truncate(row_index, self.i32t, "assoc_pair_row_i32")
+            .expect("trunc");
+        let column1_idx = self
+            .builder
+            .build_int_truncate(column1_index, self.i32t, "assoc_pair_column1_i32")
+            .expect("trunc");
+        let column2_idx = self
+            .builder
+            .build_int_truncate(column2_index, self.i32t, "assoc_pair_column2_i32")
+            .expect("trunc");
+        let double_status = self.call(
+            "rt_n_assoc_in2_pair_doubles",
+            Some(self.i8t),
+            &[
+                dest.into(),
+                pair_slots[0].into(),
+                row_idx.into(),
+                column1_idx.into(),
+                first.into(),
+                column2_idx.into(),
+                second.into(),
+            ],
+        );
+        let double_hit = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                double_status.expect("paired double assoc-in status"),
+                self.i8t.const_zero(),
+                "assoc_pair_double_hit",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(double_hit, double_done, double_fallback)
+            .expect("br");
+
+        self.builder.position_at_end(double_done);
+        // The successful Double ABI moved the matrix out of slot 0. This
+        // branch never boxed keys or values, so every other slot is still
+        // nil and the array is already safe to reuse.
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(double_fallback);
+        self.write_int(f.func, pair_slots[1], row_index);
+        self.write_int(f.func, pair_slots[2], column1_index);
+        self.write_double(f.func, pair_slots[3], first);
+        self.write_int(f.func, pair_slots[4], column2_index);
+        self.write_double(f.func, pair_slots[5], second);
+        self.builder
+            .build_unconditional_branch(generic)
+            .expect("br");
+
+        self.builder.position_at_end(generic_values);
+        self.write_int(f.func, pair_slots[1], row_index);
+        self.write_int(f.func, pair_slots[2], column1_index);
+        self.write_int(f.func, pair_slots[4], column2_index);
+        self.lower(f, val1, pair_slots[3])?;
+        self.lower(f, val2, pair_slots[5])?;
+        self.builder
+            .build_unconditional_branch(generic)
+            .expect("br");
+
+        self.builder.position_at_end(generic);
+        let st = self.call(
+            "rt_n_assoc_in2_pair_own6",
+            Some(self.i32t),
+            &[dest.into(), pair_arr.into()],
+        );
+        self.check(f, st.expect("paired assoc-in status"));
+        self.drop_and_nil_slots(f.func, pair_slots);
+        self.builder.build_unconditional_branch(done).expect("br");
+        Ok(())
+    }
+
+    /// Lower a validated paired `Double` in Double SSA form. A local that is
+    /// not a `Double` at run time branches to `boxed`.
+    fn lower_pair_double(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        expr: &PairDouble,
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        match expr {
+            PairDouble::Literal(value) => Some(self.ctx.f64_type().const_float(*value)),
+            PairDouble::Local(index) => self.lower_pair_local(f, *index, boxed, locals),
+            PairDouble::Unary(op, arg) => self.lower_pair_unary(f, *op, arg, boxed, locals),
+            PairDouble::Fold(op, first, rest) => {
+                self.lower_pair_fold(f, *op, first, rest, boxed, locals)
+            }
+        }
+    }
+
+    /// A local's `Double` payload, after a tag check that branches to `boxed`
+    /// when the local does not hold a `Double` at run time.
+    fn lower_pair_local(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        index: usize,
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        if let Some(value) = locals.get(&index).copied() {
+            return Some(value);
+        }
+        let slot = self.local_slot(f, index)?;
+        let is_double = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                self.tag(slot),
+                self.i8t.const_int(3, false),
+                "assoc_pair_operand_double",
+            )
+            .expect("cmp");
+        let ready = self
+            .ctx
+            .append_basic_block(f.func, "assoc_pair_operand_ready");
+        self.builder
+            .build_conditional_branch(is_double, ready, boxed)
+            .expect("br");
+        self.builder.position_at_end(ready);
+        let value = self.double_payload(slot);
+        locals.insert(index, value);
+        Some(value)
+    }
+
+    fn lower_pair_unary(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        op: PairUnary,
+        arg: &PairDouble,
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        let value = self.lower_pair_double(f, arg, boxed, locals)?;
+        let one = self.ctx.f64_type().const_float(1.0);
+        let result = match op {
+            PairUnary::Inc => self.builder.build_float_add(value, one, "assoc_pair_inc"),
+            PairUnary::Dec => self.builder.build_float_sub(value, one, "assoc_pair_dec"),
+            PairUnary::Neg => self.builder.build_float_neg(value, "assoc_pair_neg"),
+            PairUnary::Recip => self.builder.build_float_div(one, value, "assoc_pair_recip"),
+        };
+        Some(result.expect("float op"))
+    }
+
+    /// Left-fold a paired `Double` operator over `first` and `rest`.
+    fn lower_pair_fold(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        op: PairFold,
+        first: &PairDouble,
+        rest: &[PairDouble],
+        boxed: BasicBlock<'ctx>,
+        locals: &mut HashMap<usize, inkwell::values::FloatValue<'ctx>>,
+    ) -> Option<inkwell::values::FloatValue<'ctx>> {
+        let mut acc = self.lower_pair_double(f, first, boxed, locals)?;
+        for arg in rest {
+            let next = self.lower_pair_double(f, arg, boxed, locals)?;
+            let result = match op {
+                PairFold::Add => self.builder.build_float_add(acc, next, "assoc_pair_add"),
+                PairFold::Sub => self.builder.build_float_sub(acc, next, "assoc_pair_sub"),
+                PairFold::Mul => self.builder.build_float_mul(acc, next, "assoc_pair_mul"),
+                PairFold::Div => self.builder.build_float_div(acc, next, "assoc_pair_div"),
+            };
+            acc = result.expect("float op");
+        }
+        Some(acc)
     }
 
     fn lower_own_call(
@@ -6307,18 +7069,33 @@ impl<'ctx> Lowerer<'ctx> {
             self.move_v(f.func, elems[0], src);
         }
         let lean_done = self.try_lean_own(f, op_name, n, dest, arr, &elems);
+        let op = if op_name == Some("assoc-in2") && n == 4 {
+            native_abi::own_op("assoc-in2", 4).expect("assoc-in2 owned op")
+        } else {
+            op_name
+                .and_then(|name| {
+                    native_abi::own_op(name, n).or_else(|| native_abi::inline_op(name, n))
+                })
+                .unwrap_or(u32::MAX)
+        };
         let st = if op_name == Some("assoc") && n == 3 {
             self.call(
                 "rt_n_assoc_own3",
                 Some(self.i32t),
                 &[dest.into(), self.u64c(k), arr.into()],
             )
+        } else if op_name == Some("assoc-in2") && n == 4 {
+            self.call(
+                "rt_n_assoc_in2_own4",
+                Some(self.i32t),
+                &[
+                    dest.into(),
+                    self.i32t.const_int(u64::from(op), false).into(),
+                    self.u64c(k),
+                    arr.into(),
+                ],
+            )
         } else {
-            let op = op_name
-                .and_then(|name| {
-                    native_abi::own_op(name, n).or_else(|| native_abi::inline_op(name, n))
-                })
-                .unwrap_or(u32::MAX);
             let aref = self.slots_ref(f, arr, n);
             self.call(
                 "rt_n_core_own",
@@ -6655,6 +7432,14 @@ impl<'ctx> Lowerer<'ctx> {
     /// `def`'s own unit or an earlier one can run before the `def`.
     fn stable_unchecked(&self, sr: StableRoot<'ctx>) -> bool {
         self.unit > sr.unit
+    }
+
+    fn publish_root(&self, sr: StableRoot<'ctx>) {
+        self.builder
+            .build_store(sr.set, self.i8t.const_int(1, false))
+            .expect("store")
+            .set_atomic_ordering(AtomicOrdering::Release)
+            .expect("release");
     }
 
     /// `sr`'s set flag (acquire: the root's bytes are visible once set).
@@ -8478,15 +9263,15 @@ impl<'ctx> Lowerer<'ctx> {
             .expect("st");
         self.check(f, st);
         let ns = sym.namespace().unwrap_or("user").to_owned();
-        if let Some(sr) = self.stable.get(&(ns, sym.name().to_owned())).copied() {
+        // A bare `(def name)` leaves an existing root untouched. Its
+        // null init is not a value to clone into a stable slot.
+        if init.is_some()
+            && let Some(sr) = self.stable.get(&(ns, sym.name().to_owned())).copied()
+        {
             // The root is the init value itself (`def_finish` stores a
             // clone of it): fill the cache from the slot, no var lookup.
             self.clone_v(f.func, sr.root, value);
-            self.builder
-                .build_store(sr.set, self.i8t.const_int(1, false))
-                .expect("store")
-                .set_atomic_ordering(AtomicOrdering::Release)
-                .expect("release");
+            self.publish_root(sr);
         }
         Ok(())
     }
@@ -9488,6 +10273,387 @@ fn is_core_global(e: &Expr, name: &str) -> bool {
     matches!(e, Expr::Global(v) if v.sym.namespace() == Some("clojure.core") && v.sym.name() == name)
 }
 
+struct PairLinearMatrixUpdate<'a> {
+    column1: &'a Expr,
+    column2: &'a Expr,
+    coefficients: [PairCoefficient; 4],
+    subtract: [bool; 2],
+}
+
+/// A validated pair-linear coefficient: a literal `Double`, or a stable local
+/// below the fn's base.
+#[derive(Clone, Copy)]
+enum PairCoefficient {
+    Literal(f64),
+    Local(usize),
+}
+
+/// Where a fused pair-linear reduce writes its result.
+struct PairLinearTarget<'ctx> {
+    acc: PointerValue<'ctx>,
+    dest: PointerValue<'ctx>,
+    done: BasicBlock<'ctx>,
+}
+
+/// One fused paired `assoc-in`: its two `(value, paired Double form)`
+/// operands, the slot array that holds the matrix and boxed keys, the key
+/// indexes and the join block.
+struct PairAssoc<'e, 'ctx, 'p> {
+    values: [(&'e Expr, &'e PairDouble); 2],
+    dest: PointerValue<'ctx>,
+    pair_arr: PointerValue<'ctx>,
+    pair_slots: &'p [PointerValue<'ctx>],
+    indices: [IntValue<'ctx>; 3],
+    done: BasicBlock<'ctx>,
+}
+
+/// Whether a reduce has the pair-linear shape: a plain `reduce` over one
+/// `range` with a two-symbol fn, no second collection and no rest arguments.
+fn pair_linear_reduce_shape(hl: &HofLoop<'_>) -> bool {
+    hl.kind == HofKind::Reduce
+        && hl.init.is_some()
+        && hl.coll2.is_none()
+        && hl.outer.is_none()
+        && range_plan_call(hl.coll).is_some()
+        && hl.arity.rest.is_none()
+        && matches!(
+            hl.arity.fixed.as_slice(),
+            [Pattern::Symbol(_), Pattern::Symbol(_)]
+        )
+}
+
+/// The two `get-in` reads of a pair-linear reduce, as `[matrix row column1
+/// column2]`, when they read the matrix and row bound at `base` and `base + 1`.
+fn pair_linear_reads(bindings: &[(Pattern, Expr)], base: usize) -> Option<[&Expr; 4]> {
+    if bindings.len() != 2
+        || !matches!(bindings[0].0, Pattern::Symbol(_))
+        || !matches!(bindings[1].0, Pattern::Symbol(_))
+    {
+        return None;
+    }
+    let [matrix, row, column1, column2] = get_in2_pair_syntax(&bindings[0].1, &bindings[1].1)?;
+    (matches!(matrix, Expr::Local(i) if *i == base)
+        && matches!(row, Expr::Local(i) if *i == base + 1))
+    .then_some([matrix, row, column1, column2])
+}
+
+/// Whether a pair-linear write `[matrix row column1 column2]` updates the same
+/// matrix, row and columns that the reads used.
+fn pair_linear_write_matches(write: [&Expr; 4], base: usize, reads: [&Expr; 3]) -> bool {
+    let [assoc_matrix, assoc_row, column1, column2] = write;
+    let [row, read_column1, read_column2] = reads;
+    matches!(assoc_matrix, Expr::Local(i) if *i == base)
+        && same_stable_pair_expr(row, assoc_row)
+        && same_stable_pair_expr(read_column1, column1)
+        && same_stable_pair_expr(read_column2, column2)
+}
+
+fn pair_linear_matrix_transform<'a>(
+    f: &FnCtx<'_>,
+    hl: &HofLoop<'a>,
+    base: usize,
+) -> Option<PairLinearMatrixUpdate<'a>> {
+    if !pair_linear_reduce_shape(hl) {
+        return None;
+    }
+
+    let [Expr::Let { bindings, body }] = hl.arity.body.as_slice() else {
+        return None;
+    };
+    let [_, row, read_column1, read_column2] = pair_linear_reads(bindings, base)?;
+
+    let [Expr::DirectNative(assoc)] = body.as_slice() else {
+        return None;
+    };
+    let [assoc_matrix, assoc_row, column1, value1, column2, value2] = assoc_in2_pair_syntax(assoc)?;
+    if !pair_linear_write_matches(
+        [assoc_matrix, assoc_row, column1, column2],
+        base,
+        [row, read_column1, read_column2],
+    ) {
+        return None;
+    }
+
+    let cell1 = base + 2;
+    let cell2 = base + 3;
+    let (value1_coefficients, subtract1) = pair_linear_double_value(value1, cell1, cell2)?;
+    let (value2_coefficients, subtract2) = pair_linear_double_value(value2, cell1, cell2)?;
+    let coefficient = |e: &Expr| pair_linear_coefficient(f, e, base);
+    Some(PairLinearMatrixUpdate {
+        column1,
+        column2,
+        coefficients: [
+            coefficient(value1_coefficients[0])?,
+            coefficient(value1_coefficients[1])?,
+            coefficient(value2_coefficients[0])?,
+            coefficient(value2_coefficients[1])?,
+        ],
+        subtract: [subtract1, subtract2],
+    })
+}
+
+/// One `(* cell coefficient)` factor of a pair-linear value: the cell it
+/// scales (`cell1` or `cell2`) and its coefficient.
+fn pair_linear_product(expr: &Expr, cell1: usize, cell2: usize) -> Option<(usize, &Expr)> {
+    let is_cell = |index: usize| index == cell1 || index == cell2;
+    let ("*", [left, right]) = core_call(expr)? else {
+        return None;
+    };
+    let (index, coefficient) = match (left, right) {
+        (Expr::Local(index), coefficient) if is_cell(*index) => (*index, coefficient),
+        (coefficient, Expr::Local(index)) if is_cell(*index) => (*index, coefficient),
+        _ => return None,
+    };
+    if matches!(coefficient, Expr::Local(i) if is_cell(*i)) {
+        return None;
+    }
+    Some((index, coefficient))
+}
+
+fn pair_linear_double_value(expr: &Expr, cell1: usize, cell2: usize) -> Option<([&Expr; 2], bool)> {
+    let (operator, terms) = core_call(expr)?;
+    let [left, right] = terms else {
+        return None;
+    };
+    let subtract = match operator {
+        "+" => false,
+        "-" => true,
+        _ => return None,
+    };
+    let (left_cell, left_coefficient) = pair_linear_product(left, cell1, cell2)?;
+    let (right_cell, right_coefficient) = pair_linear_product(right, cell1, cell2)?;
+    match (left_cell, right_cell) {
+        (a, b) if a == cell1 && b == cell2 => {
+            Some(([left_coefficient, right_coefficient], subtract))
+        }
+        (a, b) if a == cell2 && b == cell1 => {
+            Some(([right_coefficient, left_coefficient], subtract))
+        }
+        _ => None,
+    }
+}
+
+/// A paired `Double` value, validated from the syntax once. Lowering matches
+/// it exhaustively, so no fallback arm is needed.
+enum PairDouble {
+    Literal(f64),
+    Local(usize),
+    Unary(PairUnary, Box<PairDouble>),
+    Fold(PairFold, Box<PairDouble>, Vec<PairDouble>),
+}
+
+/// The unary paired `Double` operators: `inc`, `dec`, one-argument `-` and `/`.
+#[derive(Clone, Copy)]
+enum PairUnary {
+    Inc,
+    Dec,
+    Neg,
+    Recip,
+}
+
+/// The left-folded paired `Double` operators over two or more operands (or
+/// one, for `+` and `*`).
+#[derive(Clone, Copy)]
+enum PairFold {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+/// The paired `Double` shape of a `clojure.core` call with `arity` arguments.
+enum PairCall {
+    Unary(PairUnary),
+    Fold(PairFold),
+}
+
+fn pair_call(name: &str, arity: usize) -> Option<PairCall> {
+    match (name, arity) {
+        ("inc", 1) => Some(PairCall::Unary(PairUnary::Inc)),
+        ("dec", 1) => Some(PairCall::Unary(PairUnary::Dec)),
+        ("-", 1) => Some(PairCall::Unary(PairUnary::Neg)),
+        ("/", 1) => Some(PairCall::Unary(PairUnary::Recip)),
+        ("+", 1..) => Some(PairCall::Fold(PairFold::Add)),
+        ("*", 1..) => Some(PairCall::Fold(PairFold::Mul)),
+        ("-", 2..) => Some(PairCall::Fold(PairFold::Sub)),
+        ("/", 2..) => Some(PairCall::Fold(PairFold::Div)),
+        _ => None,
+    }
+}
+
+/// The paired `Double` form of `e`, or `None` when it must be boxed. Literal
+/// `Double`s, locals and the arithmetic in [`pair_call`] qualify.
+fn pair_double_tree(e: &Expr) -> Option<PairDouble> {
+    match e {
+        Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
+            Some(PairDouble::Literal(*value))
+        }
+        Expr::Local(index) => Some(PairDouble::Local(*index)),
+        Expr::DirectNative(call) if call.var.sym.namespace() == Some("clojure.core") => {
+            let shape = pair_call(call.var.sym.name(), call.args.len())?;
+            let mut args = call
+                .args
+                .iter()
+                .map(pair_double_tree)
+                .collect::<Option<Vec<_>>>()?
+                .into_iter();
+            let first = Box::new(args.next()?);
+            Some(match shape {
+                PairCall::Unary(op) => PairDouble::Unary(op, first),
+                PairCall::Fold(op) => PairDouble::Fold(op, first, args.collect()),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a pair-linear key (a row or column index) is a literal or a
+/// stable local below `base`.
+fn pair_linear_key_supported(f: &FnCtx<'_>, e: &Expr, base: usize) -> bool {
+    match e {
+        Expr::Literal(Value::Int(_)) | Expr::Quote(Value::Int(_)) => true,
+        Expr::Local(i) => *i < base && is_stable_pair_local(f, e),
+        _ => false,
+    }
+}
+
+/// The validated pair-linear coefficient for `e`: a literal `Double`, or a
+/// stable local below `base`.
+fn pair_linear_coefficient(f: &FnCtx<'_>, e: &Expr, base: usize) -> Option<PairCoefficient> {
+    match e {
+        Expr::Literal(Value::Double(value)) | Expr::Quote(Value::Double(value)) => {
+            Some(PairCoefficient::Literal(*value))
+        }
+        Expr::Local(i) if *i < base && is_stable_pair_local(f, e) => {
+            Some(PairCoefficient::Local(*i))
+        }
+        _ => None,
+    }
+}
+
+fn get_in2_pair_syntax<'a>(first: &'a Expr, second: &'a Expr) -> Option<[&'a Expr; 4]> {
+    let (Expr::DirectNative(first), Expr::DirectNative(second)) = (first, second) else {
+        return None;
+    };
+    if first.var.id != second.var.id
+        || first.var.sym.namespace() != Some("clojure.core")
+        || first.var.sym.name() != "get-in"
+    {
+        return None;
+    }
+    let [m1, Expr::VecLit(path1, None)] = first.args.as_slice() else {
+        return None;
+    };
+    let [m2, Expr::VecLit(path2, None)] = second.args.as_slice() else {
+        return None;
+    };
+    let [row1, col1] = path1.as_slice() else {
+        return None;
+    };
+    let [row2, col2] = path2.as_slice() else {
+        return None;
+    };
+    (matches!((m1, m2), (Expr::Local(a), Expr::Local(b)) if a == b)
+        && same_stable_pair_expr(row1, row2))
+    .then_some([m1, row1, col1, col2])
+}
+
+fn assoc_in2_pair_syntax(call: &clj_eval::expr::DirectCall) -> Option<[&Expr; 6]> {
+    if call.var.sym.namespace() != Some("clojure.core") || call.var.sym.name() != "assoc-in" {
+        return None;
+    }
+    let [Expr::DirectNative(inner), Expr::VecLit(path2, None), value2] = call.args.as_slice()
+    else {
+        return None;
+    };
+    if inner.var.id != call.var.id
+        || inner.var.sym.namespace() != Some("clojure.core")
+        || inner.var.sym.name() != "assoc-in"
+    {
+        return None;
+    }
+    let [coll, Expr::VecLit(path1, None), value1] = inner.args.as_slice() else {
+        return None;
+    };
+    let [row1, column1] = path1.as_slice() else {
+        return None;
+    };
+    let [row2, column2] = path2.as_slice() else {
+        return None;
+    };
+    (same_stable_pair_expr(row1, row2)).then_some([coll, row1, column1, value1, column2, value2])
+}
+
+fn assoc_in2_pair_args<'a>(
+    f: &FnCtx<'_>,
+    call: &'a clj_eval::expr::DirectCall,
+    core_name: Option<&str>,
+) -> Option<[&'a Expr; 6]> {
+    if core_name != Some("assoc-in") {
+        return None;
+    }
+    let [coll, row1, column1, value1, column2, value2] = assoc_in2_pair_syntax(call)?;
+    ([row1, column1, column2]
+        .into_iter()
+        .all(|e| is_stable_pair_key(f, e))
+        && is_pure_assoc_pair_value(f, value1)
+        && is_pure_assoc_pair_value(f, value2))
+    .then_some([coll, row1, column1, value1, column2, value2])
+}
+
+fn get_in2_pair_args<'a>(
+    f: &FnCtx<'_>,
+    first: &'a Expr,
+    second: &'a Expr,
+) -> Option<[&'a Expr; 4]> {
+    let [matrix, row, col1, col2] = get_in2_pair_syntax(first, second)?;
+    (is_stable_pair_local(f, matrix)
+        && [row, col1, col2]
+            .into_iter()
+            .all(|e| is_stable_pair_key(f, e)))
+    .then_some([matrix, row, col1, col2])
+}
+
+fn same_stable_pair_expr(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Local(a), Expr::Local(b)) => a == b,
+        (Expr::Literal(Value::Int(a)), Expr::Literal(Value::Int(b))) => a == b,
+        (Expr::Quote(a), Expr::Quote(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_stable_pair_key(f: &FnCtx<'_>, e: &Expr) -> bool {
+    is_stable_pair_local(f, e) || matches!(e, Expr::Literal(_) | Expr::Quote(_))
+}
+
+fn is_stable_pair_local(f: &FnCtx<'_>, e: &Expr) -> bool {
+    matches!(
+        e,
+        Expr::Local(i)
+            if matches!(
+                f.env.get(*i),
+                Some(Some(LocalRef::Slot(_) | LocalRef::Captured(_)))
+            )
+    )
+}
+
+/// Values may be moved across the unobservable intermediate update only
+/// for locals/literals and direct, side-effect-free core arithmetic.
+fn is_pure_assoc_pair_value(f: &FnCtx<'_>, e: &Expr) -> bool {
+    match e {
+        Expr::Literal(_) | Expr::Quote(_) => true,
+        Expr::Local(_) => is_stable_pair_local(f, e),
+        Expr::DirectNative(call)
+            if call.var.sym.namespace() == Some("clojure.core")
+                && matches!(call.var.sym.name(), "+" | "-" | "*" | "/" | "inc" | "dec") =>
+        {
+            call.args.iter().all(|arg| is_pure_assoc_pair_value(f, arg))
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn dot_product_call(
     call: &clj_eval::expr::DirectCall,
@@ -10459,12 +11625,9 @@ fn walk_moves(
             later.insert(*i);
         }
         Expr::If { test, then, els } => walk_if_moves(test, then, els, slots, min_slot, later, out),
-        Expr::CaseStar {
-            expr,
-            default,
-            cases,
-            ..
-        } => walk_case_moves(expr, default, cases, slots, min_slot, later, out),
+        Expr::CaseStar(c) => {
+            walk_case_moves(&c.expr, &c.default, &c.cases, slots, min_slot, later, out)
+        }
         Expr::Let { bindings, body } => walk_let_moves(bindings, body, slots, min_slot, later, out),
         Expr::Loop { bindings, body } => {
             walk_loop_moves(bindings, body, slots, min_slot, later, out);
@@ -10658,11 +11821,11 @@ fn walk_extent_moves(
     let depth = slots.len();
     match e {
         Expr::Fn(_)
-        | Expr::BoundFn { .. }
-        | Expr::DefMacro { .. }
+        | Expr::BoundFn(_)
+        | Expr::DefMacro(_)
         | Expr::LazySeqStar { .. }
         | Expr::DelayStar { .. }
-        | Expr::Try { .. }
+        | Expr::Try(_)
         | Expr::Sync { .. }
         | Expr::Io { .. }
         | Expr::Time { .. }
@@ -10720,6 +11883,27 @@ fn arity_free(arity: &Arity, base: usize, out: &mut BTreeSet<usize>) {
 /// at its place in program order), it is not `^:dynamic`, and the
 /// program never `set!`s it or takes it as a var object (`#'v`) outside
 /// the inert units `defn` itself emits.
+/// The var a top-level `def` or `defmacro` names (each counts toward
+/// the var's definitions).
+fn defined_sym(e: &Expr) -> Option<&Symbol> {
+    match e {
+        Expr::Def(d) => Some(&d.sym),
+        Expr::DefMacro(d) => Some(&d.sym),
+        _ => None,
+    }
+}
+
+/// A top-level `(def name (fn …))`: the var and its fn.
+fn def_fn(e: &Expr) -> Option<(&Symbol, &FunExpr)> {
+    let Expr::Def(d) = e else {
+        return None;
+    };
+    match d.init.as_deref()? {
+        Expr::Fn(fun) => Some((&d.sym, fun)),
+        _ => None,
+    }
+}
+
 fn stable_vars(units: &[TopUnit]) -> HashMap<(String, String), (usize, StableKind)> {
     debug_assert!(!units.iter().any(|u| mentions_rebinding(&u.expr)));
     let key = |sym: &Symbol| {
@@ -10744,20 +11928,60 @@ fn stable_vars(units: &[TopUnit]) -> HashMap<(String, String), (usize, StableKin
         .iter()
         .enumerate()
         .filter_map(|(i, u)| match &u.expr {
-            Expr::Def {
-                sym,
-                init: Some(init),
-                meta,
-                ..
-            } if !is_dynamic_def(sym, meta.as_deref())
-                && defs.get(&key(sym)) == Some(&1)
-                && !tainted.contains(&key(sym)) =>
-            {
-                Some((key(sym), (i, stable_kind(init))))
-            }
+            Expr::Def(d) => match d.init.as_deref() {
+                Some(init)
+                    if !is_dynamic_def(&d.sym, d.meta.as_deref())
+                        && defs.get(&key(&d.sym)) == Some(&1)
+                        && !tainted.contains(&key(&d.sym)) =>
+                {
+                    Some((key(&d.sym), (i, stable_kind(init))))
+                }
+                _ => None,
+            },
             _ => None,
         })
         .collect()
+}
+
+/// In a closed Lite program a stable top-level `fn` can be built straight
+/// into its global slot. The unit's return value is discarded, all value
+/// reads go through the slot, and even a recursive call runs only after
+/// publication. Keep the registry for forward references (including
+/// declared functions), explicit Var operations and evaluated metadata.
+fn cache_only_fns(
+    units: &[TopUnit],
+    stable: &HashMap<(String, String), StableRoot<'_>>,
+) -> HashSet<usize> {
+    let mut cached = HashSet::new();
+    if units.iter().any(|u| finds_vars_by_name(&u.expr)) {
+        return cached;
+    }
+    for sr in stable.values() {
+        if plain_user_fn(&units[sr.unit].expr) {
+            cached.insert(sr.unit);
+        }
+    }
+    for (i, u) in units.iter().enumerate() {
+        if !drops_unit(&u.expr, false) {
+            visit_var_reads(&u.expr, &mut |sym, explicit| {
+                if let Some(sr) = stable.get(&var_key(sym))
+                    && (explicit || i < sr.unit)
+                {
+                    cached.remove(&sr.unit);
+                }
+            });
+        }
+    }
+    cached
+}
+
+fn plain_user_fn(expr: &Expr) -> bool {
+    matches!(expr, Expr::Def(d)
+    if d.sym.namespace() == Some("user")
+        && matches!(d.init.as_deref(), Some(Expr::Fn(_)))
+        && d.meta.as_deref().is_none_or(|pairs| {
+            pairs.iter().all(|(k, v)| is_inert_meta_pair(k, v))
+        }))
 }
 
 fn expr_has_loop(e: &Expr) -> bool {
@@ -10865,14 +12089,10 @@ fn drops_unit(e: &Expr, var_meta: bool) -> bool {
 
 fn record_unit_var_reads(u: &TopUnit, reads: &mut HashSet<(String, String)>) {
     let own = match &u.expr {
-        Expr::Def {
-            sym,
-            init: Some(init),
-            ..
-        } if matches!(init.as_ref(), Expr::Fn(_)) => Some(var_key(sym)),
+        Expr::Def(d) if matches!(d.init.as_deref(), Some(Expr::Fn(_))) => Some(var_key(&d.sym)),
         _ => None,
     };
-    visit_var_reads(&u.expr, &mut |sym| {
+    visit_var_reads(&u.expr, &mut |sym, _| {
         let k = var_key(sym);
         if own.as_ref() != Some(&k) {
             reads.insert(k);
@@ -10930,25 +12150,32 @@ fn is_dead_def<V>(
     reads: &HashSet<(String, String)>,
     longs: &HashSet<(String, String)>,
 ) -> bool {
-    matches!(e, Expr::Def { sym, init: Some(init), meta, .. }
-    if stable.contains_key(&var_key(sym))
-        && !reads.contains(&var_key(sym))
-        && is_pure_total(init, longs)
-        && meta.as_deref().is_none_or(|ps| {
-            ps.iter().all(|(k, v)| is_pure_total(k, longs) && is_pure_total(v, longs))
+    matches!(e, Expr::Def(d)
+    if stable.contains_key(&var_key(&d.sym))
+        && !reads.contains(&var_key(&d.sym))
+        && d.init.as_deref().is_some_and(|init| is_pure_total(init, longs))
+        && d.meta.as_deref().is_none_or(|ps| {
+            ps.iter()
+                .all(|(k, v)| is_pure_total(k, longs) && is_pure_total(v, longs))
         }))
 }
 
 /// Report every var `e` reads, binds, sets, declares or takes as an
-/// object, recursively (a `def`'s own name is not a read).
-fn visit_var_reads(e: &Expr, report: &mut dyn FnMut(&Symbol)) {
+/// object, recursively. A plain value read (`false`) can use a cached
+/// root; other operations (`true`) require the Var itself.
+fn visit_var_reads(e: &Expr, report: &mut dyn FnMut(&Symbol, bool)) {
     match e {
-        Expr::Global(v) | Expr::VarRef(v) | Expr::Set { var: v, .. } => report(&v.sym),
-        Expr::DirectNative(call) => report(&call.var.sym),
+        Expr::Global(v) => report(&v.sym, false),
+        Expr::VarRef(v)
+        | Expr::Set { var: v, .. }
+        | Expr::Literal(Value::Var(v))
+        | Expr::Quote(Value::Var(v)) => report(&v.sym, true),
+        Expr::DirectNative(call) => report(&call.var.sym, true),
         Expr::Binding { pairs, .. } | Expr::WithRedefs { pairs, .. } => {
-            pairs.iter().for_each(|(v, _)| report(&v.sym));
+            pairs.iter().for_each(|(v, _)| report(&v.sym, true));
         }
-        Expr::Declare { syms, .. } => syms.iter().for_each(&mut *report),
+        Expr::Declare { syms, .. } => syms.iter().for_each(|s| report(s, true)),
+        Expr::Def(d) if d.init.is_none() => report(&d.sym, true),
         _ => {}
     }
     for_each_child(e, &mut |c| visit_var_reads(c, report));
@@ -10981,7 +12208,7 @@ fn finds_vars_by_name(e: &Expr) -> bool {
             )
     };
     let mut found = false;
-    visit_var_reads(e, &mut |sym| found |= finder(sym));
+    visit_var_reads(e, &mut |sym, _| found |= finder(sym));
     found
 }
 
@@ -10990,14 +12217,11 @@ fn finds_vars_by_name(e: &Expr) -> bool {
 fn long_vars(units: &[TopUnit]) -> HashSet<(String, String)> {
     let mut longs = HashSet::new();
     for u in units {
-        if let Expr::Def {
-            sym,
-            init: Some(init),
-            ..
-        } = &u.expr
+        if let Expr::Def(d) = &u.expr
+            && let Some(init) = d.init.as_deref()
             && is_long_expr(init, &longs)
         {
-            longs.insert(var_key(sym));
+            longs.insert(var_key(&d.sym));
         }
     }
     longs
@@ -11237,9 +12461,7 @@ fn is_long_expr(e: &Expr, longs: &HashSet<(String, String)>) -> bool {
 /// unit), recursively.
 fn visit_var_uses(e: &Expr, inert: bool, report: &mut dyn FnMut(&Symbol, bool)) {
     match e {
-        Expr::Def {
-            sym, init: Some(_), ..
-        } => report(sym, true),
+        Expr::Def(d) if d.init.is_some() => report(&d.sym, true),
         Expr::Set { var, .. } => report(&var.sym, false),
         Expr::VarRef(v) if !inert => report(&v.sym, false),
         _ => {}
@@ -11303,9 +12525,9 @@ fn mentions_rebinding(e: &Expr) -> bool {
         Expr::DirectNative(c) => core_rebind(&c.var),
         // Redefining a `clojure.string` var only conflicts with a Lite
         // native that serves it (a spliced definition has none, #271).
-        Expr::Def { sym, .. } => match sym.namespace() {
+        Expr::Def(d) => match d.sym.namespace() {
             Some("clojure.core") => true,
-            Some("clojure.string") => clj_eval::aot_boot::is_lite_string_var(sym.name()),
+            Some("clojure.string") => clj_eval::aot_boot::is_lite_string_var(d.sym.name()),
             _ => false,
         },
         _ => false,
@@ -11445,7 +12667,7 @@ fn holds_var_object(e: &Expr) -> bool {
 fn defines_name(forms: &[Expr], name: &str) -> bool {
     forms
         .iter()
-        .any(|f| matches!(f, Expr::Def { sym, .. } if sym.name() == name))
+        .any(|f| matches!(f, Expr::Def(d) if d.sym.name() == name))
 }
 
 fn collect_var_refs(e: &Expr, out: &mut Vec<(String, String)>) {
@@ -11574,8 +12796,8 @@ fn without_inert_def_meta(
 
 fn collect_lite_defs(e: &Expr, defined: &mut BTreeSet<(String, String)>) {
     match e {
-        Expr::Def { sym, .. } => {
-            defined.insert(sym_key(sym));
+        Expr::Def(d) => {
+            defined.insert(sym_key(&d.sym));
         }
         Expr::Declare { syms, .. } => {
             for sym in syms {
@@ -11660,8 +12882,8 @@ fn expr_lite_ok(e: &Expr, scope: &LiteScope<'_>) -> bool {
         return true;
     }
     let here = match e {
-        Expr::DefMacro { .. } => false,
-        Expr::Ns { clauses, .. } => clauses.iter().all(|c| ns_clause_lite_ok(c, scope.libs)),
+        Expr::DefMacro(_) => false,
+        Expr::Ns(n) => n.clauses.iter().all(|c| ns_clause_lite_ok(c, scope.libs)),
         Expr::Global(v) | Expr::VarRef(v) | Expr::Set { var: v, .. } => {
             var_lite_ok(&v.sym, &scope.defined)
         }
@@ -11686,6 +12908,114 @@ fn expr_lite_ok(e: &Expr, scope: &LiteScope<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adjacent_assoc_in_calls_use_the_owned_pair_abi() {
+        let ctx = Context::create();
+        let source = "
+            (defn pair [m row c1 c2 c s a b]
+              (assoc-in (assoc-in m [row c1] (- (* c a) (* s b)))
+                        [row c2] (+ (* s a) (* c b))))
+            (defn separate-rows [m r1 r2 c1 c2 a b]
+              (assoc-in (assoc-in m [r1 c1] a) [r2 c2] b))
+            (println (pair [[1.0 2.0 3.0]] 0 0 2 0.8 0.6 8.0 9.0))
+        ";
+        let (module, _) =
+            crate::native_module_with_helpers(&ctx, source, "pair.clj", None).expect("module");
+        let ir = module.print_to_string().to_string();
+        assert!(ir.contains("@rt_n_assoc_in2_pair_own6"), "{ir}");
+        assert!(ir.contains("@rt_n_assoc_in2_pair_eligible"), "{ir}");
+        assert!(ir.contains("@rt_n_assoc_in2_pair_doubles"), "{ir}");
+        let named_comparisons = |name: &str| {
+            ir.lines()
+                .filter(|line| {
+                    line.trim_start().starts_with(&format!("%{name}"))
+                        && line.contains(" = icmp eq i8 ")
+                })
+                .count()
+        };
+        assert_eq!(named_comparisons("assoc_pair_key_int"), 3, "{ir}");
+        assert_eq!(named_comparisons("assoc_pair_operand_double"), 4, "{ir}");
+    }
+
+    #[test]
+    fn adjacent_assoc_in_pair_stays_dynamic_when_core_can_rebind() {
+        let ctx = Context::create();
+        let source = "
+            (defn pair [m row c1 c2 a b]
+              (assoc-in (assoc-in m [row c1] (+ a 1.0)) [row c2] (+ b 2.0)))
+            (with-redefs [assoc-in (fn [m _ _] m)]
+              (pair [[1.0 2.0 3.0]] 0 0 2 8.0 9.0))
+        ";
+        let (module, _) = crate::native_module_with_helpers(&ctx, source, "pair-redef.clj", None)
+            .expect("module");
+        let ir = module.print_to_string().to_string();
+        assert!(!ir.contains("@rt_n_assoc_in2_pair_own6"), "{ir}");
+        assert!(!ir.contains("@rt_n_assoc_in2_pair_eligible"), "{ir}");
+    }
+
+    // Inspect calls before linking and inlining the bitcode helpers.
+    fn bitcode_ir(source: &str, path: &str) -> String {
+        let ctx = Context::create();
+        let mut eval = clj_eval::boot();
+        let front = clj_eval::aot_front::front_end(&mut eval, source, path).expect("front end");
+        std::mem::forget(eval);
+        let module = Lowerer::with_bitcode(&ctx, true)
+            .lower_program(&front, path)
+            .expect("module");
+        module.print_to_string().to_string()
+    }
+
+    #[test]
+    fn adjacent_get_in_bindings_use_the_paired_flat_read_abi() {
+        let source = "
+            (defn pair [m row c1 c2]
+              (let [a (get-in m [row c1])
+                    b (get-in m [row c2])]
+                [a b]))
+            (println (pair [[4.0 5.0]] 0 0 1))
+        ";
+        let ir = bitcode_ir(source, "get-in-pair.clj");
+        assert!(ir.contains("@rt_bc_get_in2_pair_flat"), "{ir}");
+    }
+
+    #[test]
+    fn scalar_reduce_pairs_same_row_get_in_multiplication_reads() {
+        let source = "
+            (defn dot-column [m p q]
+              (reduce (fn [sum row]
+                        (+ sum (* (get-in m [row p])
+                                  (get-in m [row q]))))
+                      0.0 (range (count m))))
+            (println (dot-column [[1.0 2.0]] 0 1))
+        ";
+        let ir = bitcode_ir(source, "scalar-get-in-pair.clj");
+        assert!(ir.contains("@rt_bc_scalar_nth2_dot_reduce"), "{ir}");
+        assert!(ir.contains("@rt_bc_scalar_nth2_pair"), "{ir}");
+    }
+
+    #[test]
+    fn adjacent_dot_reductions_share_one_matrix_row_traversal() {
+        let source = "
+            (defn dot3 [m n p q]
+              (let [pp (reduce (fn [sum row]
+                                 (+ sum (* (get-in m [row p])
+                                           (get-in m [row p]))))
+                               0.0 (range n))
+                    qq (reduce (fn [sum row]
+                                 (+ sum (* (get-in m [row q])
+                                           (get-in m [row q]))))
+                               0.0 (range n))
+                    pq (reduce (fn [sum row]
+                                 (+ sum (* (get-in m [row p])
+                                           (get-in m [row q]))))
+                               0.0 (range n))]
+                [pp qq pq]))
+            (println (dot3 [[3.0 4.0] [5.0 6.0]] 2 0 1))
+        ";
+        let ir = bitcode_ir(source, "dot3.clj");
+        assert!(ir.contains("@rt_bc_scalar_nth2_dot3_reduce"), "{ir}");
+    }
 
     #[test]
     fn deque_shape_leaves_computed_method_names_to_general_lowering() {
@@ -11715,6 +13045,15 @@ mod tests {
         let real = runtime_abi();
         assert_eq!(real["rt_n_drop"], [Exclusive]);
         assert_eq!(real["rt_n_op2"], [Exclusive, Plain, Plain, Shared, Shared]);
+        assert_eq!(
+            real["rt_n_assoc_in2_pair_eligible"],
+            [Shared, Plain, Plain, Plain]
+        );
+        assert_eq!(
+            real["rt_n_assoc_in2_pair_doubles"],
+            [Exclusive, Exclusive, Plain, Plain, Plain, Plain, Plain]
+        );
+        assert_eq!(real["rt_n_assoc_in2_pair_own6"], [Exclusive, Exclusive]);
         assert!(real.len() >= 100, "{}", real.len());
     }
 

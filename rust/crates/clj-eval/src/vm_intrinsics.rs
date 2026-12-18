@@ -71,6 +71,54 @@ pub(crate) fn assoc_matrix_cell_idx(
     matrix.assoc_nested_unique(row, column, value)
 }
 
+/// Update two cells of one row in an owned matrix. `false` leaves both
+/// values untouched for the ordered general `assoc-in` fallback.
+pub(crate) fn assoc_matrix_pair(
+    coll: &mut Value,
+    row: &Value,
+    column1: &Value,
+    value1: &mut Value,
+    column2: &Value,
+    value2: &mut Value,
+) -> bool {
+    let (Some(row), Some(column1), Some(column2)) = (index(row), index(column1), index(column2))
+    else {
+        return false;
+    };
+    let Value::Vector(matrix) = coll else {
+        return false;
+    };
+    matrix.assoc_nested_pair_unique(row, column1, value1, column2, value2)
+}
+
+/// Non-mutating guard for the generated paired `assoc-in` fast path.
+/// The AOT caller passes raw integer payloads after checking the Value tags.
+pub(crate) fn assoc_matrix_pair_eligible(
+    coll: &Value,
+    row: i64,
+    column1: i64,
+    column2: i64,
+) -> bool {
+    let (Some(row), Some(column1), Some(column2)) =
+        (index_i64(row), index_i64(column1), index_i64(column2))
+    else {
+        return false;
+    };
+    let Value::Vector(matrix) = coll else {
+        return false;
+    };
+    matrix.can_assoc_nested_pair_unique(row, column1, column2)
+}
+
+#[inline]
+fn index_i64(n: i64) -> Option<usize> {
+    if (0..=i64::from(i32::MAX)).contains(&n) {
+        usize::try_from(n).ok()
+    } else {
+        None
+    }
+}
+
 /// `nth` of a vector, transient vector, or string at an `int`
 /// index: in range answers the item; with `not-found`, past either
 /// end answers that (the native's `int` coercion fails wider

@@ -33,7 +33,7 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::error::Signal;
 use crate::eval::Evaluator;
-use crate::expr::DirectCall;
+use crate::expr::{DirectCall, DirectSite};
 use crate::vm::{Code, Exec, Frame, Loc, Operand, direct_slow_values, local, next_site};
 
 /// A three-argument op's inline answer (`None` runs the native).
@@ -182,11 +182,11 @@ fn shape(op: Operand) -> Shape {
 /// A specialized call site: its validation slot and record.
 pub(crate) struct Site {
     sid: usize,
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
 }
 
 impl Site {
-    pub(crate) fn new(call: Arc<DirectCall>) -> Self {
+    pub(crate) fn new(call: Arc<DirectSite>) -> Self {
         Self {
             sid: next_site(),
             call,
@@ -1016,7 +1016,7 @@ pub(crate) enum Ctor<T: 'static> {
 
 impl<T: 'static> Ctor<T> {
     /// The code over the call's operands (one per argument).
-    pub(crate) fn code(self, site: Arc<DirectCall>, ops: Vec<Operand>) -> Code<T> {
+    pub(crate) fn code(self, site: Arc<DirectSite>, ops: Vec<Operand>) -> Code<T> {
         let site = Site::new(site);
         let mut ops = ops.into_iter();
         let mut next = || ops.next().expect("one operand per argument");
@@ -1336,7 +1336,7 @@ fn lookup_matrix_cell(coll: &Value, row: &Value, col: &Value) -> Option<Value> {
 /// A two-key lookup whose collection and keys are readable in place.
 /// Only a redefined `get-in` needs the original path vector.
 pub(crate) fn get_in_pair(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Operand,
     row: Operand,
     col: Operand,
@@ -1369,7 +1369,7 @@ pub(crate) fn get_in_pair(
 /// path vector is built or stepped per call. A redefined `get-in` (an
 /// invalid site) gets its vector and is called through the var.
 pub(crate) fn get_in_literal(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Exec,
     keys: Vec<Exec>,
     nf: Option<Exec>,
@@ -1469,7 +1469,7 @@ fn pair_update(
 /// collection runs first, as in [`assoc_in_literal`]; a redefined
 /// `assoc-in` gets its path vector and is called through the var.
 pub(crate) fn assoc_in_pair(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Operand,
     row: Operand,
     col: Operand,
@@ -1505,7 +1505,7 @@ pub(crate) fn assoc_in_pair(
 /// is built or stepped per call. A redefined `assoc-in` (an invalid site)
 /// gets its vector and is called through the var.
 pub(crate) fn assoc_in_literal(
-    call: Arc<DirectCall>,
+    call: Arc<DirectSite>,
     coll: Operand,
     keys: Vec<Exec>,
     val: Exec,
@@ -1596,7 +1596,7 @@ pub(crate) fn update_order(call: &DirectCall) -> bool {
 
 /// An update op's code over its compiled operands (the collection
 /// operand a last-use register moves out).
-pub(crate) fn update_code(ctor: UpdCtor, site: Arc<DirectCall>, mut ops: Vec<Operand>) -> Exec {
+pub(crate) fn update_code(ctor: UpdCtor, site: Arc<DirectSite>, mut ops: Vec<Operand>) -> Exec {
     let rest = ops.split_off(1);
     let coll = Coll::from(ops.pop().expect("the collection operand"));
     ctor(Site::new(site), coll, rest)
@@ -2273,6 +2273,16 @@ pub(crate) fn apply_assoc_in2(args: &mut [Value]) -> Option<Value> {
             None
         }
     }
+}
+
+/// Owned fast path for two adjacent 2-key `assoc-in` calls to the same
+/// matrix row, represented as `[coll, row, col1, v1, col2, v2]`.
+pub(crate) fn apply_assoc_in2_pair(args: &mut [Value; 6]) -> Option<Value> {
+    let [coll, row, col1, v1, col2, v2] = args;
+    if crate::vm_intrinsics::assoc_matrix_pair(coll, row, col1, v1, col2, v2) {
+        return Some(take(coll));
+    }
+    None
 }
 
 /// Owned fast path for 2-key `(update-in coll [k1 k2] inc/dec)` lowered as
@@ -4405,7 +4415,10 @@ mod apply_tests {
 
     #[test]
     fn owned_update_in2_and_swap_in_place_271() {
-        use super::{apply_assoc_in2, apply_update_in2, apply_update3, try_swap_in_place};
+        use super::{
+            apply_assoc_in2, apply_assoc_in2_pair, apply_update_in2, apply_update3,
+            try_swap_in_place,
+        };
         use crate::native_abi::{
             TAKE_ARGS, apply_own, own_op, repack_own_args, single_take_arg_bit, take_arg_mask,
         };
@@ -4540,6 +4553,55 @@ mod apply_tests {
             apply_update_in2(&mut [Value::Nil, ka.clone(), kb.clone(), inc_fn.clone()]),
             None
         );
+        let mut pair_args = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0, 3.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Double(8.0),
+            Value::Int(2),
+            Value::Double(9.0),
+        ];
+        assert_eq!(
+            apply_assoc_in2_pair(&mut pair_args),
+            Some(Value::Vector(Vector::from_vec(vec![Value::Vector(
+                Vector::from_doubles(vec![8.0, 2.0, 9.0]),
+            )])))
+        );
+        assert_eq!(pair_args[0], Value::Nil);
+        assert_eq!(
+            (pair_args[3].clone(), pair_args[5].clone()),
+            (Value::Nil, Value::Nil)
+        );
+        let mut pair_miss = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Double(8.0),
+            Value::Int(2),
+            Value::Double(9.0),
+        ];
+        let pair_miss_before = pair_miss.clone();
+        assert_eq!(apply_assoc_in2_pair(&mut pair_miss), None);
+        assert_eq!(pair_miss, pair_miss_before);
+
+        // A non-integer key and a non-vector matrix both refuse, leaving the
+        // values in place for the ordered fallback.
+        let mut float_key = pair_miss_before.clone();
+        float_key[1] = Value::Double(0.0);
+        assert_eq!(apply_assoc_in2_pair(&mut float_key), None);
+        assert_eq!(float_key, {
+            let mut expected = pair_miss_before.clone();
+            expected[1] = Value::Double(0.0);
+            expected
+        });
+        let mut not_matrix = pair_miss_before.clone();
+        not_matrix[0] = Value::Nil;
+        assert_eq!(apply_assoc_in2_pair(&mut not_matrix), None);
+        assert_eq!(not_matrix[3], Value::Double(8.0));
 
         // Outer vector in try_step_in2
         let mut owned = [

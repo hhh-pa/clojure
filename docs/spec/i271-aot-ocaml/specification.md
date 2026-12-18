@@ -51,8 +51,8 @@ Extend `scripts/ci/go/cmd/h2h-compare`:
 
 - Resolve `ocaml_snippets_sha` from `hhh-pa/ocaml-code-snippet` (default `master`, overridable via `workflow_dispatch` input alongside `snippets_sha` and `python_snippets_sha`).
 - Compute `waive_ocaml` boolean alongside `waive_recipes` and `waive_h2h`:
-  - While #271 remains open during optimization bring-up, default `aot-ocaml` to report-only on PR and dispatch runs. On `workflow_dispatch`, set `waive_ocaml=false` to opt into strict enforcement; the input defaults to `true`.
-  - `[waive-ocaml]` in the PR head commit subject/body or a `waive-ocaml` label also requests report-only mode.
+  - Enforce `aot-ocaml` by default on PR and dispatch runs. The `workflow_dispatch` input `waive_ocaml` defaults to `false`; set it to `true` for report-only triage.
+  - `[waive-ocaml]` in the PR title, body or commit message, or a `waive-ocaml` label, also requests report-only mode.
   - Independent of `[waive-recipes]` so `recipes` stays controlled solely by `[waive-recipes]`/`[waive-h2h]` and `aot-rsrs` is controlled only by `[waive-h2h]`.
 
 ### 5.2 `measure` job (32 shards)
@@ -95,7 +95,7 @@ Run five comparisons with `--metrics mem,ins --margin 0.16` (and pass `--report-
 1. `recipes`: `python` (base) vs `rs-from` (challenger) — existing gate, strict key match.
 2. `recipes-rsrs`: `rs-to` (base) vs `rs-from` (challenger) — existing gate, strict key match.
 3. `aot-rsrs`: `AOT to` (`aot-to`, base) vs `AOT from` (`aot-from`, challenger) — regression gate for `AOT from` vs `AOT to`, strict key match, fails on any MEM/INS loss unless `waive-h2h`.
-4. `aot-ocaml`: `OCAML` (`ocaml`, base) vs `AOT` (`aot-from`, challenger) — `--allow-extra-challenger`, compares all 1,743 OCaml-counterpart cases cleanly, honors `waive-ocaml` / `waive-h2h` during Slice 1 baseline capture and optimization bring-up, then becomes strictly enforced (unwaived) before closing #271.
+4. `aot-ocaml`: `OCAML` (`ocaml`, base) vs `AOT` (`aot-from`, challenger) — `--allow-extra-challenger --require-all-wins`, fails on any MEM or INS tie or loss across the common cases unless explicitly waived.
 5. `aot-run`: `run` (`rs-from`, base) vs `AOT` (`aot-from`, challenger) — the same revision interpreted vs compiled, strict key match (both legs run all 394 scripts), fails on any MEM/INS loss unless `waive-aot-run` / `waive-h2h` (#259: compiled binaries must outperform `clojure-rs run`).
 
 Upload merged JSONs (`merged-aot-from.json`, `merged-aot-to.json`, `merged-ocaml.json` alongside existing merged artifacts) so local analysis scripts can inspect exact per-case Pin instruction and RSS ratios.
@@ -111,7 +111,7 @@ Once Slice 1 yields authoritative Linux Pin (`pin_instructions`) and RSS (`maxrs
 2. Ship focused, well-tested slices, each verified against:
    - `rust.yml` full gate suite (100.00% line & patch coverage, MSRV, `--no-default-features`, complexity, geiger),
    - `h2h-cpu-mem.yml` showing measurable progress on `aot-ocaml` and zero regressions (`0 MEM`, `0 INS`) on `aot-rsrs`, `recipes`, and `recipes-rsrs`.
-3. Remove `[waive-ocaml]` usage once unwaived `aot-ocaml` shows AOT outperforming OCaml on every compared case (wins only on MEM and INS: no losses, no ties).
+3. Keep `aot-ocaml` enforced throughout optimization. Closing #271 requires an unwaived run with wins on both MEM and INS for every compared case.
 
 ### 6.1 `BootMode::Lite` semantic parity contract
 

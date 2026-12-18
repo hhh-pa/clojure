@@ -1147,25 +1147,27 @@ impl TransientKind {
 /// Fresh transient identities (print-only; equality is shared-cell).
 static TRANSIENT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A fast spinlock cell for single-threaded transient operations.
-/// Transients are thread-confined by Clojure specification; this lock
-/// satisfies `Send + Sync` with minimal atomic overhead instead of
-/// OS-level mutex primitives. (`std::sync::Mutex` is not an option:
-/// the clj-bc bitcode helpers inline this lock into compiled programs,
-/// and std's poison check and contended path are out-of-line symbols
-/// an AOT link cannot resolve — #191.)
-pub struct TransientLock {
+/// A short critical section shared by the runtime and bitcode helpers.
+/// `std::sync::Mutex`'s poison check and contended path are out-of-line
+/// symbols an AOT link cannot resolve (#191).
+pub struct InlineLock<T> {
     locked: AtomicBool,
-    data: UnsafeCell<TransientKind>,
+    data: UnsafeCell<T>,
 }
 
-// SAFETY: `data` is only reached through a `TransientGuard`, which
+// SAFETY: `data` is only reached through an `InlineGuard`, which
 // exists only while `locked` is held (Acquire on lock, Release on
 // unlock), so threads access the buffer one at a time — `Mutex<T>`'s
-// `Sync` condition, which needs `TransientKind: Send` (it is: buffers
-// of `Send` values). (`Send` is automatic: `UnsafeCell<T>` is `Send`
-// for `T: Send`.)
-unsafe impl Sync for TransientLock {}
+// `Sync` condition. As for `Mutex`, moving access between threads
+// requires `T: Send`; sharing the guard itself requires `T: Sync`.
+unsafe impl<T: Send> Sync for InlineLock<T> {}
+
+/// Transient buffer cell. Only transients expose the paired raw
+/// lock/unlock operations for thread-confined scalar loops.
+pub type TransientLock = InlineLock<TransientKind>;
+
+/// Exclusive access to a transient until the guard drops.
+pub type TransientGuard<'a> = InlineGuard<'a, TransientKind>;
 
 impl fmt::Debug for TransientLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1173,9 +1175,9 @@ impl fmt::Debug for TransientLock {
     }
 }
 
-impl TransientLock {
+impl<T> InlineLock<T> {
     #[must_use]
-    pub fn new(kind: TransientKind) -> Self {
+    pub fn new(kind: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
             data: UnsafeCell::new(kind),
@@ -1183,13 +1185,13 @@ impl TransientLock {
     }
 
     #[inline]
-    pub fn lock(&self) -> TransientGuard<'_> {
-        if self
+    pub fn lock(&self) -> InlineGuard<'_, T> {
+        while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            while self.locked.swap(true, Ordering::Acquire) {
+            while self.locked.load(Ordering::Relaxed) {
                 std::hint::spin_loop();
             }
         }
@@ -1198,9 +1200,11 @@ impl TransientLock {
         // this is the only live reference to the buffer for the
         // guard's lifetime (the one place the cell is dereferenced).
         let data = unsafe { &mut *data };
-        TransientGuard { lock: self, data }
+        InlineGuard { lock: self, data }
     }
+}
 
+impl TransientLock {
     /// Acquire the lock and return the raw `(ptr, len)` of a valid,
     /// non-empty packed-`Int` transient vector, holding the lock until
     /// [`unlock_raw`](Self::unlock_raw). Returns `None` (releasing the
@@ -1247,15 +1251,15 @@ impl TransientLock {
     }
 }
 
-/// RAII lock guard for [`TransientLock`]: exclusive access to the
+/// RAII lock guard for [`InlineLock`]: exclusive access to the
 /// buffer until it drops (which releases the lock).
-pub struct TransientGuard<'a> {
-    lock: &'a TransientLock,
-    data: &'a mut TransientKind,
+pub struct InlineGuard<'a, T> {
+    lock: &'a InlineLock<T>,
+    data: &'a mut T,
 }
 
-impl Deref for TransientGuard<'_> {
-    type Target = TransientKind;
+impl<T> Deref for InlineGuard<'_, T> {
+    type Target = T;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -1263,14 +1267,14 @@ impl Deref for TransientGuard<'_> {
     }
 }
 
-impl DerefMut for TransientGuard<'_> {
+impl<T> DerefMut for InlineGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.data
     }
 }
 
-impl Drop for TransientGuard<'_> {
+impl<T> Drop for InlineGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);

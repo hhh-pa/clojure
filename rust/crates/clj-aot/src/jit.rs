@@ -337,6 +337,45 @@ mod tests {
     }
 
     #[test]
+    fn native_jit_reads_adjacent_get_in_bindings_without_bitcode() {
+        let _guard = native_jit_test_lock();
+        let code = super::run_native_str(
+            "(let [m [[4.0 5.0]] a (get-in m [0 0]) b (get-in m [0 1])
+                   c (get-in {:a {:b 6}} [:a :b]) d (get-in {} [:a :b])
+                   t (transient [1]) _ (persistent! t)
+                   e (try (get-in t [0 0]) (catch Throwable _ :outer))
+                   f (try (get-in [t] [0 0]) (catch Throwable _ :inner))
+                   g (get-in m [0 2])
+                   h (try (nth (nth m 0) 2) (catch Throwable _ :bounds))]
+               (if (= [a b c d e f g h] [4.0 5.0 6 nil :outer :inner nil :bounds])
+                 (print \"ok\") (quot 1 0)))",
+            "get-in-pair.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn native_jit_paired_assoc_in_runs_its_refused_and_boxed_paths() {
+        let _guard = native_jit_test_lock();
+        // A row another value still holds refuses the owned update, so the
+        // ordered calls run. A map receiver and an integer matrix take the
+        // other two paths. Each check throws through `quot` on a mismatch.
+        let code = super::run_native_str(
+            "(defn int-pair [m row c1 c2] (assoc-in (assoc-in m [row c1] 5) [row c2] 6)) \
+             (let [r [1.0 2.0 3.0] m [r [4.0 5.0 6.0]] res (int-pair m 0 0 2)] \
+               (if (= res [[5 2.0 6] [4.0 5.0 6.0]]) (if (= r [1.0 2.0 3.0]) (print \"ok\") (quot 1 0)) (quot 1 0)) \
+               (if (= (int-pair {} 0 0 2) {0 {0 5, 2 6}}) (print \"ok\") (quot 1 0)) \
+               (if (= (int-pair [[1 2 3]] 0 0 2) [[5 2 6]]) (print \"ok\") (quot 1 0)))",
+            "f.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn native_jit_exercises_lite_re_and_string_caps_271() {
         let _guard = native_jit_test_lock();
         let code = super::run_native_str(

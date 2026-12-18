@@ -25,8 +25,11 @@ on:
       # Local composite actions (profile-runner, setup-llvm) run in
       # every job; without this, edits to them never trigger CI.
       - ".github/actions/**"
-      # The tla job checks the specs; spec-only edits must trigger.
-      - "docs/spec/t1174/models/**"
+      # The specs are test inputs: the tla job checks the models, and
+      # the suite replays the probes, corpora and pin files under
+      # docs/spec (native_corpus, build_corpus, repl_transcripts, the
+      # *_277 probe tests, ...). A spec-only edit must trigger.
+      - "docs/spec/**"
   pull_request:
     paths:
       - "rust/**"
@@ -34,7 +37,7 @@ on:
       - ".dockerignore"
       - ".github/workflows/rust.yml"
       - ".github/actions/**"
-      - "docs/spec/t1174/models/**"
+      - "docs/spec/**"
 
 # One run per branch at a time: a new push supersedes in-flight runs
 # (rapid rounds would otherwise pile up behind slow platform
