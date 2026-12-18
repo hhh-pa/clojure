@@ -69,6 +69,7 @@ fn clone_hot_coll(src: &Value) -> Option<Value> {
         Value::List(l) => Value::List(l.clone()),
         Value::Map(m) => Value::Map(m.clone()),
         Value::Set(s) => Value::Set(s.clone()),
+        Value::Array(a) => Value::Array(a.clone()),
         _ => return None,
     })
 }
@@ -283,6 +284,7 @@ bc_ops2! {
     rt_bc_2_str_ends_with => BcOp2::StrEndsWith,
     rt_bc_2_str_includes => BcOp2::StrIncludes,
     rt_bc_2_conj_bang => BcOp2::ConjBang,
+    rt_bc_2_aget => BcOp2::Aget,
 }
 
 #[cfg(not(test))]
@@ -349,6 +351,7 @@ pub extern "C" fn rt_bc_get_in2_pair_flat(
 #[cfg(not(test))]
 bc_ops3! {
     rt_bc_3_assoc_bang => BcOp3::AssocBang,
+    rt_bc_3_aset => BcOp3::Aset,
 }
 
 #[cfg(not(test))]
@@ -458,17 +461,29 @@ pub extern "C" fn rt_bc_scalar_count(
     i8::from(ops::scalar_count(v, len_out, str_ascii))
 }
 
-/// Unboxed `nth` entrypoint (`1` on hit, writing `k_out` and `v_out`).
+/// Unboxed index read (`1` on hit, writing `k_out` and `v_out`).
+/// The compiler supplies `array` as a constant; `aget` must never take
+/// the more permissive `nth` probe.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_bc_scalar_nth(
+pub extern "C" fn rt_bc_scalar_index(
     coll: &Value,
     idx: i64,
     k_out: &mut u8,
     v_out: &mut i64,
     str_ascii: Option<StrAsciiFn>,
     allow_fp: u8,
+    array: u8,
 ) -> i8 {
+    if array != 0 {
+        return i8::from(ops::scalar_array_item(
+            coll,
+            idx,
+            k_out,
+            v_out,
+            allow_fp != 0,
+        ));
+    }
     i8::from(ops::scalar_nth(
         coll,
         idx,
@@ -940,6 +955,58 @@ mod tests {
 
     fn str_val(s: &str) -> Value {
         Value::Str(Arc::from(s))
+    }
+
+    #[test]
+    fn array_ops_share_storage_and_decline_coercions_before_mutation() {
+        use clj_value::{Array, ArrayDesc, ArrayStore, BaseType};
+        for (base, store, x) in [
+            (BaseType::Int, ArrayStore::Ints(vec![0]), Value::Int(-4)),
+            (
+                BaseType::Long,
+                ArrayStore::Longs(vec![0]),
+                Value::Int(i64::MAX),
+            ),
+            (
+                BaseType::Double,
+                ArrayStore::Doubles(vec![0.0]),
+                Value::Double(-3.25),
+            ),
+        ] {
+            let a = Value::Array(Array::new(ArrayDesc::flat(base), store));
+            let zero = Value::Int(0);
+            let alias = clone_value(&a).unwrap();
+            assert_eq!(run3(BcOp3::Aset, &alias, &zero, &x), Some(x.clone()));
+            assert_eq!(run3(BcOp3::Aset, &a, &Value::Int(1), &x), None);
+            assert_eq!(run3(BcOp3::Aset, &a, &Value::Nil, &x), None);
+            if base == BaseType::Int {
+                assert_eq!(run3(BcOp3::Aset, &a, &zero, &Value::Int(i64::MAX)), None);
+            }
+            assert_eq!(run2(BcOp2::Aget, &a, &zero), Some(x.clone()));
+            assert_eq!(run2(BcOp2::Aget, &a, &Value::Int(1)), None);
+            let (mut k, mut v) = (9, 12);
+            assert!(!ops::scalar_array_item(&a, -1, &mut k, &mut v, true));
+            assert!(!ops::scalar_array_item(&a, 1, &mut k, &mut v, true));
+            assert_eq!((k, v), (9, 12));
+            assert!(ops::scalar_array_item(&a, 0, &mut k, &mut v, true));
+            if let Value::Double(d) = x {
+                assert_eq!((k, v), (3, d.to_bits() as i64));
+                assert!(!ops::scalar_array_item(&a, 0, &mut k, &mut v, false));
+            } else {
+                assert_eq!((k, Value::Int(v)), (0, x));
+            }
+        }
+        let obj = Array::new(
+            ArrayDesc::flat(BaseType::Object),
+            ArrayStore::Objs(vec![Value::Nil]),
+        );
+        for non_numeric in [Value::Array(obj), Value::Vector(Vector::from_ints(vec![1]))] {
+            assert_eq!(run2(BcOp2::Aget, &non_numeric, &Value::Int(0)), None);
+            assert_eq!(
+                run3(BcOp3::Aset, &non_numeric, &Value::Int(0), &Value::Int(2)),
+                None
+            );
+        }
     }
 
     #[test]

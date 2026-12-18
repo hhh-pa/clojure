@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use clj_value::{TransientKind, Value, ValueRef};
+use clj_value::{ArrayStore, TransientKind, Value, ValueRef};
 
 use crate::{OutSlot, clone_fast, is_transient_vec, transient_vec_len};
 
@@ -78,6 +78,7 @@ pub enum BcOp2 {
     StrEndsWith = 25,
     StrIncludes = 26,
     ConjBang = 27,
+    Aget = 28,
 }
 
 /// Ternary bitcode opcodes.
@@ -87,6 +88,7 @@ pub enum BcOp3 {
     AssocBang = 0,
     Nth3 = 1,
     Get3 = 2,
+    Aset = 3,
 }
 
 pub(crate) const OP1_SYMBOLS: &[(&str, &str)] = &[
@@ -145,10 +147,12 @@ pub(crate) const OP2_SYMBOLS: &[(&str, &str)] = &[
     ("get", "rt_bc_2_get"),
     ("contains?", "rt_bc_2_contains"),
     ("conj!", "rt_bc_2_conj_bang"),
+    ("aget", "rt_bc_2_aget"),
 ];
 
 pub(crate) const OP3_SYMBOLS: &[(&str, &str)] = &[
     ("assoc!", "rt_bc_3_assoc_bang"),
+    ("aset", "rt_bc_3_aset"),
     ("nth", "rt_bc_3_nth"),
     ("get", "rt_bc_3_get"),
 ];
@@ -532,6 +536,9 @@ pub(crate) fn apply2<O: OutSlot>(
             apply2_str_pred(out, op, a, b)
         }
         BcOp2::ConjBang => conj_bang_fast(out, a, b, true),
+        BcOp2::Aget => index_i32(b)
+            .and_then(|i| array_item(a, i))
+            .is_some_and(|x| write_val_ref(out, x)),
     }
 }
 
@@ -1065,7 +1072,63 @@ pub(crate) fn apply3<O: OutSlot>(
         BcOp3::Nth3 => nth_fast(out, a, b, Some(c), str_ascii),
         BcOp3::Get3 => get_fast(out, a, b, Some(c), str_ascii),
         BcOp3::AssocBang => assoc_bang_fast(out, a, b, c, true),
+        BcOp3::Aset => aset(out, a, b, c),
     }
+}
+
+/// Read a primitive slot. Invalid indices, non-arrays and reference
+/// stores take the ordinary runtime operation, including its errors.
+#[inline]
+fn array_item(a: &Value, i: usize) -> Option<ValueRef<'static>> {
+    let Value::Array(a) = a else {
+        return None;
+    };
+    match &*a.lock() {
+        ArrayStore::Doubles(xs) => Some(ValueRef::Double(*xs.get(i)?)),
+        ArrayStore::Longs(xs) => Some(ValueRef::Int(*xs.get(i)?)),
+        ArrayStore::Ints(xs) => Some(ValueRef::Int(i64::from(*xs.get(i)?))),
+        _ => None,
+    }
+}
+
+#[inline]
+pub(crate) fn scalar_array_item(
+    a: &Value,
+    idx: i64,
+    kind: &mut u8,
+    bits: &mut i64,
+    allow_fp: bool,
+) -> bool {
+    let Ok(i) = i32::try_from(idx).and_then(usize::try_from) else {
+        return false;
+    };
+    let Some((k, v)) = array_item(a, i).and_then(|r| scalar_val_ref(r, allow_fp)) else {
+        return false;
+    };
+    *kind = k;
+    *bits = v;
+    true
+}
+
+/// Store only an exact, in-bounds match, returning the original value.
+/// A miss must leave both the array and the output untouched.
+#[inline]
+fn aset<O: OutSlot>(out: &mut O, a: &Value, b: &Value, c: &Value) -> bool {
+    let (Value::Array(a), Some(i)) = (a, index_i32(b)) else {
+        return false;
+    };
+    match (&mut *a.lock(), c) {
+        (ArrayStore::Doubles(xs), Value::Double(x)) if i < xs.len() => xs[i] = *x,
+        (ArrayStore::Longs(xs), Value::Int(x)) if i < xs.len() => xs[i] = *x,
+        (ArrayStore::Ints(xs), Value::Int(x)) if i < xs.len() => {
+            let Ok(n) = i32::try_from(*x) else {
+                return false;
+            };
+            xs[i] = n;
+        }
+        _ => return false,
+    }
+    clone_fast(out, c)
 }
 
 #[inline]

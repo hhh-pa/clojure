@@ -30,7 +30,7 @@ use clj_bc::{
     rt_bc_get_in2_flat, rt_bc_get_in2_pair_flat, rt_bc_is_pod, rt_bc_nth_flat, rt_bc_ref_get,
     rt_bc_ref_nth, rt_bc_scalar_assoc, rt_bc_scalar_assoc_d, rt_bc_scalar_conj,
     rt_bc_scalar_conj_d, rt_bc_scalar_count, rt_bc_scalar_dtvec_lock, rt_bc_scalar_dvec,
-    rt_bc_scalar_gvec, rt_bc_scalar_ivec, rt_bc_scalar_nth, rt_bc_scalar_nth2,
+    rt_bc_scalar_gvec, rt_bc_scalar_index, rt_bc_scalar_ivec, rt_bc_scalar_nth2,
     rt_bc_scalar_nth2_pair, rt_bc_scalar_pop, rt_bc_scalar_same_transient, rt_bc_scalar_str,
     rt_bc_scalar_tvec_lock, rt_bc_scalar_tvec_unlock,
 };
@@ -194,10 +194,26 @@ fn abi_shims_exercise_pod_ops_and_fallbacks() {
     let mut k = 0;
     let mut val = 0;
     assert_eq!(
-        rt_bc_scalar_nth(&s, 1, &mut k, &mut val, Some(test_str_ascii), 0),
+        rt_bc_scalar_index(&s, 1, &mut k, &mut val, Some(test_str_ascii), 0, 0),
         1
     );
     assert_eq!((k, val), (1, i64::from(b'b')));
+    let a = clj_value::Array::new(
+        clj_value::ArrayDesc::flat(clj_value::BaseType::Long),
+        clj_value::ArrayStore::Longs(vec![1]),
+    );
+    let array = Value::Array(a);
+    let i = Value::Int(0);
+    assert_eq!(
+        clj_bc::rt_bc_3_aset(&mut raw, &array, &i, &Value::Int(42)),
+        1
+    );
+    assert_eq!(clj_bc::rt_bc_2_aget(&mut raw, &array, &i), 1);
+    assert_eq!(
+        rt_bc_scalar_index(&array, 0, &mut k, &mut val, None, 0, 1),
+        1
+    );
+    assert_eq!((k, val), (0, 42));
     assert_eq!(rt_bc_scalar_conj(&fx_tval, 3), 1);
     assert_eq!(rt_bc_scalar_assoc(&fx_tval, 0, 4), 1);
     assert_eq!(rt_bc_scalar_pop(&fx_tval), 1);

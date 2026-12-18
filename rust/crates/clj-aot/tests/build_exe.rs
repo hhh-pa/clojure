@@ -436,6 +436,51 @@ fn native_hof_array_reads_require_an_array() {
 }
 
 #[test]
+fn native_array_stores_preserve_aliases_errors_and_redefinitions() {
+    let source = r#"
+(defn put [a i x] (aset a i x))
+(defn collect [t a]
+  (loop [i 0 sum 0]
+    (if (< i 2)
+      (do (conj! t i) (recur (inc i) (+ sum (aget a i))))
+      sum)))
+(let [a (int-array [3]) alias a b (double-array [0.0]) c (long-array [0])
+      t (transient [])]
+  (println [(put alias 0 4) (aget a 0) (put b 0 4.5) (put c 0 9876543210)
+            (try (put a 1 4) (catch ArrayIndexOutOfBoundsException _ :bounds))
+            (try (put a 1 2147483648) (catch ArithmeticException _ :overflow))
+            (try (put b 0 2) (catch IllegalArgumentException _ :type))
+            (aget b 0) (aget c 0)
+            (try (collect t a) (catch ArrayIndexOutOfBoundsException _ :bounds))
+            (persistent! t)]))
+"#;
+    for (name, src, first) in [
+        ("array-store", source.to_owned(), "4 4"),
+        (
+            "array-store-rebound",
+            source.replace(
+                "(put alias 0 4)",
+                "(with-redefs [aset (fn [_ _ _] 7)] (put alias 0 4))",
+            ),
+            "7 3",
+        ),
+    ] {
+        let (stdout, stderr, code, report) = build_mode_and_run(name, &src, &[]);
+        assert!(
+            report.starts_with("aot: native 2/2 defns, embedded 0 "),
+            "{report}"
+        );
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert_eq!(
+            stdout,
+            format!(
+                "[{first} 4.5 9876543210 :bounds :overflow :type 4.5 9876543210 :bounds [0 1]]\n"
+            )
+        );
+    }
+}
+
+#[test]
 fn native_scalar_array_reads_preserve_fallbacks_and_redefinitions() {
     let source = "\
 (defn isum [xs n]

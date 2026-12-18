@@ -420,7 +420,8 @@ fn scalar_loop_patterns_supported(bindings: &[(Pattern, Expr)]) -> bool {
 }
 
 fn scalar_loop_allow_fp(bindings: &[(Pattern, Expr)], ast: &ScalarAst, scan: &AstScan) -> bool {
-    let read_only_index = !scan.has_effects && !scan.read_nth.is_empty();
+    let read_only_index =
+        !scan.has_effects && (!scan.read_nth.is_empty() || !scan.read_aget.is_empty());
     scan.has_fp
         || bindings
             .iter()
@@ -554,9 +555,9 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn can_lower_scalar(&self, f: &FnCtx<'ctx>, ast: &ScalarAst, scan: &AstScan) -> bool {
-        // `aget` reads stay on the ordinary loop path: the scalar lowering
-        // reads only the packed `nth` collections.
-        if !scan.read_aget.is_empty() {
+        // A failed array probe resumes at the start of this iteration.
+        // Never replay mutations made before such a read.
+        if scan.has_effects && !scan.read_aget.is_empty() {
             return false;
         }
         if !scan
@@ -2196,9 +2197,7 @@ impl<'ctx> Lowerer<'ctx> {
             }
             Calc::Fp(fp) => self.lower_sc_calc_fp(f, s, fp),
             Calc::Count(loc) => Ok(self.lower_sc_count(f, s, *loc)),
-            // Scalar collection reads only: loops with `aget` never reach
-            // lowering (`can_lower_scalar`).
-            Calc::Index(loc, idx, _) => self.lower_sc_nth(f, s, *loc, idx),
+            Calc::Index(loc, idx, read) => self.lower_sc_index(f, s, *loc, idx, *read),
             Calc::Nth2(loc, idx, item) => self.lower_sc_nth2(f, s, *loc, idx, item),
         }
     }
@@ -2855,22 +2854,82 @@ impl<'ctx> Lowerer<'ctx> {
         (self.i8t.const_zero(), self.load_i64(res_v))
     }
 
-    fn lower_sc_nth(
+    fn lower_sc_index(
         &mut self,
         f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         loc: Loc,
-        idx_e: &IExpr,
+        idx: &IExpr,
+        read: IndexRead,
     ) -> Result<(IntValue<'ctx>, IntValue<'ctx>), Unsupported> {
-        let (ik, iv) = self.lower_sc_expr(f, s, idx_e)?;
+        let (ik, iv) = self.lower_sc_expr(f, s, idx)?;
         self.require_int(f, ik, s.deopt_bb);
         let c = &s.colls[s.coll_idx(loc)];
+        Ok(match read {
+            IndexRead::Nth => self.lower_sc_nth(f, s, c, iv),
+            // Arrays may be aliased. Read under the cell's lock each
+            // time, never through an invariant vector pointer.
+            IndexRead::Aget => self.probe_sc_index(f, s, c.slot, iv, read, s.deopt_bb),
+        })
+    }
+
+    fn probe_sc_index(
+        &self,
+        f: &FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        slot: PointerValue<'ctx>,
+        iv: IntValue<'ctx>,
+        read: IndexRead,
+        miss: BasicBlock<'ctx>,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let (probe, array) = match read {
+            IndexRead::Nth => (
+                self.helper("rt_n_str_ascii", Some(self.i8t.into()), &[self.ptr.into()])
+                    .as_global_value()
+                    .as_pointer_value(),
+                self.i8t.const_zero(),
+            ),
+            IndexRead::Aget => (self.ptr.const_null(), self.i8t.const_int(1, false)),
+        };
+        let ok = self
+            .call(
+                "rt_bc_scalar_index",
+                Some(self.i8t),
+                &[
+                    slot.into(),
+                    iv.into(),
+                    s.scratch_k.into(),
+                    s.scratch_v.into(),
+                    probe.into(),
+                    self.i8t.const_int(u64::from(s.allow_fp), false).into(),
+                    array.into(),
+                ],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        let next = self.ctx.append_basic_block(f.func, "sc_index_ok");
+        self.builder
+            .build_conditional_branch(hit, next, miss)
+            .expect("br");
+        self.builder.position_at_end(next);
+        (self.load_i8(s.scratch_k), self.load_i64(s.scratch_v))
+    }
+
+    fn lower_sc_nth(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        c: &CollCache<'ctx>,
+        iv: IntValue<'ctx>,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
         let c_slot = c.slot;
         let res_k = self.entry_alloca(f, self.i8t, "nthk");
         let res_v = self.entry_alloca(f, self.i64t, "nthv");
         let ivec_chk_bb = self.ctx.append_basic_block(f.func, "sc_nth_ichk");
         let bc_bb = self.ctx.append_basic_block(f.func, "sc_nth_bc");
-        let bc_ok_bb = self.ctx.append_basic_block(f.func, "sc_nth_bcok");
         let slow_bb = self.ctx.append_basic_block(f.func, "sc_nth_slow");
         let done_bb = self.ctx.append_basic_block(f.func, "sc_nth_done");
         let target = ScalarReadTarget {
@@ -2928,44 +2987,15 @@ impl<'ctx> Lowerer<'ctx> {
         }
         self.builder.position_at_end(bc_bb);
         self.unlock_coll_tvec(f, c);
-        let probe = self
-            .helper("rt_n_str_ascii", Some(self.i8t.into()), &[self.ptr.into()])
-            .as_global_value()
-            .as_pointer_value();
-        let ok = self
-            .call(
-                "rt_bc_scalar_nth",
-                Some(self.i8t),
-                &[
-                    c_slot.into(),
-                    iv.into(),
-                    s.scratch_k.into(),
-                    s.scratch_v.into(),
-                    probe.into(),
-                    self.i8t.const_int(u64::from(s.allow_fp), false).into(),
-                ],
-            )
-            .expect("ok");
-        let hit = self
-            .builder
-            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
-            .expect("cmp");
-        self.builder
-            .build_conditional_branch(hit, bc_ok_bb, slow_bb)
-            .expect("br");
-        self.builder.position_at_end(bc_ok_bb);
-        self.builder
-            .build_store(res_k, self.load_i8(s.scratch_k))
-            .expect("st");
-        self.builder
-            .build_store(res_v, self.load_i64(s.scratch_v))
-            .expect("st");
+        let (k, v) = self.probe_sc_index(f, s, c_slot, iv, IndexRead::Nth, slow_bb);
+        self.builder.build_store(res_k, k).expect("st");
+        self.builder.build_store(res_v, v).expect("st");
         self.builder
             .build_unconditional_branch(done_bb)
             .expect("br");
         self.emit_sc_nth_slow(f, s, c_slot, iv, target, slow_bb);
         self.builder.position_at_end(done_bb);
-        Ok((self.load_i8(res_k), self.load_i64(res_v)))
+        (self.load_i8(res_k), self.load_i64(res_v))
     }
 
     fn emit_sc_nth_str(
@@ -3690,10 +3720,7 @@ impl<'ctx> Lowerer<'ctx> {
         })?;
         let mut scan = AstScan::default();
         scan.scan_expr(&ast.expr);
-        // The scalar collection probes implement `nth`, which also
-        // accepts vectors and strings. `aget` must reject those inputs.
-        if !scan.read_aget.is_empty()
-            || scan.has_effects
+        if scan.has_effects
             || !scan
                 .all_locs
                 .iter()

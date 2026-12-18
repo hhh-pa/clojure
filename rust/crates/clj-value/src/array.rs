@@ -13,12 +13,11 @@
 //! a nil inner, except rectangular `make-array` which pre-fills).
 
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use crate::Value;
+use crate::transient::{InlineGuard, InlineLock};
 
 static ARRAY_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -184,12 +183,14 @@ impl ArrayStore {
 /// An array's fields, behind the handle's `Arc` so an `Array`
 /// (inline in every `Value`) stays one word (#254: `Value`
 /// shrinks to 32 bytes).
-#[derive(Clone)]
 struct ArrayData {
     id: u64,
     desc: ArrayDesc,
-    cell: Arc<Mutex<ArrayStore>>,
+    cell: InlineLock<ArrayStore>,
 }
+
+/// Exclusive access to array slots until the guard drops.
+pub type ArrayGuard<'a> = InlineGuard<'a, ArrayStore>;
 
 /// A Java array value: identity plus a shared mutable cell.
 #[derive(Clone)]
@@ -200,8 +201,7 @@ impl std::fmt::Debug for Array {
         f.debug_struct("Array")
             .field("id", &self.0.id)
             .field("desc", &self.0.desc)
-            .field("cell", &self.0.cell)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -214,7 +214,7 @@ impl Array {
         Self(Arc::new(ArrayData {
             id: ARRAY_ID.fetch_add(1, Ordering::Relaxed),
             desc,
-            cell: Arc::new(Mutex::new(store)),
+            cell: InlineLock::new(store),
         }))
     }
 
@@ -239,13 +239,15 @@ impl Array {
     /// Whether `other` shares this array's cell (`=`).
     #[must_use]
     pub fn same_cell(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0.cell, &other.0.cell)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
-    /// Lock the cell (short critical sections only; poison is
-    /// unreachable — natives never panic under the lock).
-    pub fn lock(&self) -> MutexGuard<'_, ArrayStore> {
-        self.0.cell.lock().unwrap_or_else(|e| e.into_inner())
+    /// Keep a single lock for native operations and inlined array
+    /// accesses. The latter must not call out to std's mutex slow path
+    /// from a self-contained bitcode module.
+    #[inline]
+    pub fn lock(&self) -> ArrayGuard<'_> {
+        self.0.cell.lock()
     }
 
     /// Take the boxed reference slots if uniquely owned, or return None.
@@ -313,6 +315,39 @@ fn snapshot_arrays(slots: &[Option<Array>]) -> Vec<Value> {
 mod tests {
     use super::{Array, ArrayDesc, ArrayStore, BaseType};
     use crate::Value;
+
+    fn increment(array: &Array) {
+        let mut guard = array.lock();
+        if let ArrayStore::Ints(xs) = &mut *guard {
+            xs[0] += 1;
+        }
+        if let ArrayStore::Longs(xs) = &mut *guard {
+            xs[0] += 1;
+        }
+    }
+
+    #[test]
+    fn shared_array_guards_serialize_updates() {
+        let a = Array::new(ArrayDesc::flat(BaseType::Int), ArrayStore::Ints(vec![0]));
+        let copy = a.shallow_clone();
+        assert!(!a.same_cell(&copy));
+        let b = Array::new(ArrayDesc::flat(BaseType::Long), ArrayStore::Longs(vec![0]));
+        for array in [a, b] {
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    let alias = array.clone();
+                    assert!(array.same_cell(&alias));
+                    scope.spawn(move || {
+                        for _ in 0..10_000 {
+                            increment(&alias);
+                        }
+                    });
+                }
+            });
+            assert_eq!(array.snapshot(), vec![Value::Int(40_000)]);
+        }
+        assert_eq!(copy.snapshot(), vec![Value::Int(0)]);
+    }
 
     #[test]
     fn float_array_snapshots_keep_the_float_wrapper() {
