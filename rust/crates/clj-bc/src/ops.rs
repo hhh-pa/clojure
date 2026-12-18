@@ -790,7 +790,25 @@ fn clone_item<O: OutSlot>(out: &mut O, item: &Value) -> bool {
     clone_fast(out, item)
 }
 
-/// `(get-in m [i j])` over two flat vector levels, the front compiled
+/// A row and its column offset. Check the largest column against
+/// the window, not just its backing storage, before adding the offset.
+#[inline]
+fn flat_row(
+    outer: &clj_value::Vector,
+    i: usize,
+    last: usize,
+) -> Option<(&clj_value::Vector, usize)> {
+    match outer.as_flat_values()?.get(i)? {
+        Value::Vector(row) => Some((row, 0)),
+        Value::Extension(e) => {
+            let (row, start, end) = e.as_subvector_parts()?;
+            (last < end.saturating_sub(start)).then_some((row, start))
+        }
+        _ => None,
+    }
+}
+
+/// `(get-in m [i j])` over flat vectors or row windows, the front compiled
 /// code calls before the general read (#277): longs and doubles are
 /// written in place, generic items cloned; `false` (non-vector levels,
 /// non-long keys, indices out of range) leaves `out` untouched. The
@@ -804,12 +822,10 @@ pub(crate) fn get_in2_flat<O: OutSlot>(out: &mut O, m: &Value, k1: &Value, k2: &
     let (Ok(i), Ok(j)) = (usize::try_from(*i), usize::try_from(*j)) else {
         return false;
     };
-    let row = if let Some(ValueRef::Ref(Value::Vector(row))) = outer.flat_val_ref(i) {
-        row
-    } else {
+    let Some((row, offset)) = flat_row(outer, i, j) else {
         return false;
     };
-    match (row.flat_val_ref(j),) {
+    match (row.flat_val_ref(offset + j),) {
         (Some(ValueRef::Int(n)),) => write_val(out, Value::Int(n)),
         (Some(ValueRef::Double(d)),) => write_val(out, Value::Double(d)),
         (Some(ValueRef::Ref(item)),) => clone_item(out, item),
@@ -841,11 +857,10 @@ pub(crate) fn get_in2_pair_flat<O: OutSlot>(
     ) else {
         return false;
     };
-    let row = if let Some(ValueRef::Ref(Value::Vector(row))) = outer.flat_val_ref(i) {
-        row
-    } else {
+    let Some((row, offset)) = flat_row(outer, i, j.max(k)) else {
         return false;
     };
+    let (j, k) = (offset + j, offset + k);
     if let Some(values) = row.as_flat_doubles() {
         let (Some(first), Some(second)) = (values.get(j), values.get(k)) else {
             return false;
@@ -1484,12 +1499,9 @@ fn dot3_index_fits(row: i64) -> bool {
     i32::try_from(row).and_then(usize::try_from).is_ok()
 }
 
-/// The flat `Double` cells of one matrix row, if the row has that shape.
-fn dot3_row_doubles(value: &Value) -> Option<&[f64]> {
-    let Value::Vector(values) = value else {
-        return None;
-    };
-    values.as_flat_doubles()
+/// The flat `Double` cells of a vector row or a window into one.
+fn row_doubles(value: &Value) -> Option<&[f64]> {
+    flat_window(value, clj_value::Vector::as_flat_doubles)
 }
 
 /// Add one row's three products: `c0 * c1`, `c2 * c3` and `c4 * c5`.
@@ -1519,7 +1531,7 @@ fn dot3_add_square_rows(
     acc: &mut [f64; 3],
 ) -> Option<()> {
     for value in rows {
-        let cells = dot3_row_doubles(value)?;
+        let cells = row_doubles(value)?;
         let (a, b) = match (cells.get(a_col), cells.get(b_col)) {
             (Some(&a), Some(&b)) => (a, b),
             _ => return None,
@@ -1537,7 +1549,7 @@ fn dot3_add_adjacent_rows(rows: &[Value], cols: &[usize; 6], acc: &mut [f64; 3])
         return dot3_add_square_rows(rows, cols[0], cols[2], acc);
     }
     for value in rows {
-        dot3_add_row(dot3_row_doubles(value)?, cols, acc)?;
+        dot3_add_row(row_doubles(value)?, cols, acc)?;
     }
     Some(())
 }
@@ -1553,7 +1565,7 @@ fn dot3_add_strided_rows(
 ) -> Option<()> {
     let mut row = start;
     for i in 0..n {
-        dot3_add_row(dot3_row_doubles(rows.get(row as usize)?)?, cols, acc)?;
+        dot3_add_row(row_doubles(rows.get(row as usize)?)?, cols, acc)?;
         if i + 1 < n {
             row += step;
         }
@@ -1618,11 +1630,7 @@ pub(crate) fn scalar_nth2_dot3_reduce(
 
 #[inline(always)]
 fn scalar_flat_double_nth2(rows: &clj_value::Vector, row: usize, column: usize) -> Option<f64> {
-    let values = match rows.get_val_ref(row) {
-        Some(ValueRef::Ref(Value::Vector(values))) => values,
-        _ => return None,
-    };
-    values.as_flat_doubles()?.get(column).copied()
+    row_doubles(rows.get_ref(row)?)?.get(column).copied()
 }
 
 #[inline(always)]
@@ -1632,11 +1640,7 @@ fn scalar_flat_double_nth2_pair(
     column1: usize,
     column2: usize,
 ) -> Option<(f64, f64)> {
-    let values = match rows.get_val_ref(row) {
-        Some(ValueRef::Ref(Value::Vector(values))) => values,
-        _ => return None,
-    };
-    let doubles = values.as_flat_doubles()?;
+    let doubles = row_doubles(rows.get_ref(row)?)?;
     Some((*doubles.get(column1)?, *doubles.get(column2)?))
 }
 

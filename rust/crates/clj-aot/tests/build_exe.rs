@@ -1606,6 +1606,26 @@ fn native_cached_sort_matches_general_sort_277() {
 }
 
 #[test]
+fn native_get_in_evaluates_both_keys_once_and_propagates_lookup_errors() {
+    let source = r#"
+(defn read-pair [coll a b] (get-in coll [a b]))
+(let [log (atom [])
+      record (fn [x] (swap! log conj x) x)
+      v (transient [3])
+      _ (persistent! v)
+      m [(subvec [99 1 2 77] 1 3)]]
+  (println [(get-in (record {}) [(record :a) (record :b)]) @log
+            (read-pair m 0 1) (read-pair m 0 2)
+            (read-pair {:k "hello"} :k 1)
+            (try (read-pair v 0 1) (catch Throwable _ :first))
+            (try (read-pair [v] 0 1) (catch Throwable _ :second))]))
+"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("key-pair-order", source, &[]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(stdout, "[nil [{} :a :b] 2 nil e :first :second]\n");
+}
+
+#[test]
 fn native_key_pair_reads_hit_and_miss_277() {
     let source = "(let [m [[1 2] [3 4]]]
                     (println (get-in m [0 1]) (get-in m [1 0]) (get-in m [2 0])

@@ -1132,6 +1132,16 @@ pub fn try_nth2(coll: &Value, u: &Value, v: &Value) -> Option<Value> {
     vector_row_nth(coll, u, v)
 }
 
+/// `get-in` on a literal pair, with the same ordered lookups as
+/// `native_get_in` but no path vector or key cursor.
+pub fn get_in2(eval: &mut Evaluator, coll: &Value, a: &Value, b: &Value) -> Step {
+    let Some(row) = crate::coll::lookup_present(eval, coll, a).map_err(|e| eval.throw(e))? else {
+        return Ok(Value::Nil);
+    };
+    let item = crate::coll::lookup_present(eval, &row, b).map_err(|e| eval.throw(e))?;
+    Ok(item.unwrap_or(Value::Nil))
+}
+
 fn long_nth_index(index: &Value) -> Option<usize> {
     let Value::Int(index) = index else {
         return None;

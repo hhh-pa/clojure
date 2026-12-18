@@ -827,6 +827,54 @@ mod tests {
     }
 
     #[test]
+    fn nested_reads_and_dot_products_respect_row_windows() {
+        let backing = Vector::from_doubles(vec![99.0, 3.0, 4.0, 5.0, 6.0, 77.0]);
+        let window = |i| Value::Extension(Arc::new(SubVectorValue::new(backing.clone(), i, i + 2)));
+        let m = Value::Vector(Vector::from_vec(vec![window(1), window(3)]));
+        let (zero, one, two) = (Value::Int(0), Value::Int(1), Value::Int(2));
+        let (mut x, mut y) = (None, None);
+        assert!(ops::get_in2_flat(&mut x, &m, &one, &zero));
+        assert_eq!(x, Some(Value::Double(5.0)));
+        assert!(!ops::get_in2_flat(&mut x, &m, &one, &two));
+        assert_eq!(x, Some(Value::Double(5.0)));
+        assert!(ops::get_in2_pair_flat(
+            &mut x, &mut y, &m, &zero, &one, &zero
+        ));
+        for (i, j) in [(&two, &zero), (&zero, &two)] {
+            assert!(!ops::get_in2_pair_flat(&mut x, &mut y, &m, &zero, i, j));
+        }
+        assert_eq!((x, y), (Some(Value::Double(4.0)), Some(Value::Double(3.0))));
+        let mut result = 0;
+        assert!(ops::scalar_nth2_dot_reduce(
+            &m,
+            2,
+            0,
+            1,
+            0,
+            1,
+            0,
+            &mut result
+        ));
+        assert_eq!(f64::from_bits(result as u64), 42.0);
+        let mut results = [0; 3];
+        assert!(ops::scalar_nth2_dot3_reduce(
+            &m,
+            2,
+            0,
+            1,
+            &[0, 0, 1, 1, 0, 1],
+            &[0; 3],
+            &mut results
+        ));
+        assert_eq!(
+            results.map(|n| f64::from_bits(n as u64)),
+            [34.0, 52.0, 42.0]
+        );
+        let invalid = Value::Vector(Vector::from_vec(vec![Value::Nil]));
+        assert!(!ops::get_in2_flat(&mut None, &invalid, &zero, &zero));
+    }
+
+    #[test]
     fn get_in2_pair_flat_reads_both_cells_or_declines() {
         let read = |m: &Value, row: Value, c1: Value, c2: Value| {
             let mut first = None;

@@ -340,8 +340,15 @@ mod tests {
     fn native_jit_reads_adjacent_get_in_bindings_without_bitcode() {
         let _guard = native_jit_test_lock();
         let code = super::run_native_str(
-            "(let [m [[4.0 5.0]] a (get-in m [0 0]) b (get-in m [0 1])]
-               (if (= [a b] [4.0 5.0]) (print \"ok\") (quot 1 0)))",
+            "(let [m [[4.0 5.0]] a (get-in m [0 0]) b (get-in m [0 1])
+                   c (get-in {:a {:b 6}} [:a :b]) d (get-in {} [:a :b])
+                   t (transient [1]) _ (persistent! t)
+                   e (try (get-in t [0 0]) (catch Throwable _ :outer))
+                   f (try (get-in [t] [0 0]) (catch Throwable _ :inner))
+                   g (get-in m [0 2])
+                   h (try (nth (nth m 0) 2) (catch Throwable _ :bounds))]
+               (if (= [a b c d e f g h] [4.0 5.0 6 nil :outer :inner nil :bounds])
+                 (print \"ok\") (quot 1 0)))",
             "get-in-pair.clj",
             &[],
         )

@@ -2323,7 +2323,8 @@ fn native_emit_ir_reads_key_pairs_inline_277() {
         .expect("g fn");
     assert!(body.contains("@rt_bc_get_in2_flat"), "{body}");
     assert!(body.contains("get_in2_general"), "{body}");
-    assert!(body.contains("@rt_n_vec_lit"), "{body}");
+    assert!(body.contains("@rt_n_nth2"), "{body}");
+    assert!(!body.contains("@rt_n_vec_lit"), "{body}");
 }
 
 #[test]

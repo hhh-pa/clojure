@@ -1344,12 +1344,20 @@ pub extern "C" fn rt_n_nth_nil(out: &mut Value, coll: &Value, i: u64) -> i32 {
     )
 }
 
-/// Two successive `nth` calls, without cloning a borrowed vector row.
+/// Two successive `nth` calls, or `(get-in coll [a b])` when there is
+/// no `nth` var index. Both can borrow an in-bounds vector row; only
+/// `get-in` maps missing keys to nil and looks up non-vector keys.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_nth2(out: &mut Value, k: u64, coll: &Value, a: &Value, b: &Value) -> i32 {
     if let Some(value) = native_abi::try_nth2(coll, a, b) {
         *out = value;
         return 0;
+    }
+    if k == NONE {
+        return finish(
+            out,
+            with_active(|eval| native_abi::get_in2(eval, coll, a, b)),
+        );
     }
     let mut row = Value::Nil;
     let status = core_fallback(&mut row, k, &[coll, a]);

@@ -512,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn get_in2_falls_back_without_bitcode_277() {
+    fn get_in2_borrows_both_keys_without_bitcode() {
         let src = "(defn g [m a b] (get-in m [a b]))\n(println (g [[1 2] [3 4]] 0 1))\n";
         let ctx = Context::create();
         let (out_mod, _) =
@@ -523,7 +523,8 @@ mod tests {
             .split("\ndefine ")
             .find(|d| d.contains("user_g("))
             .expect("g fn");
-        assert!(body.contains("@rt_n_vec_lit"), "{body}");
+        assert!(body.contains("@rt_n_nth2"), "{body}");
+        assert!(!body.contains("@rt_n_vec_lit"), "{body}");
     }
 
     #[test]
