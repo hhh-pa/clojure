@@ -1985,7 +1985,7 @@ fn native_emit_ir_inlines_casts_unchecked_char_digit_and_pre_eff_primed_271() {
         .split("\ndefine ")
         .find(|d| d.contains("user_casts_and_ops("))
         .expect("casts_and_ops");
-    for needle in ["sitofp", "cast_d_ok", "ch_ok", "cdig_go"] {
+    for needle in ["sitofp", "cast_d_ok", "char_ready", "cdig_go"] {
         assert!(ops_body.contains(needle), "missing {needle}:\n{ops_body}");
     }
 

@@ -413,6 +413,26 @@ fn native_assoc_reads_the_collection_before_consuming_it() {
 }
 
 #[test]
+fn native_indexed_loops_respect_windows_and_shortest_input() {
+    let source = r#"
+(defn pairs [xs ys] (mapv (fn [x y] [x y]) xs ys))
+(let [xs (subvec [99 -1 2 3 98] 1 4)
+      ys (subvec [4.5 -0.0 6.5 9.0] 1 3)]
+  (println [(pairs xs ys) (pairs "abc" xs) (pairs ys "abc")
+            (pairs [] xs) (pairs [nil :k] (range 7 11))
+            (pairs "éλ" [1 2]) (pairs (range 3) (range 9 2 -2))
+            (filterv (fn [x] (neg? x)) xs)
+            (reduce (fn [s c] (str s c)) "" "A0")]))
+"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("indexed-plans", source, &[]);
+    assert_eq!((code, stderr.as_str()), (0, ""));
+    assert_eq!(
+        stdout,
+        "[[[-1 -0.0] [2 6.5]] [[a -1] [b 2] [c 3]] [[-0.0 a] [6.5 b]] [] [[nil 7] [:k 8]] [[é 1] [λ 2]] [[0 9] [1 7] [2 5]] [-1] A0]\n"
+    );
+}
+
+#[test]
 fn native_hof_array_reads_require_an_array() {
     let source = r#"
 (defn values [xs n] (mapv (fn [i] (aget xs i)) (range n)))
@@ -2038,4 +2058,32 @@ fn native_assoc_and_get_in_shape_rejects_keep_the_original_calls() {
             0
         )
     );
+}
+
+#[test]
+fn native_loop_index_read_after_effect_does_not_replay_it() {
+    // A read whose result cannot be unboxed (`nth`, two-key `get-in`)
+    // deoptimizes the iteration. The boxed body restarts that iteration,
+    // so no effect of the iteration may run before such a read: the
+    // `conj!` must happen once, not once per attempt.
+    let nth = r#"(defn probe [t xs]
+                    (loop [i 0]
+                      (if (< i 1)
+                        (do (conj! t i)
+                            (recur (if (nth xs i) 1 2)))
+                        i)))
+                  (let [t (transient [])]
+                    (println (probe t [:ok]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("nth-after-effect", nth, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("1 [0]\n", "", 0));
+    let get_in = r#"(defn probe [t rows]
+                      (loop [i 0]
+                        (if (< i 1)
+                          (do (conj! t i)
+                              (recur (if (get-in rows [i 0]) 1 2)))
+                          i)))
+                    (let [t (transient [])]
+                      (println (probe t [[:ok]]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("get-in-after-effect", get_in, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("1 [0]\n", "", 0));
 }

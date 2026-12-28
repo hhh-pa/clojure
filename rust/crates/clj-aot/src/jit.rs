@@ -357,6 +357,55 @@ mod tests {
     }
 
     #[test]
+    fn native_jit_counts_only_invariant_character_tests() {
+        let _guard = native_jit_test_lock();
+        let code = super::run_native_str(
+            r#"
+            (defn count-is [s c] (count (filter #(= c %) s)))
+            (defn by-code [s code] (filterv #(= % (char code)) s))
+            (defn shifted [s k] (count (filter #(= % (char (+ (int \A) k))) s)))
+            (let [calls (atom 0)
+                  hits (count (filter #(= % (do (swap! calls inc) \A)) "ABA"))]
+              (if (and (= 2 hits) (= 3 @calls)
+                       (= 2 (count-is "ABA" \A)) (= 2 (count-is "éβé" \é))
+                       (= 2 (count-is [7 8 7] 7)) (= 0 (count-is "" nil))
+                       (= [\A \A] (by-code "ABA" 65)) (= [] (by-code [] -1))
+                       (= 0 (shifted "" 9223372036854775807))
+                       (= 1 (shifted "ABA" 1))
+                       (= [2 1 0] (mapv (fn [k] (count (filter #(= % (char (+ k 65))) "ABA"))) (range 3)))
+                       (= 2 (count (filter #(= % (char (+ 65 0))) "ABA")))
+                       (= 1 (count (filter #(= % (char (+ (int %) 0))) "a")))
+                       (= 3 (count (filter #(= % (char (int %))) "ABC")))
+                       (= [\B] (vec (remove #(= % \A) "ABA")))
+                       (= [\B \A] (let [c \A] (vec (drop-while #(= % c) "ABA"))))
+                       (try (by-code "x" -1) false (catch Exception _ true)))
+                (print "ok") (quot 1 0)))"#,
+            "invariant-char.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn native_jit_folded_rows_survive_reads_and_persistent_updates() {
+        let _guard = native_jit_test_lock();
+        let code = super::run_native_str(
+            "(def rows (mapv (fn [n] (if (< n 2) [] (conj [] (quot n 2)))) (range 64)))
+             (def sizes (mapv count rows))
+             (let [a (nth rows 2) b (nth rows 3) edited (assoc-in rows [2 0] 17)]
+               (if (and (identical? (nth rows 0) (nth rows 1))
+                        (identical? a (nth rows 2)) (not (identical? a b))
+                        (= a b [1]) (= [17] (nth edited 2)) (= 1 (nth sizes 63)))
+                 (print \"ok\") (quot 1 0)))",
+            "folded-rows.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn native_jit_paired_assoc_in_runs_its_refused_and_boxed_paths() {
         let _guard = native_jit_test_lock();
         // A row another value still holds refuses the owned update, so the

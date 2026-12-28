@@ -560,6 +560,11 @@ impl<'ctx> Lowerer<'ctx> {
         if scan.has_effects && !scan.read_aget.is_empty() {
             return false;
         }
+        // Likewise for an `nth` (or two-key read) that can run after an
+        // effect of the same iteration, or after one in an inner loop.
+        if scan.has_effects && ast.index_after_effect {
+            return false;
+        }
         if !scan
             .all_locs
             .iter()
@@ -3359,8 +3364,8 @@ impl<'ctx> Lowerer<'ctx> {
         self.emit_shof_empty(f.func, kind, acc, dest, done);
 
         self.builder.position_at_end(non_empty_bb);
-        let src1 = self.probe_hof_src(f, st1, st1.n, boxed_bb);
-        let src2 = st2.map(|s2| self.probe_hof_src(f, s2, st1.n, boxed_bb));
+        let src1 = self.probe_hof_src(f, st1, boxed_bb);
+        let src2 = st2.map(|s2| self.probe_hof_src(f, s2, boxed_bb));
         let session =
             self.init_hof_session(f, ast.nslots, &ast.global_colls, &scan, boxed_bb, deopt_bb);
         match kind {
@@ -3944,17 +3949,11 @@ impl<'ctx> Lowerer<'ctx> {
         &self,
         f: &FnCtx<'ctx>,
         st: &LoopState<'ctx>,
-        n: IntValue<'ctx>,
         boxed_bb: BasicBlock<'ctx>,
     ) -> HofSrc<'ctx> {
         let cur_ptr = self.entry_alloca(f, self.i64t, "hcur");
         let base = self.entry_alloca(f, self.ptr, "hbase");
-        let ivn = self.entry_alloca(f, self.i64t, "hivn");
-        let dvn = self.entry_alloca(f, self.i64t, "hdvn");
-        let z64 = self.i64t.const_zero();
         self.builder.build_store(cur_ptr, st.start).expect("store");
-        self.builder.build_store(ivn, z64).expect("store");
-        self.builder.build_store(dvn, z64).expect("store");
         let is_rng = self
             .builder
             .build_int_compare(
@@ -3964,48 +3963,59 @@ impl<'ctx> Lowerer<'ctx> {
                 "h_rng",
             )
             .expect("cmp");
+        // The iteration plan has already checked the backing slice and
+        // shortened the traversal to the smaller input. Ranges always
+        // yield longs, even when their step happens to be the double tag.
         let vec_bb = self.ctx.append_basic_block(f.func, "hsrc_vec");
-        let dv_bb = self.ctx.append_basic_block(f.func, "hsrc_dv");
         let ok_bb = self.ctx.append_basic_block(f.func, "hsrc_ok");
         let range_bb = self.builder.get_insert_block().expect("range probe");
         self.builder
             .build_conditional_branch(is_rng, ok_bb, vec_bb)
             .expect("br");
         self.builder.position_at_end(vec_bb);
-        self.call(
-            "rt_bc_scalar_ivec",
-            Some(self.i8t),
-            &[st.coll.into(), base.into(), ivn.into()],
-        );
-        let iv_ok = self
+        let ptr = self
             .builder
-            .build_int_compare(IntPredicate::SGE, self.load_i64(ivn), n, "hiv_ok")
-            .expect("cmp");
-        self.builder
-            .build_conditional_branch(iv_ok, ok_bb, dv_bb)
-            .expect("br");
-        self.builder.position_at_end(dv_bb);
-        self.call(
-            "rt_bc_scalar_dvec",
-            Some(self.i8t),
-            &[st.coll.into(), base.into(), dvn.into()],
-        );
-        let dv_ok = self
+            .build_int_to_ptr(st.start, self.ptr, "hptr")
+            .expect("ptr");
+        self.builder.build_store(base, ptr).expect("store");
+        let is_int = self
             .builder
-            .build_int_compare(IntPredicate::SGE, self.load_i64(dvn), n, "hdv_ok")
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.step,
+                self.i64t.const_int(2, false),
+                "h_int",
+            )
             .expect("cmp");
+        let is_double = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.step,
+                self.i64t.const_int(3, false),
+                "h_double",
+            )
+            .expect("cmp");
+        let numeric = self
+            .builder
+            .build_or(is_int, is_double, "h_numeric")
+            .expect("or");
+        let int_kind = self.i8t.const_zero();
+        let vector_kind = self
+            .builder
+            .build_select(
+                is_int,
+                int_kind,
+                self.i8t.const_int(3, false),
+                "h_vector_kind",
+            )
+            .expect("select");
         self.builder
-            .build_conditional_branch(dv_ok, ok_bb, boxed_bb)
+            .build_conditional_branch(numeric, ok_bb, boxed_bb)
             .expect("br");
         self.builder.position_at_end(ok_bb);
         let element_kind = self.builder.build_phi(self.i8t, "hkind").expect("phi");
-        let int_kind = self.i8t.const_zero();
-        let double_kind = self.i8t.const_int(3, false);
-        element_kind.add_incoming(&[
-            (&int_kind, range_bb),
-            (&int_kind, vec_bb),
-            (&double_kind, dv_bb),
-        ]);
+        element_kind.add_incoming(&[(&int_kind, range_bb), (&vector_kind, vec_bb)]);
         HofSrc {
             kind: st.kind,
             step: st.step,

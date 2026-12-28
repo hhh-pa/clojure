@@ -2401,6 +2401,11 @@ struct Builder<'h> {
     seen_effect: bool,
     /// Whether any primed operator can execute after an effect in the same iteration.
     primed_after_effect: bool,
+    /// Whether a deoptimizing `nth` read can execute after an effect (see
+    /// [`Builder::note_deopt_read`]).
+    index_after_effect: bool,
+    /// Whether a deoptimizing `nth` read occurs in the loop body being built.
+    index_read: bool,
     deferred_row_read: bool,
     /// Per loop variable: updated persistently in its own `recur` slot
     /// (see [`Host::owned_vectors`]), or by a transient effect.
@@ -2425,6 +2430,9 @@ pub struct ScalarAst {
     pub plain: bool,
     pub primed: bool,
     pub primed_after_effect: bool,
+    /// A deoptimizing `nth` read can execute after an effect of the same
+    /// iteration (a restart would replay that effect).
+    pub index_after_effect: bool,
     pub deferred_row_read: bool,
     pub global_colls: Vec<Var>,
     sites: Vec<Site>,
@@ -2456,6 +2464,7 @@ fn build_ast(
         plain: b.plain,
         primed: b.primed,
         primed_after_effect: b.primed_after_effect,
+        index_after_effect: b.index_after_effect,
         deferred_row_read: b.deferred_row_read,
         global_colls: Vec::new(),
         sites: b.sites,
@@ -2717,6 +2726,8 @@ impl<'h> Builder<'h> {
             primed: false,
             seen_effect: false,
             primed_after_effect: false,
+            index_after_effect: false,
+            index_read: false,
             deferred_row_read: false,
             owned: vec![false; n],
             banged: vec![false; n],
@@ -3007,6 +3018,7 @@ impl<'h> Builder<'h> {
             let saved = self.inner.replace(slots.clone());
             let before_eff = self.seen_effect;
             let before_primed = self.primed;
+            let before_index = std::mem::replace(&mut self.index_read, false);
             self.primed = false;
             let body = self.body(body);
             let inner_eff = self.seen_effect && !before_eff;
@@ -3015,6 +3027,11 @@ impl<'h> Builder<'h> {
                 // on the next inner iteration, so outer deopt would replay it.
                 self.primed_after_effect = true;
             }
+            if inner_eff && self.index_read {
+                // The same holds for an `nth` read anywhere in the inner body.
+                self.index_after_effect = true;
+            }
+            self.index_read |= before_index;
             self.primed |= before_primed;
             self.inner = saved;
             Inner {
@@ -3234,7 +3251,17 @@ impl<'h> Builder<'h> {
         };
         let coll = self.read_coll(coll)?;
         let row = self.expr(row);
-        Some(calc(Calc::Nth2(coll, row, self.expr(col))))
+        let col = self.expr(col);
+        self.note_deopt_read();
+        Some(calc(Calc::Nth2(coll, row, col)))
+    }
+
+    /// Records an `nth` or two-key read, which deoptimizes when its result
+    /// cannot be unboxed. The restart replays the whole iteration, so such a
+    /// read after an effect of the same iteration must not be lowered.
+    fn note_deopt_read(&mut self) {
+        self.index_read = true;
+        self.index_after_effect |= self.seen_effect;
     }
 
     fn div_expr(&mut self, args: &[Expr]) -> IExpr {
@@ -3250,11 +3277,15 @@ impl<'h> Builder<'h> {
 
     fn nth_expr(&mut self, coll: &Expr, idx: &Expr) -> IExpr {
         if let Some(loc) = self.read_coll(coll) {
-            return calc(Calc::Index(loc, self.expr(idx), IndexRead::Nth));
+            let index = self.expr(idx);
+            self.note_deopt_read();
+            return calc(Calc::Index(loc, index, IndexRead::Nth));
         }
         if let Expr::Local(i) = coll {
             if let Some(Lex::NthRef(loc, row_slot)) = self.lookup(*i) {
-                return calc(Calc::Nth2(loc, IExpr::Slot(row_slot), self.expr(idx)));
+                let index = self.expr(idx);
+                self.note_deopt_read();
+                return calc(Calc::Nth2(loc, IExpr::Slot(row_slot), index));
             }
         }
         if let Expr::DirectNative(inner) = coll {
@@ -3265,7 +3296,9 @@ impl<'h> Builder<'h> {
                     let site = self.host.site(inner);
                     self.sites.push(site);
                     let outer_i = self.expr(i);
-                    return calc(Calc::Nth2(loc, outer_i, self.expr(idx)));
+                    let index = self.expr(idx);
+                    self.note_deopt_read();
+                    return calc(Calc::Nth2(loc, outer_i, index));
                 }
             }
         }
@@ -4378,6 +4411,33 @@ mod tests {
         .expect("arg_eff");
         assert!(arg_eff.primed);
         assert!(arg_eff.primed_after_effect);
+
+        // An `nth` read is flagged only when some effect of the iteration
+        // can run before it, including an earlier iteration of an inner loop.
+        let read_first = compile_fn(
+            &mut ev,
+            "(defn f [t xs n] (loop [i 0] (if (< i n) (do (assoc! t i (nth xs i)) (recur (inc i))) i))) 1",
+        )
+        .expect("read_first");
+        assert!(!read_first.index_after_effect);
+        let read_after = compile_fn(
+            &mut ev,
+            "(defn f [t xs n] (loop [i 0] (if (< i n) (do (conj! t i) (recur (if (nth xs i) 1 2))) i))) 1",
+        )
+        .expect("read_after");
+        assert!(read_after.index_after_effect);
+        let read_inner = compile_fn(
+            &mut ev,
+            "(defn f [t xs n] (loop [i 0] (if (< i n) (let [b (loop [k 0] (if (< k 2) (do (nth xs k) (conj! t k) (recur (inc k))) k))] (recur (inc i))) i))) 1",
+        )
+        .expect("read_inner");
+        assert!(read_inner.index_after_effect);
+        let get_in_after = compile_fn(
+            &mut ev,
+            "(defn f [t rows n] (loop [i 0] (if (< i n) (do (conj! t i) (recur (if (get-in rows [i 0]) 1 2))) i))) 1",
+        )
+        .expect("get_in_after");
+        assert!(get_in_after.index_after_effect);
 
         // Unchecked ops on Sv (int & double) and Long/remainderUnsigned in VM scalar loop.
         assert_eq!(op1_sv(IntOp1::UInc, Sv::double(1.5)), Some(Sv::double(2.5)));

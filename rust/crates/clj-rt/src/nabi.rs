@@ -330,9 +330,9 @@ pub extern "C" fn rt_n_const(out: &mut Value, k: u64) {
     *out = native::constant(k as usize).clone();
 }
 
-/// A compiled loop's iteration plan for `coll` (#271 Slice 4c): `plan` =
-/// (count, start, step); returns 1 for a persistent vector, 2 for a long
-/// range, and 0 when the loop must take the general call.
+/// A compiled loop's iteration plan for `coll` (#271 Slice 4c): returns
+/// 1 with (count, base, tag) for indexed reads, 2 with (count, start, step)
+/// for a long range, and 0 when the loop must take the general call.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_iter_plan(coll: &Value, plan: &mut [i64; 3]) -> u8 {
     let Some((kind, n, start, step)) = native_abi::iter_plan(coll) else {
@@ -1435,18 +1435,7 @@ pub extern "C" fn rt_n_int_table(out: &mut Value, items: &CSlice<i64>, ends: &CS
         *out = Value::Vector(clj_value::Vector::from_ints(items.to_vec()));
         return;
     }
-    let empty = Value::Vector(clj_value::Vector::from_vec(Vec::new()));
-    let mut start = 0;
-    let rows = ends.get().iter().map(|&end| {
-        let row = &items[start..end as usize];
-        start = end as usize;
-        if row.is_empty() {
-            empty.clone()
-        } else {
-            Value::Vector(clj_value::Vector::from_ints(row.to_vec()))
-        }
-    });
-    *out = Value::Vector(clj_value::Vector::from_vec(rows.collect()));
+    *out = Value::Vector(clj_value::Vector::from_int_rows(items, ends.get()));
 }
 
 /// `(vec (sort ...))` over owned sort arguments.

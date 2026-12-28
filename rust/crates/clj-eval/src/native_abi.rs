@@ -1524,17 +1524,19 @@ pub fn repack_own_args(id: u32, args: &mut smallvec::SmallVec<[Value; 4]>) {
 }
 
 /// A compiled loop's direct iteration plan (#271 Slice 4c/5k): `(1, count,
-/// 0, 0)` for a persistent vector, subvector, or split vector, a shaped or
-/// sorted map (#277: entries in seq order), or an ASCII string (#277: one
-/// char per byte) — items by index, [`vec_item`]; `(2, count, start, step)`
+/// base, tag)` for indexed sources. A nonzero tag is the `Value` tag of
+/// an immutable packed long, double or ASCII byte (char); `base` points
+/// at the first element and is valid only while `coll` is held. A zero
+/// tag requests [`vec_item`], including for maps and split vectors.
+/// `(2, count, start, step)`
 /// for a long range (items `start`, `start + step`, …). `None`: the loop takes the general call,
 /// which walks the seq exactly as `run` does (lazy forcing order included).
 #[must_use]
 pub fn iter_plan(coll: &Value) -> Option<(u8, i64, i64, i64)> {
     match coll {
-        Value::Vector(v) => indexed_plan(v.len()),
+        Value::Vector(v) => vector_plan(v, 0, v.len()),
         Value::Map(m) if m.indexed() => indexed_plan(m.size()),
-        Value::Str(s) if s.is_ascii() => indexed_plan(s.len()),
+        Value::Str(s) if s.is_ascii() => Some((1, s.len() as i64, s.as_ptr() as i64, 9)),
         Value::Extension(e) => extension_plan(e.as_any()),
         _ => None,
     }
@@ -1545,11 +1547,23 @@ fn indexed_plan(n: usize) -> Option<(u8, i64, i64, i64)> {
     Some((1, i64::try_from(n).ok()?, 0, 0))
 }
 
+fn vector_plan(v: &Vector, start: usize, end: usize) -> Option<(u8, i64, i64, i64)> {
+    let window = start..end;
+    let (base, tag) = if let Some(xs) = v.as_flat_ints() {
+        (xs.get(window)?.as_ptr() as i64, 2)
+    } else if let Some(xs) = v.as_flat_doubles() {
+        (xs.get(window)?.as_ptr() as i64, 3)
+    } else {
+        return indexed_plan(window.len());
+    };
+    Some((1, (end - start) as i64, base, tag))
+}
+
 /// [`iter_plan`] over an extension: windows by index, a counted long
 /// range by arithmetic.
 fn extension_plan(any: &dyn std::any::Any) -> Option<(u8, i64, i64, i64)> {
     if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
-        return indexed_plan(sv.len());
+        return vector_plan(sv.vec(), sv.start(), sv.end());
     }
     if let Some(sp) = any.downcast_ref::<clj_value::SplitVecValue>() {
         return indexed_plan(sp.len());
@@ -1562,9 +1576,14 @@ fn extension_plan(any: &dyn std::any::Any) -> Option<(u8, i64, i64, i64)> {
 }
 
 /// Filter, count, or skip an initial run of one character in a packed
-/// vector. These cases compile from a pure, one-argument equality test.
+/// vector, or count a character in a string. An ASCII byte can never
+/// match part of a multibyte character.
 pub fn select_chars(coll: &Value, ch: char, mode: u8) -> Option<Value> {
     let chars = match coll {
+        Value::Str(s) if mode == 0 && ch.is_ascii() => {
+            let n = s.as_bytes().iter().filter(|&&b| b == ch as u8).count();
+            return Some(Value::Int(n as i64));
+        }
         Value::Vector(v) => v.as_flat_chars()?,
         Value::Extension(e) => {
             let (v, start, end) = e.as_subvector_parts()?;
@@ -2285,7 +2304,7 @@ mod tests {
         assert_eq!(entry(&trie, 0), None);
         // ASCII strings loop by byte; any other string walks its seq.
         let ascii = Value::Str(Arc::from("ab"));
-        assert_eq!(iter_plan(&ascii), Some((1, 2, 0, 0)));
+        assert!(matches!(iter_plan(&ascii), Some((1, 2, _, 9))));
         assert_eq!(vec_item(&ascii, 1), Value::Char('b'));
         assert_eq!(vec_item(&ascii, 2), Value::Nil);
         assert_eq!(iter_plan(&Value::Str(Arc::from("é"))), None);
@@ -2304,7 +2323,11 @@ mod tests {
     fn loop_plans_vectors_and_long_ranges() {
         use clj_value::RangeValue;
         let v = Value::Vector(Vector::from_vec(vec![Value::Int(7), Value::Int(8)]));
-        assert_eq!(iter_plan(&v), Some((1, 2, 0, 0)));
+        assert!(matches!(iter_plan(&v), Some((1, 2, _, 2))));
+        let doubles = Value::Vector(Vector::from_doubles(vec![1.0, 2.0]));
+        assert!(matches!(iter_plan(&doubles), Some((1, 2, _, 3))));
+        let mixed = Value::Vector(Vector::from_vec(vec![Value::Nil, Value::Int(1)]));
+        assert_eq!(iter_plan(&mixed), Some((1, 2, 0, 0)));
         assert_eq!(vec_item(&v, 1), Value::Int(8));
         assert_eq!(vec_item(&Value::Nil, 0), Value::Nil);
         let range = |cur, end, step, long, count| {
@@ -2581,6 +2604,18 @@ mod tests {
     }
 
     #[test]
+    fn count_ascii_characters_in_strings_and_packed_windows() {
+        let text = Value::Str(Arc::from("aéa🙂A"));
+        assert_eq!(select_chars(&text, 'a', 0), Some(Value::Int(2)));
+        assert_eq!(select_chars(&text, 'é', 0), None);
+        assert_eq!(select_chars(&text, 'a', 1), None);
+        let chars = Vector::from_flat_chars(vec!['a', 'é', 'a', 'a']);
+        let view = Value::Extension(Arc::new(clj_value::SubVectorValue::new(chars, 1, 3)));
+        assert_eq!(select_chars(&view, 'a', 0), Some(Value::Int(1)));
+        assert_eq!(select_chars(&view, 'é', 0), Some(Value::Int(1)));
+    }
+
+    #[test]
     fn try_mapv_parse_num_covers_vectors_splits_subvecs_and_misses() {
         let signed = Value::Str(Arc::from("+1000000000000000000"));
         assert_eq!(try_mapv_parse_num(&signed, 7), Some(Value::Nil));
@@ -2768,7 +2803,7 @@ mod tests {
             1,
             3,
         )));
-        assert_eq!(iter_plan(&sub_v), Some((1, 2, 0, 0)));
+        assert!(matches!(iter_plan(&sub_v), Some((1, 2, _, 2))));
         assert_eq!(vec_item(&sub_v, 0), Value::Int(20));
         assert_eq!(vec_item(&sub_v, 9), Value::Nil);
         let sp_v = Value::Extension(Arc::new(clj_value::SplitVecValue::new(

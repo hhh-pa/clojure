@@ -37,7 +37,7 @@ use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 
 use num_traits::ToPrimitive;
 
@@ -592,6 +592,50 @@ struct VectorData {
 #[derive(Clone)]
 pub struct Vector(Arc<VectorData>);
 
+/// A folded vector of integer vectors. The backing numbers and exclusive
+/// ends belong to the vector (the JIT module that supplied them may go
+/// away). Only rows actually read need a vector and a separate allocation.
+/// One empty literal produced every empty row; nonempty rows have distinct
+/// identities, even when their contents agree.
+#[derive(Debug)]
+struct IntRows {
+    items: Vec<i64>,
+    ends: Vec<u64>,
+    rows: Vec<OnceLock<Value>>,
+    empty: Value,
+    // Bitcode readers can follow a cold miss into the linked runtime
+    // without linking allocation and OnceLock initialization into the IR.
+    init: fn(&Self, usize) -> &Value,
+}
+
+impl IntRows {
+    fn init(&self, i: usize) -> &Value {
+        self.rows[i].get_or_init(|| {
+            let start = if i == 0 { 0 } else { self.ends[i - 1] };
+            let row = &self.items[start as usize..self.ends[i] as usize];
+            if row.is_empty() {
+                self.empty.clone()
+            } else {
+                Value::Vector(Vector::from_ints(row.to_vec()))
+            }
+        })
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<&Value> {
+        Some(
+            self.rows
+                .get(i)?
+                .get()
+                .unwrap_or_else(|| (self.init)(self, i)),
+        )
+    }
+
+    fn values(&self) -> Vec<Value> {
+        (0..self.rows.len()).map(|i| self.init(i).clone()).collect()
+    }
+}
+
 impl std::fmt::Debug for Vector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Vector")
@@ -1013,6 +1057,7 @@ impl Vector {
     pub fn get_val_ref(&self, index: usize) -> Option<ValueRef<'_>> {
         match &self.0.inner {
             VectorInner::Generic(t) => t.get(index).map(ValueRef::Ref),
+            VectorInner::Rows(t) => t.get(index).map(ValueRef::Ref),
             VectorInner::Ints(t) => t.get(index).copied().map(ValueRef::Int),
             VectorInner::Doubles(t) => t.get(index).copied().map(ValueRef::Double),
             VectorInner::Chars(t) => t.get(index).copied().map(ValueRef::Char),
@@ -1087,6 +1132,7 @@ impl Vector {
             VectorInner::Chars(t) => t.as_flat().is_some(),
             VectorInner::Generic(t) => t.as_flat().is_some(),
             VectorInner::Strs(_) => true,
+            VectorInner::Rows(_) => false,
         }
     }
 
@@ -1105,7 +1151,7 @@ impl Vector {
             VectorInner::Chars(t) => {
                 Self::from_chars(t.iter_from(start).take(len).copied().collect())
             }
-            VectorInner::Strs(_) | VectorInner::Generic(_) => {
+            VectorInner::Strs(_) | VectorInner::Generic(_) | VectorInner::Rows(_) => {
                 Self::from_vec(self.iter_from(start).take(len).collect())
             }
         }
@@ -1153,6 +1199,7 @@ enum VectorInner {
     Doubles(crate::trie::Packed<f64>),
     Chars(crate::trie::Packed<char>),
     Strs(Arc<PackedStrings>),
+    Rows(Arc<IntRows>),
 }
 
 /// Owned-value vector iteration (typed items box on read).
@@ -1166,6 +1213,7 @@ enum VectorIterInner<'a> {
     Doubles(crate::trie::PackedIter<'a, f64>),
     Chars(crate::trie::PackedIter<'a, char>),
     Strs(PackedStringsIter<'a>),
+    Rows(&'a IntRows, std::ops::Range<usize>),
 }
 
 impl Iterator for VectorIter<'_> {
@@ -1178,6 +1226,7 @@ impl Iterator for VectorIter<'_> {
             VectorIterInner::Doubles(it) => it.next().map(|d| Value::Double(*d)),
             VectorIterInner::Chars(it) => it.next().map(|c| Value::Char(*c)),
             VectorIterInner::Strs(it) => it.next(),
+            VectorIterInner::Rows(t, it) => it.next().map(|i| t.init(i).clone()),
         }
     }
 
@@ -1190,6 +1239,7 @@ impl Iterator for VectorIter<'_> {
             VectorIterInner::Doubles(it) => it.nth(n).map(|d| Value::Double(*d)),
             VectorIterInner::Chars(it) => it.nth(n).map(|c| Value::Char(*c)),
             VectorIterInner::Strs(it) => it.nth(n),
+            VectorIterInner::Rows(t, it) => it.nth(n).map(|i| t.init(i).clone()),
         }
     }
 
@@ -1200,6 +1250,7 @@ impl Iterator for VectorIter<'_> {
             VectorIterInner::Doubles(it) => it.size_hint(),
             VectorIterInner::Chars(it) => it.size_hint(),
             VectorIterInner::Strs(it) => it.size_hint(),
+            VectorIterInner::Rows(_, it) => it.size_hint(),
         }
     }
 }
@@ -1212,6 +1263,7 @@ impl DoubleEndedIterator for VectorIter<'_> {
             VectorIterInner::Doubles(it) => it.next_back().map(|d| Value::Double(*d)),
             VectorIterInner::Chars(it) => it.next_back().map(|c| Value::Char(*c)),
             VectorIterInner::Strs(it) => it.next_back(),
+            VectorIterInner::Rows(t, it) => it.next_back().map(|i| t.init(i).clone()),
         }
     }
 }
@@ -1805,7 +1857,7 @@ impl Vector {
                     t.is_long_flat().then(|| VectorInner::Doubles(t.to_trie()))
                 }
                 VectorInner::Chars(t) => t.is_long_flat().then(|| VectorInner::Chars(t.to_trie())),
-                VectorInner::Strs(_) => None,
+                VectorInner::Strs(_) | VectorInner::Rows(_) => None,
             };
             if let Some(inner) = long {
                 self.0 = Arc::new(VectorData {
@@ -1843,6 +1895,21 @@ impl Vector {
     #[must_use]
     pub fn from_ints(ints: Vec<i64>) -> Self {
         Self::of(VectorInner::Ints(crate::trie::Packed::flat(ints)))
+    }
+
+    /// A table of integer rows from the compiler. `ends` are cumulative
+    /// lengths in `items`; all empty rows represent the same literal.
+    #[must_use]
+    pub fn from_int_rows(items: &[i64], ends: &[u64]) -> Self {
+        let mut rows = Vec::with_capacity(ends.len());
+        rows.resize_with(ends.len(), OnceLock::new);
+        Self::of(VectorInner::Rows(Arc::new(IntRows {
+            items: items.to_vec(),
+            ends: ends.to_vec(),
+            rows,
+            empty: Value::Vector(Self::new_sync()),
+            init: IntRows::init,
+        })))
     }
 
     /// Build a packed `Int` vector from `i64`s in order (no scan).
@@ -1884,14 +1951,14 @@ impl Vector {
     /// Whether this vector rides on packed storage (`i64`, `char`, or `str`).
     #[must_use]
     pub fn is_packed(&self) -> bool {
-        !matches!(self.0.inner, VectorInner::Generic(_))
+        !matches!(self.0.inner, VectorInner::Generic(_) | VectorInner::Rows(_))
     }
 
     /// The packed items when typed (for transients that freeze back
     /// to the same type without re-scanning).
     pub(crate) fn typed_items(&self) -> Option<TypedItems> {
         match &self.0.inner {
-            VectorInner::Generic(_) => None,
+            VectorInner::Generic(_) | VectorInner::Rows(_) => None,
             VectorInner::Ints(t) => Some(TypedItems::Ints(t.iter().copied().collect())),
             VectorInner::Doubles(t) => Some(TypedItems::Doubles(t.iter().copied().collect())),
             VectorInner::Chars(t) => Some(TypedItems::Chars(t.iter().copied().collect())),
@@ -1904,11 +1971,7 @@ impl Vector {
     pub(crate) fn into_typed_items(self) -> Result<TypedItems, Self> {
         let data = Arc::try_unwrap(self.0).unwrap_or_else(|arc| (*arc).clone());
         match data.inner {
-            VectorInner::Generic(g) => Err(Self(Arc::new(VectorData {
-                inner: VectorInner::Generic(g),
-                meta: data.meta,
-                id: data.id,
-            }))),
+            VectorInner::Generic(_) | VectorInner::Rows(_) => Err(Self(Arc::new(data))),
             VectorInner::Ints(t) => Ok(TypedItems::Ints(t.into_vec())),
             VectorInner::Doubles(t) => Ok(TypedItems::Doubles(t.into_vec())),
             VectorInner::Chars(t) => Ok(TypedItems::Chars(t.into_vec())),
@@ -1922,6 +1985,7 @@ impl Vector {
         let data = Arc::try_unwrap(self.0).unwrap_or_else(|arc| (*arc).clone());
         match data.inner {
             VectorInner::Generic(pvec) => pvec.into_vec(),
+            VectorInner::Rows(t) => t.values(),
             VectorInner::Ints(t) => t.into_vec().into_iter().map(Value::Int).collect(),
             VectorInner::Doubles(t) => t.into_vec().into_iter().map(Value::Double).collect(),
             VectorInner::Chars(t) => t.into_vec().into_iter().map(Value::Char).collect(),
@@ -2382,6 +2446,12 @@ impl Vector {
         let data = self.data_mut();
         let popped = match &mut data.inner {
             VectorInner::Generic(t) => t.pop(),
+            VectorInner::Rows(t) => {
+                let mut g = crate::trie::Packed::from_vec(t.values());
+                let ok = g.pop();
+                data.inner = VectorInner::Generic(g);
+                ok
+            }
             VectorInner::Ints(t) => t.pop(),
             VectorInner::Doubles(t) => t.pop(),
             VectorInner::Chars(t) => t.pop(),
@@ -2408,6 +2478,7 @@ impl Vector {
         VectorIter {
             inner: match &self.0.inner {
                 VectorInner::Generic(t) => VectorIterInner::Generic(t.iter()),
+                VectorInner::Rows(t) => VectorIterInner::Rows(t, 0..t.rows.len()),
                 VectorInner::Ints(t) => VectorIterInner::Ints(t.iter()),
                 VectorInner::Doubles(t) => VectorIterInner::Doubles(t.iter()),
                 VectorInner::Chars(t) => VectorIterInner::Chars(t.iter()),
@@ -2425,6 +2496,7 @@ impl Vector {
         VectorIter {
             inner: match &self.0.inner {
                 VectorInner::Generic(t) => VectorIterInner::Generic(t.iter_from(start)),
+                VectorInner::Rows(t) => VectorIterInner::Rows(t, start..t.rows.len()),
                 VectorInner::Ints(t) => VectorIterInner::Ints(t.iter_from(start)),
                 VectorInner::Doubles(t) => VectorIterInner::Doubles(t.iter_from(start)),
                 VectorInner::Chars(t) => VectorIterInner::Chars(t.iter_from(start)),
@@ -2440,6 +2512,7 @@ impl Vector {
     pub fn get(&self, index: usize) -> Option<Value> {
         match &self.0.inner {
             VectorInner::Generic(t) => t.get(index).cloned(),
+            VectorInner::Rows(t) => t.get(index).cloned(),
             VectorInner::Ints(t) => t.get(index).copied().map(Value::Int),
             VectorInner::Doubles(t) => t.get(index).copied().map(Value::Double),
             VectorInner::Chars(t) => t.get(index).copied().map(Value::Char),
@@ -2454,6 +2527,7 @@ impl Vector {
     pub fn read_at<R>(&self, index: usize, f: impl FnOnce(&Value) -> Option<R>) -> Option<R> {
         match &self.0.inner {
             VectorInner::Generic(t) => f(t.get(index)?),
+            VectorInner::Rows(t) => f(t.get(index)?),
             VectorInner::Ints(t) => f(&Value::Int(*t.get(index)?)),
             VectorInner::Doubles(t) => f(&Value::Double(*t.get(index)?)),
             VectorInner::Chars(t) => f(&Value::Char(*t.get(index)?)),
@@ -2470,6 +2544,7 @@ impl Vector {
     pub fn get_ref(&self, index: usize) -> Option<&Value> {
         match &self.0.inner {
             VectorInner::Generic(t) => t.get(index),
+            VectorInner::Rows(t) => t.get(index),
             _ => None,
         }
     }
@@ -2498,6 +2573,9 @@ impl Vector {
         use std::borrow::Cow;
         match &self.0.inner {
             VectorInner::Generic(t) => Cow::Borrowed(t.chunk_from(index)),
+            VectorInner::Rows(_) => {
+                Cow::Owned(self.iter_from(index).take(32 - index % 32).collect())
+            }
             VectorInner::Ints(t) => {
                 Cow::Owned(t.chunk_from(index).iter().map(|n| Value::Int(*n)).collect())
             }
@@ -2610,6 +2688,7 @@ impl Vector {
 fn vector_inner_len(inner: &VectorInner) -> usize {
     match inner {
         VectorInner::Generic(t) => t.len(),
+        VectorInner::Rows(t) => t.rows.len(),
         VectorInner::Ints(t) => t.len(),
         VectorInner::Doubles(t) => t.len(),
         VectorInner::Chars(t) => t.len(),
@@ -2710,6 +2789,11 @@ fn push_inner(inner: &mut VectorInner, v: Value) -> Option<crate::trie::Packed<V
         (VectorInner::Ints(t), v) => Some(boxed(t, Value::Int, |g| g.push(v))),
         (VectorInner::Doubles(t), v) => Some(boxed(t, Value::Double, |g| g.push(v))),
         (VectorInner::Chars(t), v) => Some(boxed(t, Value::Char, |g| g.push(v))),
+        (VectorInner::Rows(t), v) => {
+            let mut g = crate::trie::Packed::from_vec(t.values());
+            g.push(v);
+            Some(g)
+        }
         (VectorInner::Strs(ps), v) => {
             let mut g = crate::trie::Packed::from_vec(ps.to_values());
             g.push(v);
@@ -2777,6 +2861,11 @@ fn set_inner(
         (VectorInner::Chars(t), v) => Some(boxed(t, Value::Char, |g| {
             g.set(index, v);
         })),
+        (VectorInner::Rows(t), v) => {
+            let mut g = crate::trie::Packed::from_vec(t.values());
+            g.set(index, v);
+            Some(g)
+        }
         (VectorInner::Strs(ps), v) => {
             let mut g = crate::trie::Packed::from_vec(ps.to_values());
             g.set(index, v);
@@ -3990,6 +4079,11 @@ impl Hash for Vector {
         state.write_usize(self.len());
         match &self.0.inner {
             VectorInner::Generic(t) => packed_for_each(t, |v| v.hash(state)),
+            VectorInner::Rows(t) => {
+                for i in 0..t.rows.len() {
+                    t.init(i).hash(state);
+                }
+            }
             VectorInner::Ints(t) => packed_for_each(t, |&i| {
                 state.write_u8(2);
                 state.write_i64(i);
@@ -7245,6 +7339,59 @@ mod tests {
         }
         assert!(packed.runs.is_none());
         assert_eq!(packed.raw_buf(), prefix);
+    }
+
+    #[test]
+    fn integer_tables_share_only_the_same_row_or_empty_literal() {
+        let table = Vector::from_int_rows(&[7, 7, 8, 9], &[0, 0, 1, 2, 4]);
+        assert_eq!(table.len(), 5);
+        assert!(!table.is_flat());
+        assert_eq!(table.get(5), None);
+        let id = |row: &Value| opt_vector(row).unwrap().id();
+        let last = table.iter().next_back().unwrap();
+        assert_eq!(id(&last), id(table.get_ref(4).unwrap()));
+        assert!(matches!(&table.0.inner, super::VectorInner::Rows(rows)
+            if rows.rows[..4].iter().all(|slot| slot.get().is_none())));
+        let first = table.read_at(0, |row| Some(id(row))).unwrap();
+        assert_eq!(first, id(&table.get(1).unwrap()));
+        let a = table.get_ref(2).unwrap();
+        assert!(
+            matches!(table.get_val_ref(2), Some(super::ValueRef::Ref(v)) if std::ptr::eq(a, v))
+        );
+        let b = table.iter().nth(3).unwrap();
+        assert_eq!(a, &b);
+        assert_ne!(id(a), id(&b));
+        assert_eq!(id(a), id(&table.slice_packed(2, 5).get(0).unwrap()));
+    }
+
+    #[test]
+    fn integer_table_windows_and_edits_match_eager_rows() {
+        let items: Vec<i64> = (-20..20).collect();
+        let ends: Vec<u64> = (1..=40).collect();
+        let table = Vector::from_int_rows(&items, &ends);
+        let eager = Vector::from_vec(
+            items
+                .iter()
+                .map(|&n| Value::Vector(Vector::from_ints(vec![n])))
+                .collect(),
+        );
+        assert_eq!(table.iter_from(17).size_hint(), (23, Some(23)));
+        for i in [0, 31, 32, 39, 40, 41] {
+            assert_eq!(table.chunk_from(i), eager.chunk_from(i));
+        }
+        assert_eq!(table.clone().into_vec(), eager.iter().collect::<Vec<_>>());
+        assert_eq!(
+            table.clone().push_back(Value::Nil),
+            eager.clone().push_back(Value::Nil)
+        );
+        assert_eq!(table.drop_last(), eager.drop_last());
+        assert_eq!(
+            table.set_nth(2, Value::Int(3)),
+            eager.set_nth(2, Value::Int(3))
+        );
+        assert!(table.typed_items().is_none());
+        assert!(table.clone().into_typed_items().is_err());
+        assert_hash_consistent(&Value::Vector(table), &Value::Vector(eager));
     }
 
     #[test]

@@ -4338,6 +4338,7 @@ impl<'ctx> Lowerer<'ctx> {
         let coll = self.slot(f);
         self.lower(f, input, coll)?;
         let done = self.ctx.append_basic_block(f.func, "char_done");
+        let target = self.i32t.const_int(u64::from(target), false);
         self.emit_char_selection(f, dest, coll, target, mode, done);
         let pred = self.slot(f);
         let selected = self.slot(f);
@@ -4356,7 +4357,7 @@ impl<'ctx> Lowerer<'ctx> {
         f: &FnCtx<'ctx>,
         dest: PointerValue<'ctx>,
         coll: PointerValue<'ctx>,
-        target: u32,
+        target: IntValue<'ctx>,
         mode: u8,
         done: BasicBlock<'ctx>,
     ) {
@@ -4367,7 +4368,7 @@ impl<'ctx> Lowerer<'ctx> {
                 &[
                     dest.into(),
                     coll.into(),
-                    self.i32t.const_int(u64::from(target), false).into(),
+                    target.into(),
                     self.i8t.const_int(u64::from(mode), false).into(),
                 ],
             )
@@ -4397,9 +4398,62 @@ impl<'ctx> Lowerer<'ctx> {
             HofKind::FilterCollect => 1,
             _ => return,
         };
-        if let Some(ch) = char_predicate(hl.arity, base) {
-            self.emit_char_selection(f, dest, coll, ch, mode, done);
+        let Some(target) = char_comparison(hl.arity, base) else {
+            return;
+        };
+        if let Expr::Literal(Value::Char(ch)) = target {
+            let cp = self.i32t.const_int(u64::from(*ch), false);
+            self.emit_char_selection(f, dest, coll, cp, mode, done);
+        } else if let Some((index, offset)) = invariant_char(target)
+            && let Some(slot) = self.slot_of(f, index)
+        {
+            // Read only immutable enclosing locals. Do not execute a
+            // cast speculatively: an empty input never calls the predicate.
+            let slow = self.ctx.append_basic_block(f.func, "char_slow");
+            let cp = if let Some(offset) = offset {
+                self.when_ints(f, &[slot], slow);
+                self.char_offset(f, slot, offset, slow)
+            } else {
+                self.when_tag(f, &[slot], TAG_CHAR, slow);
+                self.char_payload(slot)
+            };
+            self.emit_char_selection(f, dest, coll, cp, mode, done);
+            self.builder.build_unconditional_branch(slow).expect("br");
+            self.builder.position_at_end(slow);
         }
+    }
+
+    /// Just the total part of `char`'s integer fast path. Adding a
+    /// 16-bit offset to a long cannot wrap into the accepted interval.
+    fn char_offset(
+        &self,
+        f: &FnCtx<'ctx>,
+        slot: PointerValue<'ctx>,
+        offset: u16,
+        slow: BasicBlock<'ctx>,
+    ) -> IntValue<'ctx> {
+        let offset = self.i64t.const_int(u64::from(offset), false);
+        let n = self
+            .builder
+            .build_int_add(self.int_payload(slot), offset, "ch_offset")
+            .expect("add");
+        let ok = self
+            .builder
+            .build_int_compare(
+                IntPredicate::ULT,
+                n,
+                self.i64t.const_int(0xD800, false),
+                "ch_bmp",
+            )
+            .expect("cmp");
+        let ready = self.ctx.append_basic_block(f.func, "char_ready");
+        self.builder
+            .build_conditional_branch(ok, ready, slow)
+            .expect("br");
+        self.builder.position_at_end(ready);
+        self.builder
+            .build_int_truncate(n, self.i32t, "ch_code")
+            .expect("trunc")
     }
 
     fn try_lower_mapped_str_join(
@@ -5771,11 +5825,7 @@ impl<'ctx> Lowerer<'ctx> {
             .build_conditional_branch(is_vec, vec_b, range_b)
             .expect("br");
         self.builder.position_at_end(vec_b);
-        self.call(
-            "rt_n_vec_item",
-            None,
-            &[item.into(), st.coll.into(), i.into()],
-        );
+        self.emit_indexed_item(f, st, item, i, got);
         self.builder.build_unconditional_branch(got).expect("br");
         self.builder.position_at_end(range_b);
         let cur = self
@@ -5791,6 +5841,85 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.build_store(cur_ptr, after).expect("store");
         self.builder.build_unconditional_branch(got).expect("br");
         self.builder.position_at_end(got);
+    }
+
+    /// For an indexed plan, `start` and `step` hold the data address
+    /// and element tag. The loop retains `coll` and bounds `i` by the
+    /// shortest source, including for a window with a nonzero offset.
+    fn emit_indexed_item(
+        &self,
+        f: &FnCtx<'ctx>,
+        st: &LoopState<'ctx>,
+        item: PointerValue<'ctx>,
+        i: IntValue<'ctx>,
+        got: BasicBlock<'ctx>,
+    ) {
+        let bytes = self.ctx.append_basic_block(f.func, "loop_ascii");
+        let numbers = self.ctx.append_basic_block(f.func, "loop_number");
+        let other = self.ctx.append_basic_block(f.func, "loop_indexed");
+        let tag = st.step;
+        self.builder
+            .build_switch(
+                tag,
+                other,
+                &[
+                    (self.i64t.const_int(TAG_CHAR, false), bytes),
+                    (self.i64t.const_int(TAG_INT, false), numbers),
+                    (self.i64t.const_int(3, false), numbers),
+                ],
+            )
+            .expect("switch");
+
+        self.builder.position_at_end(bytes);
+        let at = self
+            .builder
+            .build_int_add(st.start, i, "byte_at")
+            .expect("add");
+        let ptr = self
+            .builder
+            .build_int_to_ptr(at, self.ptr, "byte_ptr")
+            .expect("ptr");
+        let cp = self
+            .builder
+            .build_int_z_extend(self.load_i8(ptr), self.i32t, "ascii")
+            .expect("zext");
+        self.write_char(f.func, item, cp);
+        self.builder.build_unconditional_branch(got).expect("br");
+
+        self.builder.position_at_end(numbers);
+        let offset = self
+            .builder
+            .build_left_shift(i, self.i64t.const_int(3, false), "offset")
+            .expect("shl");
+        let at = self
+            .builder
+            .build_int_add(st.start, offset, "number_at")
+            .expect("add");
+        let ptr = self
+            .builder
+            .build_int_to_ptr(at, self.ptr, "number_ptr")
+            .expect("ptr");
+        let bits = self
+            .builder
+            .build_load(self.i64t, ptr, "bits")
+            .expect("load");
+        self.drop_v(f.func, item);
+        let tag = self
+            .builder
+            .build_int_truncate(tag, self.i8t, "number_tag")
+            .expect("trunc");
+        self.builder.build_store(item, tag).expect("store");
+        self.builder
+            .build_store(self.byte_at(item, 8), bits)
+            .expect("store");
+        self.builder.build_unconditional_branch(got).expect("br");
+
+        self.builder.position_at_end(other);
+        self.call(
+            "rt_n_vec_item",
+            None,
+            &[item.into(), st.coll.into(), i.into()],
+        );
     }
 
     /// [`Self::emit_loop_item`] for an item unpacked as `[k v]` (see
@@ -8270,25 +8399,7 @@ impl<'ctx> Lowerer<'ctx> {
             )
             .expect("switch");
         self.builder.position_at_end(int_bb);
-        let iv = self.int_payload(arg);
-        let ok = self
-            .builder
-            .build_int_compare(
-                IntPredicate::ULT,
-                iv,
-                self.i64t.const_int(0xD800, false),
-                "bmp",
-            )
-            .expect("cmp");
-        let ok_bb = self.ctx.append_basic_block(f.func, "ch_ok");
-        self.builder
-            .build_conditional_branch(ok, ok_bb, slow)
-            .expect("br");
-        self.builder.position_at_end(ok_bb);
-        let cp = self
-            .builder
-            .build_int_truncate(iv, self.i32t, "cp32")
-            .expect("trunc");
+        let cp = self.char_offset(f, arg, 0, slow);
         self.write_char(f.func, dest, cp);
         self.builder.build_unconditional_branch(done).expect("br");
 
@@ -12285,10 +12396,13 @@ fn char_selection(
         return None;
     };
     let (_, arity) = inline_fn(predicate, 1)?;
-    Some((inner, predicate, coll, char_predicate(arity, local)?, mode))
+    let Expr::Literal(Value::Char(ch)) = char_comparison(arity, local)? else {
+        return None;
+    };
+    Some((inner, predicate, coll, u32::from(*ch), mode))
 }
 
-fn char_predicate(arity: &Arity, local: usize) -> Option<u32> {
+fn char_comparison(arity: &Arity, local: usize) -> Option<&Expr> {
     // Local `local` must be the whole item: a symbol param.
     let ([Pattern::Symbol(_)], [body]) = (&arity.fixed[..], arity.body.as_slice()) else {
         return None;
@@ -12297,14 +12411,42 @@ fn char_predicate(arity: &Arity, local: usize) -> Option<u32> {
         return None;
     };
     match (a, b) {
-        (Expr::Local(i), Expr::Literal(Value::Char(c)))
-        | (Expr::Literal(Value::Char(c)), Expr::Local(i))
-            if *i == local =>
-        {
-            Some(u32::from(*c))
-        }
+        (Expr::Local(i), target) if *i == local => Some(target),
+        (target, Expr::Local(i)) if *i == local => Some(target),
         _ => None,
     }
+}
+
+/// An enclosing character, or a code point constructed from an
+/// integer local plus a constant. `slot_of` rejects the item itself
+/// (its slot isn't bound yet) and mutable cells.
+fn invariant_char(target: &Expr) -> Option<(usize, Option<u16>)> {
+    if let Expr::Local(index) = target {
+        return Some((*index, None));
+    }
+    let ("char", [code]) = core_call(target)? else {
+        return None;
+    };
+    if let Expr::Local(index) = code {
+        return Some((*index, Some(0)));
+    }
+    let ("+", [a, b]) = core_call(code)? else {
+        return None;
+    };
+    let (index, offset) = match (a, b) {
+        (Expr::Local(i), offset) | (offset, Expr::Local(i)) => (*i, offset),
+        _ => return None,
+    };
+    let value = match offset {
+        Expr::Literal(Value::Int(n)) => u16::try_from(*n).ok()?,
+        _ => {
+            let ("int" | "long", [Expr::Literal(Value::Char(c))]) = core_call(offset)? else {
+                return None;
+            };
+            u16::try_from(u32::from(*c)).ok()?
+        }
+    };
+    Some((index, Some(value)))
 }
 
 fn mapped_str_join(call: &clj_eval::expr::DirectCall) -> Option<(&str, &Expr)> {
