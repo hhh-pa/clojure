@@ -32,6 +32,7 @@ use inkwell::{FloatPredicate, IntPredicate};
 use super::{FnCtx, HofKind, HofLoop, LocalRef, LoopState, Lowerer, RecurTarget, Unsupported};
 
 const _: () = assert!(std::mem::size_of::<Value>() == 32);
+const OWNED_VECTOR_MAX_LEN: u64 = 1024;
 
 /// Cached preheader metadata for one invariant collection.
 ///
@@ -102,6 +103,7 @@ struct AstScan {
     has_effects: bool,
     has_deopt: bool,
     has_fp: bool,
+    has_row_assoc: bool,
 }
 
 impl AstScan {
@@ -199,6 +201,7 @@ impl AstScan {
         self.has_effects = true;
         match eff {
             Effect::Assoc(loc, path, v) => {
+                self.has_row_assoc |= path.flat().is_none();
                 self.record_coll(*loc, true, false);
                 path.exprs().for_each(|k| self.scan_expr(k));
                 self.scan_expr(v);
@@ -344,6 +347,7 @@ fn double_literal_init(init: Option<&Expr>) -> Option<f64> {
 /// Per-loop scalar lowering state.
 struct ScalarSession<'ctx> {
     allow_fp: bool,
+    owned_slots: Vec<PointerValue<'ctx>>,
     k_slots: Vec<PointerValue<'ctx>>,
     v_slots: Vec<PointerValue<'ctx>>,
     load_locs: Vec<Loc>,
@@ -452,17 +456,31 @@ impl<'ctx> Lowerer<'ctx> {
         };
         let mut scan = AstScan::default();
         scan.scan_node(&ast.node);
-        if !self.can_lower_scalar(f, &ast, &scan) {
+        if !self.can_lower_scalar(f, &ast, &scan, &slots) {
             return Ok(false);
         }
         let (bound, targets) = self.bind_scalar_loop_inits(f, bindings)?;
+        let owned_slots: Vec<_> = ast
+            .owned
+            .iter()
+            .zip(&bound)
+            .filter_map(|(&owned, &slot)| owned.then_some(slot))
+            .collect();
         let allow_fp = scalar_loop_allow_fp(bindings, &ast, &scan);
         let sc_hdr = self.ctx.append_basic_block(f.func, "sc_hdr");
         let deopt_bb = self.ctx.append_basic_block(f.func, "sc_deopt");
         let boxed_hdr = self.ctx.append_basic_block(f.func, "sc_boxed");
         let loop_done = self.ctx.append_basic_block(f.func, "sc_done");
         let session = self.init_scalar_session(
-            f, &ast, &scan, allow_fp, &bound, sc_hdr, deopt_bb, boxed_hdr,
+            f,
+            &ast,
+            &scan,
+            allow_fp,
+            &bound,
+            &owned_slots,
+            sc_hdr,
+            deopt_bb,
+            boxed_hdr,
         );
         self.builder.position_at_end(sc_hdr);
         let outer = LoopTarget::Outer {
@@ -476,6 +494,9 @@ impl<'ctx> Lowerer<'ctx> {
         self.emit_scalar_deopt(f, &session, &ast.scalar, &bound, deopt_bb, boxed_hdr);
         self.emit_scalar_boxed_fallback(f, body, dest, depth, targets, boxed_hdr, loop_done)?;
         self.builder.position_at_end(loop_done);
+        for &slot in &owned_slots {
+            self.emit_persist_owned(f, slot, Some(dest));
+        }
         self.drop_slots(f.func, &bound);
         Ok(true)
     }
@@ -505,8 +526,8 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn emit_scalar_deopt(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         scalar: &[bool],
         bound: &[PointerValue<'ctx>],
@@ -515,6 +536,9 @@ impl<'ctx> Lowerer<'ctx> {
     ) {
         self.builder.position_at_end(deopt_bb);
         self.unlock_all_tvecs(f, s);
+        for &slot in &s.owned_slots {
+            self.emit_persist_owned(f, slot, None);
+        }
         for (p, &is_sc) in scalar.iter().enumerate() {
             if is_sc {
                 let k = self.load_i8(s.k_slots[p]);
@@ -554,7 +578,22 @@ impl<'ctx> Lowerer<'ctx> {
         Ok(())
     }
 
-    fn can_lower_scalar(&self, f: &FnCtx<'ctx>, ast: &ScalarAst, scan: &AstScan) -> bool {
+    fn can_lower_scalar(
+        &self,
+        f: &FnCtx<'ctx>,
+        ast: &ScalarAst,
+        scan: &AstScan,
+        loop_slots: &[usize],
+    ) -> bool {
+        // The boxed AOT loop still owns the `assoc-in` row-path case.
+        if scan.has_row_assoc {
+            return false;
+        }
+        // A cached count cannot follow a transient `conj!`/`pop!` in
+        // every iteration. Keep these loops on the boxed road for now.
+        if ast.owned.iter().any(|owned| *owned) && !scan.read_count.is_empty() {
+            return false;
+        }
         // A failed array probe resumes at the start of this iteration.
         // Never replay mutations made before such a read.
         if scan.has_effects && !scan.read_aget.is_empty() {
@@ -568,7 +607,7 @@ impl<'ctx> Lowerer<'ctx> {
         if !scan
             .all_locs
             .iter()
-            .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc))
+            .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc, loop_slots))
         {
             return false;
         }
@@ -584,11 +623,18 @@ impl<'ctx> Lowerer<'ctx> {
             .is_some_and(|sr| self.stable_unchecked(sr))
     }
 
-    fn is_direct_loc(&self, f: &FnCtx<'ctx>, global_colls: &[Var], loc: Loc) -> bool {
+    fn is_direct_loc(
+        &self,
+        f: &FnCtx<'ctx>,
+        global_colls: &[Var],
+        loc: Loc,
+        loop_slots: &[usize],
+    ) -> bool {
         match loc {
             Loc::Up(u) => global_colls
                 .get(u)
                 .is_some_and(|v| self.is_stable_global_coll(v)),
+            Loc::Reg(idx) if loop_slots.contains(&idx) => true,
             _ => matches!(
                 f.env.get(loc_reg_idx(loc)).copied().flatten(),
                 Some(LocalRef::Slot(_) | LocalRef::Captured(_))
@@ -780,6 +826,7 @@ impl<'ctx> Lowerer<'ctx> {
         scan: &AstScan,
         allow_fp: bool,
         bound: &[PointerValue<'ctx>],
+        owned_slots: &[PointerValue<'ctx>],
         sc_hdr: BasicBlock<'ctx>,
         deopt_bb: BasicBlock<'ctx>,
         boxed_hdr: BasicBlock<'ctx>,
@@ -818,6 +865,7 @@ impl<'ctx> Lowerer<'ctx> {
             load_vals.push((k, v));
         }
         let (global_ids, global_vals) = self.scalar_globals(f, &scan.globals, allow_fp, boxed_hdr);
+        let owned_fail = self.enter_owned_vectors(f, owned_slots);
         let mut colls = Vec::with_capacity(scan.colls.len());
         for &loc in &scan.colls {
             colls.push(self.probe_coll(f, &ast.global_colls, loc, scan, allow_fp));
@@ -826,8 +874,40 @@ impl<'ctx> Lowerer<'ctx> {
             self.try_lock_tvec(f, &colls, i, allow_fp);
         }
         self.builder.build_unconditional_branch(sc_hdr).expect("br");
+        if let Some((owned_fail, entered)) = owned_fail {
+            self.builder.position_at_end(owned_fail);
+            for (&slot, flag) in owned_slots.iter().zip(entered) {
+                let was_entered = self
+                    .builder
+                    .build_load(self.i8t, flag, "owned_was_entered")
+                    .expect("owned flag")
+                    .into_int_value();
+                let should_persist = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        was_entered,
+                        self.i8t.const_zero(),
+                        "owned_needs_restore",
+                    )
+                    .expect("cmp");
+                let persist = self.ctx.append_basic_block(f.func, "sc_owned_restore");
+                let next = self.ctx.append_basic_block(f.func, "sc_owned_restore_next");
+                self.builder
+                    .build_conditional_branch(should_persist, persist, next)
+                    .expect("br");
+                self.builder.position_at_end(persist);
+                self.emit_persist_owned(f, slot, None);
+                self.builder.build_unconditional_branch(next).expect("br");
+                self.builder.position_at_end(next);
+            }
+            self.builder
+                .build_unconditional_branch(boxed_hdr)
+                .expect("br");
+        }
         ScalarSession {
             allow_fp,
+            owned_slots: owned_slots.to_vec(),
             k_slots,
             v_slots,
             load_locs: scan.loads.clone(),
@@ -842,6 +922,145 @@ impl<'ctx> Lowerer<'ctx> {
             scratch_v2,
             deopt_bb,
         }
+    }
+
+    fn enter_owned_vectors(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        slots: &[PointerValue<'ctx>],
+    ) -> Option<(BasicBlock<'ctx>, Vec<PointerValue<'ctx>>)> {
+        if slots.is_empty() {
+            return None;
+        }
+        let failed = self.ctx.append_basic_block(f.func, "sc_owned_miss");
+        let ptr = self.entry_alloca(f, self.ptr, "sc_owned_ptr");
+        let len = self.entry_alloca(f, self.i64t, "sc_owned_len");
+        let entered: Vec<_> = slots
+            .iter()
+            .map(|_| self.entry_alloca(f, self.i8t, "sc_owned_entered"))
+            .collect();
+        for &flag in &entered {
+            self.builder
+                .build_store(flag, self.i8t.const_zero())
+                .expect("init owned flag");
+        }
+        for (&slot, &flag) in slots.iter().zip(&entered) {
+            let status = self
+                .call(
+                    "rt_bc_scalar_tvec_lock",
+                    Some(self.i8t),
+                    &[
+                        slot.into(),
+                        ptr.into(),
+                        len.into(),
+                        self.i8t.const_int(1, false).into(),
+                        self.i64t.const_int(OWNED_VECTOR_MAX_LEN, false).into(),
+                    ],
+                )
+                .expect("owned vector entry");
+            let accepted = self.ctx.append_basic_block(f.func, "sc_owned_ok");
+            let entered = self
+                .builder
+                .build_int_compare(IntPredicate::NE, status, self.i8t.const_zero(), "entered")
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(entered, accepted, failed)
+                .expect("br");
+
+            self.builder.position_at_end(accepted);
+            self.builder
+                .build_store(flag, self.i8t.const_int(1, false))
+                .expect("mark owned entry");
+            let unlock = self.ctx.append_basic_block(f.func, "sc_owned_unlock");
+            let next = self.ctx.append_basic_block(f.func, "sc_owned_next");
+            let locked = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    status,
+                    self.i8t.const_int(1, false),
+                    "owned_locked",
+                )
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(locked, unlock, next)
+                .expect("br");
+            self.builder.position_at_end(unlock);
+            self.call("rt_bc_scalar_tvec_unlock", None, &[slot.into()]);
+            self.builder.build_unconditional_branch(next).expect("br");
+            self.builder.position_at_end(next);
+        }
+        Some((failed, entered))
+    }
+
+    fn emit_persist_owned(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        slot: PointerValue<'ctx>,
+        out: Option<PointerValue<'ctx>>,
+    ) {
+        let owned = self
+            .call(
+                "rt_bc_scalar_same_transient",
+                Some(self.i8t),
+                &[slot.into(), slot.into()],
+            )
+            .expect("owned transient");
+        let alias = out.map(|out| {
+            self.call(
+                "rt_bc_scalar_same_transient",
+                Some(self.i8t),
+                &[out.into(), slot.into()],
+            )
+            .expect("owned result")
+        });
+        let persist = self.ctx.append_basic_block(f.func, "sc_owned_persist");
+        let done = self.ctx.append_basic_block(f.func, "sc_owned_done");
+        let is_owned = self
+            .builder
+            .build_int_compare(IntPredicate::NE, owned, self.i8t.const_zero(), "is_owned")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_owned, persist, done)
+            .expect("br");
+        self.builder.position_at_end(persist);
+        self.persist_owned_slot(f, slot);
+        if let (Some(out), Some(alias)) = (out, alias) {
+            let clone = self.ctx.append_basic_block(f.func, "sc_owned_clone");
+            let joined = self.ctx.append_basic_block(f.func, "sc_owned_join");
+            let is_alias = self
+                .builder
+                .build_int_compare(IntPredicate::NE, alias, self.i8t.const_zero(), "is_alias")
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(is_alias, clone, joined)
+                .expect("br");
+            self.builder.position_at_end(clone);
+            self.clone_v(f.func, out, slot);
+            self.builder.build_unconditional_branch(joined).expect("br");
+            self.builder.position_at_end(joined);
+        }
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+    }
+
+    fn persist_owned_slot(&mut self, f: &mut FnCtx<'ctx>, slot: PointerValue<'ctx>) {
+        let ptr = self.entry_alloca(f, self.ptr, "sc_persist_ptr");
+        let len = self.entry_alloca(f, self.i64t, "sc_persist_len");
+        let status = self
+            .call(
+                "rt_bc_scalar_tvec_lock",
+                Some(self.i8t),
+                &[
+                    slot.into(),
+                    ptr.into(),
+                    len.into(),
+                    self.i8t.const_int(2, false).into(),
+                    self.i64t.const_zero().into(),
+                ],
+            )
+            .expect("persistent owned vector");
+        self.check(f, status);
     }
 
     fn scalar_globals(
@@ -1075,13 +1294,27 @@ impl<'ctx> Lowerer<'ctx> {
         miss_bb: BasicBlock<'ctx>,
         done_bb: BasicBlock<'ctx>,
     ) {
-        let ok = self
-            .call(
+        let ok = if helper == "rt_bc_scalar_tvec_lock" {
+            self.call(
+                helper,
+                Some(self.i8t),
+                &[
+                    c.slot.into(),
+                    ptr_slot.into(),
+                    len_slot.into(),
+                    self.i8t.const_zero().into(),
+                    self.i64t.const_zero().into(),
+                ],
+            )
+            .expect("tlk")
+        } else {
+            self.call(
                 helper,
                 Some(self.i8t),
                 &[c.slot.into(), ptr_slot.into(), len_slot.into()],
             )
-            .expect("tlk");
+            .expect("tlk")
+        };
         let hit = self
             .builder
             .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
@@ -1428,7 +1661,7 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         match eff {
             Effect::Conj(loc, val_e) => self.lower_sc_conj(f, s, *loc, val_e),
-            // A row path is the interpreter's owned `assoc-in` only.
+            // A row path is an owned `assoc-in`; AOT keeps it boxed.
             Effect::Assoc(loc, path, val_e) => {
                 let idx_e = path.flat().ok_or(Unsupported(String::new()))?;
                 self.lower_sc_assoc(f, s, *loc, idx_e, val_e)
@@ -3729,7 +3962,7 @@ impl<'ctx> Lowerer<'ctx> {
             || !scan
                 .all_locs
                 .iter()
-                .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc))
+                .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc, &[]))
         {
             return None;
         }
@@ -3929,6 +4162,7 @@ impl<'ctx> Lowerer<'ctx> {
             .collect();
         ScalarSession {
             allow_fp: true,
+            owned_slots: Vec::new(),
             k_slots,
             v_slots,
             load_locs: scan.loads.clone(),
@@ -4142,7 +4376,13 @@ impl<'ctx> Lowerer<'ctx> {
         self.call(
             "rt_bc_scalar_tvec_lock",
             Some(self.i8t),
-            &[acc.into(), out_ptr.into(), out_len.into()],
+            &[
+                acc.into(),
+                out_ptr.into(),
+                out_len.into(),
+                self.i8t.const_zero().into(),
+                self.i64t.const_zero().into(),
+            ],
         );
         self.builder.build_unconditional_branch(locked).expect("br");
         self.builder.position_at_end(alloc_d);

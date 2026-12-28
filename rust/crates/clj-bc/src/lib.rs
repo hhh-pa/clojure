@@ -653,15 +653,18 @@ pub extern "C" fn rt_bc_scalar_same_transient(a: &Value, b: &Value) -> i8 {
     i8::from(ops::scalar_same_transient(a, b))
 }
 
-/// Lock a packed-`Int` transient vector for a scalar loop (`1` on hit).
+/// Operate on a scalar-loop vector: mode 0 locks an existing transient, mode 1
+/// may enter an owned persistent vector, and mode 2 persists an owned transient.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_bc_scalar_tvec_lock(
-    v: &Value,
+    v: &mut Value,
     ptr_out: &mut *mut i64,
     len_out: &mut i64,
+    mode: i8,
+    max_len: i64,
 ) -> i8 {
-    i8::from(ops::scalar_tvec_lock(v, ptr_out, len_out))
+    ops::scalar_tvec_lock(v, ptr_out, len_out, mode, max_len)
 }
 
 /// Lock a packed-`Double` transient vector for a scalar loop (`1` on hit).
@@ -1857,7 +1860,7 @@ mod tests {
 
         let mut tv = TransientVector::new();
         tv.conj(Value::Int(5)).unwrap();
-        let tval = Value::Transient(Transient::new(TransientKind::Vector(tv)));
+        let mut tval = Value::Transient(Transient::new(TransientKind::Vector(tv)));
         assert!(ops::scalar_nth(&tval, 0, &mut k, &mut v, None, false));
         assert_eq!((k, v), (0, 5));
         assert!(ops::scalar_conj(&tval, 6));
@@ -1865,7 +1868,7 @@ mod tests {
         assert!(!ops::scalar_assoc(&tval, -1, 7));
         assert!(ops::scalar_pop(&tval));
 
-        let tmap = Value::Transient(Transient::new(TransientKind::Map(TransientMap::new())));
+        let mut tmap = Value::Transient(Transient::new(TransientKind::Map(TransientMap::new())));
         assert!(!ops::scalar_nth(&tmap, 0, &mut k, &mut v, None, false));
         assert!(!ops::scalar_assoc(&tmap, 0, 1));
         assert!(!ops::scalar_conj(&tmap, 1));
@@ -1944,13 +1947,23 @@ mod tests {
         assert!(!ops::scalar_same_transient(&tval, &Value::Nil));
 
         let mut mptr = std::ptr::null_mut();
-        assert!(ops::scalar_tvec_lock(&tval, &mut mptr, &mut ilen));
+        assert_eq!(
+            ops::scalar_tvec_lock(&mut tval, &mut mptr, &mut ilen, 0, 0),
+            1
+        );
         assert!(!mptr.is_null());
         assert_eq!(ilen, 1);
         ops::scalar_tvec_unlock(&tval);
         ops::scalar_tvec_unlock(&Value::Nil);
-        assert!(!ops::scalar_tvec_lock(&tmap, &mut mptr, &mut ilen));
-        assert!(!ops::scalar_tvec_lock(&Value::Nil, &mut mptr, &mut ilen));
+        assert_eq!(
+            ops::scalar_tvec_lock(&mut tmap, &mut mptr, &mut ilen, 0, 0),
+            0
+        );
+        let mut nil = Value::Nil;
+        assert_eq!(
+            ops::scalar_tvec_lock(&mut nil, &mut mptr, &mut ilen, 0, 0),
+            0
+        );
 
         let mut ps = clj_value::PackedStrings::new();
         assert!(ps.try_push("hi"));

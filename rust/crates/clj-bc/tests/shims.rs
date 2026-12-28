@@ -164,7 +164,7 @@ fn abi_shims_exercise_pod_ops_and_fallbacks() {
     assert_eq!(bc_fx_symbol("conj!", 2), Some("rt_bc_2_conj_bang_fx"));
     let mut fx_tv = TransientVector::new();
     assert!(fx_tv.conj_int_opt(1));
-    let fx_tval = Value::Transient(Transient::new(TransientKind::Vector(fx_tv)));
+    let mut fx_tval = Value::Transient(Transient::new(TransientKind::Vector(fx_tv)));
     assert_eq!(rt_bc_2_conj_bang_fx(&mut raw, &fx_tval, &Value::Int(2)), 1);
     assert_eq!(
         rt_bc_3_assoc_bang_fx(&mut raw, &fx_tval, &Value::Int(0), &Value::Int(9)),
@@ -272,7 +272,10 @@ fn abi_shims_exercise_pod_ops_and_fallbacks() {
     assert_eq!(rt_bc_scalar_same_transient(&fx_tval, &fx_tval), 1);
     assert_eq!(rt_bc_scalar_same_transient(&fx_tval, &iv), 0);
     let mut mptr = std::ptr::null_mut();
-    assert_eq!(rt_bc_scalar_tvec_lock(&fx_tval, &mut mptr, &mut len), 1);
+    assert_eq!(
+        rt_bc_scalar_tvec_lock(&mut fx_tval, &mut mptr, &mut len, 0, 0),
+        1
+    );
     assert!(!mptr.is_null());
     rt_bc_scalar_tvec_unlock(&fx_tval);
     rt_bc_scalar_tvec_unlock(&iv);
@@ -302,6 +305,48 @@ fn owned_vector_assoc_and_conj_update_unique_vectors_in_place_271() {
     assert_eq!(conj[0], Value::Vector(Vector::from_ints(vec![1, 2])));
     let mut conj_miss = [Value::Nil, Value::Int(2)];
     assert_eq!(rt_bc_conj_own2(&mut conj_miss), 0);
+}
+
+#[test]
+fn scalar_owned_vector_entry_requires_unique_bounded_vectors() {
+    let mut owned = Value::Vector(Vector::from_ints(vec![10, 20]));
+    let (mut ptr, mut len) = (std::ptr::null_mut(), 0);
+    assert_eq!(
+        rt_bc_scalar_tvec_lock(&mut owned, &mut ptr, &mut len, 1, 2),
+        1
+    );
+    assert!(!ptr.is_null());
+    assert_eq!(len, 2);
+    rt_bc_scalar_tvec_unlock(&owned);
+    assert_eq!(rt_bc_scalar_assoc(&owned, 0, 99), 1);
+    assert_eq!(
+        rt_bc_scalar_tvec_lock(&mut owned, &mut ptr, &mut len, 2, 0),
+        0
+    );
+    assert_eq!(owned, Value::Vector(Vector::from_ints(vec![99, 20])));
+
+    let shared_vec = Vector::from_ints(vec![1, 2]);
+    let mut shared = Value::Vector(shared_vec.clone());
+    assert_eq!(
+        rt_bc_scalar_tvec_lock(&mut shared, &mut ptr, &mut len, 1, 2),
+        0
+    );
+    assert_eq!(shared, Value::Vector(shared_vec));
+    let mut large = Value::Vector(Vector::from_ints(vec![1, 2, 3]));
+    assert_eq!(
+        rt_bc_scalar_tvec_lock(&mut large, &mut ptr, &mut len, 1, 2),
+        0
+    );
+    assert_eq!(large, Value::Vector(Vector::from_ints(vec![1, 2, 3])));
+
+    let existing = TransientVector::new();
+    let mut existing = Value::Transient(Transient::new(TransientKind::Vector(existing)));
+    let alias = existing.clone();
+    assert_eq!(
+        rt_bc_scalar_tvec_lock(&mut existing, &mut ptr, &mut len, 1, 2),
+        0
+    );
+    assert_eq!(rt_bc_scalar_same_transient(&existing, &alias), 1);
 }
 
 #[test]

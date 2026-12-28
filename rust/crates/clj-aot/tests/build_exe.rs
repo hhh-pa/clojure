@@ -2087,3 +2087,44 @@ fn native_loop_index_read_after_effect_does_not_replay_it() {
     let (stdout, stderr, code, _) = build_mode_and_run("get-in-after-effect", get_in, &[]);
     assert_eq!((stdout.as_str(), stderr.as_str(), code), ("1 [0]\n", "", 0));
 }
+
+#[test]
+fn native_owned_vector_loops_restore_persistent_values_and_fallbacks() {
+    let source = r#"
+(defn grow [n]
+  (loop [i 0 v []]
+    (if (< i n) (recur (inc i) (conj v i)) v)))
+(defn fill [n]
+  (loop [i 0 v (vec (repeat n 0))]
+    (if (< i n) (recur (inc i) (assoc v i i)) v)))
+(defn shrink [n]
+  (loop [i n v (vec (range n))]
+    (if (> i 0) (recur (dec i) (pop v)) v)))
+(defn patch-shared [v n]
+  (loop [i 0 v v]
+    (if (< i n) (recur (inc i) (assoc v i 9)) v)))
+(defn mixed [base]
+  (loop [i 0 a [] b base]
+    (if (< i 2) (recur (inc i) (conj a i) (assoc b i 9)) b)))
+(defn row-update [v n]
+  (loop [i 0 v v]
+    (if (< i n) (recur (inc i) (assoc-in v [0 1] i)) v)))
+(let [base [7 8 9]
+      tagged (loop [i 0 v (with-meta [] {:tag :owned})]
+               (if (< i 3) (recur (inc i) (conj v i)) v))]
+  (println [(grow 5) (fill 5) (shrink 5)
+            (patch-shared base 3) (mixed base) (row-update [[7 8]] 2)
+            base (meta tagged)
+            (with-redefs [conj (fn [_ _] [:redef])] (grow 2))
+            (with-redefs [persistent! (fn [_] [:redef])] (grow 2))]))
+"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("owned-vector-loops", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "[[0 1 2 3 4] [0 1 2 3 4] [] [9 9 9] [9 9 9] [[7 1]] [7 8 9] {:tag :owned} [:redef] [0 1]]\n",
+            "",
+            0
+        )
+    );
+}

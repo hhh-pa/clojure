@@ -296,8 +296,8 @@ pub enum Effect {
 
 /// Where an [`Effect::Assoc`] stores: index `k` of the target, or
 /// index `k` of the vector at index `i` (an owned loop variable's
-/// `(assoc-in v [i k] x)`, see [`Host::owned_vectors`]; never built
-/// for AOT, which has no transient form of it).
+/// `(assoc-in v [i k] x)`, see [`Host::owned_vectors`]. The current AOT
+/// lowerer keeps row-path effects on the boxed loop path.
 #[derive(Clone)]
 pub enum Path {
     Flat(IExpr),
@@ -2296,9 +2296,9 @@ pub(crate) trait Host {
         None
     }
     /// Whether a loop variable recurring as `(assoc v k x)`, `(conj v
-    /// x)` or `(pop v)` in its own slot may run as an owned transient
-    /// (the VM's runner converts a uniquely held vector at entry and
-    /// back at every exit, see [`own_vectors`]).
+    /// x)` or `(pop v)` in its own slot may run as an owned transient.
+    /// The VM runner and AOT lowerer convert eligible unique vectors at
+    /// entry and restore them on exits (see [`own_vectors`]).
     fn owned_vectors(&self) -> bool {
         false
     }
@@ -2423,9 +2423,9 @@ pub struct ScalarAst {
     pub nslots: usize,
     pub scalar: Vec<bool>,
     pub boxed: Vec<bool>,
-    /// Loop variables the runner holds as owned transients (see
-    /// [`Host::owned_vectors`]; never set for AOT), and whether some
-    /// `recur` leaf runs without such an update.
+    /// Loop variables that the host may hold as owned transients (see
+    /// [`Host::owned_vectors`]), and whether some `recur` leaf runs
+    /// without such an update.
     pub owned: Vec<bool>,
     pub plain: bool,
     pub primed: bool,
@@ -2497,6 +2497,10 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
     }
 
     fn supports_array_read(&self) -> bool {
+        true
+    }
+
+    fn owned_vectors(&self) -> bool {
         true
     }
 

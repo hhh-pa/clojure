@@ -1485,6 +1485,41 @@ fn native_emit_ir_hoists_int_vecs_and_locks_transients_271() {
 }
 
 #[test]
+fn native_emit_ir_enters_owned_vectors_and_persists_loop_exits() {
+    let ir = tmp("owned-vector-loop.ll");
+    clj_aot::build_str(
+        "(defn grow [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (conj v i)) v)))\n\
+         (defn fill [n] (loop [i 0 v (vec (repeat n 0))] (if (< i n) (recur (inc i) (assoc v i i)) v)))\n\
+         (defn row [v n] (loop [i 0 v v] (if (< i n) (recur (inc i) (assoc-in v [0 1] i)) v)))\n\
+         (println (grow 3) (fill 3) (row [[7 8]] 2))\n",
+        "f.clj",
+        &tmp("nope-owned"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    for name in ["user_grow(", "user_fill("] {
+        let body = text
+            .split("\ndefine ")
+            .find(|d| d.contains(name))
+            .expect("owned loop fn");
+        assert!(body.contains("@rt_bc_scalar_tvec_lock"), "{body}");
+        assert!(body.contains("i8 2, i64 0"), "{body}");
+    }
+    let row_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_row("))
+        .expect("row fn");
+    assert!(!row_body.contains("@rt_bc_scalar_tvec_lock"), "{row_body}");
+}
+
+#[test]
 fn native_emit_ir_fuses_filter_some_and_in2_moves_271() {
     let ir = tmp("hof-in2.ll");
     clj_aot::build_str(
