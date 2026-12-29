@@ -3800,10 +3800,12 @@ mod tests {
         let mut host = MinimalHost;
         assert!(matches!(host.resolve_local(3), Loc::Reg(3)));
         assert!(!host.reads(expr, 0));
-        if let Expr::DirectNative(call) = expr {
+        // A match guard, not `if let`: an `if let` with no `else` leaves its
+        // closing brace uncovered once the pattern always matches.
+        assert!(matches!(expr, Expr::DirectNative(call) if {
             let _site = host.site(call);
-            assert!(host.callee(&call.var, 2).is_none());
-        }
+            host.callee(&call.var, 2).is_none()
+        }));
         assert!(!host.owned_vectors());
     }
 
