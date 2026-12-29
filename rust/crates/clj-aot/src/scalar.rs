@@ -945,23 +945,52 @@ impl<'ctx> Lowerer<'ctx> {
                 .expect("init owned flag");
         }
         for (&slot, &flag) in slots.iter().zip(&entered) {
-            let status = self
+            let already_transient = self
                 .call(
-                    "rt_bc_scalar_tvec_lock",
+                    "rt_bc_scalar_same_transient",
                     Some(self.i8t),
-                    &[
-                        slot.into(),
-                        ptr.into(),
-                        len.into(),
-                        self.i8t.const_int(1, false).into(),
-                        self.i64t.const_int(OWNED_VECTOR_MAX_LEN, false).into(),
-                    ],
+                    &[slot.into(), slot.into()],
                 )
-                .expect("owned vector entry");
+                .expect("owned transient check");
+            let persistent = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    already_transient,
+                    self.i8t.const_zero(),
+                    "owned_persistent",
+                )
+                .expect("cmp");
+            let enter = self.ctx.append_basic_block(f.func, "sc_owned_enter");
+            self.builder
+                .build_conditional_branch(persistent, enter, failed)
+                .expect("br");
+            self.builder.position_at_end(enter);
+            self.call(
+                "rt_n_vec_new",
+                None,
+                &[
+                    slot.into(),
+                    self.i64t.const_int(OWNED_VECTOR_MAX_LEN, false).into(),
+                    self.i8t.const_int(3, false).into(),
+                ],
+            );
+            let entered_value = self
+                .call(
+                    "rt_bc_scalar_same_transient",
+                    Some(self.i8t),
+                    &[slot.into(), slot.into()],
+                )
+                .expect("owned entry result");
             let accepted = self.ctx.append_basic_block(f.func, "sc_owned_ok");
             let entered = self
                 .builder
-                .build_int_compare(IntPredicate::NE, status, self.i8t.const_zero(), "entered")
+                .build_int_compare(
+                    IntPredicate::NE,
+                    entered_value,
+                    self.i8t.const_zero(),
+                    "entered",
+                )
                 .expect("cmp");
             self.builder
                 .build_conditional_branch(entered, accepted, failed)
@@ -971,14 +1000,27 @@ impl<'ctx> Lowerer<'ctx> {
             self.builder
                 .build_store(flag, self.i8t.const_int(1, false))
                 .expect("mark owned entry");
+            let status = self
+                .call(
+                    "rt_bc_scalar_tvec_lock",
+                    Some(self.i8t),
+                    &[
+                        slot.into(),
+                        ptr.into(),
+                        len.into(),
+                        self.i8t.const_zero().into(),
+                        self.i64t.const_zero().into(),
+                    ],
+                )
+                .expect("owned transient lock");
             let unlock = self.ctx.append_basic_block(f.func, "sc_owned_unlock");
             let next = self.ctx.append_basic_block(f.func, "sc_owned_next");
             let locked = self
                 .builder
                 .build_int_compare(
-                    IntPredicate::EQ,
+                    IntPredicate::NE,
                     status,
-                    self.i8t.const_int(1, false),
+                    self.i8t.const_zero(),
                     "owned_locked",
                 )
                 .expect("cmp");
@@ -1045,22 +1087,20 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn persist_owned_slot(&mut self, f: &mut FnCtx<'ctx>, slot: PointerValue<'ctx>) {
-        let ptr = self.entry_alloca(f, self.ptr, "sc_persist_ptr");
-        let len = self.entry_alloca(f, self.i64t, "sc_persist_len");
-        let status = self
-            .call(
-                "rt_bc_scalar_tvec_lock",
-                Some(self.i8t),
-                &[
-                    slot.into(),
-                    ptr.into(),
-                    len.into(),
-                    self.i8t.const_int(2, false).into(),
-                    self.i64t.const_zero().into(),
-                ],
+        let acc = self.slot(f);
+        self.move_v(f.func, acc, slot);
+        self.call("rt_n_vec_done", None, &[slot.into(), acc.into()]);
+        let failed = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                self.tag(slot),
+                self.i8t.const_int(super::TAG_VECTOR, false),
+                "owned_persist_failed",
             )
-            .expect("persistent owned vector");
-        self.check(f, status);
+            .expect("persist tag");
+        self.free_slots(f, &[acc]);
+        self.check(f, failed);
     }
 
     fn scalar_globals(

@@ -653,8 +653,7 @@ pub extern "C" fn rt_bc_scalar_same_transient(a: &Value, b: &Value) -> i8 {
     i8::from(ops::scalar_same_transient(a, b))
 }
 
-/// Operate on a scalar-loop vector: mode 0 locks an existing transient, mode 1
-/// may enter an owned persistent vector, and mode 2 persists an owned transient.
+/// Lock an existing packed-`Int` transient for a scalar loop (mode 0 only).
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_bc_scalar_tvec_lock(
@@ -740,6 +739,34 @@ mod tests {
         let mut conj = [Value::Vector(grown), Value::Int(2)];
         assert!(crate::ops::conj_own2(&mut conj));
         assert!(!crate::ops::conj_own2(&mut [Value::Nil, Value::Int(2)]));
+    }
+
+    #[test]
+    fn scalar_tvec_lock_handles_existing_transients_only() {
+        let original = Value::Vector(Vector::from_ints(vec![1, 2]));
+        let mut persistent = original.clone();
+        let (mut ptr, mut len) = (std::ptr::null_mut(), -1);
+        assert_eq!(
+            crate::ops::scalar_tvec_lock(&mut persistent, &mut ptr, &mut len, 1, 1024),
+            0
+        );
+        assert_eq!(persistent, original);
+        assert!(ptr.is_null());
+        assert_eq!(len, -1);
+
+        let mut transient = Value::Transient(Transient::new(TransientKind::Vector(
+            TransientVector::from_ints(vec![3, 4]),
+        )));
+        assert_eq!(
+            crate::ops::scalar_tvec_lock(&mut transient, &mut ptr, &mut len, 2, 0),
+            0
+        );
+        assert_eq!(
+            crate::ops::scalar_tvec_lock(&mut transient, &mut ptr, &mut len, 0, 0),
+            1
+        );
+        assert_eq!(len, 2);
+        crate::ops::scalar_tvec_unlock(&transient);
     }
 
     #[test]

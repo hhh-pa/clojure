@@ -1591,9 +1591,13 @@ pub fn select_chars(coll: &Value, ch: char, mode: u8) -> Option<Value> {
         }
         _ => return None,
     };
+    Some(select_packed_chars(chars, ch, mode))
+}
+
+fn select_packed_chars(chars: &[char], ch: char, mode: u8) -> Value {
     if mode == 0 {
         let n = chars.iter().filter(|&&c| c == ch).count();
-        return Some(Value::Int(n as i64));
+        return Value::Int(n as i64);
     }
     let values = if mode == 3 {
         let start = chars.iter().position(|&c| c != ch).unwrap_or(chars.len());
@@ -1605,7 +1609,7 @@ pub fn select_chars(coll: &Value, ch: char, mode: u8) -> Option<Value> {
             .filter(|&c| (c == ch) == (mode == 1))
             .collect()
     };
-    Some(Value::Vector(Vector::from_flat_chars(values)))
+    Value::Vector(Vector::from_flat_chars(values))
 }
 
 /// A compiled loop's direct plan for `(range …)` with all-`Int` args
@@ -2613,6 +2617,39 @@ mod tests {
         let view = Value::Extension(Arc::new(clj_value::SubVectorValue::new(chars, 1, 3)));
         assert_eq!(select_chars(&view, 'a', 0), Some(Value::Int(1)));
         assert_eq!(select_chars(&view, 'é', 0), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn select_chars_filters_and_drops_leading_matches_in_packed_windows() {
+        let chars = Vector::from_flat_chars(vec!['a', 'a', 'é', 'a']);
+        let packed = Value::Vector(chars.clone());
+        assert_eq!(
+            select_chars(&packed, 'a', 1),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['a', 'a', 'a'])))
+        );
+        assert_eq!(
+            select_chars(&packed, 'a', 2),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é'])))
+        );
+        assert_eq!(
+            select_chars(&packed, 'a', 3),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é', 'a'])))
+        );
+
+        let view = Value::Extension(Arc::new(clj_value::SubVectorValue::new(chars, 1, 4)));
+        assert_eq!(select_chars(&view, 'a', 0), Some(Value::Int(2)));
+        assert_eq!(
+            select_chars(&view, 'a', 1),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['a', 'a'])))
+        );
+        assert_eq!(
+            select_chars(&view, 'a', 2),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é'])))
+        );
+        assert_eq!(
+            select_chars(&view, 'a', 3),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é', 'a'])))
+        );
     }
 
     #[test]

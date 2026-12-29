@@ -387,18 +387,54 @@ pub extern "C" fn rt_n_vec_item_kv(
     }
 }
 
-/// `out =` a fresh accumulator for a compiled `mapv` / `vec` loop (`mode == 0`:
+/// Initialize a compiled `mapv` / `vec` loop accumulator (`mode == 0`:
 /// `VecBuilder` pre-reserving `len`; `mode == 1/2`: zero-filled packed `Int`/
-/// `Double` transient vector for unboxed scalar `mapv`).
+/// `Double` transient vector), or enter an owned vector in place (`mode == 3`,
+/// with `len` as its maximum length).
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_vec_new(out: &mut Value, len: i64, mode: u8) {
+    if mode == 3 {
+        enter_owned_vec(out, len);
+        return;
+    }
     *out = native_abi::vec_builder(len, mode);
+}
+
+fn enter_owned_vec(out: &mut Value, max_len: i64) {
+    let Ok(max_len) = usize::try_from(max_len) else {
+        return;
+    };
+    let source = std::mem::replace(out, Value::Nil);
+    *out = match source {
+        Value::Vector(vec) => {
+            if !vec.is_unique() || vec.len() > max_len {
+                Value::Vector(vec)
+            } else {
+                let meta = vec.meta().cloned();
+                Value::Transient(clj_value::Transient::with_meta(
+                    clj_value::TransientKind::Vector(
+                        clj_value::TransientVector::from_vector_owned(vec),
+                    ),
+                    meta,
+                ))
+            }
+        }
+        other => other,
+    };
 }
 
 /// `out =` accumulator `acc` frozen into a persistent vector.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_vec_done(out: &mut Value, acc: &mut Value) {
-    *out = native_abi::vec_done(acc);
+    let meta = match acc {
+        Value::Transient(transient) => transient.source_meta().cloned(),
+        _ => None,
+    };
+    let result = native_abi::vec_done(acc);
+    *out = match (result, meta) {
+        (Value::Vector(vec), Some(meta)) => Value::Vector(vec.with_meta(Some(meta))),
+        (value, _) => value,
+    };
 }
 
 /// Append `v` (taken: left nil) to accumulator `acc`.

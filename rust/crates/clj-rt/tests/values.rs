@@ -11,7 +11,7 @@
 
 mod support;
 
-use clj_value::{Value, Vector};
+use clj_value::{Keyword, Map, Transient, TransientKind, TransientVector, Value, Vector};
 use cljrt::nabi;
 use cljrt::{
     rt_argv, rt_bool, rt_clone, rt_double, rt_drop, rt_int, rt_is_truthy, rt_keyword, rt_nil,
@@ -143,6 +143,83 @@ fn vectors_build_in_order() {
     let vec = unsafe { rt_vec_push(vec, inbox(Value::Int(1))) };
     let vec = unsafe { rt_vec_push(vec, inbox(Value::Str("s".into()))) };
     assert_eq!(render(vec), "[1 s]");
+}
+
+#[test]
+fn owned_vector_entry_done_preserve_acceptance_misses_and_metadata() {
+    let mut packed = Value::Vector(Vector::from_ints(vec![10, 20]));
+    nabi::rt_n_vec_new(&mut packed, 2, 3);
+    assert!(matches!(&packed, Value::Transient(_)));
+    let mut packed_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut packed_out, &mut packed);
+    assert_eq!(render(inbox(packed_out)), "[10 20]");
+
+    // Mode 3 accepts vectors that cannot provide the mode-0 packed-int
+    // transient pointer (empty and generic/non-packed vectors).
+    let mut empty = Value::Vector(Vector::new_sync());
+    nabi::rt_n_vec_new(&mut empty, 0, 3);
+    assert!(matches!(&empty, Value::Transient(_)));
+    let mut empty_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut empty_out, &mut empty);
+    assert_eq!(render(inbox(empty_out)), "[]");
+
+    let mut generic = Value::Vector(Vector::from_vec(vec![Value::Keyword(Keyword::new(
+        None, "k",
+    ))]));
+    nabi::rt_n_vec_new(&mut generic, 1, 3);
+    assert!(matches!(&generic, Value::Transient(_)));
+    let mut generic_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut generic_out, &mut generic);
+    assert_eq!(render(inbox(generic_out)), "[:k]");
+
+    let shared_vector = Vector::from_ints(vec![3, 4]);
+    let mut shared = Value::Vector(shared_vector.clone());
+    let shared_hold = Value::Vector(shared_vector);
+    nabi::rt_n_vec_new(&mut shared, 2, 3);
+    assert!(matches!(&shared, Value::Vector(_)));
+    assert_eq!(render(inbox(shared)), "[3 4]");
+    assert_eq!(render(inbox(shared_hold)), "[3 4]");
+
+    // Keep this vector unique at the call: only the maximum-length
+    // guard should reject entry.
+    let mut over_cap = Value::Vector(Vector::from_ints(vec![1, 2, 3]));
+    nabi::rt_n_vec_new(&mut over_cap, 2, 3);
+    assert!(matches!(&over_cap, Value::Vector(_)));
+    assert_eq!(render(inbox(over_cap)), "[1 2 3]");
+
+    let transient = Transient::new(TransientKind::Vector(TransientVector::from_vector(
+        &Vector::from_ints(vec![4, 5]),
+    )));
+    let transient_hold = transient.clone();
+    let mut existing = Value::Transient(transient);
+    nabi::rt_n_vec_new(&mut existing, 2, 3);
+    let Value::Transient(after_entry) = &existing else {
+        panic!("mode-3 entry must leave a pre-existing transient unchanged");
+    };
+    assert!(after_entry.same_cell(&transient_hold));
+    let mut existing_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut existing_out, &mut existing);
+    assert_eq!(render(inbox(existing_out)), "[4 5]");
+
+    let meta = Map::from_kvs_last_wins(vec![(
+        Value::Keyword(Keyword::new(None, "tag")),
+        Value::Int(7),
+    )]);
+    let mut tagged = Value::Vector(Vector::from_ints(vec![7, 8]).with_meta(Some(meta.clone())));
+    nabi::rt_n_vec_new(&mut tagged, 2, 3);
+    let Value::Transient(entered) = &tagged else {
+        panic!("unique metadata-bearing vector must enter");
+    };
+    assert_eq!(entered.source_meta(), Some(&meta));
+    let mut tagged_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut tagged_out, &mut tagged);
+    assert_eq!(tagged_out.meta(), Some(&meta));
+    let Value::Vector(tagged_vector) = tagged_out else {
+        panic!("rt_n_vec_done must persist the entered vector");
+    };
+    assert_eq!(tagged_vector.meta(), Some(&meta));
+    assert_eq!(tagged_vector.get(0), Some(Value::Int(7)));
+    assert_eq!(tagged_vector.get(1), Some(Value::Int(8)));
 }
 
 #[test]

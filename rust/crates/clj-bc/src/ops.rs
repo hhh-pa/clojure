@@ -1809,49 +1809,18 @@ pub(crate) fn scalar_same_transient(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Operate on a scalar-loop vector. Mode 0 locks an existing packed-`Int`
-/// transient; mode 1 may convert a unique bounded persistent vector and returns
-/// 2 when the result has no packed-`Int` pointer; mode 2 freezes an owned
-/// transient back to a persistent vector (0 on success).
+/// Lock an existing packed-`Int` transient for a scalar loop. Owned persistent
+/// vector entry and transient persistence cross the runtime ABI instead.
 #[inline]
 pub(crate) fn scalar_tvec_lock(
     v: &mut Value,
     ptr_out: &mut *mut i64,
     len_out: &mut i64,
     mode: i8,
-    max_len: i64,
+    _max_len: i64,
 ) -> i8 {
-    if mode == 2 {
-        return i8::from(!scalar_tvec_persist(v));
-    }
-    if mode == 1 {
-        let Ok(max_len) = usize::try_from(max_len) else {
-            return 0;
-        };
-        let Value::Vector(vec) = &*v else {
-            return 0;
-        };
-        if !vec.is_unique() || vec.len() > max_len {
-            return 0;
-        }
-        let Value::Vector(vec) = std::mem::replace(v, Value::Nil) else {
-            unreachable!("checked owned vector")
-        };
-        let meta = vec.meta().cloned();
-        *v = Value::Transient(clj_value::Transient::with_meta(
-            TransientKind::Vector(clj_value::TransientVector::from_vector_owned(vec)),
-            meta,
-        ));
-        let Some(t) = is_transient_vec(v) else {
-            return 0;
-        };
-        return if let Some((ptr, len)) = t.lock_ints_ptr() {
-            *ptr_out = ptr;
-            *len_out = len as i64;
-            1
-        } else {
-            2
-        };
+    if mode != 0 {
+        return 0;
     }
     let Some(t) = is_transient_vec(v) else {
         return 0;
@@ -1862,28 +1831,6 @@ pub(crate) fn scalar_tvec_lock(
     *ptr_out = ptr;
     *len_out = len as i64;
     1
-}
-
-/// Freeze a vector transient produced by an owned scalar loop, preserving its
-/// source metadata. Returns false for any other or invalid transient.
-pub(crate) fn scalar_tvec_persist(v: &mut Value) -> bool {
-    let Value::Transient(transient) = v else {
-        return false;
-    };
-    let transient = transient.clone();
-    let meta = transient.source_meta().cloned();
-    let vector = {
-        let mut guard = transient.lock();
-        let TransientKind::Vector(vector) = &mut *guard else {
-            return false;
-        };
-        let Ok(vector) = vector.persistent() else {
-            return false;
-        };
-        vector
-    };
-    *v = Value::Vector(vector.with_meta(meta));
-    true
 }
 
 /// Acquire a packed-`Double` transient vector lock for a scalar loop, writing its
