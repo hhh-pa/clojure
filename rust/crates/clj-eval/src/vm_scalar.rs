@@ -3761,13 +3761,51 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Cast, Co, ExitVal, FpStep, Ins, IntOp1, IntOp2, IntTest1, IntTest2, Leaf, MathOp1, MathOp2,
-        Node, Path, Step, Sv, compile_aot_loop, expr_str, math1_op, math1_sv, math2_op, op1_sv,
-        op2_sv, test1_sv, test2_sv,
+        Callee, Cast, Co, ExitVal, FpStep, Host, Ins, IntOp1, IntOp2, IntTest1, IntTest2, Leaf,
+        Loc, MathOp1, MathOp2, Node, Path, Site, Step, Sv, Var, compile_aot_loop, expr_str,
+        math1_op, math1_sv, math2_op, op1_sv, op2_sv, test1_sv, test2_sv,
     };
     use crate::aot_front::front_end;
-    use crate::expr::Expr;
+    use crate::expr::{DirectCall, Expr};
     use crate::ns::boot;
+
+    struct MinimalHost;
+
+    impl Host for MinimalHost {
+        fn resolve_local(&mut self, idx: usize) -> Loc {
+            Loc::Reg(idx)
+        }
+
+        fn reads(&self, _expr: &Expr, _g: usize) -> bool {
+            false
+        }
+
+        fn site(&self, call: &DirectCall) -> Site {
+            Site::new(Arc::clone(&call.site))
+        }
+
+        fn callee(&self, _var: &Var, _argc: usize) -> Option<Callee> {
+            None
+        }
+    }
+
+    #[test]
+    fn host_owned_vectors_defaults_to_false() {
+        // Drive every required method too, so the minimal host adds no
+        // uncovered lines; the default `owned_vectors` answers `false`.
+        let mut ev = boot();
+        let front = front_end(&mut ev, "(+ 1 2)", "host.clj").expect("plan");
+        let expr = &front.units[0].expr;
+        assert!(matches!(expr, Expr::DirectNative(_)));
+        let mut host = MinimalHost;
+        assert!(matches!(host.resolve_local(3), Loc::Reg(3)));
+        assert!(!host.reads(expr, 0));
+        if let Expr::DirectNative(call) = expr {
+            let _site = host.site(call);
+            assert!(host.callee(&call.var, 2).is_none());
+        }
+        assert!(!host.owned_vectors());
+    }
 
     /// The exit leaves of a scalar loop body.
     fn exits<'n>(n: &'n Node, out: &mut Vec<&'n ExitVal>) {

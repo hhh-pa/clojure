@@ -13051,6 +13051,55 @@ fn expr_lite_ok(e: &Expr, scope: &LiteScope<'_>) -> bool {
 mod tests {
     use super::*;
 
+    /// The analyzed top-level forms of `source`.
+    fn analyzed_units(source: &str) -> Vec<Expr> {
+        let mut eval = clj_eval::boot();
+        let front = clj_eval::aot_front::front_end(&mut eval, source, "invariant-char.clj")
+            .expect("front end");
+        front.units.iter().map(|unit| unit.expr.clone()).collect()
+    }
+
+    /// The first body form of the fn that `form` defines, or `None`
+    /// when `form` is not a `def` of a fn.
+    fn def_fn_body(form: &Expr) -> Option<Expr> {
+        let Expr::Def(def) = form else {
+            return None;
+        };
+        let Some(Expr::Fn(fun)) = def.init.as_deref() else {
+            return None;
+        };
+        Some(fun.arities[0].body[0].clone())
+    }
+
+    #[test]
+    fn invariant_char_declines_each_unmatched_shape() {
+        assert_eq!(invariant_char(&Expr::Local(7)), Some((7, None)));
+
+        // Not a `char` call: the first pattern takes its else arm.
+        let units = analyzed_units("(+ 1 2)");
+        assert!(matches!(core_call(&units[0]), Some(("+", _))));
+        assert_eq!(invariant_char(&units[0]), None);
+
+        // A `char` call over `+` whose operands are both literals.
+        let units = analyzed_units("(char (+ 1 2))");
+        assert!(matches!(core_call(&units[0]), Some(("char", _))));
+        assert_eq!(invariant_char(&units[0]), None);
+
+        // `(char (+ i (count v)))` in a fn: the offset is a core call
+        // that is neither `int` nor `long` over a char literal.
+        let units = analyzed_units("(def f (fn [i v] (char (+ i (count v)))))");
+        let body = def_fn_body(&units[0]).expect("fn body");
+        let (_, char_args) = core_call(&body).expect("char call");
+        let (_, sum_args) = core_call(&char_args[0]).expect("sum");
+        assert!(matches!(sum_args[0], Expr::Local(0)));
+        assert!(matches!(core_call(&sum_args[1]), Some(("count", _))));
+        assert_eq!(invariant_char(&body), None);
+
+        // Neither a plain call nor a `def` of a non-fn defines a fn body.
+        assert!(def_fn_body(&analyzed_units("(+ 1 2)")[0]).is_none());
+        assert!(def_fn_body(&analyzed_units("(def g 1)")[0]).is_none());
+    }
+
     #[test]
     fn adjacent_assoc_in_calls_use_the_owned_pair_abi() {
         let ctx = Context::create();

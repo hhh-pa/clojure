@@ -146,6 +146,13 @@ fn vectors_build_in_order() {
 }
 
 #[test]
+fn owned_vector_entry_rejects_negative_capacity_without_mutation() {
+    let mut vector = Value::Vector(Vector::from_ints(vec![1, 2]));
+    nabi::rt_n_vec_new(&mut vector, -1, 3);
+    assert_eq!(vector, Value::Vector(Vector::from_ints(vec![1, 2])));
+}
+
+#[test]
 fn owned_vector_entry_done_preserve_acceptance_misses_and_metadata() {
     let mut packed = Value::Vector(Vector::from_ints(vec![10, 20]));
     nabi::rt_n_vec_new(&mut packed, 2, 3);
