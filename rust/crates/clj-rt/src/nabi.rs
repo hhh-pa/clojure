@@ -24,12 +24,14 @@
 
 use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
+use std::mem::MaybeUninit;
 
 use clj_eval::native_abi;
 use clj_value::{FastVars, Keyword, Symbol, Value};
 
 use crate::native::{self, ArityDesc, Code, items_of, settle, str_of, sym_of};
 use crate::runtime::with_active;
+use crate::undo;
 
 /// `len` contiguous `T`s at `ptr`: the `{ptr, len}` header generated
 /// code passes by reference for every array argument (texts, slot
@@ -1697,6 +1699,70 @@ pub extern "C" fn rt_n_assoc_conj(
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_conj_bang_fx(a: &Value, b: &Value) -> u8 {
     u8::from(native_abi::conj_bang_fx(a, b))
+}
+
+/// Initialize a native scalar loop's undo log in its stack slot (empty).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_init(log: &mut MaybeUninit<undo::Log>) {
+    undo::init(log);
+}
+
+/// Forget the iteration's undo entries: their effects stand.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_clear(log: &mut undo::Log) {
+    undo::clear(log);
+}
+
+/// Free the undo log on the loop's normal exit (idempotent).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_release(log: &mut undo::Log) {
+    undo::release(log);
+}
+
+/// Undo the iteration's effects on a deoptimization, newest first, then free
+/// the log. `a`, `b` and `c` are the mutated transients, by key.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_rollback(log: &mut undo::Log, a: &Value, b: &Value, c: &Value) {
+    undo::rollback(log, a, b, c);
+}
+
+/// Log the item a raw-locked overwrite replaces, before the loop stores the new
+/// one. `1` when logged; `0` when the log is full (deoptimize).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_put(log: &mut undo::Log, key: u8, idx: usize, old: i64) -> u8 {
+    u8::from(undo::put(log, key, idx, old))
+}
+
+/// Unboxed `conj!` that logs its undo: `1` on a hit, `0` when nothing changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_conj(tval: &Value, val: i64, key: u8, log: &mut undo::Log) -> u8 {
+    u8::from(undo::conj(tval, val, key, log))
+}
+
+/// Log the inverse of a boxed `conj!` the loop runs next: `1` when logged, `0`
+/// when the loop must deoptimize before the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_conj_slow(tval: &Value, key: u8, log: &mut undo::Log) -> u8 {
+    u8::from(undo::conj_slow(tval, key, log))
+}
+
+/// Unboxed `assoc!` that logs its undo: `1` on a hit, `0` when nothing changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_assoc(
+    tval: &Value,
+    idx: i64,
+    val: i64,
+    key: u8,
+    log: &mut undo::Log,
+) -> u8 {
+    u8::from(undo::assoc(tval, idx, val, key, log))
+}
+
+/// Log the inverse of a boxed append `assoc!` the loop runs next: `1` when
+/// logged, `0` when the loop must deoptimize before the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_assoc_slow(tval: &Value, idx: i64, key: u8, log: &mut undo::Log) -> u8 {
+    u8::from(undo::assoc_slow(tval, idx, key, log))
 }
 
 /// Fast C-ABI ASCII predicate for long strings called from `clj-bc` (`1` = ASCII).

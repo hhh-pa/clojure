@@ -565,6 +565,19 @@ impl TransientVector {
         false
     }
 
+    /// The packed integer at `idx` (`None` when out of bounds, not packed
+    /// `Ints`, or invalidated). The undo log reads an overwritten item here.
+    #[inline(always)]
+    pub fn int_at(&self, idx: usize) -> Option<i64> {
+        if !self.valid {
+            return None;
+        }
+        match &self.items {
+            TransientItems::Ints(x) => x.get(idx).copied(),
+            _ => None,
+        }
+    }
+
     /// Overwrite an existing packed integer slot in bounds, or append when
     /// `idx == len` and capacity allows (`false` when out of bounds,
     /// reallocation needed, non-int buffer, or invalidated; zero allocation).
@@ -670,6 +683,13 @@ impl TransientVector {
             TransientItems::Doubles(x) => Some(x.as_mut_slice()),
             _ => None,
         }
+    }
+
+    /// Whether this transient is valid and holds packed `Ints`. A boxed append
+    /// of an int keeps such a buffer packed, so its undo is a plain pop.
+    #[inline(always)]
+    pub fn is_int_packed(&self) -> bool {
+        self.valid && matches!(self.items, TransientItems::Ints(_))
     }
 
     /// Pop the last item from a packed scalar buffer (`false` when

@@ -42,6 +42,9 @@ const OWNED_VECTOR_MAX_LEN: u64 = 1024;
 struct CollCache<'ctx> {
     slot: PointerValue<'ctx>,
     mutated: bool,
+    /// The transient's rollback argument: its position among the session's
+    /// mutated colls (`cljrt::undo`), for an undo-logged effect.
+    undo_key: u8,
     str_ptr: PointerValue<'ctx>,
     str_len: PointerValue<'ctx>,
     ivec_ptr: PointerValue<'ctx>,
@@ -104,6 +107,7 @@ struct AstScan {
     has_deopt: bool,
     has_fp: bool,
     has_row_assoc: bool,
+    has_pop: bool,
 }
 
 impl AstScan {
@@ -210,7 +214,11 @@ impl AstScan {
                 self.record_coll(*loc, true, true);
                 self.scan_expr(v);
             }
-            Effect::Pop(loc) => self.record_coll(*loc, true, true),
+            Effect::Pop(loc) => {
+                // `pop!` has no undo entry, so a loop with one never logs.
+                self.has_pop = true;
+                self.record_coll(*loc, true, true);
+            }
         }
     }
 
@@ -361,6 +369,9 @@ struct ScalarSession<'ctx> {
     scratch_k2: PointerValue<'ctx>,
     scratch_v2: PointerValue<'ctx>,
     deopt_bb: BasicBlock<'ctx>,
+    /// The stack slot of an undo log, for a loop whose iterations may restart
+    /// after an effect (see [`Lowerer::can_lower_scalar`]).
+    undo: Option<PointerValue<'ctx>>,
 }
 
 fn scalar_nth2_pair_expr<'a>(
@@ -379,6 +390,19 @@ fn scalar_nth2_pair_expr<'a>(
     (loc1 == loc2 && same_scalar_expr(row1, row2)).then_some((loc1, row1, column1, column2))
 }
 
+/// Whether a loop whose iterations may restart after an effect cannot log and
+/// undo that effect (see `Lowerer::can_lower_scalar`). Only effects a session
+/// can log and undo qualify: no `pop!`, no owned vectors, no double-valued
+/// effects, and at most three mutated transients (the rollback names three).
+fn undo_unsupported(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
+    scan.has_effects
+        && ast.index_after_effect
+        && (scan.has_pop
+            || allow_fp
+            || scan.mutated.len() > 3
+            || ast.owned.iter().any(|owned| *owned))
+}
+
 fn same_scalar_expr(a: &IExpr, b: &IExpr) -> bool {
     match (a, b) {
         (IExpr::Slot(a), IExpr::Slot(b)) => a == b,
@@ -390,6 +414,22 @@ fn same_scalar_expr(a: &IExpr, b: &IExpr) -> bool {
 }
 
 impl<'ctx> ScalarSession<'ctx> {
+    /// The rollback's three transient arguments, by undo key. A session with
+    /// fewer mutated transients repeats its first, which no entry names.
+    fn undo_args(&self) -> [PointerValue<'ctx>; 3] {
+        let mut args = [None; 3];
+        for c in self.colls.iter().filter(|c| c.mutated) {
+            args[usize::from(c.undo_key)] = Some(c.slot);
+        }
+        let first = args
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .expect("an undo-logged session mutates a coll");
+        args.map(|arg| arg.unwrap_or(first))
+    }
+
     fn load_val(&self, loc: Loc) -> (IntValue<'ctx>, IntValue<'ctx>) {
         let idx = self
             .load_locs
@@ -433,6 +473,12 @@ fn scalar_loop_allow_fp(bindings: &[(Pattern, Expr)], ast: &ScalarAst, scan: &As
             .any(|((_, init), &is_scalar)| is_scalar && init_needs_fp(init, read_only_index))
 }
 
+/// The exception exit of an undo-logged loop (see `Lowerer::begin_undo_fail`).
+struct UndoFail<'ctx> {
+    log: PointerValue<'ctx>,
+    bb: BasicBlock<'ctx>,
+}
+
 impl<'ctx> Lowerer<'ctx> {
     /// Attempt to lower `(loop bindings body...)` via unboxed scalar IR,
     /// returning `Ok(false)` when the loop is not eligible.
@@ -456,9 +502,13 @@ impl<'ctx> Lowerer<'ctx> {
         };
         let mut scan = AstScan::default();
         scan.scan_node(&ast.node);
-        if !self.can_lower_scalar(f, &ast, &scan, &slots) {
+        let allow_fp = scalar_loop_allow_fp(bindings, &ast, &scan);
+        if !self.can_lower_scalar(f, &ast, &scan, &slots, allow_fp) {
             return Ok(false);
         }
+        // An effect followed by a deoptimizing read in the same iteration is
+        // undone (see `can_lower_scalar`) before the boxed restart.
+        let undo = scan.has_effects && ast.index_after_effect;
         let (bound, targets) = self.bind_scalar_loop_inits(f, bindings)?;
         let owned_slots: Vec<_> = ast
             .owned
@@ -466,7 +516,6 @@ impl<'ctx> Lowerer<'ctx> {
             .zip(&bound)
             .filter_map(|(&owned, &slot)| owned.then_some(slot))
             .collect();
-        let allow_fp = scalar_loop_allow_fp(bindings, &ast, &scan);
         let sc_hdr = self.ctx.append_basic_block(f.func, "sc_hdr");
         let deopt_bb = self.ctx.append_basic_block(f.func, "sc_deopt");
         let boxed_hdr = self.ctx.append_basic_block(f.func, "sc_boxed");
@@ -476,6 +525,7 @@ impl<'ctx> Lowerer<'ctx> {
             &ast,
             &scan,
             allow_fp,
+            undo,
             &bound,
             &owned_slots,
             sc_hdr,
@@ -483,6 +533,8 @@ impl<'ctx> Lowerer<'ctx> {
             boxed_hdr,
         );
         self.builder.position_at_end(sc_hdr);
+        // Each outer iteration starts with an empty log.
+        self.clear_undo(session.undo);
         let outer = LoopTarget::Outer {
             scalar: &ast.scalar,
             header: sc_hdr,
@@ -490,15 +542,67 @@ impl<'ctx> Lowerer<'ctx> {
             dest,
             bound: &bound,
         };
-        self.lower_sc_node(f, &session, &ast.node, &outer)?;
-        self.emit_scalar_deopt(f, &session, &ast.scalar, &bound, deopt_bb, boxed_hdr);
-        self.emit_scalar_boxed_fallback(f, body, dest, depth, targets, boxed_hdr, loop_done)?;
+        // A failing call inside an undo-logged loop (an exception) releases the
+        // log first: the function's failure exit drops only its value slots.
+        let outer_fail = f.fail;
+        let undo_fail = self.begin_undo_fail(f, session.undo);
+        let lowered = self
+            .lower_sc_node(f, &session, &ast.node, &outer)
+            .and_then(|()| {
+                self.emit_scalar_deopt(f, &session, &ast.scalar, &bound, deopt_bb, boxed_hdr);
+                self.emit_scalar_boxed_fallback(f, body, dest, depth, targets, boxed_hdr, loop_done)
+            });
+        f.fail = outer_fail;
+        self.end_undo_fail(undo_fail, outer_fail);
+        lowered?;
         self.builder.position_at_end(loop_done);
+        // Normal exit (a boxed restart has already dropped the log).
+        self.release_undo(session.undo);
         for &slot in &owned_slots {
             self.emit_persist_owned(f, slot, Some(dest));
         }
         self.drop_slots(f.func, &bound);
         Ok(true)
+    }
+
+    /// Empties the undo log `undo` (if the loop has one) at the head of an
+    /// outer iteration.
+    fn clear_undo(&mut self, undo: Option<PointerValue<'ctx>>) {
+        if let Some(log) = undo {
+            self.call("rt_n_undo_clear", None, &[log.into()]);
+        }
+    }
+
+    /// Frees the undo log `undo` (if the loop has one) on a normal exit.
+    fn release_undo(&mut self, undo: Option<PointerValue<'ctx>>) {
+        if let Some(log) = undo {
+            self.call("rt_n_undo_release", None, &[log.into()]);
+        }
+    }
+
+    /// Points `f.fail` at a new block for the undo-logged loop `undo`, so a
+    /// failing call releases the log before the loop's failure exit.
+    fn begin_undo_fail(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        undo: Option<PointerValue<'ctx>>,
+    ) -> Option<UndoFail<'ctx>> {
+        let log = undo?;
+        let bb = self.ctx.append_basic_block(f.func, "sc_undo_fail");
+        f.fail = bb;
+        Some(UndoFail { log, bb })
+    }
+
+    /// Fills in the block `begin_undo_fail` made: release the log, then take
+    /// the failure exit the loop replaced (`outer_fail`).
+    fn end_undo_fail(&mut self, undo_fail: Option<UndoFail<'ctx>>, outer_fail: BasicBlock<'ctx>) {
+        if let Some(UndoFail { log, bb }) = undo_fail {
+            self.builder.position_at_end(bb);
+            self.call("rt_n_undo_release", None, &[log.into()]);
+            self.builder
+                .build_unconditional_branch(outer_fail)
+                .expect("br");
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -535,7 +639,19 @@ impl<'ctx> Lowerer<'ctx> {
         boxed_hdr: BasicBlock<'ctx>,
     ) {
         self.builder.position_at_end(deopt_bb);
+        // Release the raw locks first: the rollback takes each transient's own
+        // lock, which a raw lock still holds.
         self.unlock_all_tvecs(f, s);
+        if let Some(log) = s.undo {
+            // Undo this iteration's effects: the boxed restart replays the
+            // iteration from its start, so nothing of it may stand.
+            let [a, b, c] = s.undo_args();
+            self.call(
+                "rt_n_undo_rollback",
+                None,
+                &[log.into(), a.into(), b.into(), c.into()],
+            );
+        }
         for &slot in &s.owned_slots {
             self.emit_persist_owned(f, slot, None);
         }
@@ -584,6 +700,7 @@ impl<'ctx> Lowerer<'ctx> {
         ast: &ScalarAst,
         scan: &AstScan,
         loop_slots: &[usize],
+        allow_fp: bool,
     ) -> bool {
         // The boxed AOT loop still owns the `assoc-in` row-path case.
         if scan.has_row_assoc {
@@ -600,8 +717,9 @@ impl<'ctx> Lowerer<'ctx> {
             return false;
         }
         // Likewise for an `nth` (or two-key read) that can run after an
-        // effect of the same iteration, or after one in an inner loop.
-        if scan.has_effects && ast.index_after_effect {
+        // effect of the same iteration, or after one in an inner loop: such a
+        // loop must be able to undo its effects (see `undo_unsupported`).
+        if undo_unsupported(scan, ast, allow_fp) {
             return false;
         }
         if !scan
@@ -825,12 +943,22 @@ impl<'ctx> Lowerer<'ctx> {
         ast: &ScalarAst,
         scan: &AstScan,
         allow_fp: bool,
+        undo: bool,
         bound: &[PointerValue<'ctx>],
         owned_slots: &[PointerValue<'ctx>],
         sc_hdr: BasicBlock<'ctx>,
         deopt_bb: BasicBlock<'ctx>,
         boxed_hdr: BasicBlock<'ctx>,
     ) -> ScalarSession<'ctx> {
+        // The log's slot is initialized before the first branch out of this
+        // session, because the boxed loop's exit drops it on every path.
+        let undo = undo.then(|| {
+            // The log is a `cljrt::undo::Log` (a `Vec`), built in place here.
+            let words = cljrt::undo::LOG_WORDS as u32;
+            let log = self.entry_alloca(f, self.i64t.array_type(words), "sc_undo_log");
+            self.call("rt_n_undo_init", None, &[log.into()]);
+            log
+        });
         let mut k_slots = Vec::with_capacity(ast.nslots);
         let mut v_slots = Vec::with_capacity(ast.nslots);
         for _ in 0..ast.nslots {
@@ -921,6 +1049,7 @@ impl<'ctx> Lowerer<'ctx> {
             scratch_k2,
             scratch_v2,
             deopt_bb,
+            undo,
         }
     }
 
@@ -1156,6 +1285,13 @@ impl<'ctx> Lowerer<'ctx> {
         allow_fp: bool,
     ) -> CollCache<'ctx> {
         let mutated = scan.mutated.contains(&loc);
+        // Only a session that logs its effects reads the key, and it logs
+        // only when at most three colls are mutated (see `can_lower_scalar`).
+        let undo_key = scan
+            .mutated
+            .iter()
+            .position(|m| *m == loc)
+            .map_or(0, |k| k as u8);
         let grows = scan.mutated_grow.contains(&loc);
         let needs_nth = scan.read_nth.contains(&loc);
         let needs_cnt = scan.read_count.contains(&loc);
@@ -1231,6 +1367,7 @@ impl<'ctx> Lowerer<'ctx> {
         CollCache {
             slot,
             mutated,
+            undo_key,
             str_ptr,
             str_len,
             ivec_ptr,
@@ -1718,7 +1855,12 @@ impl<'ctx> Lowerer<'ctx> {
         val_e: &IExpr,
     ) -> Result<(), Unsupported> {
         let (vk, vv) = self.lower_sc_expr(f, s, val_e)?;
-        let c_slot = s.colls[s.coll_idx(loc)].slot;
+        let c = &s.colls[s.coll_idx(loc)];
+        let c_slot = c.slot;
+        if let Some(log) = s.undo {
+            self.lower_sc_conj_logged(f, s, log, c_slot, c.undo_key, vk, vv);
+            return Ok(());
+        }
         let try_bb = self.ctx.append_basic_block(f.func, "sc_conj_try");
         let slow_bb = self.ctx.append_basic_block(f.func, "sc_conj_slow");
         let done_bb = self.ctx.append_basic_block(f.func, "sc_conj_done");
@@ -1740,6 +1882,22 @@ impl<'ctx> Lowerer<'ctx> {
             self.emit_sc_conj_call(try_d, "rt_bc_scalar_conj_d", c_slot, vv, done_bb, slow_bb);
         }
         self.builder.position_at_end(slow_bb);
+        self.emit_sc_conj_boxed(f, s, c_slot, vk, vv, done_bb);
+        self.builder.position_at_end(done_bb);
+        Ok(())
+    }
+
+    /// The boxed `conj!` for an unboxed item whose transient must grow: release
+    /// the raw locks, box the operands, and call `conj!`. Continues at `done_bb`.
+    fn emit_sc_conj_boxed(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        c_slot: PointerValue<'ctx>,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+        done_bb: BasicBlock<'ctx>,
+    ) {
         self.unlock_all_tvecs(f, s);
         let tv = self.slot(f);
         let out = self.slot(f);
@@ -1766,8 +1924,229 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder
             .build_unconditional_branch(done_bb)
             .expect("br");
+    }
+
+    /// `conj!` in an undo-logged loop. A hit logs its inverse. A miss that needs
+    /// the boxed `conj!` (the transient must grow) logs the same inverse first,
+    /// so a later deoptimization pops the appended item instead of replaying
+    /// it. Any other case (a non-int value, or no room to log) deoptimizes
+    /// before the append.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sc_conj_logged(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        log: PointerValue<'ctx>,
+        c_slot: PointerValue<'ctx>,
+        key: u8,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+    ) {
+        let key = self.i8t.const_int(u64::from(key), false);
+        let try_bb = self.ctx.append_basic_block(f.func, "sc_conj_try");
+        let miss_bb = self.ctx.append_basic_block(f.func, "sc_conj_miss");
+        let boxed_bb = self.ctx.append_basic_block(f.func, "sc_conj_boxed");
+        let done_bb = self.ctx.append_basic_block(f.func, "sc_conj_done");
+        self.builder
+            .build_conditional_branch(self.is_k_int(vk), try_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(try_bb);
+        let ok = self
+            .call(
+                "rt_n_undo_conj",
+                Some(self.i8t),
+                &[c_slot.into(), vv.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(hit, done_bb, miss_bb)
+            .expect("br");
+        self.builder.position_at_end(miss_bb);
+        let logged = self
+            .call(
+                "rt_n_undo_conj_slow",
+                Some(self.i8t),
+                &[c_slot.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let logged_hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, logged, self.i8t.const_zero(), "logged")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(logged_hit, boxed_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(boxed_bb);
+        self.emit_sc_conj_boxed(f, s, c_slot, vk, vv, done_bb);
         self.builder.position_at_end(done_bb);
-        Ok(())
+    }
+
+    /// The boxed `assoc!` for an unboxed item that the transient cannot take in
+    /// place (an append): release the raw locks, box the operands, and call
+    /// `assoc!`. Continues at `done_bb`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sc_assoc_boxed(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        c_slot: PointerValue<'ctx>,
+        ik: IntValue<'ctx>,
+        iv: IntValue<'ctx>,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+        done_bb: BasicBlock<'ctx>,
+    ) {
+        self.unlock_all_tvecs(f, s);
+        let ti = self.slot(f);
+        let tv = self.slot(f);
+        let out = self.slot(f);
+        self.box_scalar(f.func, ti, ik, iv);
+        self.box_scalar(f.func, tv, vk, vv);
+        let k = self.var("clojure.core", "assoc!");
+        let call_bb = self.ctx.append_basic_block(f.func, "sc_assoc_call");
+        let slow_ok = self.ctx.append_basic_block(f.func, "sc_assoc_ok");
+        self.builder
+            .build_unconditional_branch(call_bb)
+            .expect("br");
+        self.emit_direct_slow(
+            f,
+            &[c_slot, ti, tv],
+            k,
+            3,
+            Some("assoc!"),
+            out,
+            call_bb,
+            slow_ok,
+        );
+        self.drop_and_nil_slots(f.func, &[out, ti, tv]);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("br");
+    }
+
+    /// `assoc!` in an undo-logged loop (see [`Self::lower_sc_conj_logged`]). A
+    /// raw-locked transient is written through the pointer its lock handed out,
+    /// because taking the transient's own lock again would spin forever. Its
+    /// misses deoptimize, since such a transient never grows. Any other
+    /// transient logs an append's inverse before the boxed call.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sc_assoc_logged(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        log: PointerValue<'ctx>,
+        c: &CollCache<'ctx>,
+        ik: IntValue<'ctx>,
+        iv: IntValue<'ctx>,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+    ) {
+        let c_slot = c.slot;
+        let key = self.i8t.const_int(u64::from(c.undo_key), false);
+        let try_bb = self.ctx.append_basic_block(f.func, "sc_assoc_try");
+        let done_bb = self.ctx.append_basic_block(f.func, "sc_assoc_done");
+        let both_i = self.is_k_int(self.builder.build_or(ik, vk, "ikvk").expect("or"));
+        self.builder
+            .build_conditional_branch(both_i, try_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(try_bb);
+        if c.tvec_locked.is_some() {
+            self.lower_sc_assoc_raw_logged(f, s, log, c, key, iv, vv, done_bb);
+            self.builder.position_at_end(done_bb);
+            return;
+        }
+        let ok = self
+            .call(
+                "rt_n_undo_assoc",
+                Some(self.i8t),
+                &[c_slot.into(), iv.into(), vv.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        let miss_bb = self.ctx.append_basic_block(f.func, "sc_assoc_miss");
+        let boxed_bb = self.ctx.append_basic_block(f.func, "sc_assoc_boxed");
+        self.builder
+            .build_conditional_branch(hit, done_bb, miss_bb)
+            .expect("br");
+        self.builder.position_at_end(miss_bb);
+        let logged = self
+            .call(
+                "rt_n_undo_assoc_slow",
+                Some(self.i8t),
+                &[c_slot.into(), iv.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let logged_hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, logged, self.i8t.const_zero(), "logged")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(logged_hit, boxed_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(boxed_bb);
+        self.emit_sc_assoc_boxed(f, s, c_slot, ik, iv, vk, vv, done_bb);
+        self.builder.position_at_end(done_bb);
+    }
+
+    /// The raw-locked overwrite of [`Self::lower_sc_assoc_logged`]. An index in
+    /// range logs the item it replaces, then stores the new one in place. An
+    /// index out of range, or a full log, deoptimizes: a raw-locked transient
+    /// never grows, so there is no boxed fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sc_assoc_raw_logged(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        log: PointerValue<'ctx>,
+        c: &CollCache<'ctx>,
+        key: IntValue<'ctx>,
+        iv: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+        done_bb: BasicBlock<'ctx>,
+    ) {
+        let len = self.load_i64(c.ivec_len);
+        let in_b = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, iv, len, "ainb")
+            .expect("cmp");
+        let raw_bb = self.ctx.append_basic_block(f.func, "sc_assoc_raw");
+        let store_bb = self.ctx.append_basic_block(f.func, "sc_assoc_store");
+        self.builder
+            .build_conditional_branch(in_b, raw_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(raw_bb);
+        let ep = self.ivec_elem_ptr(c.ivec_ptr, iv);
+        let old = self
+            .builder
+            .build_load(self.i64t, ep, "old")
+            .expect("load")
+            .into_int_value();
+        let ok = self
+            .call(
+                "rt_n_undo_put",
+                Some(self.i8t),
+                &[log.into(), key.into(), iv.into(), old.into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(hit, store_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(store_bb);
+        self.builder.build_store(ep, vv).expect("st");
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("br");
     }
 
     fn emit_sc_conj_call(
@@ -1804,12 +2183,15 @@ impl<'ctx> Lowerer<'ctx> {
         let (vk, vv) = self.lower_sc_expr(f, s, val_e)?;
         let c = &s.colls[s.coll_idx(loc)];
         let c_slot = c.slot;
+        if let Some(log) = s.undo {
+            self.lower_sc_assoc_logged(f, s, log, c, ik, iv, vk, vv);
+            return Ok(());
+        }
         let try_bb = self.ctx.append_basic_block(f.func, "sc_assoc_try");
         let try_d_bb = s
             .allow_fp
             .then(|| self.ctx.append_basic_block(f.func, "sc_assoc_tryd"));
         let slow_bb = self.ctx.append_basic_block(f.func, "sc_assoc_slow");
-        let slow_ok = self.ctx.append_basic_block(f.func, "sc_assoc_ok");
         let done_bb = self.ctx.append_basic_block(f.func, "sc_assoc_done");
         let both_i = self.is_k_int(self.builder.build_or(ik, vk, "ikvk").expect("or"));
         let idx_i_val_d = s.allow_fp.then(|| {
@@ -1850,31 +2232,7 @@ impl<'ctx> Lowerer<'ctx> {
             );
         }
         self.builder.position_at_end(slow_bb);
-        self.unlock_all_tvecs(f, s);
-        let ti = self.slot(f);
-        let tv = self.slot(f);
-        let out = self.slot(f);
-        self.box_scalar(f.func, ti, ik, iv);
-        self.box_scalar(f.func, tv, vk, vv);
-        let k = self.var("clojure.core", "assoc!");
-        let call_bb = self.ctx.append_basic_block(f.func, "sc_assoc_call");
-        self.builder
-            .build_unconditional_branch(call_bb)
-            .expect("br");
-        self.emit_direct_slow(
-            f,
-            &[c_slot, ti, tv],
-            k,
-            3,
-            Some("assoc!"),
-            out,
-            call_bb,
-            slow_ok,
-        );
-        self.drop_and_nil_slots(f.func, &[out, ti, tv]);
-        self.builder
-            .build_unconditional_branch(done_bb)
-            .expect("br");
+        self.emit_sc_assoc_boxed(f, s, c_slot, ik, iv, vk, vv, done_bb);
         self.builder.position_at_end(done_bb);
         Ok(())
     }
@@ -4216,6 +4574,7 @@ impl<'ctx> Lowerer<'ctx> {
             scratch_k2,
             scratch_v2,
             deopt_bb,
+            undo: None,
         }
     }
 

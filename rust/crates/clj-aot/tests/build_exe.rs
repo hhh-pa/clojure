@@ -2089,6 +2089,123 @@ fn native_loop_index_read_after_effect_does_not_replay_it() {
 }
 
 #[test]
+fn native_loop_undoes_effects_before_an_index_restart() {
+    // An `nth` deoptimizes after an iteration's effect, so the iteration
+    // restarts boxed. The rollback must undo the effect first: each
+    // `conj!` lands once, and the iteration's appends and overwrites are
+    // not repeated on top of their first attempt.
+    let conj = r#"(defn probe [t xs]
+                    (loop [i 0]
+                      (if (< i 4)
+                        (do (conj! t i)
+                            (recur (if (nth xs i) (inc i) 9)))
+                        i)))
+                  (let [t (transient [])]
+                    (println (probe t [1 2 3 :x]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("conj-restart-once", conj, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("4 [0 1 2 3]\n", "", 0)
+    );
+    // `count` sees the append of the same iteration, so a replayed append
+    // would land one slot further.
+    let append = r#"(defn probe [t xs]
+                      (loop [i 0]
+                        (if (< i 2)
+                          (do (assoc! t (count t) i)
+                              (recur (if (nth xs i) (inc i) 0)))
+                          i)))
+                    (let [t (transient [])]
+                      (println (probe t [1 :ok]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("append-restart-once", append, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2 [0 1]\n", "", 0)
+    );
+    // The overwritten item is read back by the iteration's own `nth`, so
+    // a restart that kept the overwrite would count it twice.
+    let overwrite = r#"(defn probe [t xs]
+                         (loop [i 0]
+                           (if (< i 2)
+                             (do (assoc! t 0 (inc (nth t 0)))
+                                 (recur (if (nth xs i) (inc i) 0)))
+                             i)))
+                       (let [t (transient [0])]
+                         (println (probe t [1 :ok]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("overwrite-restart-once", overwrite, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("2 [2]\n", "", 0));
+}
+
+#[test]
+fn native_loop_grows_its_transient_under_the_undo_log() {
+    // A `conj!` that outgrows the transient's buffer takes the boxed path
+    // inside the loop, and a later `nth` in the same iteration deoptimizes.
+    // The rollback must pop that append, or the restart appends it again.
+    let source = r#"(defn probe [t xs]
+                      (loop [i 0]
+                        (if (< i 20)
+                          (do (conj! t i)
+                              (recur (if (nth xs i) (inc i) 9)))
+                          i)))
+                    (let [t (transient [])]
+                      (println (probe t [1 1 1 1 1 1 1 1 :ok 1 1 1 1 1 1 1 1 1 1 1 1])
+                               (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("grow-restart-once", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (
+            "20 [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19]\n",
+            "",
+            0
+        )
+    );
+}
+
+#[test]
+fn native_loop_leaves_a_generic_transient_to_the_boxed_loop() {
+    // A transient of non-int items cannot take the logged boxed append (its
+    // inverse is a plain pop only for packed ints), so the loop deoptimizes
+    // before the append and each `conj!` still lands exactly once.
+    let source = r#"(defn probe [t xs]
+                      (loop [i 0]
+                        (if (< i 3)
+                          (do (conj! t i)
+                              (recur (if (nth xs i) (inc i) 9)))
+                          i)))
+                    (let [t (transient [:a])]
+                      (println (probe t [1 :ok 1]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("generic-conj-once", source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("3 [:a 0 1 2]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_rolls_back_many_writes_to_one_slot() {
+    // An iteration that writes one slot twelve times logs twelve entries
+    // (the log grows past its first allocation). Its `nth` then
+    // deoptimizes, and the rollback must restore all twelve writes: a
+    // restart that kept them would add the iteration's increments twice.
+    let bump = "(assoc! t 0 (inc (nth t 0)))\n".repeat(12);
+    let source = format!(
+        r#"(defn probe [t xs]
+             (loop [i 0]
+               (if (< i 2)
+                 (do {bump}
+                     (recur (if (nth xs i) (inc i) 9)))
+                 i)))
+           (let [t (transient [0])]
+             (println (probe t [1 :ok]) (persistent! t)))"#
+    );
+    let (stdout, stderr, code, _) = build_mode_and_run("undo-spill", &source, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2 [24]\n", "", 0)
+    );
+}
+
+#[test]
 fn native_owned_vector_loops_restore_persistent_values_and_fallbacks() {
     let source = r#"
 (defn grow [n]

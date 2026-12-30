@@ -37,6 +37,9 @@ pub mod abi;
 pub mod mixed;
 #[cfg(not(test))]
 pub mod nabi;
+// The undo log of native scalar loops (#271). Its logic is safe Rust that
+// unit tests call directly; `nabi` holds the `rt_n_undo_*` shims.
+pub mod undo;
 // Exercised through the `rt_n_*` shims (not built under `cfg(test)`):
 // coverage comes from the CLI's in-process native JIT runs.
 #[cfg_attr(test, allow(dead_code))]
