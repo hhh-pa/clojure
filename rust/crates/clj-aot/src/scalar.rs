@@ -108,6 +108,16 @@ struct AstScan {
     has_fp: bool,
     has_row_assoc: bool,
     has_pop: bool,
+    /// A destructuring or nested read, whose miss is `nil` (see `replay_free_ok`).
+    has_nth2: bool,
+    /// An integer division (see `IntOp2::is_division`).
+    has_div: bool,
+    /// A `char` or `boolean` constant.
+    has_nonint: bool,
+    /// A boolean used as a value (`Ctl::Test` in value position).
+    has_ctl_value: bool,
+    /// Any floating-point or cast op, which may deoptimize.
+    has_fp_calc: bool,
 }
 
 impl AstScan {
@@ -247,7 +257,10 @@ impl AstScan {
     fn scan_expr(&mut self, e: &IExpr) {
         match e {
             IExpr::Slot(_) => {}
-            IExpr::Kst(sv) => self.has_fp |= sv.k == K::Double,
+            IExpr::Kst(sv) => {
+                self.has_fp |= sv.k == K::Double;
+                self.has_nonint |= matches!(sv.k, K::Char | K::Bool);
+            }
             IExpr::Loc(loc) => self.record_load(*loc),
             IExpr::Global(var) => self.record_global(var),
             IExpr::Calc(c) => self.scan_calc(c),
@@ -259,7 +272,8 @@ impl AstScan {
     fn scan_calc(&mut self, c: &Calc) {
         match c {
             Calc::Op1(_, a) => self.scan_expr(a),
-            Calc::Op2(_, a, b) => {
+            Calc::Op2(op, a, b) => {
+                self.has_div |= op.is_division();
                 self.scan_expr(a);
                 self.scan_expr(b);
             }
@@ -277,6 +291,7 @@ impl AstScan {
                 self.scan_expr(a);
             }
             Calc::Nth2(loc, a, b) => {
+                self.has_nth2 = true;
                 self.record_coll(*loc, false, false);
                 self.scan_expr(a);
                 self.scan_expr(b);
@@ -285,6 +300,7 @@ impl AstScan {
     }
 
     fn scan_fp(&mut self, fp: &FpCalc) {
+        self.has_fp_calc = true;
         match fp {
             FpCalc::Div(a, b) | FpCalc::Math2(_, a, b) => {
                 self.has_fp = true;
@@ -320,7 +336,10 @@ impl AstScan {
                 self.scan_expr(b);
             }
             Ctl::Loop(inner) => self.scan_inner(inner),
-            Ctl::Test(cond) => self.scan_cond(cond),
+            Ctl::Test(cond) => {
+                self.has_ctl_value = true;
+                self.scan_cond(cond);
+            }
         }
     }
 }
@@ -372,6 +391,12 @@ struct ScalarSession<'ctx> {
     /// The stack slot of an undo log, for a loop whose iterations may restart
     /// after an effect (see [`Lowerer::can_lower_scalar`]).
     undo: Option<PointerValue<'ctx>>,
+    /// Whether the loop has effects. A checked op's overflow then raises its
+    /// exception from a boxed call, since a restart would replay the effects
+    /// (see `sc_checked_fail`).
+    has_effects: bool,
+    /// Whether no iteration restarts after an effect (see `replay_free_ok`).
+    replay_free: bool,
 }
 
 fn scalar_nth2_pair_expr<'a>(
@@ -395,12 +420,40 @@ fn scalar_nth2_pair_expr<'a>(
 /// can log and undo qualify: no `pop!`, no owned vectors, no double-valued
 /// effects, and at most three mutated transients (the rollback names three).
 fn undo_unsupported(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
-    scan.has_effects
-        && ast.index_after_effect
+    needs_undo(scan, ast, allow_fp)
         && (scan.has_pop
             || allow_fp
             || scan.mutated.len() > 3
             || ast.owned.iter().any(|owned| *owned))
+}
+
+/// Whether an iteration's deoptimizing read after an effect needs that effect
+/// undone before the boxed restart. A loop that never restarts after an effect
+/// (see [`replay_free_ok`]) needs no undo.
+fn needs_undo(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
+    scan.has_effects && ast.index_after_effect && !replay_free_ok(scan, ast, allow_fp)
+}
+
+/// Whether a loop with effects can run without an undo log, because no
+/// iteration restarts after one of its effects. Its only deoptimizing reads
+/// are `nth` reads of mutated transients, which `init_scalar_session` checks
+/// are packed-int before the first iteration. Every boxed fallback here
+/// throws, or succeeds without restarting, so nothing replays an effect.
+/// Division, destructuring, casts, `pop!`, `conj!` and non-int constants are
+/// excluded, since a miss in any of them is not an exception.
+fn replay_free_ok(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
+    !allow_fp
+        && !scan.has_fp_calc
+        && !scan.has_nth2
+        && !scan.has_div
+        && !scan.has_nonint
+        && !scan.has_ctl_value
+        && !scan.has_pop
+        && !scan.has_row_assoc
+        && scan.mutated_grow.is_empty()
+        && scan.read_aget.is_empty()
+        && ast.owned.iter().all(|owned| !*owned)
+        && scan.read_nth.iter().all(|loc| scan.mutated.contains(loc))
 }
 
 fn same_scalar_expr(a: &IExpr, b: &IExpr) -> bool {
@@ -507,8 +560,10 @@ impl<'ctx> Lowerer<'ctx> {
             return Ok(false);
         }
         // An effect followed by a deoptimizing read in the same iteration is
-        // undone (see `can_lower_scalar`) before the boxed restart.
-        let undo = scan.has_effects && ast.index_after_effect;
+        // undone (see `can_lower_scalar`) before the boxed restart. A loop that
+        // never restarts after an effect needs no undo (`replay_free_ok`).
+        let undo = needs_undo(&scan, &ast, allow_fp);
+        let replay_free = scan.has_effects && ast.index_after_effect && !undo;
         let (bound, targets) = self.bind_scalar_loop_inits(f, bindings)?;
         let owned_slots: Vec<_> = ast
             .owned
@@ -526,6 +581,7 @@ impl<'ctx> Lowerer<'ctx> {
             &scan,
             allow_fp,
             undo,
+            replay_free,
             &bound,
             &owned_slots,
             sc_hdr,
@@ -639,6 +695,12 @@ impl<'ctx> Lowerer<'ctx> {
         boxed_hdr: BasicBlock<'ctx>,
     ) {
         self.builder.position_at_end(deopt_bb);
+        if s.replay_free {
+            // No iteration restarts after an effect here (see `replay_free_ok`),
+            // so this edge is unreachable. Trap rather than replay an effect.
+            self.emit_impossible();
+            return;
+        }
         // Release the raw locks first: the rollback takes each transient's own
         // lock, which a raw lock still holds.
         self.unlock_all_tvecs(f, s);
@@ -944,6 +1006,7 @@ impl<'ctx> Lowerer<'ctx> {
         scan: &AstScan,
         allow_fp: bool,
         undo: bool,
+        replay_free: bool,
         bound: &[PointerValue<'ctx>],
         owned_slots: &[PointerValue<'ctx>],
         sc_hdr: BasicBlock<'ctx>,
@@ -972,6 +1035,7 @@ impl<'ctx> Lowerer<'ctx> {
         for (p, &is_sc) in ast.scalar.iter().enumerate() {
             if is_sc {
                 let (ok, k, v) = self.unbox_scalar(bound[p], allow_fp);
+                let ok = self.entry_ok(ok, k, replay_free);
                 let next = self.ctx.append_basic_block(f.func, "sc_init");
                 self.builder
                     .build_conditional_branch(ok, next, boxed_hdr)
@@ -985,6 +1049,7 @@ impl<'ctx> Lowerer<'ctx> {
         for &loc in &scan.loads {
             let slot = self.loc_slot(f, &ast.global_colls, loc);
             let (ok, k, v) = self.unbox_scalar(slot, allow_fp);
+            let ok = self.entry_ok(ok, k, replay_free);
             let next = self.ctx.append_basic_block(f.func, "sc_box_ok");
             self.builder
                 .build_conditional_branch(ok, next, boxed_hdr)
@@ -993,6 +1058,9 @@ impl<'ctx> Lowerer<'ctx> {
             load_vals.push((k, v));
         }
         let (global_ids, global_vals) = self.scalar_globals(f, &scan.globals, allow_fp, boxed_hdr);
+        if replay_free {
+            self.require_entry_ints(f, &global_vals, boxed_hdr);
+        }
         let owned_fail = self.enter_owned_vectors(f, owned_slots);
         let mut colls = Vec::with_capacity(scan.colls.len());
         for &loc in &scan.colls {
@@ -1000,6 +1068,29 @@ impl<'ctx> Lowerer<'ctx> {
         }
         for i in 0..colls.len() {
             self.try_lock_tvec(f, &colls, i, allow_fp);
+        }
+        let session = ScalarSession {
+            allow_fp,
+            owned_slots: owned_slots.to_vec(),
+            k_slots,
+            v_slots,
+            load_locs: scan.loads.clone(),
+            load_vals,
+            global_ids,
+            global_vals,
+            coll_locs: scan.colls.clone(),
+            colls,
+            scratch_k,
+            scratch_v,
+            scratch_k2,
+            scratch_v2,
+            deopt_bb,
+            undo,
+            has_effects: scan.has_effects,
+            replay_free,
+        };
+        if replay_free {
+            self.require_nth_colls_locked(f, &session, scan, boxed_hdr);
         }
         self.builder.build_unconditional_branch(sc_hdr).expect("br");
         if let Some((owned_fail, entered)) = owned_fail {
@@ -1033,23 +1124,75 @@ impl<'ctx> Lowerer<'ctx> {
                 .build_unconditional_branch(boxed_hdr)
                 .expect("br");
         }
-        ScalarSession {
-            allow_fp,
-            owned_slots: owned_slots.to_vec(),
-            k_slots,
-            v_slots,
-            load_locs: scan.loads.clone(),
-            load_vals,
-            global_ids,
-            global_vals,
-            coll_locs: scan.colls.clone(),
-            colls,
-            scratch_k,
-            scratch_v,
-            scratch_k2,
-            scratch_v2,
-            deopt_bb,
-            undo,
+        session
+    }
+
+    /// `ok` for an entry value. A replay-free loop also needs the value to be
+    /// an int, so that no kind check after an effect can deoptimize.
+    fn entry_ok(&self, ok: IntValue<'ctx>, k: IntValue<'ctx>, replay_free: bool) -> IntValue<'ctx> {
+        if !replay_free {
+            return ok;
+        }
+        self.builder
+            .build_and(ok, self.is_k_int(k), "entry_int")
+            .expect("and")
+    }
+
+    /// Branches to `boxed_hdr` unless every global value is an int (replay-free
+    /// loops only; see `replay_free_ok`).
+    fn require_entry_ints(
+        &self,
+        f: &FnCtx<'ctx>,
+        vals: &[(IntValue<'ctx>, IntValue<'ctx>)],
+        boxed_hdr: BasicBlock<'ctx>,
+    ) {
+        for &(k, _) in vals {
+            let next = self.ctx.append_basic_block(f.func, "sc_int_ok");
+            self.builder
+                .build_conditional_branch(self.is_k_int(k), next, boxed_hdr)
+                .expect("br");
+            self.builder.position_at_end(next);
+        }
+    }
+
+    /// Branches to `boxed_hdr` unless each mutated coll that an `nth` reads is
+    /// locked as packed ints. Then every such read is a raw hit or an
+    /// exception, never a restart. The miss path releases the raw locks first.
+    fn require_nth_colls_locked(
+        &self,
+        f: &FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        scan: &AstScan,
+        boxed_hdr: BasicBlock<'ctx>,
+    ) {
+        let mut miss = None;
+        for (c, &loc) in s.colls.iter().zip(&s.coll_locs) {
+            if !(c.mutated && scan.read_nth.contains(&loc)) {
+                continue;
+            }
+            let miss_bb = *miss
+                .get_or_insert_with(|| self.ctx.append_basic_block(f.func, "sc_nth_entry_miss"));
+            let len = self.load_i64(c.ivec_len);
+            let locked = self
+                .builder
+                .build_int_compare(IntPredicate::NE, len, self.i64t.const_zero(), "locked")
+                .expect("cmp");
+            let next = self.ctx.append_basic_block(f.func, "sc_nth_entry_ok");
+            self.builder
+                .build_conditional_branch(locked, next, miss_bb)
+                .expect("br");
+            self.builder.position_at_end(next);
+        }
+        if let Some(miss_bb) = miss {
+            // The builder stays on the last check's success block, which the
+            // caller continues from.
+            let ok_bb = self.builder.get_insert_block().expect("success block");
+            self.builder.position_at_end(miss_bb);
+            self.unlock_all_tvecs(f, s);
+            self.builder
+                .build_unconditional_branch(boxed_hdr)
+                .expect("br");
+            self.builder.position_at_end(ok_bb);
         }
     }
 
@@ -2867,8 +3010,8 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn lower_sc_op1_any(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp1,
         ak: IntValue<'ctx>,
@@ -2925,8 +3068,8 @@ impl<'ctx> Lowerer<'ctx> {
 
     #[allow(clippy::too_many_arguments)]
     fn lower_sc_op2_any(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp2,
         ak: IntValue<'ctx>,
@@ -3208,8 +3351,8 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn lower_sc_op1(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp1,
         x: IntValue<'ctx>,
@@ -3217,10 +3360,17 @@ impl<'ctx> Lowerer<'ctx> {
         let one = self.i64t.const_int(1, false);
         let zero = self.i64t.const_zero();
         match op {
-            IntOp1::Inc => self.checked_i64_op(f, "llvm.sadd.with.overflow", x, one, s.deopt_bb),
-            IntOp1::Dec => self.checked_i64_op(f, "llvm.ssub.with.overflow", x, one, s.deopt_bb),
+            IntOp1::Inc => {
+                let fail = self.sc_checked_fail(f, s, "inc", &[x]);
+                self.checked_i64_op(f, "llvm.sadd.with.overflow", x, one, fail)
+            }
+            IntOp1::Dec => {
+                let fail = self.sc_checked_fail(f, s, "dec", &[x]);
+                self.checked_i64_op(f, "llvm.ssub.with.overflow", x, one, fail)
+            }
             IntOp1::Negate => {
-                self.checked_i64_op(f, "llvm.ssub.with.overflow", zero, x, s.deopt_bb)
+                let fail = self.sc_checked_fail(f, s, "-", &[zero, x]);
+                self.checked_i64_op(f, "llvm.ssub.with.overflow", zero, x, fail)
             }
             IntOp1::BitNot => self.builder.build_not(x, "bnot").expect("not"),
             IntOp1::UInc => self.builder.build_int_add(x, one, "uinc").expect("add"),
@@ -3230,17 +3380,80 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn lower_sc_op2(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp2,
         x: IntValue<'ctx>,
         y: IntValue<'ctx>,
     ) -> IntValue<'ctx> {
         if let Some(intr) = checked_op2_intrinsic(op) {
-            return self.checked_i64_op(f, intr, x, y, s.deopt_bb);
+            let fail = self.sc_checked_fail(f, s, checked_op2_name(op), &[x, y]);
+            return self.checked_i64_op(f, intr, x, y, fail);
         }
         self.int_binop(f, op2_binop_name(op), x, y, s.deopt_bb)
+    }
+
+    /// The failure block of a checked int op on `args`. In a loop with effects
+    /// it raises the op's exception from a boxed call, since a restart would
+    /// replay the iteration's effects. Otherwise it is the deoptimizing restart.
+    fn sc_checked_fail(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        name: &str,
+        args: &[IntValue<'ctx>],
+    ) -> BasicBlock<'ctx> {
+        if s.has_effects {
+            self.emit_sc_op_throw(f, s, name, args)
+        } else {
+            s.deopt_bb
+        }
+    }
+
+    /// Emits the failure block of the checked op `name` on `args`: release the
+    /// raw locks, then call the boxed op, which raises the exception the boxed
+    /// body would raise here. The iteration's effects stand, as in that body.
+    fn emit_sc_op_throw(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        name: &str,
+        args: &[IntValue<'ctx>],
+    ) -> BasicBlock<'ctx> {
+        let resume = self.builder.get_insert_block().expect("resume block");
+        let bb = self.ctx.append_basic_block(f.func, "sc_op_throw");
+        self.builder.position_at_end(bb);
+        self.unlock_all_tvecs(f, s);
+        let mut refs = Vec::with_capacity(args.len());
+        for &x in args {
+            let t = self.slot(f);
+            self.write_int(f.func, t, x);
+            refs.push(t);
+        }
+        let k = self.var("clojure.core", name);
+        let out = self.slot(f);
+        let call_bb = self.ctx.append_basic_block(f.func, "sc_op_call");
+        let returned = self.ctx.append_basic_block(f.func, "sc_op_returned");
+        self.builder
+            .build_unconditional_branch(call_bb)
+            .expect("br");
+        self.emit_direct_slow(f, &refs, k, args.len(), Some(name), out, call_bb, returned);
+        // A failed native op means the boxed op overflows too, so it never returns.
+        self.emit_impossible();
+        self.builder.position_at_end(resume);
+        bb
+    }
+
+    /// Ends the current block with a trap: an edge that the loop's restart
+    /// rules make unreachable (see `replay_free_ok`).
+    fn emit_impossible(&self) {
+        let intr = inkwell::intrinsics::Intrinsic::find("llvm.trap").expect("trap intrinsic");
+        let decl = intr
+            .get_declaration(&self.module, &[])
+            .expect("trap declaration");
+        self.builder.build_call(decl, &[], "").expect("trap call");
+        self.builder.build_unreachable().expect("unreachable");
     }
 
     fn checked_i64_op(
@@ -4560,6 +4773,8 @@ impl<'ctx> Lowerer<'ctx> {
             .collect();
         ScalarSession {
             allow_fp: true,
+            has_effects: false,
+            replay_free: false,
             owned_slots: Vec::new(),
             k_slots,
             v_slots,
@@ -5229,6 +5444,15 @@ fn loc_reg_idx(loc: Loc) -> usize {
     match loc {
         Loc::Reg(idx) => idx,
         Loc::Up(_) | Loc::Rec(_) => usize::MAX,
+    }
+}
+
+/// The boxed op whose overflow a checked native op stands for.
+fn checked_op2_name(op: IntOp2) -> &'static str {
+    match op {
+        IntOp2::Add => "+",
+        IntOp2::Sub => "-",
+        _ => "*",
     }
 }
 

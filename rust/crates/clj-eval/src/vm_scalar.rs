@@ -2970,6 +2970,8 @@ impl<'h> Builder<'h> {
         out.push((t, idx));
         let site = self.host.site(call);
         self.sites.push(site);
+        // A short row takes the deoptimizing path of a read, as `nth` does.
+        self.note_deopt_read();
         for k in 0..vp.fixed.len() {
             let s = self.slot();
             self.lex.push(Lex::Slot(s));
@@ -3210,7 +3212,9 @@ impl<'h> Builder<'h> {
                 IntCtor::One(op) => calc(Calc::Op1(op, self.expr(&args[0]))),
                 IntCtor::Two(op) => {
                     let a = self.expr(&args[0]);
-                    calc(Calc::Op2(op, a, self.expr(&args[1])))
+                    let b = self.expr(&args[1]);
+                    self.note_int_division(op);
+                    calc(Calc::Op2(op, a, b))
                 }
             };
         }
@@ -3241,8 +3245,8 @@ impl<'h> Builder<'h> {
             ("count", [coll]) => self
                 .read_coll(coll)
                 .map_or(IExpr::Deopt, |l| calc(Calc::Count(l))),
-            ("int", [x]) => calc(Calc::Fp(FpCalc::Cast(Cast::Int, self.expr(x)))),
-            ("long", [x]) => calc(Calc::Fp(FpCalc::Cast(Cast::Long, self.expr(x)))),
+            ("int", [x]) => self.integral_cast(Cast::Int, x),
+            ("long", [x]) => self.integral_cast(Cast::Long, x),
             ("double", [x]) => calc(Calc::Fp(FpCalc::Cast(Cast::Double, self.expr(x)))),
             ("abs", [x]) => calc(Calc::Fp(FpCalc::Math1(MathOp1::Abs, self.expr(x)))),
             _ => return None,
@@ -3260,12 +3264,28 @@ impl<'h> Builder<'h> {
         Some(calc(Calc::Nth2(coll, row, col)))
     }
 
-    /// Records an `nth` or two-key read, which deoptimizes when its result
-    /// cannot be unboxed. The restart replays the whole iteration, so such a
-    /// read after an effect of the same iteration must not be lowered.
+    /// Records a read or operation that may deoptimize: an `nth` or two-key
+    /// read whose result cannot be unboxed, a destructuring read, an integer
+    /// division, or an `int`/`long` cast. The restart replays the whole
+    /// iteration, so such a read after an effect of the same iteration needs
+    /// that effect undone (see `index_after_effect`).
     fn note_deopt_read(&mut self) {
         self.index_read = true;
         self.index_after_effect |= self.seen_effect;
+    }
+
+    /// Integer division deoptimizes on a zero divisor, and on `MIN / -1`.
+    fn note_int_division(&mut self, op: IntOp2) {
+        if op.is_division() {
+            self.note_deopt_read();
+        }
+    }
+
+    /// `int` and `long` deoptimize when their operand is out of range.
+    fn integral_cast(&mut self, cast: Cast, x: &Expr) -> IExpr {
+        let x = self.expr(x);
+        self.note_deopt_read();
+        calc(Calc::Fp(FpCalc::Cast(cast, x)))
     }
 
     fn div_expr(&mut self, args: &[Expr]) -> IExpr {
@@ -3311,6 +3331,7 @@ impl<'h> Builder<'h> {
 
     /// An n-ary op as its left fold (see `vm_ops::int_fold_op`).
     fn fold(&mut self, op: IntOp2, args: &[Expr]) -> IExpr {
+        self.note_int_division(op);
         let mut acc = self.expr(&args[0]);
         for a in &args[1..] {
             acc = calc(Calc::Op2(op, acc, self.expr(a)));

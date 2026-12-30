@@ -2245,3 +2245,263 @@ fn native_owned_vector_loops_restore_persistent_values_and_fallbacks() {
         )
     );
 }
+
+#[test]
+fn native_loop_destructuring_miss_after_effect_does_not_replay_it() {
+    // A destructuring read is an `nth2` whose miss deoptimizes the iteration.
+    // The `conj!` before it must be undone, not replayed by the boxed restart.
+    let src = r#"(defn probe [t rows]
+                   (loop [i 0]
+                     (if (< i 2)
+                       (do (conj! t i)
+                           (let [[a b] (nth rows i)]
+                             (recur (inc i))))
+                       i)))
+                 (let [t (transient [])]
+                   (println (probe t [[1] [2 3]]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("destructure-after-effect", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2 [0 1]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_overflow_after_effect_throws_without_replaying_it() {
+    // A checked `inc` that overflows raises its exception from the boxed op.
+    // A restart would replay the `conj!` of the same iteration.
+    let src = r#"(defn probe [t]
+                   (loop [i 9223372036854775806 k 0]
+                     (if (< k 2)
+                       (do (conj! t k)
+                           (recur (inc i) (inc k)))
+                       k)))
+                 (let [t (transient [])]
+                   (println (try (probe t) (catch ArithmeticException _ :overflow))
+                            (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("overflow-after-effect", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":overflow [0 1]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_division_after_effect_does_not_replay_it() {
+    // Integer division deoptimizes on a zero divisor. The `conj!` before it
+    // must be undone before the boxed restart throws.
+    let src = r#"(defn probe [t]
+                   (loop [i 0]
+                     (if (< i 2)
+                       (do (conj! t i)
+                           (let [q (quot 10 (- 1 i))]
+                             (recur (inc i))))
+                       i)))
+                 (let [t (transient [])]
+                   (println (try (probe t) (catch ArithmeticException _ :div-zero))
+                            (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("division-after-effect", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":div-zero [0 1]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_replay_free_index_read_after_assoc_matches_boxed() {
+    // An `nth` of the transient after an `assoc!` of it: the insertion-sort
+    // shape, which needs no undo log because nothing can restart it.
+    let src = r#"(defn probe [a]
+                   (loop [i 0]
+                     (if (< i 3)
+                       (do (assoc! a i (+ i 10))
+                           (let [v (nth a i)]
+                             (recur (inc i))))
+                       i)))
+                 (let [a (transient [0 0 0])]
+                   (println (probe a) (persistent! a)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("replay-free-read-after-assoc", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("3 [10 11 12]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_replay_free_nth_miss_after_assoc_throws_once() {
+    // An out-of-range `nth` raises from the boxed call. The `assoc!` before it
+    // stands, as it does in the boxed body.
+    let src = r#"(defn probe [a]
+                   (loop [i 0]
+                     (if (< i 3)
+                       (do (assoc! a i (+ i 7))
+                           (let [v (nth a (+ i 5))]
+                             (recur (inc i))))
+                       i)))
+                 (let [a (transient [0 0])]
+                   (println (try (probe a) (catch IndexOutOfBoundsException _ :oob))
+                            (persistent! a)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("replay-free-nth-miss", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":oob [7 0]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_replay_free_overflow_throws_after_its_writes() {
+    // The overflow of the second `inc` follows the second `assoc!`: both
+    // writes stand, and no write repeats.
+    let src = r#"(defn probe [a]
+                   (loop [i 9223372036854775806 k 0]
+                     (if (< k 2)
+                       (do (assoc! a k (+ k 1))
+                           (let [v (nth a k)]
+                             (recur (inc i) (inc k))))
+                       k)))
+                 (let [a (transient [0 0 0])]
+                   (println (try (probe a) (catch ArithmeticException _ :overflow))
+                            (persistent! a)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("replay-free-overflow", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":overflow [1 2 0]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_insertion_sort_matches_sort_without_undo() {
+    // Insertion sort reads the transient after writing it. Its output must
+    // equal `sort` over the same deterministic input.
+    let src = r#"(defn isort [xs]
+                   (let [v (vec xs) n (count v)]
+                     (if (<= n 1)
+                       v
+                       (let [a (transient v)]
+                         (loop [i 1]
+                           (when (< i n)
+                             (let [key (nth a i)
+                                   prev (nth a (dec i))]
+                               (when (> prev key)
+                                 (assoc! a i prev)
+                                 (loop [j (- i 2)]
+                                   (if (>= j 0)
+                                     (let [aj (nth a j)]
+                                       (if (> aj key)
+                                         (do (assoc! a (inc j) aj)
+                                             (recur (dec j)))
+                                         (assoc! a (inc j) key)))
+                                     (assoc! a 0 key)))))
+                             (recur (inc i))))
+                         (persistent! a)))))
+                 (let [xs (loop [k 0 s 12345 acc []]
+                            (if (< k 300)
+                              (let [s2 (mod (+ (* s 1103515245) 12345) 2147483648)]
+                                (recur (inc k) s2 (conj acc (mod s2 1000))))
+                              acc))]
+                   (println (= (sort xs) (isort xs))))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("insertion-sort-matches-sort", src, &[]);
+    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("true\n", "", 0));
+}
+
+#[test]
+fn native_loop_checked_negate_and_multiply_after_effect_throw_once() {
+    // Negating the minimum long overflows in the boxed `-`, and so must the
+    // native negation. The `conj!` before it stands once.
+    let src = r#"(defn probe [t]
+                   (loop [k 0 x -9223372036854775807]
+                     (if (< k 2)
+                       (do (conj! t k)
+                           (let [m (* 1 (- x))]
+                             (recur (inc k) (dec x))))
+                       k)))
+                 (let [t (transient [])]
+                   (println (try (probe t) (catch ArithmeticException _ :overflow))
+                            (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("checked-negate-after-effect", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":overflow [0 1]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_int_cast_out_of_range_after_effect_does_not_replay_it() {
+    // `int` of an out-of-range long deoptimizes. The `conj!` before it must be
+    // undone, not replayed, before the boxed `int` throws.
+    let src = r#"(defn probe [t]
+                   (loop [i 0 big 3000000000]
+                     (if (< i 2)
+                       (do (conj! t i)
+                           (let [n (int big)]
+                             (recur (inc i) big)))
+                       i)))
+                 (let [t (transient [])]
+                   (println (try (probe t) (catch Exception _ :overflow))
+                            (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("int-cast-after-effect", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":overflow [0]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_char_loop_variable_falls_back_to_the_boxed_loop() {
+    // A char loop variable is not an int, so the replay-free entry check
+    // sends the whole loop to the boxed body before any effect.
+    let src = r#"(defn probe [t c]
+                   (loop [i 0 x c]
+                     (if (< i 2)
+                       (do (assoc! t i 1)
+                           (let [v (nth t i)]
+                             (recur (inc i) x)))
+                       i)))
+                 (let [t (transient [0 0])]
+                   (println (probe t \a) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("char-loop-variable", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2 [1 1]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_empty_transient_append_then_read_matches_boxed() {
+    // The first `assoc!` appends to an empty transient, which is never locked
+    // as packed ints. The loop then reads what it appended.
+    let src = r#"(defn probe [t n]
+                   (loop [i 0 acc 0]
+                     (if (< i n)
+                       (do (assoc! t i (+ i 1))
+                           (let [v (nth t i)]
+                             (recur (inc i) (+ acc v))))
+                       acc)))
+                 (let [t (transient [])]
+                   (println (probe t 4) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("empty-transient-append", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("10 [1 2 3 4]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_append_then_reread_keeps_the_packed_buffer() {
+    // Each iteration appends to a packed transient and reads its first
+    // element, so the read follows any growth of the buffer.
+    let src = r#"(defn probe [t n]
+                   (loop [i 0 acc 0]
+                     (if (< i n)
+                       (do (assoc! t i i)
+                           (let [v (nth t 0)]
+                             (recur (inc i) (+ acc v))))
+                       acc)))
+                 (let [t (transient [7])]
+                   (println (probe t 3000) (count (persistent! t))))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("append-then-reread", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("0 3000\n", "", 0)
+    );
+}

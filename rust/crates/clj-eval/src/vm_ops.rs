@@ -2872,6 +2872,15 @@ pub enum IntOp2 {
 }
 
 impl IntOp2 {
+    /// Whether the op divides: it deoptimizes on a zero divisor and on
+    /// `MIN / -1`, so a native loop must not restart after one.
+    pub fn is_division(self) -> bool {
+        matches!(
+            self,
+            IntOp2::Quot | IntOp2::Rem | IntOp2::RemUnsigned | IntOp2::Mod
+        )
+    }
+
     #[inline(always)]
     pub(crate) fn apply(self, x: i64, y: i64) -> Option<i64> {
         match self {
