@@ -1463,6 +1463,19 @@ mod tests {
     }
 
     #[test]
+    fn vector_int_packed_flag_follows_buffer_and_validity() {
+        let mut ints = TransientVector::new();
+        assert!(ints.conj_int_opt(7));
+        assert!(ints.is_int_packed());
+        let generic =
+            TransientVector::from_vector(&crate::Vector::from_vec(vec![Value::Char('a')]));
+        assert!(!generic.is_int_packed());
+        assert_eq!(generic.int_at(0), None);
+        let _frozen = ints.persistent().unwrap();
+        assert!(!ints.is_int_packed());
+    }
+
+    #[test]
     fn map_assoc_grows_for_keyword_keys() {
         let mut t = TransientMap::new();
         for i in 0..8 {
