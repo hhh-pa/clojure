@@ -118,6 +118,16 @@ struct AstScan {
     has_ctl_value: bool,
     /// Any floating-point or cast op, which may deoptimize.
     has_fp_calc: bool,
+    /// `nth` reads of a coll whose value is used outside an equality test
+    /// (see `immutable_nth_eq_only`).
+    unsafe_nth: Vec<Loc>,
+    /// Slots used outside an equality test.
+    unsafe_slots: Vec<usize>,
+    /// Slots bound to an `nth` read, with that read's coll.
+    nth_bound: Vec<(usize, Loc)>,
+    /// Set just before `scan_expr` on an equality operand, or on a value
+    /// bound to an `nth` read, so that the read is not an unsafe use.
+    eq_operand: bool,
 }
 
 impl AstScan {
@@ -186,7 +196,13 @@ impl AstScan {
     }
 
     fn scan_binds(&mut self, binds: &[(usize, IExpr)]) {
-        for (_, e) in binds {
+        for (slot, e) in binds {
+            // A bound `nth` read is safe where it is bound; its uses decide.
+            let read = nth_read_loc(e);
+            if let Some(loc) = read {
+                self.nth_bound.push((*slot, loc));
+            }
+            self.eq_operand = read.is_some();
             self.scan_expr(e);
         }
     }
@@ -242,8 +258,16 @@ impl AstScan {
     fn scan_cond(&mut self, c: &Cond) {
         match c {
             Cond::Leaf(Cmp::Truthy(e) | Cmp::T1(_, e)) => self.scan_expr(e),
-            Cond::Leaf(Cmp::T2(_, a, b) | Cmp::Eq(a, b)) => {
+            Cond::Leaf(Cmp::T2(_, a, b)) => {
                 self.scan_expr(a);
+                self.scan_expr(b);
+            }
+            Cond::Leaf(Cmp::Eq(a, b)) => {
+                // An equality test compares its operands' kinds and payloads,
+                // so a `char` operand never meets a kind check here.
+                self.eq_operand = true;
+                self.scan_expr(a);
+                self.eq_operand = true;
                 self.scan_expr(b);
             }
             Cond::Not(inner) => self.scan_cond(inner),
@@ -255,21 +279,26 @@ impl AstScan {
     }
 
     fn scan_expr(&mut self, e: &IExpr) {
+        let eq = std::mem::take(&mut self.eq_operand);
         match e {
-            IExpr::Slot(_) => {}
+            IExpr::Slot(slot) => {
+                if !eq {
+                    self.unsafe_slots.push(*slot);
+                }
+            }
             IExpr::Kst(sv) => {
                 self.has_fp |= sv.k == K::Double;
                 self.has_nonint |= matches!(sv.k, K::Char | K::Bool);
             }
             IExpr::Loc(loc) => self.record_load(*loc),
             IExpr::Global(var) => self.record_global(var),
-            IExpr::Calc(c) => self.scan_calc(c),
-            IExpr::Ctl(c) => self.scan_ctl(c),
+            IExpr::Calc(c) => self.scan_calc(c, eq),
+            IExpr::Ctl(c) => self.scan_ctl(c, eq),
             IExpr::Deopt => self.has_deopt = true,
         }
     }
 
-    fn scan_calc(&mut self, c: &Calc) {
+    fn scan_calc(&mut self, c: &Calc, eq: bool) {
         match c {
             Calc::Op1(_, a) => self.scan_expr(a),
             Calc::Op2(op, a, b) => {
@@ -285,7 +314,12 @@ impl AstScan {
             Calc::Index(loc, a, read) => {
                 self.record_coll(*loc, false, false);
                 match read {
-                    IndexRead::Nth => Self::push_unique(&mut self.read_nth, *loc),
+                    IndexRead::Nth => {
+                        Self::push_unique(&mut self.read_nth, *loc);
+                        if !eq {
+                            self.unsafe_nth.push(*loc);
+                        }
+                    }
                     IndexRead::Aget => Self::push_unique(&mut self.read_aget, *loc),
                 }
                 self.scan_expr(a);
@@ -318,21 +352,26 @@ impl AstScan {
         }
     }
 
-    fn scan_ctl(&mut self, c: &Ctl) {
+    fn scan_ctl(&mut self, c: &Ctl, eq: bool) {
         match c {
             Ctl::If(cond, a, b) => {
                 self.scan_cond(cond);
+                // Each arm's value flows where the whole form's value does.
+                self.eq_operand = eq;
                 self.scan_expr(a);
+                self.eq_operand = eq;
                 self.scan_expr(b);
             }
             Ctl::Let(binds, b) => {
                 self.scan_binds(binds);
+                self.eq_operand = eq;
                 self.scan_expr(b);
             }
             Ctl::Seq(stmts, b) => {
                 for s in stmts.iter() {
                     self.scan_stmt(s);
                 }
+                self.eq_operand = eq;
                 self.scan_expr(b);
             }
             Ctl::Loop(inner) => self.scan_inner(inner),
@@ -415,6 +454,17 @@ fn scalar_nth2_pair_expr<'a>(
     (loc1 == loc2 && same_scalar_expr(row1, row2)).then_some((loc1, row1, column1, column2))
 }
 
+/// The coll of an `nth` read, when `e` is one.
+fn nth_read_loc(e: &IExpr) -> Option<Loc> {
+    match e {
+        IExpr::Calc(calc) => match calc.as_ref() {
+            Calc::Index(loc, _, IndexRead::Nth) => Some(*loc),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether a loop whose iterations may restart after an effect cannot log and
 /// undo that effect (see `Lowerer::can_lower_scalar`). Only effects a session
 /// can log and undo qualify: no `pop!`, no owned vectors, no double-valued
@@ -437,10 +487,13 @@ fn needs_undo(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
 /// Whether a loop with effects can run without an undo log, because no
 /// iteration restarts after one of its effects. Its only deoptimizing reads
 /// are `nth` reads of mutated transients, which `init_scalar_session` checks
-/// are packed-int before the first iteration. Every boxed fallback here
-/// throws, or succeeds without restarting, so nothing replays an effect.
-/// Division, destructuring, casts, `pop!`, `conj!` and non-int constants are
-/// excluded, since a miss in any of them is not an exception.
+/// are packed-int before the first iteration, and `nth` reads of invariant
+/// colls whose values only feed equality tests (see
+/// `immutable_nth_eq_only`, and `require_nth_inputs` for the entry check).
+/// Every boxed fallback here throws, or succeeds without restarting, so
+/// nothing replays an effect. Division, destructuring, casts, `pop!`,
+/// `conj!` and non-int constants are excluded, since a miss in any of them is
+/// not an exception.
 fn replay_free_ok(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
     !allow_fp
         && !scan.has_fp_calc
@@ -453,7 +506,21 @@ fn replay_free_ok(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
         && scan.mutated_grow.is_empty()
         && scan.read_aget.is_empty()
         && ast.owned.iter().all(|owned| !*owned)
-        && scan.read_nth.iter().all(|loc| scan.mutated.contains(loc))
+        && (scan.read_nth.iter().all(|loc| scan.mutated.contains(loc))
+            || immutable_nth_eq_only(scan))
+}
+
+/// Whether every `nth` read of an invariant coll yields a value used only as
+/// an equality operand, directly or through a `let` slot that is itself used
+/// only that way. Such a value is a `char` or an int: `scalar_eq` never
+/// deoptimizes on it, and no other use can see it, so no kind check can.
+fn immutable_nth_eq_only(scan: &AstScan) -> bool {
+    let invariant = |loc: &Loc| !scan.mutated.contains(loc);
+    scan.unsafe_nth.iter().all(|loc| !invariant(loc))
+        && scan
+            .nth_bound
+            .iter()
+            .all(|(slot, loc)| !invariant(loc) || !scan.unsafe_slots.contains(slot))
 }
 
 fn same_scalar_expr(a: &IExpr, b: &IExpr) -> bool {
@@ -1091,6 +1158,7 @@ impl<'ctx> Lowerer<'ctx> {
         };
         if replay_free {
             self.require_nth_colls_locked(f, &session, scan, boxed_hdr);
+            self.require_nth_inputs(f, &session, scan, boxed_hdr);
         }
         self.builder.build_unconditional_branch(sc_hdr).expect("br");
         if let Some((owned_fail, entered)) = owned_fail {
@@ -1180,6 +1248,58 @@ impl<'ctx> Lowerer<'ctx> {
             let next = self.ctx.append_basic_block(f.func, "sc_nth_entry_ok");
             self.builder
                 .build_conditional_branch(locked, next, miss_bb)
+                .expect("br");
+            self.builder.position_at_end(next);
+        }
+        if let Some(miss_bb) = miss {
+            // The builder stays on the last check's success block, which the
+            // caller continues from.
+            let ok_bb = self.builder.get_insert_block().expect("success block");
+            self.builder.position_at_end(miss_bb);
+            self.unlock_all_tvecs(f, s);
+            self.builder
+                .build_unconditional_branch(boxed_hdr)
+                .expect("br");
+            self.builder.position_at_end(ok_bb);
+        }
+    }
+
+    /// Branches to `boxed_hdr` unless each invariant coll that an `nth` reads
+    /// is a non-empty ASCII string or a non-empty packed-int vector (replay-free
+    /// loops only; see `immutable_nth_eq_only`). Such a read never
+    /// deoptimizes: a string yields a `char` and a packed vector an int, while
+    /// any other read is a boxed call. `str_len` and `ivec_len` are non-zero
+    /// for exactly those two kinds.
+    fn require_nth_inputs(
+        &self,
+        f: &FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        scan: &AstScan,
+        boxed_hdr: BasicBlock<'ctx>,
+    ) {
+        let mut miss = None;
+        for (c, &loc) in s.colls.iter().zip(&s.coll_locs) {
+            if c.mutated || !scan.read_nth.contains(&loc) {
+                continue;
+            }
+            let miss_bb = *miss
+                .get_or_insert_with(|| self.ctx.append_basic_block(f.func, "sc_nth_input_miss"));
+            let zero = self.i64t.const_zero();
+            let is_str = self
+                .builder
+                .build_int_compare(IntPredicate::NE, self.load_i64(c.str_len), zero, "is_str")
+                .expect("cmp");
+            let is_ivec = self
+                .builder
+                .build_int_compare(IntPredicate::NE, self.load_i64(c.ivec_len), zero, "is_ivec")
+                .expect("cmp");
+            let ok = self
+                .builder
+                .build_or(is_str, is_ivec, "nth_input_ok")
+                .expect("or");
+            let next = self.ctx.append_basic_block(f.func, "sc_nth_input_ok");
+            self.builder
+                .build_conditional_branch(ok, next, miss_bb)
                 .expect("br");
             self.builder.position_at_end(next);
         }

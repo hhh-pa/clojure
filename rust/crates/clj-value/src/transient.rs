@@ -1453,6 +1453,16 @@ mod tests {
     }
 
     #[test]
+    fn vector_int_at_is_none_once_persistent() {
+        let mut tv = TransientVector::new();
+        assert!(tv.conj_int_opt(7));
+        assert_eq!(tv.int_at(0), Some(7));
+        assert_eq!(tv.int_at(1), None);
+        let _frozen = tv.persistent().unwrap();
+        assert_eq!(tv.int_at(0), None);
+    }
+
+    #[test]
     fn map_assoc_grows_for_keyword_keys() {
         let mut t = TransientMap::new();
         for i in 0..8 {

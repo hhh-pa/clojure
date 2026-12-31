@@ -2505,3 +2505,161 @@ fn native_loop_append_then_reread_keeps_the_packed_buffer() {
         ("0 3000\n", "", 0)
     );
 }
+
+#[test]
+fn native_loop_string_chars_compare_after_assoc() {
+    // `nth` reads of an invariant string feed only `=`, so a restart after
+    // the `assoc!` could not change their value.
+    let src = r#"(defn probe [t s]
+                   (loop [i 0 hits 0]
+                     (if (< i (count s))
+                       (do (assoc! t i (if (= (nth s i) (nth s 1)) 1 0))
+                           (recur (inc i) (+ hits (nth t i))))
+                       hits)))
+                 (let [t (transient [0 0 0])]
+                   (println (probe t "abc") (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("string-char-eq", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("1 [0 1 0]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_string_miss_after_assoc_throws_once() {
+    // The out-of-range `nth` of an invariant string, after an `assoc!`, is a
+    // boxed call that throws. The writes before it stand once.
+    let src = r#"(defn probe [t s]
+                   (loop [i 0]
+                     (if (< i 4)
+                       (do (assoc! t i i)
+                           (if (= (nth s i) (nth s 0)) (recur (inc i)) (recur (inc i))))
+                       i)))
+                 (let [t (transient [0 0 0 0 0])]
+                   (println (try (probe t "abc") (catch Exception _ :oob))
+                            (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("string-miss-throws", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":oob [0 1 2 3 0]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_invariant_non_scalar_coll_matches_boxed() {
+    // Keywords are not scalars, so the entry check sends the loop to the
+    // boxed body before its first effect.
+    let src = r#"(defn probe [t v]
+                   (loop [i 0 same 0]
+                     (if (< i 2)
+                       (do (assoc! t i 1)
+                           (recur (inc i) (if (= (nth v i) (nth v 0)) (inc same) same)))
+                       same)))
+                 (let [t (transient [0 0])]
+                   (println (probe t [:a :b]) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("non-scalar-coll", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("1 [1 1]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_non_ascii_string_matches_boxed() {
+    // A non-ASCII string has no byte fast path, so the entry check sends the
+    // loop to the boxed body.
+    let src = r#"(defn probe [t s]
+                   (loop [i 0 hits 0]
+                     (if (< i (count s))
+                       (do (assoc! t i (if (= (nth s i) (nth s 0)) 1 0))
+                           (recur (inc i) (+ hits (nth t i))))
+                       hits)))
+                 (let [t (transient [0 0 0 0 0])]
+                   (println (probe t "héllo") (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("non-ascii-string", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("1 [1 0 0 0 0]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_char_loop_variable_matches_boxed() {
+    // A `char` carried by `recur` is not an equality operand, so the loop
+    // must keep its effects restartable.
+    let src = r#"(defn probe [t s]
+                   (loop [i 0 last 0]
+                     (if (< i 3)
+                       (do (assoc! t i i)
+                           (recur (inc i) (nth s i)))
+                       last)))
+                 (let [t (transient [0 0 0])]
+                   (println (probe t "abc") (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("char-loop-variable", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("c [0 1 2]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_let_bound_string_char_in_eq_matches_boxed() {
+    // An edit-distance row: a `let`-bound `char` is used only by `=`.
+    let src = r#"(defn probe [t s u]
+                   (loop [i 0 acc 0]
+                     (if (< i (count u))
+                       (let [bi (nth u i)]
+                         (assoc! t i (if (= (nth s i) bi) 1 0))
+                         (recur (inc i) (+ acc (nth t i))))
+                       acc)))
+                 (let [t (transient [0 0 0 0])]
+                   (println (probe t "abcd" "axcz") (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("let-bound-char-eq", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("2 [1 0 1 0]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_conj_and_assoc_undo_restart_matches_boxed() {
+    // `conj!` and `assoc!` on one transient make it grow, so its `assoc!` is
+    // undo-logged without the raw lock. The division after the effects
+    // restarts the last iteration, and the boxed restart must see the
+    // rolled-back transient, not a second copy of its effects.
+    let src = r#"(defn probe [t]
+                   (loop [i 0 acc 0]
+                     (if (< i 3)
+                       (do (conj! t i)
+                           (assoc! t 0 (+ i 10))
+                           (recur (inc i) (+ acc (quot 12 (- 2 i)))))
+                       acc)))
+                 (let [t (transient [0])]
+                   (println (try (probe t) (catch Exception _ :div0)) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("conj-assoc-undo", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (":div0 [12 0 1 2]\n", "", 0)
+    );
+}
+
+#[test]
+fn native_loop_replay_free_global_limit_matches_boxed() {
+    // The loop reads a `def`'d int. Its `nth` of the mutated transient follows
+    // an `assoc!`, so no iteration restarts after an effect and the loop runs
+    // replay-free, with the global's entry check before the first iteration.
+    let src = r#"(def limit 3)
+                 (defn probe [t]
+                   (loop [i 0 acc 0]
+                     (if (< i limit)
+                       (do (assoc! t i (* i 2))
+                           (recur (inc i) (+ acc (nth t i))))
+                       acc)))
+                 (let [t (transient [0 0 0])]
+                   (println (probe t) (persistent! t)))"#;
+    let (stdout, stderr, code, _) = build_mode_and_run("replay-free-global", src, &[]);
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        ("6 [0 2 4]\n", "", 0)
+    );
+}
