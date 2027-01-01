@@ -2355,8 +2355,9 @@ const OWNED_DEOPT_STORE: &str = r#"
 /// is the loop's value. The caller then `conj!`s `t` and the loop's value, which
 /// is the same transient. This is a labelled guard only: it does not
 /// discriminate, and it counts for nothing toward the flag clear. The tail
-/// `fresh` is a last use, so `move_v` (native.rs:1212) empties the slot before
-/// exit, and nothing persists on base or under any mutant.
+/// `fresh` is a last use, so `move_v` (native.rs:1212-1220) moves it out
+/// before exit. The slot is empty at exit, so no persist runs whether or
+/// not the flag is cleared.
 const OWNED_DEOPT_RETURN: &str = r#"
 (defn go []
   (let [t (transient [1 2 3])
