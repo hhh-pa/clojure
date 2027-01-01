@@ -2353,9 +2353,10 @@ const OWNED_DEOPT_STORE: &str = r#"
 
 /// [`OWNED_DEOPT_STORE`], but the loop returns `fresh`, so the boxed body's `t`
 /// is the loop's value. The caller then `conj!`s `t` and the loop's value, which
-/// is the same transient. The returned value aliases the slot, so this shape
-/// prints the same with or without the flag clear: it guards the return value,
-/// not the clear.
+/// is the same transient. This is a labelled guard only: it does not
+/// discriminate, and it counts for nothing toward the flag clear. The tail
+/// `fresh` is a last use, so `move_v` (native.rs:1212) empties the slot before
+/// exit, and nothing persists on base or under any mutant.
 const OWNED_DEOPT_RETURN: &str = r#"
 (defn go []
   (let [t (transient [1 2 3])
@@ -2376,6 +2377,18 @@ fn native_owned_restart_hands_caller_transient_to_boxed_loop() {
     assert_owned_route("owned-restart-store", OWNED_RESTART_STORE, "(go)");
 }
 
+/// Deopt route: the first live iteration deoptimizes, so the deopt persists
+/// `fresh`, and the boxed body's store of `t` must not be persisted at exit.
+/// This test fails when the deopt-site clear is removed. The return guard
+/// does not.
+///
+/// Lowering depends on a dead owned mark. The owned mark on `fresh` comes only
+/// from the dead branch's `(conj fresh i)`. Its one-key `assoc-in` makes that
+/// recur a deopt that drops the effect, but the owned mark survives the drop
+/// (clj-eval `vm_scalar.rs`). A static deopt and an owned slot coexist in a
+/// lowered loop only through such a dropped effect, so the dependency is
+/// structural. A quirk-free shape would need a runtime guard, which has not
+/// been built. `sc_owned_enter` makes the test fail if the mark goes.
 #[test]
 fn native_owned_deopt_hands_caller_transient_to_boxed_loop() {
     assert_owned_route("owned-deopt-store", OWNED_DEOPT_STORE, "(go)");
