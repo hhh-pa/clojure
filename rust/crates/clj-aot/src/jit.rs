@@ -337,6 +337,94 @@ mod tests {
     }
 
     #[test]
+    fn native_jit_reads_adjacent_get_in_bindings_without_bitcode() {
+        let _guard = native_jit_test_lock();
+        let code = super::run_native_str(
+            "(let [m [[4.0 5.0]] a (get-in m [0 0]) b (get-in m [0 1])
+                   c (get-in {:a {:b 6}} [:a :b]) d (get-in {} [:a :b])
+                   t (transient [1]) _ (persistent! t)
+                   e (try (get-in t [0 0]) (catch Throwable _ :outer))
+                   f (try (get-in [t] [0 0]) (catch Throwable _ :inner))
+                   g (get-in m [0 2])
+                   h (try (nth (nth m 0) 2) (catch Throwable _ :bounds))]
+               (if (= [a b c d e f g h] [4.0 5.0 6 nil :outer :inner nil :bounds])
+                 (print \"ok\") (quot 1 0)))",
+            "get-in-pair.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn native_jit_counts_only_invariant_character_tests() {
+        let _guard = native_jit_test_lock();
+        let code = super::run_native_str(
+            r#"
+            (defn count-is [s c] (count (filter #(= c %) s)))
+            (defn by-code [s code] (filterv #(= % (char code)) s))
+            (defn shifted [s k] (count (filter #(= % (char (+ (int \A) k))) s)))
+            (let [calls (atom 0)
+                  hits (count (filter #(= % (do (swap! calls inc) \A)) "ABA"))]
+              (if (and (= 2 hits) (= 3 @calls)
+                       (= 2 (count-is "ABA" \A)) (= 2 (count-is "éβé" \é))
+                       (= 2 (count-is [7 8 7] 7)) (= 0 (count-is "" nil))
+                       (= [\A \A] (by-code "ABA" 65)) (= [] (by-code [] -1))
+                       (= 0 (shifted "" 9223372036854775807))
+                       (= 1 (shifted "ABA" 1))
+                       (= [2 1 0] (mapv (fn [k] (count (filter #(= % (char (+ k 65))) "ABA"))) (range 3)))
+                       (= 2 (count (filter #(= % (char (+ 65 0))) "ABA")))
+                       (= 1 (count (filter #(= % (char (+ (int %) 0))) "a")))
+                       (= 3 (count (filter #(= % (char (int %))) "ABC")))
+                       (= [\B] (vec (remove #(= % \A) "ABA")))
+                       (= [\B \A] (let [c \A] (vec (drop-while #(= % c) "ABA"))))
+                       (try (by-code "x" -1) false (catch Exception _ true)))
+                (print "ok") (quot 1 0)))"#,
+            "invariant-char.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn native_jit_folded_rows_survive_reads_and_persistent_updates() {
+        let _guard = native_jit_test_lock();
+        let code = super::run_native_str(
+            "(def rows (mapv (fn [n] (if (< n 2) [] (conj [] (quot n 2)))) (range 64)))
+             (def sizes (mapv count rows))
+             (let [a (nth rows 2) b (nth rows 3) edited (assoc-in rows [2 0] 17)]
+               (if (and (identical? (nth rows 0) (nth rows 1))
+                        (identical? a (nth rows 2)) (not (identical? a b))
+                        (= a b [1]) (= [17] (nth edited 2)) (= 1 (nth sizes 63)))
+                 (print \"ok\") (quot 1 0)))",
+            "folded-rows.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn native_jit_paired_assoc_in_runs_its_refused_and_boxed_paths() {
+        let _guard = native_jit_test_lock();
+        // A row another value still holds refuses the owned update, so the
+        // ordered calls run. A map receiver and an integer matrix take the
+        // other two paths. Each check throws through `quot` on a mismatch.
+        let code = super::run_native_str(
+            "(defn int-pair [m row c1 c2] (assoc-in (assoc-in m [row c1] 5) [row c2] 6)) \
+             (let [r [1.0 2.0 3.0] m [r [4.0 5.0 6.0]] res (int-pair m 0 0 2)] \
+               (if (= res [[5 2.0 6] [4.0 5.0 6.0]]) (if (= r [1.0 2.0 3.0]) (print \"ok\") (quot 1 0)) (quot 1 0)) \
+               (if (= (int-pair {} 0 0 2) {0 {0 5, 2 6}}) (print \"ok\") (quot 1 0)) \
+               (if (= (int-pair [[1 2 3]] 0 0 2) [[5 2 6]]) (print \"ok\") (quot 1 0)))",
+            "f.clj",
+            &[],
+        )
+        .expect("native jit runs");
+        assert_eq!(code, 0);
+    }
+
+    #[test]
     fn native_jit_exercises_lite_re_and_string_caps_271() {
         let _guard = native_jit_test_lock();
         let code = super::run_native_str(

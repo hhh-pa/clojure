@@ -10,7 +10,7 @@
 //! `Unbound` sentinel, `deref` never throws, and `hasRoot` is false
 //! for ANY `Unbound` root (so `(def x x)` stays unbound, probe25).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -20,6 +20,7 @@ use clj_value::{
 
 use crate::core_lazy::{LazyGroup, LazyIndex};
 use crate::ext::NsHandle;
+use crate::ns::NativeFnPtr;
 
 /// Lazy index segments: boot's `core.clj` plus the lazily loaded
 /// libraries (a full table loads further libraries eagerly).
@@ -71,6 +72,63 @@ impl VarState {
             dynamic: false,
         }
     }
+
+    /// The JVM's fresh `:ns`/`:name` stamp, also used on first access to
+    /// a native. A later metadata reset to `nil` must stay `nil`.
+    fn stamped(handle: &Arc<NsHandle>, sym: &Symbol) -> Self {
+        static KEYS: std::sync::LazyLock<[Value; 2]> = std::sync::LazyLock::new(|| {
+            [
+                Value::Keyword(clj_value::static_keyword!("ns")),
+                Value::Keyword(clj_value::static_keyword!("name")),
+            ]
+        });
+        let meta = Map::from_distinct_keywords(
+            &*KEYS,
+            vec![
+                Value::Extension(handle.clone()),
+                Value::Symbol(Symbol::from_shared(None, Arc::clone(sym.name_arc()))),
+            ],
+        );
+        Self {
+            meta: Some(meta),
+            ..Self::fresh()
+        }
+    }
+}
+
+/// Full boot interns the core natives in one contiguous run of var ids.
+/// Reserve their function identities in the same order, but only allocate
+/// the callable and metadata for natives a program touches.
+#[derive(Debug)]
+struct CoreNative {
+    sym: Symbol,
+    f: NativeFnPtr,
+    initial: OnceLock<VarState>,
+}
+
+/// Namespace snapshots share the initial states. Writes go to the
+/// snapshot's own `vars` table, which takes precedence over these rows.
+#[derive(Debug)]
+struct CoreNatives {
+    first: u64,
+    first_fn: u64,
+    rows: Box<[CoreNative]>,
+    // Only full boot supplies this hook. Calling `owned_entry` directly
+    // from a registry read would pull all its native tables into Lite AOT.
+    make_root: fn(u64, &str, NativeFnPtr) -> Value,
+}
+
+impl CoreNatives {
+    fn state(&self, id: u64, handle: &Arc<NsHandle>) -> Option<&VarState> {
+        let offset = id.checked_sub(self.first)?;
+        let row = self.rows.get(usize::try_from(offset).ok()?)?;
+        Some(row.initial.get_or_init(|| {
+            let mut state = VarState::stamped(handle, &row.sym);
+            let fn_id = self.first_fn + offset;
+            state.root = Some((self.make_root)(fn_id, row.sym.name(), row.f));
+            state
+        }))
+    }
 }
 
 /// One namespace: vars by id, qualified symbols to ids, aliases,
@@ -85,14 +143,12 @@ pub struct Namespace {
     name: String,
     id: u64,
     vars: FxHashMap<u64, VarState>,
+    natives: Option<Arc<CoreNatives>>,
     ids: FxHashMap<Symbol, u64>,
     aliases: FxHashMap<String, (String, u64)>,
     refers: Arc<ReferTable>,
-    /// Shared copy-on-write, initialized lazily: every namespace starts
-    /// from the same default imports (see `classemu::default_import_map`),
-    /// deferred until imports are inspected or mutated so minimal AOT
-    /// startup skips instantiating default class descriptors.
-    imports: OnceLock<Arc<FxHashMap<String, Arc<ClassVal>>>>,
+    /// Explicit imports over the JVM defaults, shared copy-on-write.
+    imports: Arc<Imports>,
     /// This namespace's publics as a refer table, built on demand and
     /// dropped by every intern, unmap, and var state write (privacy
     /// is var meta).
@@ -116,19 +172,96 @@ pub struct ReaderMaps {
     pub class_map: Arc<HashMap<String, String>>,
 }
 
+/// A namespace's imports (S16 `import`, #74 default imports): the JVM
+/// defaults (`RT.DEFAULT_IMPORTS`, flat like upstream: an explicit
+/// import conflicts with a same-named default exactly as with another
+/// explicit one) less the ones unmapped here, plus explicit imports.
+/// The defaults stay in the static table and build each class on first
+/// use (#271), so neither creating a namespace nor importing into it
+/// copies or instantiates them.
+#[derive(Clone, Debug, Default)]
+struct Imports {
+    /// Explicit imports by simple name; an entry shadows a default of
+    /// the same name.
+    added: FxHashMap<String, Arc<ClassVal>>,
+    /// Bit `i`: default import `i` (`classemu::default_import_at`) is
+    /// unmapped here.
+    dropped: u128,
+}
+
+impl Imports {
+    /// Whether the table is still exactly the defaults.
+    fn is_pristine(&self) -> bool {
+        self.added.is_empty() && self.dropped == 0
+    }
+
+    /// The visible default import in `slot`, if not unmapped here.
+    fn default_at(&self, slot: usize) -> Option<(&'static str, &'static Arc<ClassVal>)> {
+        (self.dropped & (1 << slot) == 0).then(|| crate::classemu::default_import_at(slot))
+    }
+
+    /// The import mapped to `simple`, if any.
+    fn get(&self, simple: &str) -> Option<&Arc<ClassVal>> {
+        if let Some(class) = self.added.get(simple) {
+            return Some(class);
+        }
+        let slot = crate::classemu::default_import_slot(simple)?;
+        self.default_at(slot).map(|(_, class)| class)
+    }
+
+    /// Every mapping: explicit imports, then the visible defaults they
+    /// do not shadow.
+    fn iter(&self) -> impl Iterator<Item = (&str, &Arc<ClassVal>)> + '_ {
+        let added = self
+            .added
+            .iter()
+            .map(|(simple, class)| (simple.as_str(), class));
+        let defaults = (0..crate::classemu::DEFAULT_IMPORT_COUNT)
+            .filter_map(|slot| self.default_at(slot))
+            .filter(|(simple, _)| !self.added.contains_key(*simple))
+            .map(|(simple, class)| -> (&str, &Arc<ClassVal>) { (simple, class) });
+        added.chain(defaults)
+    }
+}
+
+/// The imports of a namespace that has not changed them: one shared
+/// table, so creating a namespace allocates none.
+fn pristine_imports() -> Arc<Imports> {
+    static PRISTINE: std::sync::LazyLock<Arc<Imports>> = std::sync::LazyLock::new(Arc::default);
+    Arc::clone(&PRISTINE)
+}
+
 /// The reader's class map over the default imports (shared by every
-/// namespace still holding them).
+/// namespace still holding them; built from the names alone).
 fn default_class_map() -> Arc<HashMap<String, String>> {
     static MAP: std::sync::LazyLock<Arc<HashMap<String, String>>> =
-        std::sync::LazyLock::new(|| Arc::new(class_map_of(&crate::classemu::default_import_map())));
+        std::sync::LazyLock::new(|| {
+            let names = crate::classemu::default_import_names();
+            Arc::new(
+                names
+                    .map(|(simple, fqn)| (simple.to_owned(), fqn.to_owned()))
+                    .collect(),
+            )
+        });
     Arc::clone(&MAP)
 }
 
-fn class_map_of(imports: &FxHashMap<String, Arc<ClassVal>>) -> HashMap<String, String> {
-    imports
+/// The reader's class map: the explicit imports, then the visible
+/// defaults they do not shadow (the mappings of [`Imports::iter`]). A
+/// default maps to its own binary name, which
+/// `classemu::default_import_names` gives without building its class.
+fn class_map_of(imports: &Imports) -> HashMap<String, String> {
+    let explicit = imports
+        .added
         .iter()
-        .map(|(simple, class)| (simple.clone(), class.name().to_owned()))
-        .collect()
+        .map(|(simple, class)| (simple.to_owned(), class.name().to_owned()));
+    let defaults = crate::classemu::default_import_names()
+        .enumerate()
+        .filter(|&(slot, _)| imports.dropped & (1 << slot) == 0)
+        .map(|(_, pair)| pair)
+        .filter(|(simple, _)| !imports.added.contains_key(*simple))
+        .map(|(simple, fqn)| (simple.to_owned(), fqn.to_owned()));
+    explicit.chain(defaults).collect()
 }
 
 impl Namespace {
@@ -143,10 +276,11 @@ impl Namespace {
             name: name.to_owned(),
             id,
             vars: FxHashMap::default(),
+            natives: None,
             ids: FxHashMap::default(),
             aliases: FxHashMap::default(),
             refers: Arc::default(),
-            imports: OnceLock::new(),
+            imports: pristine_imports(),
             publics_table: None,
             meta: None,
             handle: Arc::new(NsHandle {
@@ -157,31 +291,19 @@ impl Namespace {
         }
     }
 
-    fn imports_map(&self) -> &Arc<FxHashMap<String, Arc<ClassVal>>> {
-        self.imports
-            .get_or_init(crate::classemu::default_import_map)
-    }
-
-    fn imports_mut(&mut self) -> &mut Arc<FxHashMap<String, Arc<ClassVal>>> {
-        let _ = self.imports_map();
-        self.imports.get_mut().expect("imports initialized")
-    }
-
     /// [`ReaderMaps`] for this namespace (cached until a mapping
     /// changes).
     pub fn reader_maps(&mut self) -> ReaderMaps {
         if let Some(m) = &self.reader_maps {
             return m.clone();
         }
-        let defaults = crate::classemu::default_import_map();
-        let imports = self.imports_map();
         let maps = ReaderMaps {
             aliases: Arc::new(self.alias_map()),
             refers: self.refers.clone(),
-            class_map: if Arc::ptr_eq(imports, &defaults) {
+            class_map: if self.imports.is_pristine() {
                 default_class_map()
             } else {
-                Arc::new(class_map_of(imports))
+                Arc::new(class_map_of(&self.imports))
             },
         };
         self.reader_maps = Some(maps.clone());
@@ -235,27 +357,23 @@ impl Namespace {
         if let Some(id) = self.ids.get(sym) {
             return *id;
         }
+        let id = self.map_new_var(sym, next_id);
+        let state = if stamp {
+            VarState::stamped(&self.handle, sym)
+        } else {
+            VarState::fresh()
+        };
+        self.vars.insert(id, state);
+        id
+    }
+
+    /// Install a fresh mapping. Its state lives in `vars` or, for the
+    /// initial batch of core natives, in `natives` until the first write.
+    fn map_new_var(&mut self, sym: &Symbol, next_id: &mut u64) -> u64 {
         let id = *next_id;
         *next_id += 1;
-        let mut state = VarState::fresh();
-        if stamp {
-            let ns_val: Arc<dyn clj_value::ExtensionValue> = self.handle.clone();
-            static KEYS: std::sync::LazyLock<[Value; 2]> = std::sync::LazyLock::new(|| {
-                [
-                    Value::Keyword(clj_value::static_keyword!("ns")),
-                    Value::Keyword(clj_value::static_keyword!("name")),
-                ]
-            });
-            state.meta = Some(Map::from_distinct_keywords(
-                &*KEYS,
-                vec![
-                    Value::Extension(ns_val),
-                    Value::Symbol(Symbol::from_shared(None, Arc::clone(sym.name_arc()))),
-                ],
-            ));
-        }
-        self.vars.insert(id, state);
-        self.ids.insert(sym.clone(), id);
+        let previous = self.ids.insert(sym.clone(), id);
+        debug_assert!(previous.is_none(), "duplicate intern: {sym}");
         self.publics_table = None;
         let unrefer = self.drop_refer(sym.name());
         if self.drop_import(sym.name()) || unrefer {
@@ -339,10 +457,7 @@ impl Namespace {
         let fresh = self.ids.is_empty()
             && self.refers.is_empty()
             && !publics.shadows_default_import
-            && self
-                .imports
-                .get()
-                .is_none_or(|m| Arc::ptr_eq(m, &crate::classemu::default_import_map()));
+            && self.imports.is_pristine();
         if fresh {
             self.refers = if exclude.is_empty() {
                 Arc::clone(&publics.table)
@@ -384,37 +499,57 @@ impl Namespace {
 
     /// Install an import: simple name → class (S16 `import`).
     pub fn import_class(&mut self, simple: &str, class: Arc<ClassVal>) {
-        Arc::make_mut(self.imports_mut()).insert(simple.to_owned(), class);
+        Arc::make_mut(&mut self.imports)
+            .added
+            .insert(simple.to_owned(), class);
         self.reader_maps = None;
     }
 
     /// Drop the import of a simple name (`true` when there was one),
     /// copying the shared table only then.
     fn drop_import(&mut self, name: &str) -> bool {
-        if let Some(m) = self.imports.get() {
-            if !m.contains_key(name) {
-                return false;
-            }
-        } else if !crate::classemu::is_default_import(name) {
+        let slot = crate::classemu::default_import_slot(name);
+        let default = slot.and_then(|slot| self.imports.default_at(slot));
+        if default.is_none() && !self.imports.added.contains_key(name) {
             return false;
         }
-        Arc::make_mut(self.imports_mut()).remove(name).is_some()
+        let imports = Arc::make_mut(&mut self.imports);
+        imports.added.remove(name);
+        if let Some(slot) = slot {
+            imports.dropped |= 1 << slot;
+        }
+        true
     }
 
     /// The import for a simple name, if any.
     #[must_use]
     pub fn get_import(&self, simple: &str) -> Option<Arc<ClassVal>> {
-        self.imports_map().get(simple).cloned()
+        self.imports.get(simple).cloned()
     }
 
     /// Import mappings: simple name to class.
     pub fn imports(&self) -> impl Iterator<Item = (&str, &Arc<ClassVal>)> + '_ {
-        self.imports_map().iter().map(|(n, c)| (n.as_str(), c))
+        self.imports.iter()
     }
 
     /// Interned mappings: qualified symbol to var id.
     pub fn interns(&self) -> impl Iterator<Item = (&Symbol, u64)> + '_ {
         self.ids.iter().map(|(s, i)| (s, *i))
+    }
+
+    /// `ns-publics` and `refer` must agree without forcing every native.
+    /// An untouched native is public: all privacy changes, including
+    /// boot's private marks, go through `state_mut` into `vars`.
+    pub(crate) fn public_interns(&self) -> impl Iterator<Item = (&Symbol, u64)> + '_ {
+        let private = Value::Keyword(clj_value::static_keyword!("private"));
+        self.interns().filter(move |(_, id)| {
+            !self
+                .vars
+                .get(id)
+                .and_then(|st| st.meta.as_ref())
+                .and_then(|m| m.get(&private))
+                .is_some_and(Value::is_truthy)
+        })
     }
 
     /// Refer mappings: simple name to qualified target and the
@@ -434,14 +569,22 @@ impl Namespace {
     /// The var's state, if interned.
     #[must_use]
     pub fn state(&self, id: u64) -> Option<&VarState> {
-        self.vars.get(&id)
+        self.vars
+            .get(&id)
+            .or_else(|| self.natives.as_ref()?.state(id, &self.handle))
     }
 
     /// The var's state, mutably (any write may change privacy, so the
     /// publics table goes).
     pub fn state_mut(&mut self, id: u64) -> Option<&mut VarState> {
         self.publics_table = None;
-        self.vars.get_mut(&id)
+        match self.vars.entry(id) {
+            Entry::Occupied(entry) => Some(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let initial = self.natives.as_ref()?.state(id, &self.handle)?;
+                Some(entry.insert(initial.clone()))
+            }
+        }
     }
 }
 
@@ -558,32 +701,20 @@ impl NamespaceRegistry {
     }
 
     /// A live namespace's publics as a [`PublicsTable`] (`None` when
-    /// missing), cached in the namespace. An intern's state always
-    /// lives beside its mapping ([`Namespace::intern`] inserts both,
-    /// and states are never dropped), so the namespace sees every
-    /// privacy change.
+    /// missing), cached until a mapping or var state changes.
     pub(crate) fn publics_table(&mut self, ns_name: &str) -> Option<PublicsTable> {
         let ns = self.namespaces.get_mut(ns_name)?;
         if let Some(cached) = &ns.publics_table {
             return Some(cached.clone());
         }
-        let private = Value::Keyword(clj_value::static_keyword!("private"));
         let mut table =
             ReferTable::with_capacity_and_hasher(ns.ids.len(), FxBuildHasher::default());
-        for (sym, &id) in &ns.ids {
-            let private = ns
-                .vars
-                .get(&id)
-                .and_then(|st| st.meta.as_ref())
-                .and_then(|m| m.get(&private))
-                .is_some_and(Value::is_truthy);
-            if !private {
-                table.insert(Arc::clone(sym.name_arc()), (sym.clone(), id));
-            }
+        for (sym, id) in ns.public_interns() {
+            table.insert(Arc::clone(sym.name_arc()), (sym.clone(), id));
         }
-        let defaults = crate::classemu::default_import_map();
         let publics = PublicsTable {
-            shadows_default_import: defaults.keys().any(|k| table.contains_key(k.as_str())),
+            shadows_default_import: crate::classemu::default_import_names()
+                .any(|(simple, _)| table.contains_key(simple)),
             table: Arc::new(table),
         };
         ns.publics_table = Some(publics.clone());
@@ -786,8 +917,7 @@ impl NamespaceRegistry {
         id
     }
 
-    /// [`intern`](Self::intern) and set the root in the same step
-    /// (boot installs every native this way).
+    /// [`intern`](Self::intern) and set the root in the same step.
     pub fn intern_with_root(&mut self, sym: &Symbol, root: Value) -> u64 {
         let q = &self.qualify(sym);
         let Self {
@@ -1468,6 +1598,46 @@ impl SharedRegistry {
         let mut inner = self.lock();
         let _epoch = self.begin_mutation();
         inner.registry.intern_roots(ns_name, roots);
+    }
+
+    /// Full boot's first interns in `clojure.core`. Publish the distinct
+    /// names and their var ids in one epoch; realizing their initial state
+    /// later is a read, not a change to any root.
+    pub(crate) fn intern_core_natives(
+        &self,
+        natives: Vec<&(&str, NativeFnPtr)>,
+        make_root: fn(u64, &str, NativeFnPtr) -> Value,
+    ) {
+        let mut inner = self.lock();
+        let _epoch = self.begin_mutation();
+        let reg = &mut inner.registry;
+        let ns = reg
+            .namespaces
+            .get_mut("clojure.core")
+            .expect("core at boot");
+        let first = reg.next_id;
+        let first_fn = self.ids.fetch_add(natives.len() as u64, Ordering::Relaxed);
+        ns.ids.reserve(natives.len());
+        reg.by_id.reserve(natives.len());
+        let rows = natives
+            .into_iter()
+            .map(|&(name, f)| {
+                let sym = Symbol::from_shared(Some(Arc::clone(&ns.handle.name)), Arc::from(name));
+                let id = ns.map_new_var(&sym, &mut reg.next_id);
+                reg.by_id.insert(id, Arc::clone(&ns.handle.name));
+                CoreNative {
+                    sym,
+                    f,
+                    initial: OnceLock::new(),
+                }
+            })
+            .collect();
+        ns.natives = Some(Arc::new(CoreNatives {
+            first,
+            first_fn,
+            rows,
+            make_root,
+        }));
     }
 
     /// Pre-size a namespace's var tables (see
@@ -2265,6 +2435,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn core_native_is_visible_before_first_use_and_shared_by_snapshots() {
+        let mut eval = crate::ns::boot();
+        let id = eval.registry.lookup(&sym(None, "frequencies")).unwrap();
+        let snapshot = eval.registry.get("clojure.core").unwrap();
+        let publics = eval
+            .eval_source("(contains? (ns-publics 'clojure.core) 'frequencies)")
+            .unwrap();
+        assert_eq!(publics, [Value::Bool(true)]);
+        let natives = snapshot.natives.as_ref().unwrap();
+        let row = &natives.rows[(id - natives.first) as usize];
+        assert!(row.initial.get().is_none());
+
+        let epoch = eval.registry.epoch();
+        let next = eval.next_id();
+        let root = eval.registry.root_cloned(id).unwrap();
+        let native = crate::ext::as_native(&root).unwrap();
+        assert!(native.id < next);
+        assert!(native.owned.is_some());
+        assert_eq!(eval.registry.epoch(), epoch);
+        assert_eq!(eval.next_id(), next + 1);
+
+        // A write shadows the shared state even when it clears the root.
+        eval.registry.with_state_mut(id, |st| st.root = None);
+        assert!(eval.registry.root_cloned(id).is_none());
+        let original = snapshot.state(id).unwrap().root.as_ref().unwrap();
+        assert!(std::ptr::eq(
+            native,
+            crate::ext::as_native(original).unwrap()
+        ));
+    }
+
+    #[test]
     fn interned_roots_replace_existing_roots() {
         let mut reg = NamespaceRegistry::new();
         let sym = Symbol::new(Some("lib"), "f");
@@ -2614,12 +2816,36 @@ mod tests {
         let id = reg.intern_def_target(&sym(Some("brand.new.ns"), "v"));
         assert!(reg.ns_id("brand.new.ns").is_some());
         assert_eq!(reg.lookup(&sym(Some("brand.new.ns"), "v")), Some(id));
-        // Lazy `imports`: lowercase interns skip `default_import_map`; dropping a
-        // default import (`String`) materializes it, then initialized misses stay cheap.
+        // Imports over the static defaults (#271): lowercase names never
+        // reach the default index; dropping a default (`String`) hides it,
+        // and a later import of the name maps it again.
         let mut ns = Namespace::new("lazy.imports", 1);
+        assert!(ns.imports.is_pristine());
+        let pristine = ns.reader_maps().class_map;
+        assert_eq!(pristine.len(), crate::classemu::DEFAULT_IMPORT_COUNT);
+        assert_eq!(pristine["Thread$State"], "java.lang.Thread$State");
         assert!(!ns.drop_import("lower"));
         assert!(ns.drop_import("String"));
+        assert!(!ns.drop_import("String"));
         assert!(!ns.drop_import("Missing"));
+        assert!(ns.get_import("String").is_none());
         assert!(ns.imports().any(|(n, _)| n == "Long"));
+        assert!(!ns.imports().any(|(n, _)| n == "String"));
+        let string = crate::classemu::default_import_at(
+            crate::classemu::default_import_slot("String").unwrap(),
+        )
+        .1
+        .clone();
+        ns.import_class("String", string);
+        assert_eq!(ns.imports().filter(|(n, _)| *n == "String").count(), 1);
+        let changed = ns.reader_maps().class_map;
+        assert_eq!(changed.len(), crate::classemu::DEFAULT_IMPORT_COUNT);
+        assert_eq!(changed["String"], "java.lang.String");
+        assert!(ns.drop_import("String"));
+        assert!(ns.get_import("String").is_none());
+        assert_eq!(
+            ns.imports().count(),
+            crate::classemu::DEFAULT_IMPORT_COUNT - 1
+        );
     }
 }

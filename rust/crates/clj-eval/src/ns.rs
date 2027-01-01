@@ -237,14 +237,6 @@ pub(crate) fn stamped_meta(base: Map, ns_name: &str, ns_id: u64, name: &str) -> 
         .insert(name_key, Value::Symbol(Symbol::new(None, name)))
 }
 
-/// Whether a var id is public (`^:private` meta is truthiness-tested,
-/// `Var.isPublic`).
-pub(crate) fn is_public(reg: &SharedRegistry, id: u64) -> bool {
-    let probe = Value::Keyword(Keyword::new(None, "private"));
-    !reg.meta_cloned(id)
-        .is_some_and(|m| m.get(&probe).is_some_and(Value::is_truthy))
-}
-
 /// Resolve a symbol against an explicit namespace home, returning the
 /// qualified target and the var id. Refers yield their install-pinned
 /// id (the referred object survives re-interns, like the JVM); alias
@@ -489,8 +481,7 @@ fn native_ns_interns(eval: &mut Evaluator, args: &[Value]) -> Result<Value, Nati
 fn native_ns_publics(eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeError> {
     let home = family_home(eval, args, "clojure.core/ns-publics")?;
     let pairs: Vec<(String, Value)> = home
-        .interns()
-        .filter(|(_, i)| is_public(&eval.registry, *i))
+        .public_interns()
         .map(|(s, i)| (s.name().to_owned(), var_value(i, s)))
         .collect();
     Ok(Value::Map(sorted_map(pairs)))
@@ -3059,7 +3050,8 @@ fn boot_in_ns(eval: &mut Evaluator, name: &str) {
 
 const IO_EXTRA_NATIVES: &[(&str, NativeFnPtr)] = &[("read-string", crate::io::native_read_string)];
 
-/// Install the §N natives into `clojure.core`.
+/// Register the §N natives in `clojure.core`. Capture identities and the
+/// static-call guard now so neither depends on the order of first use.
 fn boot_install_natives(eval: &mut Evaluator) {
     let natives = NATIVES
         .iter()
@@ -3095,11 +3087,11 @@ fn boot_install_natives(eval: &mut Evaluator) {
         .chain(crate::classemu::CLASS_EMU_NATIVES.iter())
         .chain(crate::classemu::CLASS_EMU_HIDDEN.iter())
         .chain(crate::reflect::REFLECT_HIDDEN.iter())
-        .collect::<Vec<_>>();
-    eval.registry.reserve_vars("clojure.core", natives.len());
-    for (name, f) in natives {
-        eval.install_native_ptr("clojure.core", name, *f);
-    }
+        .inspect(|&&(name, f)| eval.note_static_fp("clojure.core", name, f))
+        .collect();
+    eval.registry.intern_core_natives(natives, |id, name, f| {
+        crate::eval::make_native_ptr_value(id, "clojure.core", name, f, owned_entry(name))
+    });
 }
 
 /// Builtin-macro vars. The FX4 nine run real expanders; the
@@ -3136,7 +3128,7 @@ fn builtin_macro_root(name: &str) -> Arc<crate::ext::NativeImpl> {
 
 /// Port-internal natives (macro-expansion errors, `case` dispatch
 /// hashing, FX4 host helpers): usable but never referred into
-/// `user` (the refers filter on `is_public`).
+/// `user` (see `Namespace::public_interns`).
 fn boot_mark_private(eval: &mut Evaluator) {
     for name in ["throw-illegal-arg!", "throw-npe!", "hash-code"]
         .into_iter()

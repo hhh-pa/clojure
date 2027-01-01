@@ -26,6 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::expr::{CaseStarNode, DefNode};
 use crate::expr::{DirectCall, Expr, FunExpr, InlineCall, Pattern, pattern_count};
 
 /// Last-use reads and the locals live after closure creation, keyed
@@ -339,7 +340,8 @@ impl Walk {
                 *live = Live::default();
                 self.walk(inner, live);
             }
-            Expr::Def { init, meta, .. } => {
+            Expr::Def(node) => {
+                let DefNode { init, meta, .. } = &**node;
                 if let Some(pairs) = meta {
                     self.pairs(pairs, live);
                 }
@@ -355,12 +357,13 @@ impl Walk {
     /// [`walk_form`] for the complexity budget).
     fn walk_control(&mut self, e: &Expr, live: &mut Live) {
         match e {
-            Expr::CaseStar {
-                expr,
-                default,
-                cases,
-                ..
-            } => {
+            Expr::CaseStar(node) => {
+                let CaseStarNode {
+                    expr,
+                    default,
+                    cases,
+                    ..
+                } = &**node;
                 let mut out = live.clone();
                 self.walk(default, &mut out);
                 for (_, test, then) in cases {

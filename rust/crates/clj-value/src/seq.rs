@@ -1067,16 +1067,45 @@ impl crate::ExtensionValue for QueueValue {
     }
 }
 
+/// Short tokens use one 16-bit word per piece and one absolute offset
+/// per block. The high eleven bits locate the piece within that block;
+/// the low five are its byte length. Windowing never rebases the index.
+struct ShortSpans {
+    bases: Vec<u32>,
+    words: Vec<u16>,
+}
+
+const SPAN_BLOCK: usize = 128;
+
+#[derive(Clone)]
+enum SplitSpans {
+    Pairs(Arc<Vec<(u32, u32)>>),
+    Short(Arc<ShortSpans>),
+}
+
+impl SplitSpans {
+    #[inline]
+    fn at(&self, index: usize) -> (u32, u32) {
+        match self {
+            Self::Pairs(pairs) => pairs[index],
+            Self::Short(spans) => {
+                let word = u32::from(spans.words[index]);
+                (spans.bases[index / SPAN_BLOCK] + (word >> 5), word & 31)
+            }
+        }
+    }
+}
+
 /// The pieces of one string split, held as byte spans into the
 /// shared input instead of one allocation per piece: token-heavy
-/// splits (the tokenize-then-parse shape) then cost one span pair
+/// splits (the tokenize-then-parse shape) then cost one span
 /// per token until a piece is actually read. Behaves as the
 /// persistent vector of its piece strings everywhere; generic
 /// operations go through a once-materialized
 /// [`SubVectorValue`] view.
 pub struct SplitVecValue {
     base: Arc<str>,
-    spans: Arc<Vec<(u32, u32)>>,
+    spans: SplitSpans,
     /// Span window: pieces are `spans[off..off + len]`.
     off: usize,
     len: usize,
@@ -1129,6 +1158,36 @@ impl SplitVecValue {
     #[must_use]
     pub fn new(base: Arc<str>, spans: Arc<Vec<(u32, u32)>>) -> Self {
         let len = spans.len();
+        Self::from_spans(base, SplitSpans::Pairs(spans), len)
+    }
+
+    /// Build a small index directly from split boundaries. Decline a
+    /// long token or sparse block rather than truncating an offset. As
+    /// for `new`, the caller supplies valid byte ranges in `base`.
+    pub fn try_short(
+        base: Arc<str>,
+        pieces: impl Iterator<Item = std::ops::Range<usize>>,
+    ) -> Option<Self> {
+        let mut bases = Vec::new();
+        let mut words = Vec::new();
+        let mut block = 0;
+        for piece in pieces {
+            if words.len() % SPAN_BLOCK == 0 {
+                block = piece.start;
+                bases.push(u32::try_from(block).ok()?);
+            }
+            let offset = piece.start.checked_sub(block)?;
+            if offset > 2047 || piece.len() > 31 {
+                return None;
+            }
+            words.push(((offset << 5) | piece.len()) as u16);
+        }
+        let len = words.len();
+        let spans = SplitSpans::Short(Arc::new(ShortSpans { bases, words }));
+        Some(Self::from_spans(base, spans, len))
+    }
+
+    fn from_spans(base: Arc<str>, spans: SplitSpans, len: usize) -> Self {
         Self {
             base,
             spans,
@@ -1147,7 +1206,7 @@ impl SplitVecValue {
     pub fn window(&self, start: usize, end: usize) -> Self {
         Self {
             base: Arc::clone(&self.base),
-            spans: Arc::clone(&self.spans),
+            spans: self.spans.clone(),
             off: self.off + start,
             len: end - start,
             sub: true,
@@ -1163,7 +1222,7 @@ impl SplitVecValue {
     pub fn drop_last(&self) -> Self {
         Self {
             base: Arc::clone(&self.base),
-            spans: Arc::clone(&self.spans),
+            spans: self.spans.clone(),
             off: self.off,
             len: self.len - 1,
             sub: self.sub,
@@ -1176,12 +1235,11 @@ impl SplitVecValue {
     /// keeping only the non-empty spans (`(filterv seq split-vec)`).
     #[must_use]
     pub fn filter_non_empty(&self) -> Self {
-        let ws = self.window_spans();
-        let start = usize::from(ws.first().is_some_and(|&(_, l)| l == 0));
-        if ws[start..].iter().all(|&(_, l)| l > 0) {
+        let start = usize::from(self.window_spans().next().is_some_and(|(_, l)| l == 0));
+        if self.window_spans().skip(start).all(|(_, l)| l > 0) {
             return Self {
                 base: Arc::clone(&self.base),
-                spans: Arc::clone(&self.spans),
+                spans: self.spans.clone(),
                 off: self.off + start,
                 len: self.len - start,
                 sub: false,
@@ -1189,7 +1247,7 @@ impl SplitVecValue {
                 meta: None,
             };
         }
-        let spans: Vec<(u32, u32)> = ws.iter().copied().filter(|&(_, l)| l > 0).collect();
+        let spans: Vec<(u32, u32)> = self.window_spans().filter(|&(_, l)| l > 0).collect();
         Self::new(Arc::clone(&self.base), Arc::new(spans))
     }
 
@@ -1214,14 +1272,17 @@ impl SplitVecValue {
     }
 
     /// The window's span pairs.
-    fn window_spans(&self) -> &[(u32, u32)] {
-        &self.spans[self.off..self.off + self.len]
+    fn window_spans(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        (self.off..self.off + self.len).map(|i| self.spans.at(i))
     }
 
     /// The piece at `index` as a string slice (`None` past the end).
     #[must_use]
     pub fn piece_str(&self, index: usize) -> Option<&str> {
-        let &(start, len) = self.window_spans().get(index)?;
+        if index >= self.len {
+            return None;
+        }
+        let (start, len) = self.spans.at(self.off + index);
         let start = start as usize;
         Some(&self.base[start..start + len as usize])
     }
@@ -1240,7 +1301,7 @@ impl SplitVecValue {
 
     /// Iterate the piece values, in order.
     pub fn iter(&self) -> impl Iterator<Item = Value> + '_ {
-        self.window_spans().iter().map(|&(start, len)| {
+        self.window_spans().map(|(start, len)| {
             let start = start as usize;
             piece_value(&self.base[start..start + len as usize])
         })
@@ -1281,7 +1342,7 @@ impl Clone for SplitVecValue {
         }
         Self {
             base: Arc::clone(&self.base),
-            spans: Arc::clone(&self.spans),
+            spans: self.spans.clone(),
             off: self.off,
             len: self.len,
             sub: self.sub,
@@ -1321,12 +1382,13 @@ impl crate::ExtensionValue for SplitVecValue {
     fn dyn_eq(&self, other: &dyn crate::ExtensionValue) -> bool {
         if let Some(o) = other.as_any().downcast_ref::<Self>() {
             self.len == o.len
-                && self.window_spans().iter().zip(o.window_spans().iter()).all(
-                    |(&(s1, l1), &(s2, l2))| {
+                && self
+                    .window_spans()
+                    .zip(o.window_spans())
+                    .all(|((s1, l1), (s2, l2))| {
                         self.base[s1 as usize..s1 as usize + l1 as usize]
                             == o.base[s2 as usize..s2 as usize + l2 as usize]
-                    },
-                )
+                    })
         } else if let Some(sv) = other.as_any().downcast_ref::<SubVectorValue>() {
             self.view().items() == sv.items()
         } else {
@@ -2534,6 +2596,26 @@ mod tests {
         assert!(sv_mut.as_any_mut().is_some());
         sv_mut.set_abs_in_place(0, int(9));
         assert_eq!(sv_mut.nth(0), Some(int(9)));
+    }
+
+    #[test]
+    fn short_spans_keep_offsets_across_blocks_and_nested_windows() {
+        let base: Arc<str> = Arc::from("a bc ".repeat(140));
+        let spans = (0..140).flat_map(|i| [5 * i..5 * i + 1, 5 * i + 2..5 * i + 4]);
+        let pairs = spans
+            .clone()
+            .map(|r| (r.start as u32, r.len() as u32))
+            .collect();
+        let short = super::SplitVecValue::try_short(Arc::clone(&base), spans).unwrap();
+        let normal = super::SplitVecValue::new(base, Arc::new(pairs));
+        let window = short.window(123, 261).window(4, 137).drop_last();
+        let expected = normal.window(127, 259);
+        assert!(window.dyn_eq(&expected));
+        assert_eq!(window.iter().collect::<Vec<_>>(), expected.items());
+        assert_eq!(window.piece_str(0), Some("bc"));
+        assert_eq!(window.piece_str(1), Some("a"));
+        assert_eq!(window.piece_str(132), None);
+        assert_eq!(hash_ext(&window), hash_ext(&expected));
     }
 
     #[test]

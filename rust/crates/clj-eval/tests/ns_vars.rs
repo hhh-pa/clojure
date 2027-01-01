@@ -145,6 +145,39 @@ fn boot_shape() {
 }
 
 #[test]
+fn core_native_metadata_and_root_survive_redefinition_and_unmapping() {
+    let mut eval = boot();
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [v #'inc f @v m (meta v)]
+               [(:name m) (ns-name (:ns m)) (identical? m (meta v))
+                (with-redefs [inc dec] (inc 3)) (identical? f @v)])"
+        ),
+        "[inc clojure.core true 2 true]"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(alter-meta! #'inc assoc :private true)
+             (contains? (ns-publics 'clojure.core) 'inc)"
+        ),
+        "false"
+    );
+    assert_eq!(
+        run_last(
+            &mut eval,
+            "(let [old #'clojure.core/inc]
+               (reset-meta! old nil)
+               (ns-unmap 'clojure.core 'inc)
+               (intern 'clojure.core 'inc :new)
+               [(meta old) (old 3) @(find-var 'clojure.core/inc)])"
+        ),
+        "[nil 4 :new]"
+    );
+}
+
+#[test]
 fn create_and_find_ns() {
     let mut eval = boot();
     assert_eq!(

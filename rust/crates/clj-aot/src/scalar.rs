@@ -18,9 +18,9 @@
 //! in-place fallback for capacity growth.
 
 use clj_eval::aot_scalar::{
-    Calc, Cast, Cmp, Cond, Ctl, Effect, ExitVal, FpCalc, IExpr, Inner, IntOp1, IntOp2, IntTest1,
-    IntTest2, K, Leaf, Loc, MATH_BINARY, MATH_UNARY, MathOp1, MathOp2, Node, ScalarAst, Stmt,
-    compile_aot_expr, compile_aot_loop,
+    Calc, Cast, Cmp, Cond, Ctl, Effect, ExitVal, FpCalc, IExpr, IndexRead, Inner, IntOp1, IntOp2,
+    IntTest1, IntTest2, K, Leaf, Loc, MATH_BINARY, MATH_UNARY, MathOp1, MathOp2, Node, ScalarAst,
+    Stmt, Sv, compile_aot_expr, compile_aot_loop,
 };
 use clj_eval::expr::{Expr, Pattern};
 use clj_value::{Value, Var};
@@ -32,6 +32,7 @@ use inkwell::{FloatPredicate, IntPredicate};
 use super::{FnCtx, HofKind, HofLoop, LocalRef, LoopState, Lowerer, RecurTarget, Unsupported};
 
 const _: () = assert!(std::mem::size_of::<Value>() == 32);
+const OWNED_VECTOR_MAX_LEN: u64 = 1024;
 
 /// Cached preheader metadata for one invariant collection.
 ///
@@ -41,6 +42,9 @@ const _: () = assert!(std::mem::size_of::<Value>() == 32);
 struct CollCache<'ctx> {
     slot: PointerValue<'ctx>,
     mutated: bool,
+    /// The transient's rollback argument: its position among the session's
+    /// mutated colls (`cljrt::undo`), for an undo-logged effect.
+    undo_key: u8,
     str_ptr: PointerValue<'ctx>,
     str_len: PointerValue<'ctx>,
     ivec_ptr: PointerValue<'ctx>,
@@ -96,11 +100,34 @@ struct AstScan {
     mutated: Vec<Loc>,
     mutated_grow: Vec<Loc>,
     read_nth: Vec<Loc>,
+    read_aget: Vec<Loc>,
     read_count: Vec<Loc>,
     all_locs: Vec<Loc>,
     has_effects: bool,
     has_deopt: bool,
     has_fp: bool,
+    has_row_assoc: bool,
+    has_pop: bool,
+    /// A destructuring or nested read, whose miss is `nil` (see `replay_free_ok`).
+    has_nth2: bool,
+    /// An integer division (see `IntOp2::is_division`).
+    has_div: bool,
+    /// A `char` or `boolean` constant.
+    has_nonint: bool,
+    /// A boolean used as a value (`Ctl::Test` in value position).
+    has_ctl_value: bool,
+    /// Any floating-point or cast op, which may deoptimize.
+    has_fp_calc: bool,
+    /// `nth` reads of a coll whose value is used outside an equality test
+    /// (see `immutable_nth_eq_only`).
+    unsafe_nth: Vec<Loc>,
+    /// Slots used outside an equality test.
+    unsafe_slots: Vec<usize>,
+    /// Slots bound to an `nth` read, with that read's coll.
+    nth_bound: Vec<(usize, Loc)>,
+    /// Set just before `scan_expr` on an equality operand, or on a value
+    /// bound to an `nth` read, so that the read is not an unsafe use.
+    eq_operand: bool,
 }
 
 impl AstScan {
@@ -169,7 +196,13 @@ impl AstScan {
     }
 
     fn scan_binds(&mut self, binds: &[(usize, IExpr)]) {
-        for (_, e) in binds {
+        for (slot, e) in binds {
+            // A bound `nth` read is safe where it is bound; its uses decide.
+            let read = nth_read_loc(e);
+            if let Some(loc) = read {
+                self.nth_bound.push((*slot, loc));
+            }
+            self.eq_operand = read.is_some();
             self.scan_expr(e);
         }
     }
@@ -198,6 +231,7 @@ impl AstScan {
         self.has_effects = true;
         match eff {
             Effect::Assoc(loc, path, v) => {
+                self.has_row_assoc |= path.flat().is_none();
                 self.record_coll(*loc, true, false);
                 path.exprs().for_each(|k| self.scan_expr(k));
                 self.scan_expr(v);
@@ -206,7 +240,11 @@ impl AstScan {
                 self.record_coll(*loc, true, true);
                 self.scan_expr(v);
             }
-            Effect::Pop(loc) => self.record_coll(*loc, true, true),
+            Effect::Pop(loc) => {
+                // `pop!` has no undo entry, so a loop with one never logs.
+                self.has_pop = true;
+                self.record_coll(*loc, true, true);
+            }
         }
     }
 
@@ -220,8 +258,16 @@ impl AstScan {
     fn scan_cond(&mut self, c: &Cond) {
         match c {
             Cond::Leaf(Cmp::Truthy(e) | Cmp::T1(_, e)) => self.scan_expr(e),
-            Cond::Leaf(Cmp::T2(_, a, b) | Cmp::Eq(a, b)) => {
+            Cond::Leaf(Cmp::T2(_, a, b)) => {
                 self.scan_expr(a);
+                self.scan_expr(b);
+            }
+            Cond::Leaf(Cmp::Eq(a, b)) => {
+                // An equality test compares its operands' kinds and payloads,
+                // so a `char` operand never meets a kind check here.
+                self.eq_operand = true;
+                self.scan_expr(a);
+                self.eq_operand = true;
                 self.scan_expr(b);
             }
             Cond::Not(inner) => self.scan_cond(inner),
@@ -233,21 +279,30 @@ impl AstScan {
     }
 
     fn scan_expr(&mut self, e: &IExpr) {
+        let eq = std::mem::take(&mut self.eq_operand);
         match e {
-            IExpr::Slot(_) => {}
-            IExpr::Kst(sv) => self.has_fp |= sv.k == K::Double,
+            IExpr::Slot(slot) => {
+                if !eq {
+                    self.unsafe_slots.push(*slot);
+                }
+            }
+            IExpr::Kst(sv) => {
+                self.has_fp |= sv.k == K::Double;
+                self.has_nonint |= matches!(sv.k, K::Char | K::Bool);
+            }
             IExpr::Loc(loc) => self.record_load(*loc),
             IExpr::Global(var) => self.record_global(var),
-            IExpr::Calc(c) => self.scan_calc(c),
-            IExpr::Ctl(c) => self.scan_ctl(c),
+            IExpr::Calc(c) => self.scan_calc(c, eq),
+            IExpr::Ctl(c) => self.scan_ctl(c, eq),
             IExpr::Deopt => self.has_deopt = true,
         }
     }
 
-    fn scan_calc(&mut self, c: &Calc) {
+    fn scan_calc(&mut self, c: &Calc, eq: bool) {
         match c {
             Calc::Op1(_, a) => self.scan_expr(a),
-            Calc::Op2(_, a, b) => {
+            Calc::Op2(op, a, b) => {
+                self.has_div |= op.is_division();
                 self.scan_expr(a);
                 self.scan_expr(b);
             }
@@ -256,12 +311,21 @@ impl AstScan {
                 self.record_coll(*loc, false, false);
                 Self::push_unique(&mut self.read_count, *loc);
             }
-            Calc::Index(loc, a, _) => {
+            Calc::Index(loc, a, read) => {
                 self.record_coll(*loc, false, false);
-                Self::push_unique(&mut self.read_nth, *loc);
+                match read {
+                    IndexRead::Nth => {
+                        Self::push_unique(&mut self.read_nth, *loc);
+                        if !eq {
+                            self.unsafe_nth.push(*loc);
+                        }
+                    }
+                    IndexRead::Aget => Self::push_unique(&mut self.read_aget, *loc),
+                }
                 self.scan_expr(a);
             }
             Calc::Nth2(loc, a, b) => {
+                self.has_nth2 = true;
                 self.record_coll(*loc, false, false);
                 self.scan_expr(a);
                 self.scan_expr(b);
@@ -270,6 +334,7 @@ impl AstScan {
     }
 
     fn scan_fp(&mut self, fp: &FpCalc) {
+        self.has_fp_calc = true;
         match fp {
             FpCalc::Div(a, b) | FpCalc::Math2(_, a, b) => {
                 self.has_fp = true;
@@ -287,32 +352,72 @@ impl AstScan {
         }
     }
 
-    fn scan_ctl(&mut self, c: &Ctl) {
+    fn scan_ctl(&mut self, c: &Ctl, eq: bool) {
         match c {
             Ctl::If(cond, a, b) => {
                 self.scan_cond(cond);
+                // Each arm's value flows where the whole form's value does.
+                self.eq_operand = eq;
                 self.scan_expr(a);
+                self.eq_operand = eq;
                 self.scan_expr(b);
             }
             Ctl::Let(binds, b) => {
                 self.scan_binds(binds);
+                self.eq_operand = eq;
                 self.scan_expr(b);
             }
             Ctl::Seq(stmts, b) => {
                 for s in stmts.iter() {
                     self.scan_stmt(s);
                 }
+                self.eq_operand = eq;
                 self.scan_expr(b);
             }
             Ctl::Loop(inner) => self.scan_inner(inner),
-            Ctl::Test(cond) => self.scan_cond(cond),
+            Ctl::Test(cond) => {
+                self.has_ctl_value = true;
+                self.scan_cond(cond);
+            }
         }
+    }
+}
+
+/// Where a fused scalar dot reduce writes its result, and the generic loop it
+/// falls back to.
+struct ShofDotTarget<'ctx> {
+    acc: PointerValue<'ctx>,
+    dest: PointerValue<'ctx>,
+    done: BasicBlock<'ctx>,
+    generic_bb: BasicBlock<'ctx>,
+}
+
+/// The two `(key, value)` reads of a fused pair of scalar column reads.
+type ScalarNth2Pair<'ctx> = (
+    (IntValue<'ctx>, IntValue<'ctx>),
+    (IntValue<'ctx>, IntValue<'ctx>),
+);
+
+/// The three reductions of a dot-product group, each with its base slot, and
+/// their `Double` init bits.
+type Dot3Loops<'e> = (Vec<(HofLoop<'e>, usize)>, [i64; 3]);
+
+/// The value of a `Double` literal init, or `None` for any other init.
+fn double_literal_init(init: Option<&Expr>) -> Option<f64> {
+    match init? {
+        Expr::Literal(Value::Double(value)) => Some(*value),
+        _ => None,
     }
 }
 
 /// Per-loop scalar lowering state.
 struct ScalarSession<'ctx> {
     allow_fp: bool,
+    owned_slots: Vec<PointerValue<'ctx>>,
+    /// One entry flag per owned slot, set when this session converted the slot
+    /// and cleared when an exit hands the slot to the boxed loop (see
+    /// `persist_if_entered`).
+    owned_entered: Vec<PointerValue<'ctx>>,
     k_slots: Vec<PointerValue<'ctx>>,
     v_slots: Vec<PointerValue<'ctx>>,
     load_locs: Vec<Loc>,
@@ -323,10 +428,132 @@ struct ScalarSession<'ctx> {
     colls: Vec<CollCache<'ctx>>,
     scratch_k: PointerValue<'ctx>,
     scratch_v: PointerValue<'ctx>,
+    scratch_k2: PointerValue<'ctx>,
+    scratch_v2: PointerValue<'ctx>,
     deopt_bb: BasicBlock<'ctx>,
+    /// The stack slot of an undo log, for a loop whose iterations may restart
+    /// after an effect (see [`Lowerer::can_lower_scalar`]).
+    undo: Option<PointerValue<'ctx>>,
+    /// Whether the loop has effects. A checked op's overflow then raises its
+    /// exception from a boxed call, since a restart would replay the effects
+    /// (see `sc_checked_fail`).
+    has_effects: bool,
+    /// Whether no iteration restarts after an effect (see `replay_free_ok`).
+    replay_free: bool,
+}
+
+fn scalar_nth2_pair_expr<'a>(
+    a: &'a IExpr,
+    b: &'a IExpr,
+) -> Option<(Loc, &'a IExpr, &'a IExpr, &'a IExpr)> {
+    let nth2 = |e: &'a IExpr| match e {
+        IExpr::Calc(calc) => match calc.as_ref() {
+            Calc::Nth2(loc, row, column) => Some((*loc, row, column)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (loc1, row1, column1) = nth2(a)?;
+    let (loc2, row2, column2) = nth2(b)?;
+    (loc1 == loc2 && same_scalar_expr(row1, row2)).then_some((loc1, row1, column1, column2))
+}
+
+/// The coll of an `nth` read, when `e` is one.
+fn nth_read_loc(e: &IExpr) -> Option<Loc> {
+    match e {
+        IExpr::Calc(calc) => match calc.as_ref() {
+            Calc::Index(loc, _, IndexRead::Nth) => Some(*loc),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a loop whose iterations may restart after an effect cannot log and
+/// undo that effect (see `Lowerer::can_lower_scalar`). Only effects a session
+/// can log and undo qualify: no `pop!`, no owned vectors, no double-valued
+/// effects, and at most three mutated transients (the rollback names three).
+fn undo_unsupported(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
+    needs_undo(scan, ast, allow_fp)
+        && (scan.has_pop
+            || allow_fp
+            || scan.mutated.len() > 3
+            || ast.owned.iter().any(|owned| *owned))
+}
+
+/// Whether an iteration's deoptimizing read after an effect needs that effect
+/// undone before the boxed restart. A loop that never restarts after an effect
+/// (see [`replay_free_ok`]) needs no undo.
+fn needs_undo(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
+    scan.has_effects && ast.index_after_effect && !replay_free_ok(scan, ast, allow_fp)
+}
+
+/// Whether a loop with effects can run without an undo log, because no
+/// iteration restarts after one of its effects. Its only deoptimizing reads
+/// are `nth` reads of mutated transients, which `init_scalar_session` checks
+/// are packed-int before the first iteration, and `nth` reads of invariant
+/// colls whose values only feed equality tests (see
+/// `immutable_nth_eq_only`, and `require_nth_inputs` for the entry check).
+/// Every boxed fallback here throws, or succeeds without restarting, so
+/// nothing replays an effect. Division, destructuring, casts, `pop!`,
+/// `conj!` and non-int constants are excluded, since a miss in any of them is
+/// not an exception.
+fn replay_free_ok(scan: &AstScan, ast: &ScalarAst, allow_fp: bool) -> bool {
+    !allow_fp
+        && !scan.has_fp_calc
+        && !scan.has_nth2
+        && !scan.has_div
+        && !scan.has_nonint
+        && !scan.has_ctl_value
+        && !scan.has_pop
+        && !scan.has_row_assoc
+        && scan.mutated_grow.is_empty()
+        && scan.read_aget.is_empty()
+        && ast.owned.iter().all(|owned| !*owned)
+        && (scan.read_nth.iter().all(|loc| scan.mutated.contains(loc))
+            || immutable_nth_eq_only(scan))
+}
+
+/// Whether every `nth` read of an invariant coll yields a value used only as
+/// an equality operand, directly or through a `let` slot that is itself used
+/// only that way. Such a value is a `char` or an int: `scalar_eq` never
+/// deoptimizes on it, and no other use can see it, so no kind check can.
+fn immutable_nth_eq_only(scan: &AstScan) -> bool {
+    let invariant = |loc: &Loc| !scan.mutated.contains(loc);
+    scan.unsafe_nth.iter().all(|loc| !invariant(loc))
+        && scan
+            .nth_bound
+            .iter()
+            .all(|(slot, loc)| !invariant(loc) || !scan.unsafe_slots.contains(slot))
+}
+
+fn same_scalar_expr(a: &IExpr, b: &IExpr) -> bool {
+    match (a, b) {
+        (IExpr::Slot(a), IExpr::Slot(b)) => a == b,
+        (IExpr::Loc(a), IExpr::Loc(b)) => a == b,
+        (IExpr::Global(a), IExpr::Global(b)) => a.id == b.id,
+        (IExpr::Kst(a), IExpr::Kst(b)) => a == b,
+        _ => false,
+    }
 }
 
 impl<'ctx> ScalarSession<'ctx> {
+    /// The rollback's three transient arguments, by undo key. A session with
+    /// fewer mutated transients repeats its first, which no entry names.
+    fn undo_args(&self) -> [PointerValue<'ctx>; 3] {
+        let mut args = [None; 3];
+        for c in self.colls.iter().filter(|c| c.mutated) {
+            args[usize::from(c.undo_key)] = Some(c.slot);
+        }
+        let first = args
+            .iter()
+            .flatten()
+            .next()
+            .copied()
+            .expect("an undo-logged session mutates a coll");
+        args.map(|arg| arg.unwrap_or(first))
+    }
+
     fn load_val(&self, loc: Loc) -> (IntValue<'ctx>, IntValue<'ctx>) {
         let idx = self
             .load_locs
@@ -353,6 +580,29 @@ impl<'ctx> ScalarSession<'ctx> {
     }
 }
 
+fn scalar_loop_patterns_supported(bindings: &[(Pattern, Expr)]) -> bool {
+    !bindings.is_empty()
+        && bindings
+            .iter()
+            .all(|(pattern, _)| matches!(pattern, Pattern::Symbol(_)))
+}
+
+fn scalar_loop_allow_fp(bindings: &[(Pattern, Expr)], ast: &ScalarAst, scan: &AstScan) -> bool {
+    let read_only_index =
+        !scan.has_effects && (!scan.read_nth.is_empty() || !scan.read_aget.is_empty());
+    scan.has_fp
+        || bindings
+            .iter()
+            .zip(&ast.scalar)
+            .any(|((_, init), &is_scalar)| is_scalar && init_needs_fp(init, read_only_index))
+}
+
+/// The exception exit of an undo-logged loop (see `Lowerer::begin_undo_fail`).
+struct UndoFail<'ctx> {
+    log: PointerValue<'ctx>,
+    bb: BasicBlock<'ctx>,
+}
+
 impl<'ctx> Lowerer<'ctx> {
     /// Attempt to lower `(loop bindings body...)` via unboxed scalar IR,
     /// returning `Ok(false)` when the loop is not eligible.
@@ -363,13 +613,7 @@ impl<'ctx> Lowerer<'ctx> {
         body: &[Expr],
         dest: PointerValue<'ctx>,
     ) -> Result<bool, Unsupported> {
-        if !self.inline_arith || !self.use_bitcode || bindings.is_empty() {
-            return Ok(false);
-        }
-        if !bindings
-            .iter()
-            .all(|(p, _)| matches!(p, Pattern::Symbol(_)))
-        {
+        if !self.inline_arith || !self.use_bitcode || !scalar_loop_patterns_supported(bindings) {
             return Ok(false);
         }
         let depth = f.env.len();
@@ -382,24 +626,42 @@ impl<'ctx> Lowerer<'ctx> {
         };
         let mut scan = AstScan::default();
         scan.scan_node(&ast.node);
-        if !self.can_lower_scalar(f, &ast, &scan) {
+        let allow_fp = scalar_loop_allow_fp(bindings, &ast, &scan);
+        if !self.can_lower_scalar(f, &ast, &scan, &slots, allow_fp) {
             return Ok(false);
         }
+        // An effect followed by a deoptimizing read in the same iteration is
+        // undone (see `can_lower_scalar`) before the boxed restart. A loop that
+        // never restarts after an effect needs no undo (`replay_free_ok`).
+        let undo = needs_undo(&scan, &ast, allow_fp);
+        let replay_free = scan.has_effects && ast.index_after_effect && !undo;
         let (bound, targets) = self.bind_scalar_loop_inits(f, bindings)?;
-        let read_only_nth = !scan.has_effects && !scan.read_nth.is_empty();
-        let allow_fp = scan.has_fp
-            || bindings
-                .iter()
-                .zip(&ast.scalar)
-                .any(|((_, init), &is_sc)| is_sc && init_needs_fp(init, read_only_nth));
+        let owned_slots: Vec<_> = ast
+            .owned
+            .iter()
+            .zip(&bound)
+            .filter_map(|(&owned, &slot)| owned.then_some(slot))
+            .collect();
         let sc_hdr = self.ctx.append_basic_block(f.func, "sc_hdr");
         let deopt_bb = self.ctx.append_basic_block(f.func, "sc_deopt");
         let boxed_hdr = self.ctx.append_basic_block(f.func, "sc_boxed");
         let loop_done = self.ctx.append_basic_block(f.func, "sc_done");
         let session = self.init_scalar_session(
-            f, &ast, &scan, allow_fp, &bound, sc_hdr, deopt_bb, boxed_hdr,
+            f,
+            &ast,
+            &scan,
+            allow_fp,
+            undo,
+            replay_free,
+            &bound,
+            &owned_slots,
+            sc_hdr,
+            deopt_bb,
+            boxed_hdr,
         );
         self.builder.position_at_end(sc_hdr);
+        // Each outer iteration starts with an empty log.
+        self.clear_undo(session.undo);
         let outer = LoopTarget::Outer {
             scalar: &ast.scalar,
             header: sc_hdr,
@@ -407,12 +669,67 @@ impl<'ctx> Lowerer<'ctx> {
             dest,
             bound: &bound,
         };
-        self.lower_sc_node(f, &session, &ast.node, &outer)?;
-        self.emit_scalar_deopt(f, &session, &ast.scalar, &bound, deopt_bb, boxed_hdr);
-        self.emit_scalar_boxed_fallback(f, body, dest, depth, targets, boxed_hdr, loop_done)?;
+        // A failing call inside an undo-logged loop (an exception) releases the
+        // log first: the function's failure exit drops only its value slots.
+        let outer_fail = f.fail;
+        let undo_fail = self.begin_undo_fail(f, session.undo);
+        let lowered = self
+            .lower_sc_node(f, &session, &ast.node, &outer)
+            .and_then(|()| {
+                self.emit_scalar_deopt(f, &session, &ast.scalar, &bound, deopt_bb, boxed_hdr);
+                self.emit_scalar_boxed_fallback(f, body, dest, depth, targets, boxed_hdr, loop_done)
+            });
+        f.fail = outer_fail;
+        self.end_undo_fail(undo_fail, outer_fail);
+        lowered?;
         self.builder.position_at_end(loop_done);
+        // Normal exit (a boxed restart has already dropped the log).
+        self.release_undo(session.undo);
+        for (&slot, &flag) in owned_slots.iter().zip(&session.owned_entered) {
+            self.persist_if_entered(f, slot, flag, Some(dest));
+        }
         self.drop_slots(f.func, &bound);
         Ok(true)
+    }
+
+    /// Empties the undo log `undo` (if the loop has one) at the head of an
+    /// outer iteration.
+    fn clear_undo(&mut self, undo: Option<PointerValue<'ctx>>) {
+        if let Some(log) = undo {
+            self.call("rt_n_undo_clear", None, &[log.into()]);
+        }
+    }
+
+    /// Frees the undo log `undo` (if the loop has one) on a normal exit.
+    fn release_undo(&mut self, undo: Option<PointerValue<'ctx>>) {
+        if let Some(log) = undo {
+            self.call("rt_n_undo_release", None, &[log.into()]);
+        }
+    }
+
+    /// Points `f.fail` at a new block for the undo-logged loop `undo`, so a
+    /// failing call releases the log before the loop's failure exit.
+    fn begin_undo_fail(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        undo: Option<PointerValue<'ctx>>,
+    ) -> Option<UndoFail<'ctx>> {
+        let log = undo?;
+        let bb = self.ctx.append_basic_block(f.func, "sc_undo_fail");
+        f.fail = bb;
+        Some(UndoFail { log, bb })
+    }
+
+    /// Fills in the block `begin_undo_fail` made: release the log, then take
+    /// the failure exit the loop replaced (`outer_fail`).
+    fn end_undo_fail(&mut self, undo_fail: Option<UndoFail<'ctx>>, outer_fail: BasicBlock<'ctx>) {
+        if let Some(UndoFail { log, bb }) = undo_fail {
+            self.builder.position_at_end(bb);
+            self.call("rt_n_undo_release", None, &[log.into()]);
+            self.builder
+                .build_unconditional_branch(outer_fail)
+                .expect("br");
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -440,8 +757,8 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn emit_scalar_deopt(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         scalar: &[bool],
         bound: &[PointerValue<'ctx>],
@@ -449,7 +766,30 @@ impl<'ctx> Lowerer<'ctx> {
         boxed_hdr: BasicBlock<'ctx>,
     ) {
         self.builder.position_at_end(deopt_bb);
+        if s.replay_free {
+            // No iteration restarts after an effect here (see `replay_free_ok`),
+            // so this edge is unreachable. Trap rather than replay an effect.
+            self.emit_impossible();
+            return;
+        }
+        // Release the raw locks first: the rollback takes each transient's own
+        // lock, which a raw lock still holds.
         self.unlock_all_tvecs(f, s);
+        if let Some(log) = s.undo {
+            // Undo this iteration's effects: the boxed restart replays the
+            // iteration from its start, so nothing of it may stand.
+            let [a, b, c] = s.undo_args();
+            self.call(
+                "rt_n_undo_rollback",
+                None,
+                &[log.into(), a.into(), b.into(), c.into()],
+            );
+        }
+        // Every owned slot is entered here: the scalar loop is reached only
+        // after `enter_owned_vectors` converted them all, so the flags are set.
+        for (&slot, &flag) in s.owned_slots.iter().zip(&s.owned_entered) {
+            self.persist_if_entered(f, slot, flag, None);
+        }
         for (p, &is_sc) in scalar.iter().enumerate() {
             if is_sc {
                 let k = self.load_i8(s.k_slots[p]);
@@ -489,11 +829,38 @@ impl<'ctx> Lowerer<'ctx> {
         Ok(())
     }
 
-    fn can_lower_scalar(&self, f: &FnCtx<'ctx>, ast: &ScalarAst, scan: &AstScan) -> bool {
+    fn can_lower_scalar(
+        &self,
+        f: &FnCtx<'ctx>,
+        ast: &ScalarAst,
+        scan: &AstScan,
+        loop_slots: &[usize],
+        allow_fp: bool,
+    ) -> bool {
+        // The boxed AOT loop still owns the `assoc-in` row-path case.
+        if scan.has_row_assoc {
+            return false;
+        }
+        // A cached count cannot follow a transient `conj!`/`pop!` in
+        // every iteration. Keep these loops on the boxed road for now.
+        if ast.owned.iter().any(|owned| *owned) && !scan.read_count.is_empty() {
+            return false;
+        }
+        // A failed array probe resumes at the start of this iteration.
+        // Never replay mutations made before such a read.
+        if scan.has_effects && !scan.read_aget.is_empty() {
+            return false;
+        }
+        // Likewise for an `nth` (or two-key read) that can run after an
+        // effect of the same iteration, or after one in an inner loop: such a
+        // loop must be able to undo its effects (see `undo_unsupported`).
+        if undo_unsupported(scan, ast, allow_fp) {
+            return false;
+        }
         if !scan
             .all_locs
             .iter()
-            .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc))
+            .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc, loop_slots))
         {
             return false;
         }
@@ -509,11 +876,18 @@ impl<'ctx> Lowerer<'ctx> {
             .is_some_and(|sr| self.stable_unchecked(sr))
     }
 
-    fn is_direct_loc(&self, f: &FnCtx<'ctx>, global_colls: &[Var], loc: Loc) -> bool {
+    fn is_direct_loc(
+        &self,
+        f: &FnCtx<'ctx>,
+        global_colls: &[Var],
+        loc: Loc,
+        loop_slots: &[usize],
+    ) -> bool {
         match loc {
             Loc::Up(u) => global_colls
                 .get(u)
                 .is_some_and(|v| self.is_stable_global_coll(v)),
+            Loc::Reg(idx) if loop_slots.contains(&idx) => true,
             _ => matches!(
                 f.env.get(loc_reg_idx(loc)).copied().flatten(),
                 Some(LocalRef::Slot(_) | LocalRef::Captured(_))
@@ -704,11 +1078,37 @@ impl<'ctx> Lowerer<'ctx> {
         ast: &ScalarAst,
         scan: &AstScan,
         allow_fp: bool,
+        undo: bool,
+        replay_free: bool,
         bound: &[PointerValue<'ctx>],
+        owned_slots: &[PointerValue<'ctx>],
         sc_hdr: BasicBlock<'ctx>,
         deopt_bb: BasicBlock<'ctx>,
         boxed_hdr: BasicBlock<'ctx>,
     ) -> ScalarSession<'ctx> {
+        // The log's slot is initialized before the first branch out of this
+        // session, because the boxed loop's exit drops it on every path.
+        let undo = undo.then(|| {
+            // The log is a `cljrt::undo::Log` (a `Vec`), built in place here.
+            let words = cljrt::undo::LOG_WORDS as u32;
+            let log = self.entry_alloca(f, self.i64t.array_type(words), "sc_undo_log");
+            self.call("rt_n_undo_init", None, &[log.into()]);
+            log
+        });
+        // One entry flag per owned slot, zeroed before the session's first
+        // branch. A path that never converts a slot leaves its flag clear. An
+        // exit persists only the slots this session converted and has not yet
+        // handed to the boxed loop, since a deopt or a restart clears the flag.
+        // A caller's transient stays as it is.
+        let owned_entered: Vec<_> = owned_slots
+            .iter()
+            .map(|_| self.entry_alloca(f, self.i8t, "sc_owned_entered"))
+            .collect();
+        for &flag in &owned_entered {
+            self.builder
+                .build_store(flag, self.i8t.const_zero())
+                .expect("init owned flag");
+        }
         let mut k_slots = Vec::with_capacity(ast.nslots);
         let mut v_slots = Vec::with_capacity(ast.nslots);
         for _ in 0..ast.nslots {
@@ -717,9 +1117,12 @@ impl<'ctx> Lowerer<'ctx> {
         }
         let scratch_k = self.entry_alloca(f, self.i8t, "scrk");
         let scratch_v = self.entry_alloca(f, self.i64t, "scrv");
+        let scratch_k2 = self.entry_alloca(f, self.i8t, "scrk2");
+        let scratch_v2 = self.entry_alloca(f, self.i64t, "scrv2");
         for (p, &is_sc) in ast.scalar.iter().enumerate() {
             if is_sc {
                 let (ok, k, v) = self.unbox_scalar(bound[p], allow_fp);
+                let ok = self.entry_ok(ok, k, replay_free);
                 let next = self.ctx.append_basic_block(f.func, "sc_init");
                 self.builder
                     .build_conditional_branch(ok, next, boxed_hdr)
@@ -733,6 +1136,7 @@ impl<'ctx> Lowerer<'ctx> {
         for &loc in &scan.loads {
             let slot = self.loc_slot(f, &ast.global_colls, loc);
             let (ok, k, v) = self.unbox_scalar(slot, allow_fp);
+            let ok = self.entry_ok(ok, k, replay_free);
             let next = self.ctx.append_basic_block(f.func, "sc_box_ok");
             self.builder
                 .build_conditional_branch(ok, next, boxed_hdr)
@@ -741,6 +1145,10 @@ impl<'ctx> Lowerer<'ctx> {
             load_vals.push((k, v));
         }
         let (global_ids, global_vals) = self.scalar_globals(f, &scan.globals, allow_fp, boxed_hdr);
+        if replay_free {
+            self.require_entry_ints(f, &global_vals, boxed_hdr);
+        }
+        let owned_fail = self.enter_owned_vectors(f, owned_slots, &owned_entered);
         let mut colls = Vec::with_capacity(scan.colls.len());
         for &loc in &scan.colls {
             colls.push(self.probe_coll(f, &ast.global_colls, loc, scan, allow_fp));
@@ -748,9 +1156,10 @@ impl<'ctx> Lowerer<'ctx> {
         for i in 0..colls.len() {
             self.try_lock_tvec(f, &colls, i, allow_fp);
         }
-        self.builder.build_unconditional_branch(sc_hdr).expect("br");
-        ScalarSession {
+        let session = ScalarSession {
             allow_fp,
+            owned_slots: owned_slots.to_vec(),
+            owned_entered: owned_entered.clone(),
             k_slots,
             v_slots,
             load_locs: scan.loads.clone(),
@@ -761,8 +1170,364 @@ impl<'ctx> Lowerer<'ctx> {
             colls,
             scratch_k,
             scratch_v,
+            scratch_k2,
+            scratch_v2,
             deopt_bb,
+            undo,
+            has_effects: scan.has_effects,
+            replay_free,
+        };
+        // Dead for owned loops: `replay_free_ok` rejects every owned slot, so
+        // `replay_free` is false whenever one exists, and these edges are not
+        // emitted when any slot is owned.
+        if replay_free {
+            self.require_nth_colls_locked(f, &session, scan, boxed_hdr);
+            self.require_nth_inputs(f, &session, scan, boxed_hdr);
         }
+        self.builder.build_unconditional_branch(sc_hdr).expect("br");
+        if let Some(owned_fail) = owned_fail {
+            self.builder.position_at_end(owned_fail);
+            for (&slot, &flag) in owned_slots.iter().zip(&owned_entered) {
+                self.persist_if_entered(f, slot, flag, None);
+            }
+            self.builder
+                .build_unconditional_branch(boxed_hdr)
+                .expect("br");
+        }
+        session
+    }
+
+    /// `ok` for an entry value. A replay-free loop also needs the value to be
+    /// an int, so that no kind check after an effect can deoptimize.
+    fn entry_ok(&self, ok: IntValue<'ctx>, k: IntValue<'ctx>, replay_free: bool) -> IntValue<'ctx> {
+        if !replay_free {
+            return ok;
+        }
+        self.builder
+            .build_and(ok, self.is_k_int(k), "entry_int")
+            .expect("and")
+    }
+
+    /// Branches to `boxed_hdr` unless every global value is an int (replay-free
+    /// loops only; see `replay_free_ok`).
+    fn require_entry_ints(
+        &self,
+        f: &FnCtx<'ctx>,
+        vals: &[(IntValue<'ctx>, IntValue<'ctx>)],
+        boxed_hdr: BasicBlock<'ctx>,
+    ) {
+        for &(k, _) in vals {
+            let next = self.ctx.append_basic_block(f.func, "sc_int_ok");
+            self.builder
+                .build_conditional_branch(self.is_k_int(k), next, boxed_hdr)
+                .expect("br");
+            self.builder.position_at_end(next);
+        }
+    }
+
+    /// Branches to `boxed_hdr` unless each mutated coll that an `nth` reads is
+    /// locked as packed ints. Then every such read is a raw hit or an
+    /// exception, never a restart. The miss path releases the raw locks first.
+    fn require_nth_colls_locked(
+        &self,
+        f: &FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        scan: &AstScan,
+        boxed_hdr: BasicBlock<'ctx>,
+    ) {
+        let mut miss = None;
+        for (c, &loc) in s.colls.iter().zip(&s.coll_locs) {
+            if !(c.mutated && scan.read_nth.contains(&loc)) {
+                continue;
+            }
+            let miss_bb = *miss
+                .get_or_insert_with(|| self.ctx.append_basic_block(f.func, "sc_nth_entry_miss"));
+            let len = self.load_i64(c.ivec_len);
+            let locked = self
+                .builder
+                .build_int_compare(IntPredicate::NE, len, self.i64t.const_zero(), "locked")
+                .expect("cmp");
+            let next = self.ctx.append_basic_block(f.func, "sc_nth_entry_ok");
+            self.builder
+                .build_conditional_branch(locked, next, miss_bb)
+                .expect("br");
+            self.builder.position_at_end(next);
+        }
+        if let Some(miss_bb) = miss {
+            // The builder stays on the last check's success block, which the
+            // caller continues from.
+            let ok_bb = self.builder.get_insert_block().expect("success block");
+            self.builder.position_at_end(miss_bb);
+            self.unlock_all_tvecs(f, s);
+            self.builder
+                .build_unconditional_branch(boxed_hdr)
+                .expect("br");
+            self.builder.position_at_end(ok_bb);
+        }
+    }
+
+    /// Branches to `boxed_hdr` unless each invariant coll that an `nth` reads
+    /// is a non-empty ASCII string or a non-empty packed-int vector (replay-free
+    /// loops only; see `immutable_nth_eq_only`). Such a read never
+    /// deoptimizes: a string yields a `char` and a packed vector an int, while
+    /// any other read is a boxed call. `str_len` and `ivec_len` are non-zero
+    /// for exactly those two kinds.
+    fn require_nth_inputs(
+        &self,
+        f: &FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        scan: &AstScan,
+        boxed_hdr: BasicBlock<'ctx>,
+    ) {
+        let mut miss = None;
+        for (c, &loc) in s.colls.iter().zip(&s.coll_locs) {
+            if c.mutated || !scan.read_nth.contains(&loc) {
+                continue;
+            }
+            let miss_bb = *miss
+                .get_or_insert_with(|| self.ctx.append_basic_block(f.func, "sc_nth_input_miss"));
+            let zero = self.i64t.const_zero();
+            let is_str = self
+                .builder
+                .build_int_compare(IntPredicate::NE, self.load_i64(c.str_len), zero, "is_str")
+                .expect("cmp");
+            let is_ivec = self
+                .builder
+                .build_int_compare(IntPredicate::NE, self.load_i64(c.ivec_len), zero, "is_ivec")
+                .expect("cmp");
+            let ok = self
+                .builder
+                .build_or(is_str, is_ivec, "nth_input_ok")
+                .expect("or");
+            let next = self.ctx.append_basic_block(f.func, "sc_nth_input_ok");
+            self.builder
+                .build_conditional_branch(ok, next, miss_bb)
+                .expect("br");
+            self.builder.position_at_end(next);
+        }
+        if let Some(miss_bb) = miss {
+            // The builder stays on the last check's success block, which the
+            // caller continues from.
+            let ok_bb = self.builder.get_insert_block().expect("success block");
+            self.builder.position_at_end(miss_bb);
+            self.unlock_all_tvecs(f, s);
+            self.builder
+                .build_unconditional_branch(boxed_hdr)
+                .expect("br");
+            self.builder.position_at_end(ok_bb);
+        }
+    }
+
+    /// Converts each owned slot to a transient, setting its entry flag (the
+    /// flags belong to the session, see `init_scalar_session`). Returns the
+    /// miss block a declined entry branches to, or `None` with no slots.
+    fn enter_owned_vectors(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        slots: &[PointerValue<'ctx>],
+        flags: &[PointerValue<'ctx>],
+    ) -> Option<BasicBlock<'ctx>> {
+        if slots.is_empty() {
+            return None;
+        }
+        let failed = self.ctx.append_basic_block(f.func, "sc_owned_miss");
+        let ptr = self.entry_alloca(f, self.ptr, "sc_owned_ptr");
+        let len = self.entry_alloca(f, self.i64t, "sc_owned_len");
+        for (&slot, &flag) in slots.iter().zip(flags) {
+            let already_transient = self
+                .call(
+                    "rt_bc_scalar_same_transient",
+                    Some(self.i8t),
+                    &[slot.into(), slot.into()],
+                )
+                .expect("owned transient check");
+            let persistent = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    already_transient,
+                    self.i8t.const_zero(),
+                    "owned_persistent",
+                )
+                .expect("cmp");
+            let enter = self.ctx.append_basic_block(f.func, "sc_owned_enter");
+            self.builder
+                .build_conditional_branch(persistent, enter, failed)
+                .expect("br");
+            self.builder.position_at_end(enter);
+            self.call(
+                "rt_n_vec_new",
+                None,
+                &[
+                    slot.into(),
+                    self.i64t.const_int(OWNED_VECTOR_MAX_LEN, false).into(),
+                    self.i8t.const_int(3, false).into(),
+                ],
+            );
+            let entered_value = self
+                .call(
+                    "rt_bc_scalar_same_transient",
+                    Some(self.i8t),
+                    &[slot.into(), slot.into()],
+                )
+                .expect("owned entry result");
+            let accepted = self.ctx.append_basic_block(f.func, "sc_owned_ok");
+            let entered = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    entered_value,
+                    self.i8t.const_zero(),
+                    "entered",
+                )
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(entered, accepted, failed)
+                .expect("br");
+
+            self.builder.position_at_end(accepted);
+            self.builder
+                .build_store(flag, self.i8t.const_int(1, false))
+                .expect("mark owned entry");
+            let status = self
+                .call(
+                    "rt_bc_scalar_tvec_lock",
+                    Some(self.i8t),
+                    &[
+                        slot.into(),
+                        ptr.into(),
+                        len.into(),
+                        self.i8t.const_zero().into(),
+                        self.i64t.const_zero().into(),
+                    ],
+                )
+                .expect("owned transient lock");
+            let unlock = self.ctx.append_basic_block(f.func, "sc_owned_unlock");
+            let next = self.ctx.append_basic_block(f.func, "sc_owned_next");
+            let locked = self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    status,
+                    self.i8t.const_zero(),
+                    "owned_locked",
+                )
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(locked, unlock, next)
+                .expect("br");
+            self.builder.position_at_end(unlock);
+            self.call("rt_bc_scalar_tvec_unlock", None, &[slot.into()]);
+            self.builder.build_unconditional_branch(next).expect("br");
+            self.builder.position_at_end(next);
+        }
+        Some(failed)
+    }
+
+    fn emit_persist_owned(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        slot: PointerValue<'ctx>,
+        out: Option<PointerValue<'ctx>>,
+    ) {
+        let owned = self
+            .call(
+                "rt_bc_scalar_same_transient",
+                Some(self.i8t),
+                &[slot.into(), slot.into()],
+            )
+            .expect("owned transient");
+        let alias = out.map(|out| {
+            self.call(
+                "rt_bc_scalar_same_transient",
+                Some(self.i8t),
+                &[out.into(), slot.into()],
+            )
+            .expect("owned result")
+        });
+        let persist = self.ctx.append_basic_block(f.func, "sc_owned_persist");
+        let done = self.ctx.append_basic_block(f.func, "sc_owned_done");
+        let is_owned = self
+            .builder
+            .build_int_compare(IntPredicate::NE, owned, self.i8t.const_zero(), "is_owned")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_owned, persist, done)
+            .expect("br");
+        self.builder.position_at_end(persist);
+        self.persist_owned_slot(f, slot);
+        if let (Some(out), Some(alias)) = (out, alias) {
+            let clone = self.ctx.append_basic_block(f.func, "sc_owned_clone");
+            let joined = self.ctx.append_basic_block(f.func, "sc_owned_join");
+            let is_alias = self
+                .builder
+                .build_int_compare(IntPredicate::NE, alias, self.i8t.const_zero(), "is_alias")
+                .expect("cmp");
+            self.builder
+                .build_conditional_branch(is_alias, clone, joined)
+                .expect("br");
+            self.builder.position_at_end(clone);
+            self.clone_v(f.func, out, slot);
+            self.builder.build_unconditional_branch(joined).expect("br");
+            self.builder.position_at_end(joined);
+        }
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+    }
+
+    /// [`emit_persist_owned`] for a slot whose entry flag is set. A clear flag
+    /// means the slot is not this session's owned vector: it was never
+    /// converted, or an earlier exit handed it to the boxed loop. The exit then
+    /// leaves the slot as it is, since it may hold the caller's transient. A
+    /// persist clears the flag: the boxed loop may store any value into the
+    /// slot (a deopt or a restart hands it over), and the loop's own exit must
+    /// not persist that value.
+    fn persist_if_entered(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        slot: PointerValue<'ctx>,
+        flag: PointerValue<'ctx>,
+        out: Option<PointerValue<'ctx>>,
+    ) {
+        let entered = self.load_i8(flag);
+        let is_entered = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                entered,
+                self.i8t.const_zero(),
+                "owned_was_entered",
+            )
+            .expect("cmp");
+        let persist = self.ctx.append_basic_block(f.func, "sc_owned_flagged");
+        let next = self.ctx.append_basic_block(f.func, "sc_owned_flagged_next");
+        self.builder
+            .build_conditional_branch(is_entered, persist, next)
+            .expect("br");
+        self.builder.position_at_end(persist);
+        self.emit_persist_owned(f, slot, out);
+        self.builder
+            .build_store(flag, self.i8t.const_zero())
+            .expect("clear owned flag");
+        self.builder.build_unconditional_branch(next).expect("br");
+        self.builder.position_at_end(next);
+    }
+
+    fn persist_owned_slot(&mut self, f: &mut FnCtx<'ctx>, slot: PointerValue<'ctx>) {
+        let acc = self.slot(f);
+        self.move_v(f.func, acc, slot);
+        self.call("rt_n_vec_done", None, &[slot.into(), acc.into()]);
+        let failed = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                self.tag(slot),
+                self.i8t.const_int(super::TAG_VECTOR, false),
+                "owned_persist_failed",
+            )
+            .expect("persist tag");
+        self.free_slots(f, &[acc]);
+        self.check(f, failed);
     }
 
     fn scalar_globals(
@@ -818,6 +1583,13 @@ impl<'ctx> Lowerer<'ctx> {
         allow_fp: bool,
     ) -> CollCache<'ctx> {
         let mutated = scan.mutated.contains(&loc);
+        // Only a session that logs its effects reads the key, and it logs
+        // only when at most three colls are mutated (see `can_lower_scalar`).
+        let undo_key = scan
+            .mutated
+            .iter()
+            .position(|m| *m == loc)
+            .map_or(0, |k| k as u8);
         let grows = scan.mutated_grow.contains(&loc);
         let needs_nth = scan.read_nth.contains(&loc);
         let needs_cnt = scan.read_count.contains(&loc);
@@ -893,6 +1665,7 @@ impl<'ctx> Lowerer<'ctx> {
         CollCache {
             slot,
             mutated,
+            undo_key,
             str_ptr,
             str_len,
             ivec_ptr,
@@ -996,13 +1769,27 @@ impl<'ctx> Lowerer<'ctx> {
         miss_bb: BasicBlock<'ctx>,
         done_bb: BasicBlock<'ctx>,
     ) {
-        let ok = self
-            .call(
+        let ok = if helper == "rt_bc_scalar_tvec_lock" {
+            self.call(
+                helper,
+                Some(self.i8t),
+                &[
+                    c.slot.into(),
+                    ptr_slot.into(),
+                    len_slot.into(),
+                    self.i8t.const_zero().into(),
+                    self.i64t.const_zero().into(),
+                ],
+            )
+            .expect("tlk")
+        } else {
+            self.call(
                 helper,
                 Some(self.i8t),
                 &[c.slot.into(), ptr_slot.into(), len_slot.into()],
             )
-            .expect("tlk");
+            .expect("tlk")
+        };
         let hit = self
             .builder
             .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
@@ -1349,7 +2136,7 @@ impl<'ctx> Lowerer<'ctx> {
     ) -> Result<(), Unsupported> {
         match eff {
             Effect::Conj(loc, val_e) => self.lower_sc_conj(f, s, *loc, val_e),
-            // A row path is the interpreter's owned `assoc-in` only.
+            // A row path is an owned `assoc-in`; AOT keeps it boxed.
             Effect::Assoc(loc, path, val_e) => {
                 let idx_e = path.flat().ok_or(Unsupported(String::new()))?;
                 self.lower_sc_assoc(f, s, *loc, idx_e, val_e)
@@ -1366,7 +2153,12 @@ impl<'ctx> Lowerer<'ctx> {
         val_e: &IExpr,
     ) -> Result<(), Unsupported> {
         let (vk, vv) = self.lower_sc_expr(f, s, val_e)?;
-        let c_slot = s.colls[s.coll_idx(loc)].slot;
+        let c = &s.colls[s.coll_idx(loc)];
+        let c_slot = c.slot;
+        if let Some(log) = s.undo {
+            self.lower_sc_conj_logged(f, s, log, c_slot, c.undo_key, vk, vv);
+            return Ok(());
+        }
         let try_bb = self.ctx.append_basic_block(f.func, "sc_conj_try");
         let slow_bb = self.ctx.append_basic_block(f.func, "sc_conj_slow");
         let done_bb = self.ctx.append_basic_block(f.func, "sc_conj_done");
@@ -1388,6 +2180,22 @@ impl<'ctx> Lowerer<'ctx> {
             self.emit_sc_conj_call(try_d, "rt_bc_scalar_conj_d", c_slot, vv, done_bb, slow_bb);
         }
         self.builder.position_at_end(slow_bb);
+        self.emit_sc_conj_boxed(f, s, c_slot, vk, vv, done_bb);
+        self.builder.position_at_end(done_bb);
+        Ok(())
+    }
+
+    /// The boxed `conj!` for an unboxed item whose transient must grow: release
+    /// the raw locks, box the operands, and call `conj!`. Continues at `done_bb`.
+    fn emit_sc_conj_boxed(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        c_slot: PointerValue<'ctx>,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+        done_bb: BasicBlock<'ctx>,
+    ) {
         self.unlock_all_tvecs(f, s);
         let tv = self.slot(f);
         let out = self.slot(f);
@@ -1414,8 +2222,229 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder
             .build_unconditional_branch(done_bb)
             .expect("br");
+    }
+
+    /// `conj!` in an undo-logged loop. A hit logs its inverse. A miss that needs
+    /// the boxed `conj!` (the transient must grow) logs the same inverse first,
+    /// so a later deoptimization pops the appended item instead of replaying
+    /// it. Any other case (a non-int value, or no room to log) deoptimizes
+    /// before the append.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sc_conj_logged(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        log: PointerValue<'ctx>,
+        c_slot: PointerValue<'ctx>,
+        key: u8,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+    ) {
+        let key = self.i8t.const_int(u64::from(key), false);
+        let try_bb = self.ctx.append_basic_block(f.func, "sc_conj_try");
+        let miss_bb = self.ctx.append_basic_block(f.func, "sc_conj_miss");
+        let boxed_bb = self.ctx.append_basic_block(f.func, "sc_conj_boxed");
+        let done_bb = self.ctx.append_basic_block(f.func, "sc_conj_done");
+        self.builder
+            .build_conditional_branch(self.is_k_int(vk), try_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(try_bb);
+        let ok = self
+            .call(
+                "rt_n_undo_conj",
+                Some(self.i8t),
+                &[c_slot.into(), vv.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(hit, done_bb, miss_bb)
+            .expect("br");
+        self.builder.position_at_end(miss_bb);
+        let logged = self
+            .call(
+                "rt_n_undo_conj_slow",
+                Some(self.i8t),
+                &[c_slot.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let logged_hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, logged, self.i8t.const_zero(), "logged")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(logged_hit, boxed_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(boxed_bb);
+        self.emit_sc_conj_boxed(f, s, c_slot, vk, vv, done_bb);
         self.builder.position_at_end(done_bb);
-        Ok(())
+    }
+
+    /// The boxed `assoc!` for an unboxed item that the transient cannot take in
+    /// place (an append): release the raw locks, box the operands, and call
+    /// `assoc!`. Continues at `done_bb`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sc_assoc_boxed(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        c_slot: PointerValue<'ctx>,
+        ik: IntValue<'ctx>,
+        iv: IntValue<'ctx>,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+        done_bb: BasicBlock<'ctx>,
+    ) {
+        self.unlock_all_tvecs(f, s);
+        let ti = self.slot(f);
+        let tv = self.slot(f);
+        let out = self.slot(f);
+        self.box_scalar(f.func, ti, ik, iv);
+        self.box_scalar(f.func, tv, vk, vv);
+        let k = self.var("clojure.core", "assoc!");
+        let call_bb = self.ctx.append_basic_block(f.func, "sc_assoc_call");
+        let slow_ok = self.ctx.append_basic_block(f.func, "sc_assoc_ok");
+        self.builder
+            .build_unconditional_branch(call_bb)
+            .expect("br");
+        self.emit_direct_slow(
+            f,
+            &[c_slot, ti, tv],
+            k,
+            3,
+            Some("assoc!"),
+            out,
+            call_bb,
+            slow_ok,
+        );
+        self.drop_and_nil_slots(f.func, &[out, ti, tv]);
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("br");
+    }
+
+    /// `assoc!` in an undo-logged loop (see [`Self::lower_sc_conj_logged`]). A
+    /// raw-locked transient is written through the pointer its lock handed out,
+    /// because taking the transient's own lock again would spin forever. Its
+    /// misses deoptimize, since such a transient never grows. Any other
+    /// transient logs an append's inverse before the boxed call.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sc_assoc_logged(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        log: PointerValue<'ctx>,
+        c: &CollCache<'ctx>,
+        ik: IntValue<'ctx>,
+        iv: IntValue<'ctx>,
+        vk: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+    ) {
+        let c_slot = c.slot;
+        let key = self.i8t.const_int(u64::from(c.undo_key), false);
+        let try_bb = self.ctx.append_basic_block(f.func, "sc_assoc_try");
+        let done_bb = self.ctx.append_basic_block(f.func, "sc_assoc_done");
+        let both_i = self.is_k_int(self.builder.build_or(ik, vk, "ikvk").expect("or"));
+        self.builder
+            .build_conditional_branch(both_i, try_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(try_bb);
+        if c.tvec_locked.is_some() {
+            self.lower_sc_assoc_raw_logged(f, s, log, c, key, iv, vv, done_bb);
+            self.builder.position_at_end(done_bb);
+            return;
+        }
+        let ok = self
+            .call(
+                "rt_n_undo_assoc",
+                Some(self.i8t),
+                &[c_slot.into(), iv.into(), vv.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        let miss_bb = self.ctx.append_basic_block(f.func, "sc_assoc_miss");
+        let boxed_bb = self.ctx.append_basic_block(f.func, "sc_assoc_boxed");
+        self.builder
+            .build_conditional_branch(hit, done_bb, miss_bb)
+            .expect("br");
+        self.builder.position_at_end(miss_bb);
+        let logged = self
+            .call(
+                "rt_n_undo_assoc_slow",
+                Some(self.i8t),
+                &[c_slot.into(), iv.into(), key.into(), log.into()],
+            )
+            .expect("ok");
+        let logged_hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, logged, self.i8t.const_zero(), "logged")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(logged_hit, boxed_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(boxed_bb);
+        self.emit_sc_assoc_boxed(f, s, c_slot, ik, iv, vk, vv, done_bb);
+        self.builder.position_at_end(done_bb);
+    }
+
+    /// The raw-locked overwrite of [`Self::lower_sc_assoc_logged`]. An index in
+    /// range logs the item it replaces, then stores the new one in place. An
+    /// index out of range, or a full log, deoptimizes: a raw-locked transient
+    /// never grows, so there is no boxed fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_sc_assoc_raw_logged(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        log: PointerValue<'ctx>,
+        c: &CollCache<'ctx>,
+        key: IntValue<'ctx>,
+        iv: IntValue<'ctx>,
+        vv: IntValue<'ctx>,
+        done_bb: BasicBlock<'ctx>,
+    ) {
+        let len = self.load_i64(c.ivec_len);
+        let in_b = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, iv, len, "ainb")
+            .expect("cmp");
+        let raw_bb = self.ctx.append_basic_block(f.func, "sc_assoc_raw");
+        let store_bb = self.ctx.append_basic_block(f.func, "sc_assoc_store");
+        self.builder
+            .build_conditional_branch(in_b, raw_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(raw_bb);
+        let ep = self.ivec_elem_ptr(c.ivec_ptr, iv);
+        let old = self
+            .builder
+            .build_load(self.i64t, ep, "old")
+            .expect("load")
+            .into_int_value();
+        let ok = self
+            .call(
+                "rt_n_undo_put",
+                Some(self.i8t),
+                &[log.into(), key.into(), iv.into(), old.into()],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(hit, store_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(store_bb);
+        self.builder.build_store(ep, vv).expect("st");
+        self.builder
+            .build_unconditional_branch(done_bb)
+            .expect("br");
     }
 
     fn emit_sc_conj_call(
@@ -1452,12 +2481,15 @@ impl<'ctx> Lowerer<'ctx> {
         let (vk, vv) = self.lower_sc_expr(f, s, val_e)?;
         let c = &s.colls[s.coll_idx(loc)];
         let c_slot = c.slot;
+        if let Some(log) = s.undo {
+            self.lower_sc_assoc_logged(f, s, log, c, ik, iv, vk, vv);
+            return Ok(());
+        }
         let try_bb = self.ctx.append_basic_block(f.func, "sc_assoc_try");
         let try_d_bb = s
             .allow_fp
             .then(|| self.ctx.append_basic_block(f.func, "sc_assoc_tryd"));
         let slow_bb = self.ctx.append_basic_block(f.func, "sc_assoc_slow");
-        let slow_ok = self.ctx.append_basic_block(f.func, "sc_assoc_ok");
         let done_bb = self.ctx.append_basic_block(f.func, "sc_assoc_done");
         let both_i = self.is_k_int(self.builder.build_or(ik, vk, "ikvk").expect("or"));
         let idx_i_val_d = s.allow_fp.then(|| {
@@ -1498,31 +2530,7 @@ impl<'ctx> Lowerer<'ctx> {
             );
         }
         self.builder.position_at_end(slow_bb);
-        self.unlock_all_tvecs(f, s);
-        let ti = self.slot(f);
-        let tv = self.slot(f);
-        let out = self.slot(f);
-        self.box_scalar(f.func, ti, ik, iv);
-        self.box_scalar(f.func, tv, vk, vv);
-        let k = self.var("clojure.core", "assoc!");
-        let call_bb = self.ctx.append_basic_block(f.func, "sc_assoc_call");
-        self.builder
-            .build_unconditional_branch(call_bb)
-            .expect("br");
-        self.emit_direct_slow(
-            f,
-            &[c_slot, ti, tv],
-            k,
-            3,
-            Some("assoc!"),
-            out,
-            call_bb,
-            slow_ok,
-        );
-        self.drop_and_nil_slots(f.func, &[out, ti, tv]);
-        self.builder
-            .build_unconditional_branch(done_bb)
-            .expect("br");
+        self.emit_sc_assoc_boxed(f, s, c_slot, ik, iv, vk, vv, done_bb);
         self.builder.position_at_end(done_bb);
         Ok(())
     }
@@ -2103,14 +3111,27 @@ impl<'ctx> Lowerer<'ctx> {
                 Ok(self.lower_sc_op1_any(f, s, *op, ak, av))
             }
             Calc::Op2(op, a, b) => {
+                let pair = if *op == IntOp2::Mul {
+                    scalar_nth2_pair_expr(a, b)
+                } else {
+                    None
+                };
+                if let Some((loc, row, column1, column2)) = pair {
+                    if same_scalar_expr(column1, column2) {
+                        let (k, v) = self.lower_sc_nth2(f, s, loc, row, column1)?;
+                        return Ok(self.lower_sc_op2_any(f, s, *op, k, v, k, v));
+                    }
+                    let ((k1, v1), (k2, v2)) =
+                        self.lower_sc_nth2_pair(f, s, loc, row, column1, column2)?;
+                    return Ok(self.lower_sc_op2_any(f, s, *op, k1, v1, k2, v2));
+                }
                 let (ak, av) = self.lower_sc_expr(f, s, a)?;
                 let (bk, bv) = self.lower_sc_expr(f, s, b)?;
                 Ok(self.lower_sc_op2_any(f, s, *op, ak, av, bk, bv))
             }
             Calc::Fp(fp) => self.lower_sc_calc_fp(f, s, fp),
             Calc::Count(loc) => Ok(self.lower_sc_count(f, s, *loc)),
-            // The AOT host only emits nth for scalar collection reads.
-            Calc::Index(loc, idx, _) => self.lower_sc_nth(f, s, *loc, idx),
+            Calc::Index(loc, idx, read) => self.lower_sc_index(f, s, *loc, idx, *read),
             Calc::Nth2(loc, idx, item) => self.lower_sc_nth2(f, s, *loc, idx, item),
         }
     }
@@ -2144,8 +3165,8 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn lower_sc_op1_any(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp1,
         ak: IntValue<'ctx>,
@@ -2202,8 +3223,8 @@ impl<'ctx> Lowerer<'ctx> {
 
     #[allow(clippy::too_many_arguments)]
     fn lower_sc_op2_any(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp2,
         ak: IntValue<'ctx>,
@@ -2485,8 +3506,8 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn lower_sc_op1(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp1,
         x: IntValue<'ctx>,
@@ -2494,10 +3515,17 @@ impl<'ctx> Lowerer<'ctx> {
         let one = self.i64t.const_int(1, false);
         let zero = self.i64t.const_zero();
         match op {
-            IntOp1::Inc => self.checked_i64_op(f, "llvm.sadd.with.overflow", x, one, s.deopt_bb),
-            IntOp1::Dec => self.checked_i64_op(f, "llvm.ssub.with.overflow", x, one, s.deopt_bb),
+            IntOp1::Inc => {
+                let fail = self.sc_checked_fail(f, s, "inc", &[x]);
+                self.checked_i64_op(f, "llvm.sadd.with.overflow", x, one, fail)
+            }
+            IntOp1::Dec => {
+                let fail = self.sc_checked_fail(f, s, "dec", &[x]);
+                self.checked_i64_op(f, "llvm.ssub.with.overflow", x, one, fail)
+            }
             IntOp1::Negate => {
-                self.checked_i64_op(f, "llvm.ssub.with.overflow", zero, x, s.deopt_bb)
+                let fail = self.sc_checked_fail(f, s, "-", &[zero, x]);
+                self.checked_i64_op(f, "llvm.ssub.with.overflow", zero, x, fail)
             }
             IntOp1::BitNot => self.builder.build_not(x, "bnot").expect("not"),
             IntOp1::UInc => self.builder.build_int_add(x, one, "uinc").expect("add"),
@@ -2507,17 +3535,80 @@ impl<'ctx> Lowerer<'ctx> {
     }
 
     fn lower_sc_op2(
-        &self,
-        f: &FnCtx<'ctx>,
+        &mut self,
+        f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         op: IntOp2,
         x: IntValue<'ctx>,
         y: IntValue<'ctx>,
     ) -> IntValue<'ctx> {
         if let Some(intr) = checked_op2_intrinsic(op) {
-            return self.checked_i64_op(f, intr, x, y, s.deopt_bb);
+            let fail = self.sc_checked_fail(f, s, checked_op2_name(op), &[x, y]);
+            return self.checked_i64_op(f, intr, x, y, fail);
         }
         self.int_binop(f, op2_binop_name(op), x, y, s.deopt_bb)
+    }
+
+    /// The failure block of a checked int op on `args`. In a loop with effects
+    /// it raises the op's exception from a boxed call, since a restart would
+    /// replay the iteration's effects. Otherwise it is the deoptimizing restart.
+    fn sc_checked_fail(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        name: &str,
+        args: &[IntValue<'ctx>],
+    ) -> BasicBlock<'ctx> {
+        if s.has_effects {
+            self.emit_sc_op_throw(f, s, name, args)
+        } else {
+            s.deopt_bb
+        }
+    }
+
+    /// Emits the failure block of the checked op `name` on `args`: release the
+    /// raw locks, then call the boxed op, which raises the exception the boxed
+    /// body would raise here. The iteration's effects stand, as in that body.
+    fn emit_sc_op_throw(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        name: &str,
+        args: &[IntValue<'ctx>],
+    ) -> BasicBlock<'ctx> {
+        let resume = self.builder.get_insert_block().expect("resume block");
+        let bb = self.ctx.append_basic_block(f.func, "sc_op_throw");
+        self.builder.position_at_end(bb);
+        self.unlock_all_tvecs(f, s);
+        let mut refs = Vec::with_capacity(args.len());
+        for &x in args {
+            let t = self.slot(f);
+            self.write_int(f.func, t, x);
+            refs.push(t);
+        }
+        let k = self.var("clojure.core", name);
+        let out = self.slot(f);
+        let call_bb = self.ctx.append_basic_block(f.func, "sc_op_call");
+        let returned = self.ctx.append_basic_block(f.func, "sc_op_returned");
+        self.builder
+            .build_unconditional_branch(call_bb)
+            .expect("br");
+        self.emit_direct_slow(f, &refs, k, args.len(), Some(name), out, call_bb, returned);
+        // A failed native op means the boxed op overflows too, so it never returns.
+        self.emit_impossible();
+        self.builder.position_at_end(resume);
+        bb
+    }
+
+    /// Ends the current block with a trap: an edge that the loop's restart
+    /// rules make unreachable (see `replay_free_ok`).
+    fn emit_impossible(&self) {
+        let intr = inkwell::intrinsics::Intrinsic::find("llvm.trap").expect("trap intrinsic");
+        let decl = intr
+            .get_declaration(&self.module, &[])
+            .expect("trap declaration");
+        self.builder.build_call(decl, &[], "").expect("trap call");
+        self.builder.build_unreachable().expect("unreachable");
     }
 
     fn checked_i64_op(
@@ -2767,22 +3858,82 @@ impl<'ctx> Lowerer<'ctx> {
         (self.i8t.const_zero(), self.load_i64(res_v))
     }
 
-    fn lower_sc_nth(
+    fn lower_sc_index(
         &mut self,
         f: &mut FnCtx<'ctx>,
         s: &ScalarSession<'ctx>,
         loc: Loc,
-        idx_e: &IExpr,
+        idx: &IExpr,
+        read: IndexRead,
     ) -> Result<(IntValue<'ctx>, IntValue<'ctx>), Unsupported> {
-        let (ik, iv) = self.lower_sc_expr(f, s, idx_e)?;
+        let (ik, iv) = self.lower_sc_expr(f, s, idx)?;
         self.require_int(f, ik, s.deopt_bb);
         let c = &s.colls[s.coll_idx(loc)];
+        Ok(match read {
+            IndexRead::Nth => self.lower_sc_nth(f, s, c, iv),
+            // Arrays may be aliased. Read under the cell's lock each
+            // time, never through an invariant vector pointer.
+            IndexRead::Aget => self.probe_sc_index(f, s, c.slot, iv, read, s.deopt_bb),
+        })
+    }
+
+    fn probe_sc_index(
+        &self,
+        f: &FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        slot: PointerValue<'ctx>,
+        iv: IntValue<'ctx>,
+        read: IndexRead,
+        miss: BasicBlock<'ctx>,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
+        let (probe, array) = match read {
+            IndexRead::Nth => (
+                self.helper("rt_n_str_ascii", Some(self.i8t.into()), &[self.ptr.into()])
+                    .as_global_value()
+                    .as_pointer_value(),
+                self.i8t.const_zero(),
+            ),
+            IndexRead::Aget => (self.ptr.const_null(), self.i8t.const_int(1, false)),
+        };
+        let ok = self
+            .call(
+                "rt_bc_scalar_index",
+                Some(self.i8t),
+                &[
+                    slot.into(),
+                    iv.into(),
+                    s.scratch_k.into(),
+                    s.scratch_v.into(),
+                    probe.into(),
+                    self.i8t.const_int(u64::from(s.allow_fp), false).into(),
+                    array.into(),
+                ],
+            )
+            .expect("ok");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
+            .expect("cmp");
+        let next = self.ctx.append_basic_block(f.func, "sc_index_ok");
+        self.builder
+            .build_conditional_branch(hit, next, miss)
+            .expect("br");
+        self.builder.position_at_end(next);
+        (self.load_i8(s.scratch_k), self.load_i64(s.scratch_v))
+    }
+
+    fn lower_sc_nth(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        c: &CollCache<'ctx>,
+        iv: IntValue<'ctx>,
+    ) -> (IntValue<'ctx>, IntValue<'ctx>) {
         let c_slot = c.slot;
         let res_k = self.entry_alloca(f, self.i8t, "nthk");
         let res_v = self.entry_alloca(f, self.i64t, "nthv");
         let ivec_chk_bb = self.ctx.append_basic_block(f.func, "sc_nth_ichk");
         let bc_bb = self.ctx.append_basic_block(f.func, "sc_nth_bc");
-        let bc_ok_bb = self.ctx.append_basic_block(f.func, "sc_nth_bcok");
         let slow_bb = self.ctx.append_basic_block(f.func, "sc_nth_slow");
         let done_bb = self.ctx.append_basic_block(f.func, "sc_nth_done");
         let target = ScalarReadTarget {
@@ -2840,44 +3991,15 @@ impl<'ctx> Lowerer<'ctx> {
         }
         self.builder.position_at_end(bc_bb);
         self.unlock_coll_tvec(f, c);
-        let probe = self
-            .helper("rt_n_str_ascii", Some(self.i8t.into()), &[self.ptr.into()])
-            .as_global_value()
-            .as_pointer_value();
-        let ok = self
-            .call(
-                "rt_bc_scalar_nth",
-                Some(self.i8t),
-                &[
-                    c_slot.into(),
-                    iv.into(),
-                    s.scratch_k.into(),
-                    s.scratch_v.into(),
-                    probe.into(),
-                    self.i8t.const_int(u64::from(s.allow_fp), false).into(),
-                ],
-            )
-            .expect("ok");
-        let hit = self
-            .builder
-            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "hit")
-            .expect("cmp");
-        self.builder
-            .build_conditional_branch(hit, bc_ok_bb, slow_bb)
-            .expect("br");
-        self.builder.position_at_end(bc_ok_bb);
-        self.builder
-            .build_store(res_k, self.load_i8(s.scratch_k))
-            .expect("st");
-        self.builder
-            .build_store(res_v, self.load_i64(s.scratch_v))
-            .expect("st");
+        let (k, v) = self.probe_sc_index(f, s, c_slot, iv, IndexRead::Nth, slow_bb);
+        self.builder.build_store(res_k, k).expect("st");
+        self.builder.build_store(res_v, v).expect("st");
         self.builder
             .build_unconditional_branch(done_bb)
             .expect("br");
         self.emit_sc_nth_slow(f, s, c_slot, iv, target, slow_bb);
         self.builder.position_at_end(done_bb);
-        Ok((self.load_i8(res_k), self.load_i64(res_v)))
+        (self.load_i8(res_k), self.load_i64(res_v))
     }
 
     fn emit_sc_nth_str(
@@ -3080,6 +4202,54 @@ impl<'ctx> Lowerer<'ctx> {
         Ok((self.load_i8(s.scratch_k), self.load_i64(s.scratch_v)))
     }
 
+    fn lower_sc_nth2_pair(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        loc: Loc,
+        row_e: &IExpr,
+        column1_e: &IExpr,
+        column2_e: &IExpr,
+    ) -> Result<ScalarNth2Pair<'ctx>, Unsupported> {
+        let (row_k, row_v) = self.lower_sc_expr(f, s, row_e)?;
+        self.require_int(f, row_k, s.deopt_bb);
+        let (column1_k, column1_v) = self.lower_sc_expr(f, s, column1_e)?;
+        self.require_int(f, column1_k, s.deopt_bb);
+        let (column2_k, column2_v) = self.lower_sc_expr(f, s, column2_e)?;
+        self.require_int(f, column2_k, s.deopt_bb);
+        let coll = s.colls[s.coll_idx(loc)].slot;
+        let ok = self
+            .call(
+                "rt_bc_scalar_nth2_pair",
+                Some(self.i8t),
+                &[
+                    coll.into(),
+                    row_v.into(),
+                    column1_v.into(),
+                    column2_v.into(),
+                    s.scratch_k.into(),
+                    s.scratch_v.into(),
+                    s.scratch_k2.into(),
+                    s.scratch_v2.into(),
+                    self.i8t.const_int(u64::from(s.allow_fp), false).into(),
+                ],
+            )
+            .expect("paired scalar nth2");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, ok, self.i8t.const_zero(), "pair_hit")
+            .expect("cmp");
+        let ok_bb = self.ctx.append_basic_block(f.func, "sc_nth2_pair_ok");
+        self.builder
+            .build_conditional_branch(hit, ok_bb, s.deopt_bb)
+            .expect("br");
+        self.builder.position_at_end(ok_bb);
+        Ok((
+            (self.load_i8(s.scratch_k), self.load_i64(s.scratch_v)),
+            (self.load_i8(s.scratch_k2), self.load_i64(s.scratch_v2)),
+        ))
+    }
+
     fn is_k_int(&self, k: IntValue<'ctx>) -> IntValue<'ctx> {
         self.builder
             .build_int_compare(IntPredicate::EQ, k, self.i8t.const_zero(), "ki")
@@ -3193,8 +4363,8 @@ impl<'ctx> Lowerer<'ctx> {
         self.emit_shof_empty(f.func, kind, acc, dest, done);
 
         self.builder.position_at_end(non_empty_bb);
-        let src1 = self.probe_hof_src(f, st1, st1.n, boxed_bb);
-        let src2 = st2.map(|s2| self.probe_hof_src(f, s2, st1.n, boxed_bb));
+        let src1 = self.probe_hof_src(f, st1, boxed_bb);
+        let src2 = st2.map(|s2| self.probe_hof_src(f, s2, boxed_bb));
         let session =
             self.init_hof_session(f, ast.nslots, &ast.global_colls, &scan, boxed_bb, deopt_bb);
         match kind {
@@ -3211,9 +4381,26 @@ impl<'ctx> Lowerer<'ctx> {
                 deopt_bb,
                 boxed_bb,
             )?,
-            ScalarHofKind::Reduce => self.emit_shof_reduce(
-                f, &session, &ast.expr, acc, st1.n, &src1, dest, done, deopt_bb, boxed_bb,
-            )?,
+            ScalarHofKind::Reduce => {
+                if let Some((loc, column1, column2)) = scalar_dot_reduce_expr(&ast.expr) {
+                    let generic_bb = self.ctx.append_basic_block(f.func, "shof_dot_generic");
+                    let target = ShofDotTarget {
+                        acc,
+                        dest,
+                        done,
+                        generic_bb,
+                    };
+                    self.emit_shof_dot_reduce(f, &session, loc, [column1, column2], st1, target)?;
+                    self.builder.position_at_end(generic_bb);
+                    self.emit_shof_reduce(
+                        f, &session, &ast.expr, acc, st1.n, &src1, dest, done, deopt_bb, boxed_bb,
+                    )?;
+                } else {
+                    self.emit_shof_reduce(
+                        f, &session, &ast.expr, acc, st1.n, &src1, dest, done, deopt_bb, boxed_bb,
+                    )?;
+                }
+            }
             ScalarHofKind::Sum { has_init } => self.emit_shof_sum(
                 f,
                 &session,
@@ -3236,6 +4423,278 @@ impl<'ctx> Lowerer<'ctx> {
             )?,
         }
         self.builder.position_at_end(boxed_bb);
+        Ok(())
+    }
+
+    /// Fuse three adjacent, pure dot-product reductions over the same
+    /// matrix and range into one matrix-row traversal.
+    pub(super) fn try_lower_dot3_reduce_group(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        exprs: [&Expr; 3],
+        dests: [PointerValue<'ctx>; 3],
+    ) -> Result<bool, Unsupported> {
+        let Some((loops, init_bits)) = self.dot3_group_loops(f, exprs) else {
+            return Ok(false);
+        };
+        let Some(range0) = Self::dot3_shared_range(f, &loops) else {
+            return Ok(false);
+        };
+        let Some((parsed, matrix_loc)) = self.dot3_parse_reduces(f, &loops) else {
+            return Ok(false);
+        };
+
+        let slow = self.ctx.append_basic_block(f.func, "dot3_slow");
+        let done = self.ctx.append_basic_block(f.func, "dot3_done");
+        let enclosing_moves = f.moves.clone();
+        let captured = Self::dot3_captured_slots(&loops, range0);
+        f.moves.retain(|m| !captured.contains(&m.1));
+
+        let range_slot = self.slot(f);
+        self.write_nil(f.func, range_slot);
+        let (range_kind, range_plan, range_src) =
+            self.emit_coll_plan(f, loops[0].0.coll, range_slot)?;
+        let range_src = range_src.expect("range-plan source");
+        let is_range = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                range_kind,
+                self.i8t.const_int(2, false),
+                "dot3_range",
+            )
+            .expect("cmp");
+        let fast = self.ctx.append_basic_block(f.func, "dot3_fast");
+        self.builder
+            .build_conditional_branch(is_range, fast, slow)
+            .expect("br");
+        self.builder.position_at_end(fast);
+
+        let acc = self.slot(f);
+        self.write_double(
+            f.func,
+            acc,
+            self.ctx
+                .f64_type()
+                .const_float(f64::from_bits(init_bits[0] as u64)),
+        );
+        let (state, _) =
+            self.load_hof_states(acc, range_slot, (range_kind, range_plan), None, None);
+
+        let mut sessions = Vec::with_capacity(3);
+        for (ast, scan) in &parsed {
+            sessions.push(self.init_hof_session(
+                f,
+                ast.nslots,
+                &ast.global_colls,
+                scan,
+                slow,
+                slow,
+            ));
+        }
+        let columns = self.dot3_lower_columns(f, &parsed, &sessions, slow)?;
+
+        let matrix = sessions[0].colls[sessions[0].coll_idx(matrix_loc)].slot;
+        let results = [
+            self.entry_alloca(f, self.i64t, "dot3_out1"),
+            self.entry_alloca(f, self.i64t, "dot3_out2"),
+            self.entry_alloca(f, self.i64t, "dot3_out3"),
+        ];
+        let status = self
+            .call(
+                "rt_bc_scalar_nth2_dot3_reduce",
+                Some(self.i8t),
+                &[
+                    results[0].into(),
+                    results[1].into(),
+                    results[2].into(),
+                    matrix.into(),
+                    state.n.into(),
+                    state.start.into(),
+                    state.step.into(),
+                    columns[0].into(),
+                    columns[1].into(),
+                    columns[2].into(),
+                    columns[3].into(),
+                    columns[4].into(),
+                    columns[5].into(),
+                    self.i64t.const_int(init_bits[0] as u64, false).into(),
+                    self.i64t.const_int(init_bits[1] as u64, false).into(),
+                    self.i64t.const_int(init_bits[2] as u64, false).into(),
+                ],
+            )
+            .expect("dot3 reduce status");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, status, self.i8t.const_zero(), "dot3_hit")
+            .expect("cmp");
+        let fast_done = self.ctx.append_basic_block(f.func, "dot3_fast_done");
+        self.builder
+            .build_conditional_branch(hit, fast_done, slow)
+            .expect("br");
+        self.builder.position_at_end(fast_done);
+        for (out, result) in dests.iter().copied().zip(results) {
+            self.write_double(f.func, out, self.bits_to_f64(self.load_i64(result)));
+        }
+        self.builder.build_unconditional_branch(done).expect("br");
+
+        self.builder.position_at_end(slow);
+        f.moves = enclosing_moves.clone();
+        self.dot3_lower_slow(f, exprs, dests)?;
+        self.builder.build_unconditional_branch(done).expect("br");
+        self.builder.position_at_end(done);
+        let mut cleanup = vec![acc, range_slot];
+        cleanup.extend(range_src.args);
+        self.drop_and_nil_slots(f.func, &cleanup);
+        self.free_slots(f, &cleanup);
+        f.moves = enclosing_moves;
+        Ok(true)
+    }
+
+    /// Collect the three reductions of a dot-product group, each with its base
+    /// slot, and the `Double` init bits of all three. `None` unless every one
+    /// is a `reduce` with a `Double` init.
+    fn dot3_group_loops<'e>(
+        &mut self,
+        f: &FnCtx<'ctx>,
+        exprs: [&'e Expr; 3],
+    ) -> Option<Dot3Loops<'e>> {
+        let base = f.env.len();
+        let mut loops = Vec::with_capacity(3);
+        let mut init_bits = [0_i64; 3];
+        for (offset, expr) in exprs.into_iter().enumerate() {
+            let item_base = base + offset;
+            let Expr::DirectNative(call) = expr else {
+                return None;
+            };
+            let fns = super::LoopFns {
+                lowerer: self,
+                base: item_base,
+                span: call.span,
+            };
+            let hl = super::hof_loop(call, &fns)?;
+            if hl.kind != HofKind::Reduce {
+                return None;
+            }
+            let init = double_literal_init(hl.init)?;
+            init_bits[offset] = init.to_bits() as i64;
+            loops.push((hl, item_base));
+        }
+        Some((loops, init_bits))
+    }
+
+    /// The one `range` call that all three reductions iterate, when they
+    /// agree and its arguments are stable. `None` otherwise.
+    fn dot3_shared_range<'e>(
+        f: &FnCtx<'_>,
+        loops: &[(HofLoop<'e>, usize)],
+    ) -> Option<&'e clj_eval::expr::DirectCall> {
+        let range0 = super::range_plan_call(loops[0].0.coll)?;
+        for (hl, _) in &loops[1..] {
+            let range = super::range_plan_call(hl.coll)?;
+            if range.var.id != range0.var.id
+                || range.args.len() != range0.args.len()
+                || !range.args.iter().zip(&range0.args).all(|(a, b)| {
+                    super::same_stable_pair_expr(a, b) && super::is_stable_pair_key(f, a)
+                })
+            {
+                return None;
+            }
+        }
+        range0
+            .args
+            .iter()
+            .all(|arg| super::is_stable_pair_key(f, arg))
+            .then_some(range0)
+    }
+
+    /// Parse each reduction's scalar body. All three must read one matrix
+    /// location, which is returned with the parsed bodies.
+    fn dot3_parse_reduces(
+        &self,
+        f: &FnCtx<'ctx>,
+        loops: &[(HofLoop<'_>, usize)],
+    ) -> Option<(Vec<(clj_eval::aot_scalar::ScalarFnAst, AstScan)>, Loc)> {
+        let mut parsed = Vec::with_capacity(3);
+        let mut matrix_loc = None;
+        for (hl, item_base) in loops {
+            let (ast, scan) = self.scalar_hof_ast(f, hl, *item_base)?;
+            let (loc, _, _) = scalar_dot_reduce_expr(&ast.expr)?;
+            if matrix_loc.is_some_and(|prev| prev != loc) {
+                return None;
+            }
+            matrix_loc = Some(loc);
+            parsed.push((ast, scan));
+        }
+        Some((parsed, matrix_loc.expect("three parsed reductions")))
+    }
+
+    /// Local slots that the fused reductions and their shared range read.
+    /// The fused path keeps them out of the enclosing move set.
+    fn dot3_captured_slots(
+        loops: &[(HofLoop<'_>, usize)],
+        range: &clj_eval::expr::DirectCall,
+    ) -> std::collections::BTreeSet<usize> {
+        let mut captured = std::collections::BTreeSet::new();
+        for (hl, item_base) in loops {
+            super::arity_free(hl.arity, *item_base, &mut captured);
+        }
+        captured.extend(range.args.iter().filter_map(|arg| match arg {
+            Expr::Local(i) => Some(*i),
+            _ => None,
+        }));
+        captured
+    }
+
+    /// Lower the six column indexes of the three reductions. Each must be an
+    /// integer; a non-integer branches to `slow`.
+    fn dot3_lower_columns(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        parsed: &[(clj_eval::aot_scalar::ScalarFnAst, AstScan)],
+        sessions: &[ScalarSession<'ctx>],
+        slow: BasicBlock<'ctx>,
+    ) -> Result<[IntValue<'ctx>; 6], Unsupported> {
+        let mut columns = [self.i64t.const_zero(); 6];
+        for (i, ((ast, _), session)) in parsed.iter().zip(sessions).enumerate() {
+            let (_, column1, column2) =
+                scalar_dot_reduce_expr(&ast.expr).expect("parsed dot reduction");
+            for (j, column) in [column1, column2].into_iter().enumerate() {
+                let (kind, value) = self.lower_sc_expr(f, session, column)?;
+                let is_int = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        kind,
+                        self.i8t.const_zero(),
+                        "dot3_col_int",
+                    )
+                    .expect("cmp");
+                let col_ok = self.ctx.append_basic_block(f.func, "dot3_col_ok");
+                self.builder
+                    .build_conditional_branch(is_int, col_ok, slow)
+                    .expect("br");
+                self.builder.position_at_end(col_ok);
+                columns[i * 2 + j] = value;
+            }
+        }
+        Ok(columns)
+    }
+
+    /// The slow path: lower the three reductions the ordinary way, into
+    /// `dests`.
+    fn dot3_lower_slow(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        exprs: [&Expr; 3],
+        dests: [PointerValue<'ctx>; 3],
+    ) -> Result<(), Unsupported> {
+        let env_len = f.env.len();
+        for (expr, dest) in exprs.into_iter().zip(dests) {
+            self.lower(f, expr, dest)?;
+            f.env.push(Some(super::LocalRef::Slot(dest)));
+        }
+        f.env.truncate(env_len);
         Ok(())
     }
 
@@ -3269,11 +4728,131 @@ impl<'ctx> Lowerer<'ctx> {
             || !scan
                 .all_locs
                 .iter()
-                .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc))
+                .all(|loc| self.is_direct_loc(f, &ast.global_colls, *loc, &[]))
         {
             return None;
         }
         Some((ast, scan))
+    }
+
+    fn emit_shof_dot_reduce(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        s: &ScalarSession<'ctx>,
+        loc: Loc,
+        columns: [&IExpr; 2],
+        st: &LoopState<'ctx>,
+        target: ShofDotTarget<'ctx>,
+    ) -> Result<(), Unsupported> {
+        let [column1, column2] = columns;
+        let ShofDotTarget {
+            acc,
+            dest,
+            done,
+            generic_bb,
+        } = target;
+        let range_bb = self.ctx.append_basic_block(f.func, "shof_dot_range");
+        let is_range = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.kind,
+                self.i8t.const_int(2, false),
+                "dot_range",
+            )
+            .expect("cmp");
+        self.builder
+            .build_conditional_branch(is_range, range_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(range_bb);
+
+        let (acc_ok, acc_kind, acc_bits) = self.unbox_scalar(acc, true);
+        let init_bb = self.ctx.append_basic_block(f.func, "shof_dot_init");
+        self.builder
+            .build_conditional_branch(acc_ok, init_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(init_bb);
+        let is_double = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                acc_kind,
+                self.i8t.const_int(3, false),
+                "dot_init_double",
+            )
+            .expect("cmp");
+        let cols_bb = self.ctx.append_basic_block(f.func, "shof_dot_cols");
+        self.builder
+            .build_conditional_branch(is_double, cols_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(cols_bb);
+
+        let (column1_kind, column1_value) = self.lower_sc_expr(f, s, column1)?;
+        let column1_is_int = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                column1_kind,
+                self.i8t.const_zero(),
+                "dot_col1_int",
+            )
+            .expect("cmp");
+        let col1_bb = self.ctx.append_basic_block(f.func, "shof_dot_col1");
+        self.builder
+            .build_conditional_branch(column1_is_int, col1_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(col1_bb);
+
+        let (column2_kind, column2_value) = self.lower_sc_expr(f, s, column2)?;
+        let column2_is_int = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                column2_kind,
+                self.i8t.const_zero(),
+                "dot_col2_int",
+            )
+            .expect("cmp");
+        let call_bb = self.ctx.append_basic_block(f.func, "shof_dot_call");
+        self.builder
+            .build_conditional_branch(column2_is_int, call_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(call_bb);
+
+        let result_bits = self.entry_alloca(f, self.i64t, "shof_dot_bits");
+        self.builder
+            .build_store(result_bits, acc_bits)
+            .expect("store");
+        let matrix = s.colls[s.coll_idx(loc)].slot;
+        let status = self
+            .call(
+                "rt_bc_scalar_nth2_dot_reduce",
+                Some(self.i8t),
+                &[
+                    result_bits.into(),
+                    matrix.into(),
+                    st.n.into(),
+                    st.start.into(),
+                    st.step.into(),
+                    column1_value.into(),
+                    column2_value.into(),
+                    acc_bits.into(),
+                ],
+            )
+            .expect("dot reduce status");
+        let hit = self
+            .builder
+            .build_int_compare(IntPredicate::NE, status, self.i8t.const_zero(), "dot_hit")
+            .expect("cmp");
+        let done_bb = self.ctx.append_basic_block(f.func, "shof_dot_done");
+        self.builder
+            .build_conditional_branch(hit, done_bb, generic_bb)
+            .expect("br");
+        self.builder.position_at_end(done_bb);
+        let result = self.bits_to_f64(self.load_i64(result_bits));
+        self.write_double(f.func, dest, result);
+        self.builder.build_unconditional_branch(done).expect("br");
+        Ok(())
     }
 
     fn emit_shof_empty(
@@ -3328,6 +4907,8 @@ impl<'ctx> Lowerer<'ctx> {
         }
         let scratch_k = self.entry_alloca(f, self.i8t, "hscrk");
         let scratch_v = self.entry_alloca(f, self.i64t, "hscrv");
+        let scratch_k2 = self.entry_alloca(f, self.i8t, "hscrk2");
+        let scratch_v2 = self.entry_alloca(f, self.i64t, "hscrv2");
         let mut load_vals = Vec::with_capacity(scan.loads.len());
         for &loc in &scan.loads {
             let slot = self.loc_slot(f, global_colls, loc);
@@ -3347,6 +4928,10 @@ impl<'ctx> Lowerer<'ctx> {
             .collect();
         ScalarSession {
             allow_fp: true,
+            has_effects: false,
+            replay_free: false,
+            owned_slots: Vec::new(),
+            owned_entered: Vec::new(),
             k_slots,
             v_slots,
             load_locs: scan.loads.clone(),
@@ -3357,7 +4942,10 @@ impl<'ctx> Lowerer<'ctx> {
             colls,
             scratch_k,
             scratch_v,
+            scratch_k2,
+            scratch_v2,
             deopt_bb,
+            undo: None,
         }
     }
 
@@ -3365,17 +4953,11 @@ impl<'ctx> Lowerer<'ctx> {
         &self,
         f: &FnCtx<'ctx>,
         st: &LoopState<'ctx>,
-        n: IntValue<'ctx>,
         boxed_bb: BasicBlock<'ctx>,
     ) -> HofSrc<'ctx> {
         let cur_ptr = self.entry_alloca(f, self.i64t, "hcur");
         let base = self.entry_alloca(f, self.ptr, "hbase");
-        let ivn = self.entry_alloca(f, self.i64t, "hivn");
-        let dvn = self.entry_alloca(f, self.i64t, "hdvn");
-        let z64 = self.i64t.const_zero();
         self.builder.build_store(cur_ptr, st.start).expect("store");
-        self.builder.build_store(ivn, z64).expect("store");
-        self.builder.build_store(dvn, z64).expect("store");
         let is_rng = self
             .builder
             .build_int_compare(
@@ -3385,48 +4967,59 @@ impl<'ctx> Lowerer<'ctx> {
                 "h_rng",
             )
             .expect("cmp");
+        // The iteration plan has already checked the backing slice and
+        // shortened the traversal to the smaller input. Ranges always
+        // yield longs, even when their step happens to be the double tag.
         let vec_bb = self.ctx.append_basic_block(f.func, "hsrc_vec");
-        let dv_bb = self.ctx.append_basic_block(f.func, "hsrc_dv");
         let ok_bb = self.ctx.append_basic_block(f.func, "hsrc_ok");
         let range_bb = self.builder.get_insert_block().expect("range probe");
         self.builder
             .build_conditional_branch(is_rng, ok_bb, vec_bb)
             .expect("br");
         self.builder.position_at_end(vec_bb);
-        self.call(
-            "rt_bc_scalar_ivec",
-            Some(self.i8t),
-            &[st.coll.into(), base.into(), ivn.into()],
-        );
-        let iv_ok = self
+        let ptr = self
             .builder
-            .build_int_compare(IntPredicate::SGE, self.load_i64(ivn), n, "hiv_ok")
-            .expect("cmp");
-        self.builder
-            .build_conditional_branch(iv_ok, ok_bb, dv_bb)
-            .expect("br");
-        self.builder.position_at_end(dv_bb);
-        self.call(
-            "rt_bc_scalar_dvec",
-            Some(self.i8t),
-            &[st.coll.into(), base.into(), dvn.into()],
-        );
-        let dv_ok = self
+            .build_int_to_ptr(st.start, self.ptr, "hptr")
+            .expect("ptr");
+        self.builder.build_store(base, ptr).expect("store");
+        let is_int = self
             .builder
-            .build_int_compare(IntPredicate::SGE, self.load_i64(dvn), n, "hdv_ok")
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.step,
+                self.i64t.const_int(2, false),
+                "h_int",
+            )
             .expect("cmp");
+        let is_double = self
+            .builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                st.step,
+                self.i64t.const_int(3, false),
+                "h_double",
+            )
+            .expect("cmp");
+        let numeric = self
+            .builder
+            .build_or(is_int, is_double, "h_numeric")
+            .expect("or");
+        let int_kind = self.i8t.const_zero();
+        let vector_kind = self
+            .builder
+            .build_select(
+                is_int,
+                int_kind,
+                self.i8t.const_int(3, false),
+                "h_vector_kind",
+            )
+            .expect("select");
         self.builder
-            .build_conditional_branch(dv_ok, ok_bb, boxed_bb)
+            .build_conditional_branch(numeric, ok_bb, boxed_bb)
             .expect("br");
         self.builder.position_at_end(ok_bb);
         let element_kind = self.builder.build_phi(self.i8t, "hkind").expect("phi");
-        let int_kind = self.i8t.const_zero();
-        let double_kind = self.i8t.const_int(3, false);
-        element_kind.add_incoming(&[
-            (&int_kind, range_bb),
-            (&int_kind, vec_bb),
-            (&double_kind, dv_bb),
-        ]);
+        element_kind.add_incoming(&[(&int_kind, range_bb), (&vector_kind, vec_bb)]);
         HofSrc {
             kind: st.kind,
             step: st.step,
@@ -3553,7 +5146,13 @@ impl<'ctx> Lowerer<'ctx> {
         self.call(
             "rt_bc_scalar_tvec_lock",
             Some(self.i8t),
-            &[acc.into(), out_ptr.into(), out_len.into()],
+            &[
+                acc.into(),
+                out_ptr.into(),
+                out_len.into(),
+                self.i8t.const_zero().into(),
+                self.i64t.const_zero().into(),
+            ],
         );
         self.builder.build_unconditional_branch(locked).expect("br");
         self.builder.position_at_end(alloc_d);
@@ -3928,6 +5527,39 @@ enum ScalarHofKind {
     CountFilter,
 }
 
+/// The `reduce` body `( + accumulator (* (get-in matrix [row column1])
+/// (get-in matrix [row column2])))`, with both columns loop-invariant.
+fn scalar_dot_reduce_expr(expr: &IExpr) -> Option<(Loc, &IExpr, &IExpr)> {
+    let IExpr::Calc(add) = expr else {
+        return None;
+    };
+    let Calc::Op2(IntOp2::Add, IExpr::Slot(0), product) = add.as_ref() else {
+        return None;
+    };
+    let IExpr::Calc(product) = product else {
+        return None;
+    };
+    let Calc::Op2(IntOp2::Mul, left, right) = product.as_ref() else {
+        return None;
+    };
+    let (IExpr::Calc(left), IExpr::Calc(right)) = (left, right) else {
+        return None;
+    };
+    let (Calc::Nth2(loc1, IExpr::Slot(1), column1), Calc::Nth2(loc2, IExpr::Slot(1), column2)) =
+        (left.as_ref(), right.as_ref())
+    else {
+        return None;
+    };
+    if loc1 != loc2 || !scalar_dot_column(column1) || !scalar_dot_column(column2) {
+        return None;
+    }
+    Some((*loc1, column1, column2))
+}
+
+fn scalar_dot_column(expr: &IExpr) -> bool {
+    matches!(expr, IExpr::Loc(_) | IExpr::Kst(Sv { k: K::Int, .. }))
+}
+
 impl ScalarHofKind {
     fn of(hl: &HofLoop<'_>) -> Option<Self> {
         Some(match hl.kind {
@@ -3952,12 +5584,13 @@ struct HofSrc<'ctx> {
     element_kind: IntValue<'ctx>,
 }
 
-fn init_needs_fp(e: &Expr, read_only_nth: bool) -> bool {
+fn init_needs_fp(e: &Expr, read_only_index: bool) -> bool {
     match e {
         Expr::Literal(Value::Double(_)) => true,
         Expr::DirectNative(dc) => {
             let name = dc.var.sym.name();
-            name == "double" || (read_only_nth && matches!(name, "nth" | "first" | "get"))
+            name == "double"
+                || (read_only_index && matches!(name, "nth" | "first" | "get" | "aget"))
         }
         _ => false,
     }
@@ -3967,6 +5600,15 @@ fn loc_reg_idx(loc: Loc) -> usize {
     match loc {
         Loc::Reg(idx) => idx,
         Loc::Up(_) | Loc::Rec(_) => usize::MAX,
+    }
+}
+
+/// The boxed op whose overflow a checked native op stands for.
+fn checked_op2_name(op: IntOp2) -> &'static str {
+    match op {
+        IntOp2::Add => "+",
+        IntOp2::Sub => "-",
+        _ => "*",
     }
 }
 

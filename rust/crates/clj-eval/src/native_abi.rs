@@ -772,11 +772,11 @@ fn dec_pattern(v: &Value, defaults: &mut std::slice::Iter<'_, Value>) -> crate::
             Some(Value::Nil) | None => None,
             Some(p) => Some(Box::new(dec_pattern(p, defaults))),
         };
-        return Pattern::Vec(VecPattern {
+        return Pattern::Vec(Box::new(VecPattern {
             fixed,
             rest,
             as_sym: dec_str(items.get(3)),
-        });
+        }));
     }
     let entries = dec_items(items.get(1))
         .iter()
@@ -806,7 +806,7 @@ fn dec_pattern(v: &Value, defaults: &mut std::slice::Iter<'_, Value>) -> crate::
             )
         })
         .collect();
-    Pattern::Map(MapPattern {
+    Pattern::Map(Box::new(MapPattern {
         entries,
         keys,
         extra_keys: dec_items(items.get(3)),
@@ -816,7 +816,7 @@ fn dec_pattern(v: &Value, defaults: &mut std::slice::Iter<'_, Value>) -> crate::
         all: dec_str(items.get(7)),
         excess: dec_str(items.get(8)),
         missing: dec_str(items.get(9)),
-    })
+    }))
 }
 
 /// Destructure `value` against an [`encode_pattern`]-encoded pattern
@@ -1130,6 +1130,16 @@ pub fn try_atom_nth2(atom_v: &Value, u_v: &Value, v_v: &Value) -> Option<Value> 
 pub fn try_nth2(coll: &Value, u: &Value, v: &Value) -> Option<Value> {
     let (u, v) = (long_nth_index(u)?, long_nth_index(v)?);
     vector_row_nth(coll, u, v)
+}
+
+/// `get-in` on a literal pair, with the same ordered lookups as
+/// `native_get_in` but no path vector or key cursor.
+pub fn get_in2(eval: &mut Evaluator, coll: &Value, a: &Value, b: &Value) -> Step {
+    let Some(row) = crate::coll::lookup_present(eval, coll, a).map_err(|e| eval.throw(e))? else {
+        return Ok(Value::Nil);
+    };
+    let item = crate::coll::lookup_present(eval, &row, b).map_err(|e| eval.throw(e))?;
+    Ok(item.unwrap_or(Value::Nil))
 }
 
 fn long_nth_index(index: &Value) -> Option<usize> {
@@ -1472,6 +1482,25 @@ pub fn assoc_owned(args: &mut [Value; 3]) -> Option<Value> {
     <crate::vm_ops::Assoc as crate::vm_ops::Upd>::apply(args)
 }
 
+/// Owned four-argument 2-key `assoc-in`, shared with the AOT runtime ABI.
+#[inline]
+pub fn assoc_in2_owned(args: &mut [Value; 4]) -> Option<Value> {
+    crate::vm_ops::apply_assoc_in2(args)
+}
+
+/// Owned adjacent 2-key `assoc-in` pair, shared with the AOT runtime ABI.
+#[inline]
+pub fn assoc_in2_pair_owned(args: &mut [Value; 6]) -> Option<Value> {
+    crate::vm_ops::apply_assoc_in2_pair(args)
+}
+
+/// Whether the owned paired `assoc-in` matrix fast path is available for
+/// already-unboxed integer keys.
+#[inline]
+pub fn assoc_in2_pair_eligible(coll: &Value, row: i64, column1: i64, column2: i64) -> bool {
+    crate::vm_intrinsics::assoc_matrix_pair_eligible(coll, row, column1, column2)
+}
+
 /// Repack unboxed 2-key path arguments back into their nested vector form
 /// when [`apply_own`] falls back to the general `assoc-in`, `update-in`,
 /// or `swap!` native.
@@ -1495,17 +1524,19 @@ pub fn repack_own_args(id: u32, args: &mut smallvec::SmallVec<[Value; 4]>) {
 }
 
 /// A compiled loop's direct iteration plan (#271 Slice 4c/5k): `(1, count,
-/// 0, 0)` for a persistent vector, subvector, or split vector, a shaped or
-/// sorted map (#277: entries in seq order), or an ASCII string (#277: one
-/// char per byte) — items by index, [`vec_item`]; `(2, count, start, step)`
+/// base, tag)` for indexed sources. A nonzero tag is the `Value` tag of
+/// an immutable packed long, double or ASCII byte (char); `base` points
+/// at the first element and is valid only while `coll` is held. A zero
+/// tag requests [`vec_item`], including for maps and split vectors.
+/// `(2, count, start, step)`
 /// for a long range (items `start`, `start + step`, …). `None`: the loop takes the general call,
 /// which walks the seq exactly as `run` does (lazy forcing order included).
 #[must_use]
 pub fn iter_plan(coll: &Value) -> Option<(u8, i64, i64, i64)> {
     match coll {
-        Value::Vector(v) => indexed_plan(v.len()),
+        Value::Vector(v) => vector_plan(v, 0, v.len()),
         Value::Map(m) if m.indexed() => indexed_plan(m.size()),
-        Value::Str(s) if s.is_ascii() => indexed_plan(s.len()),
+        Value::Str(s) if s.is_ascii() => Some((1, s.len() as i64, s.as_ptr() as i64, 9)),
         Value::Extension(e) => extension_plan(e.as_any()),
         _ => None,
     }
@@ -1516,11 +1547,23 @@ fn indexed_plan(n: usize) -> Option<(u8, i64, i64, i64)> {
     Some((1, i64::try_from(n).ok()?, 0, 0))
 }
 
+fn vector_plan(v: &Vector, start: usize, end: usize) -> Option<(u8, i64, i64, i64)> {
+    let window = start..end;
+    let (base, tag) = if let Some(xs) = v.as_flat_ints() {
+        (xs.get(window)?.as_ptr() as i64, 2)
+    } else if let Some(xs) = v.as_flat_doubles() {
+        (xs.get(window)?.as_ptr() as i64, 3)
+    } else {
+        return indexed_plan(window.len());
+    };
+    Some((1, (end - start) as i64, base, tag))
+}
+
 /// [`iter_plan`] over an extension: windows by index, a counted long
 /// range by arithmetic.
 fn extension_plan(any: &dyn std::any::Any) -> Option<(u8, i64, i64, i64)> {
     if let Some(sv) = any.downcast_ref::<clj_value::SubVectorValue>() {
-        return indexed_plan(sv.len());
+        return vector_plan(sv.vec(), sv.start(), sv.end());
     }
     if let Some(sp) = any.downcast_ref::<clj_value::SplitVecValue>() {
         return indexed_plan(sp.len());
@@ -1533,9 +1576,14 @@ fn extension_plan(any: &dyn std::any::Any) -> Option<(u8, i64, i64, i64)> {
 }
 
 /// Filter, count, or skip an initial run of one character in a packed
-/// vector. These cases compile from a pure, one-argument equality test.
+/// vector, or count a character in a string. An ASCII byte can never
+/// match part of a multibyte character.
 pub fn select_chars(coll: &Value, ch: char, mode: u8) -> Option<Value> {
     let chars = match coll {
+        Value::Str(s) if mode == 0 && ch.is_ascii() => {
+            let n = s.as_bytes().iter().filter(|&&b| b == ch as u8).count();
+            return Some(Value::Int(n as i64));
+        }
         Value::Vector(v) => v.as_flat_chars()?,
         Value::Extension(e) => {
             let (v, start, end) = e.as_subvector_parts()?;
@@ -1543,9 +1591,13 @@ pub fn select_chars(coll: &Value, ch: char, mode: u8) -> Option<Value> {
         }
         _ => return None,
     };
+    Some(select_packed_chars(chars, ch, mode))
+}
+
+fn select_packed_chars(chars: &[char], ch: char, mode: u8) -> Value {
     if mode == 0 {
         let n = chars.iter().filter(|&&c| c == ch).count();
-        return Some(Value::Int(n as i64));
+        return Value::Int(n as i64);
     }
     let values = if mode == 3 {
         let start = chars.iter().position(|&c| c != ch).unwrap_or(chars.len());
@@ -1557,7 +1609,7 @@ pub fn select_chars(coll: &Value, ch: char, mode: u8) -> Option<Value> {
             .filter(|&c| (c == ch) == (mode == 1))
             .collect()
     };
-    Some(Value::Vector(Vector::from_flat_chars(values)))
+    Value::Vector(Vector::from_flat_chars(values))
 }
 
 /// A compiled loop's direct plan for `(range …)` with all-`Int` args
@@ -2256,7 +2308,7 @@ mod tests {
         assert_eq!(entry(&trie, 0), None);
         // ASCII strings loop by byte; any other string walks its seq.
         let ascii = Value::Str(Arc::from("ab"));
-        assert_eq!(iter_plan(&ascii), Some((1, 2, 0, 0)));
+        assert!(matches!(iter_plan(&ascii), Some((1, 2, _, 9))));
         assert_eq!(vec_item(&ascii, 1), Value::Char('b'));
         assert_eq!(vec_item(&ascii, 2), Value::Nil);
         assert_eq!(iter_plan(&Value::Str(Arc::from("é"))), None);
@@ -2275,7 +2327,11 @@ mod tests {
     fn loop_plans_vectors_and_long_ranges() {
         use clj_value::RangeValue;
         let v = Value::Vector(Vector::from_vec(vec![Value::Int(7), Value::Int(8)]));
-        assert_eq!(iter_plan(&v), Some((1, 2, 0, 0)));
+        assert!(matches!(iter_plan(&v), Some((1, 2, _, 2))));
+        let doubles = Value::Vector(Vector::from_doubles(vec![1.0, 2.0]));
+        assert!(matches!(iter_plan(&doubles), Some((1, 2, _, 3))));
+        let mixed = Value::Vector(Vector::from_vec(vec![Value::Nil, Value::Int(1)]));
+        assert_eq!(iter_plan(&mixed), Some((1, 2, 0, 0)));
         assert_eq!(vec_item(&v, 1), Value::Int(8));
         assert_eq!(vec_item(&Value::Nil, 0), Value::Nil);
         let range = |cur, end, step, long, count| {
@@ -2473,6 +2529,53 @@ mod tests {
         assert_eq!(apply_own(mul3_id, &mut mul_args), None);
         let mut assoc_miss = [Value::Int(2), Value::Int(3), Value::Int(4)];
         assert_eq!(apply_own(assoc_id, &mut assoc_miss), None);
+        let mut matrix = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(1),
+            Value::Double(9.0),
+        ];
+        assert_eq!(
+            assoc_in2_owned(&mut matrix),
+            Some(Value::Vector(Vector::from_vec(vec![Value::Vector(
+                Vector::from_doubles(vec![1.0, 9.0])
+            )])))
+        );
+        assert!(matches!(matrix[0], Value::Nil));
+        let pair_eligible = Value::Vector(Vector::from_vec(vec![Value::Vector(
+            Vector::from_doubles(vec![1.0, 2.0]),
+        )]));
+        assert!(assoc_in2_pair_eligible(&pair_eligible, 0, 0, 1));
+        assert!(!assoc_in2_pair_eligible(&pair_eligible, 0, 0, 2));
+        assert!(!assoc_in2_pair_eligible(&pair_eligible, -1, 0, 1));
+        assert!(!assoc_in2_pair_eligible(
+            &pair_eligible,
+            i64::from(i32::MAX) + 1,
+            0,
+            1
+        ));
+        let pair_shared = pair_eligible.clone();
+        assert!(!assoc_in2_pair_eligible(&pair_eligible, 0, 0, 1));
+        drop(pair_shared);
+        let mut matrix_pair = [
+            Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+                vec![1.0, 2.0],
+            ))])),
+            Value::Int(0),
+            Value::Int(0),
+            Value::Double(8.0),
+            Value::Int(1),
+            Value::Double(9.0),
+        ];
+        assert_eq!(
+            assoc_in2_pair_owned(&mut matrix_pair),
+            Some(Value::Vector(Vector::from_vec(vec![Value::Vector(
+                Vector::from_doubles(vec![8.0, 9.0])
+            )])))
+        );
+        assert!(matches!(matrix_pair[0], Value::Nil));
 
         let re_id = inline_op("re-matches", 2).expect("re-matches");
         assert!(is_re_op(re_id));
@@ -2502,6 +2605,51 @@ mod tests {
         let mut eval = Evaluator::new_bare("user");
         let vec = Value::Vector(Vector::from_ints(vec![7, 8]));
         assert_eq!(first_mapped(&mut eval, vec).unwrap(), Value::Int(7));
+    }
+
+    #[test]
+    fn count_ascii_characters_in_strings_and_packed_windows() {
+        let text = Value::Str(Arc::from("aéa🙂A"));
+        assert_eq!(select_chars(&text, 'a', 0), Some(Value::Int(2)));
+        assert_eq!(select_chars(&text, 'é', 0), None);
+        assert_eq!(select_chars(&text, 'a', 1), None);
+        let chars = Vector::from_flat_chars(vec!['a', 'é', 'a', 'a']);
+        let view = Value::Extension(Arc::new(clj_value::SubVectorValue::new(chars, 1, 3)));
+        assert_eq!(select_chars(&view, 'a', 0), Some(Value::Int(1)));
+        assert_eq!(select_chars(&view, 'é', 0), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn select_chars_filters_and_drops_leading_matches_in_packed_windows() {
+        let chars = Vector::from_flat_chars(vec!['a', 'a', 'é', 'a']);
+        let packed = Value::Vector(chars.clone());
+        assert_eq!(
+            select_chars(&packed, 'a', 1),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['a', 'a', 'a'])))
+        );
+        assert_eq!(
+            select_chars(&packed, 'a', 2),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é'])))
+        );
+        assert_eq!(
+            select_chars(&packed, 'a', 3),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é', 'a'])))
+        );
+
+        let view = Value::Extension(Arc::new(clj_value::SubVectorValue::new(chars, 1, 4)));
+        assert_eq!(select_chars(&view, 'a', 0), Some(Value::Int(2)));
+        assert_eq!(
+            select_chars(&view, 'a', 1),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['a', 'a'])))
+        );
+        assert_eq!(
+            select_chars(&view, 'a', 2),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é'])))
+        );
+        assert_eq!(
+            select_chars(&view, 'a', 3),
+            Some(Value::Vector(Vector::from_flat_chars(vec!['é', 'a'])))
+        );
     }
 
     #[test]
@@ -2692,7 +2840,7 @@ mod tests {
             1,
             3,
         )));
-        assert_eq!(iter_plan(&sub_v), Some((1, 2, 0, 0)));
+        assert!(matches!(iter_plan(&sub_v), Some((1, 2, _, 2))));
         assert_eq!(vec_item(&sub_v, 0), Value::Int(20));
         assert_eq!(vec_item(&sub_v, 9), Value::Nil);
         let sp_v = Value::Extension(Arc::new(clj_value::SplitVecValue::new(

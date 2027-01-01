@@ -424,6 +424,11 @@ fn split_pieces(
     use_spans: bool,
 ) -> Result<Value, NativeError> {
     let text: &str = base;
+    if use_spans && limit == 0 && text.len() >= 64 * 1024 {
+        if let Some(split) = short_run_split(base, source) {
+            return Ok(Value::Extension(Arc::new(split)));
+        }
+    }
     let spans = use_spans
         .then(|| pattern_pieces_vec::<Vec<(u32, u32)>>(text, source, limit))
         .transpose()?;
@@ -445,6 +450,30 @@ fn split_pieces(
             &pattern_ranges(text, source, limit)?,
         )))),
     }
+}
+
+/// Maximal nonempty separator runs have no interior empty pieces. Keep
+/// the leading empty, omit a trailing one, and use the ordinary split
+/// loop for all-separator input (whose leader is also trailing).
+fn short_run_split(base: &Arc<str>, source: &str) -> Option<SplitVecValue> {
+    let kind @ CutKind::Run(_) = cut_kind(source)? else {
+        return None;
+    };
+    let cuts = ByteCuts {
+        bytes: base.as_bytes(),
+        pos: 0,
+        kind,
+    };
+    let n = base.len();
+    let mut start = 0;
+    let pieces = cuts
+        .chain(std::iter::once((n, n)))
+        .filter_map(|(end, next)| {
+            let span = start..end;
+            start = next;
+            (span.start < n).then_some(span)
+        });
+    SplitVecValue::try_short(Arc::clone(base), pieces).filter(|sp| sp.len() >= SPLIT_LAZY_MIN)
 }
 
 /// The piece strings for `spans` into `text`.
@@ -985,6 +1014,33 @@ fn native_re_seq(_eval: &mut Evaluator, args: &[Value]) -> Result<Value, NativeE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_run_split_preserves_boundaries_and_declines_sparse_blocks() {
+        let body = "aa  é\tb\n".repeat(8192);
+        for suffix in ["", "tail", "last  \t"] {
+            let base: Arc<str> = Arc::from(format!(" \t{body}{suffix}"));
+            let split = pattern_split(&base, r"\s+", 0).unwrap();
+            let sp = crate::lazy::as_splitvec(&split).unwrap();
+            let expected = pattern_ranges(&base, r"\s+", 0).unwrap();
+            assert_eq!(sp.len(), expected.len());
+            for (i, (start, end)) in expected.into_iter().enumerate() {
+                assert_eq!(sp.piece_str(i), Some(&base[start..end]));
+            }
+            assert_eq!(sp.filter_non_empty().len(), sp.len() - 1);
+        }
+        for prefix in [" ".repeat(2048), "x".repeat(32)] {
+            let base: Arc<str> = Arc::from(format!("{prefix} {body}"));
+            assert!(short_run_split(&base, r"\s+").is_none());
+            let split = pattern_split(&base, r"\s+", 0).unwrap();
+            let sp = crate::lazy::as_splitvec(&split).unwrap();
+            assert_eq!(sp.piece_str(0), Some(prefix.trim()));
+            assert_eq!(sp.piece_str(1), Some("aa"));
+        }
+        let only: Arc<str> = Arc::from(" ".repeat(65536));
+        assert!(short_run_split(&only, r"\s+").is_none());
+        assert!(short_run_split(&only, r"\|").is_none());
+    }
 
     /// The range-vector fallback (only reachable past 4GB in
     /// production) yields the same pieces as the span path.

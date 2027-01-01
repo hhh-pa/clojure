@@ -24,12 +24,14 @@
 
 use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
+use std::mem::MaybeUninit;
 
 use clj_eval::native_abi;
 use clj_value::{FastVars, Keyword, Symbol, Value};
 
 use crate::native::{self, ArityDesc, Code, items_of, settle, str_of, sym_of};
 use crate::runtime::with_active;
+use crate::undo;
 
 /// `len` contiguous `T`s at `ptr`: the `{ptr, len}` header generated
 /// code passes by reference for every array argument (texts, slot
@@ -330,9 +332,9 @@ pub extern "C" fn rt_n_const(out: &mut Value, k: u64) {
     *out = native::constant(k as usize).clone();
 }
 
-/// A compiled loop's iteration plan for `coll` (#271 Slice 4c): `plan` =
-/// (count, start, step); returns 1 for a persistent vector, 2 for a long
-/// range, and 0 when the loop must take the general call.
+/// A compiled loop's iteration plan for `coll` (#271 Slice 4c): returns
+/// 1 with (count, base, tag) for indexed reads, 2 with (count, start, step)
+/// for a long range, and 0 when the loop must take the general call.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_iter_plan(coll: &Value, plan: &mut [i64; 3]) -> u8 {
     let Some((kind, n, start, step)) = native_abi::iter_plan(coll) else {
@@ -387,18 +389,54 @@ pub extern "C" fn rt_n_vec_item_kv(
     }
 }
 
-/// `out =` a fresh accumulator for a compiled `mapv` / `vec` loop (`mode == 0`:
+/// Initialize a compiled `mapv` / `vec` loop accumulator (`mode == 0`:
 /// `VecBuilder` pre-reserving `len`; `mode == 1/2`: zero-filled packed `Int`/
-/// `Double` transient vector for unboxed scalar `mapv`).
+/// `Double` transient vector), or enter an owned vector in place (`mode == 3`,
+/// with `len` as its maximum length).
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_vec_new(out: &mut Value, len: i64, mode: u8) {
+    if mode == 3 {
+        enter_owned_vec(out, len);
+        return;
+    }
     *out = native_abi::vec_builder(len, mode);
+}
+
+fn enter_owned_vec(out: &mut Value, max_len: i64) {
+    let Ok(max_len) = usize::try_from(max_len) else {
+        return;
+    };
+    let source = std::mem::replace(out, Value::Nil);
+    *out = match source {
+        Value::Vector(vec) => {
+            if !vec.is_unique() || vec.len() > max_len {
+                Value::Vector(vec)
+            } else {
+                let meta = vec.meta().cloned();
+                Value::Transient(clj_value::Transient::with_meta(
+                    clj_value::TransientKind::Vector(
+                        clj_value::TransientVector::from_vector_owned(vec),
+                    ),
+                    meta,
+                ))
+            }
+        }
+        other => other,
+    };
 }
 
 /// `out =` accumulator `acc` frozen into a persistent vector.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_vec_done(out: &mut Value, acc: &mut Value) {
-    *out = native_abi::vec_done(acc);
+    let meta = match acc {
+        Value::Transient(transient) => transient.source_meta().cloned(),
+        _ => None,
+    };
+    let result = native_abi::vec_done(acc);
+    *out = match (result, meta) {
+        (Value::Vector(vec), Some(meta)) => Value::Vector(vec.with_meta(Some(meta))),
+        (value, _) => value,
+    };
 }
 
 /// Append `v` (taken: left nil) to accumulator `acc`.
@@ -824,6 +862,121 @@ pub extern "C" fn rt_n_assoc_own3(out: &mut Value, k: u64, args: &mut [Value; 3]
     )
 }
 
+/// Four-argument 2-key `assoc-in` over owned slots, bypassing the
+/// generic owned-op dispatch on the common in-place update path.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_own4(
+    out: &mut Value,
+    op: u32,
+    k: u64,
+    args: &mut [Value; 4],
+) -> i32 {
+    if let Some(v) = native_abi::assoc_in2_owned(args) {
+        *out = v;
+        return 0;
+    }
+    let mut slice = CSlice {
+        ptr: args.as_mut_ptr(),
+        len: args.len(),
+    };
+    let mut moved = take_args(&mut slice);
+    native_abi::repack_own_args(op, &mut moved);
+    finish(
+        out,
+        with_active(|eval| native::call_core_var(eval, k as usize, moved)),
+    )
+}
+
+/// Non-mutating shape/ownership check used before evaluating fused values.
+/// The key arguments are integer payloads whose Value tags were checked by
+/// the AOT caller.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_pair_eligible(
+    coll: &Value,
+    row: i64,
+    col1: i64,
+    col2: i64,
+) -> i32 {
+    if native_abi::assoc_in2_pair_eligible(coll, row, col1, col2) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Update two flat-Double cells after AOT has checked the paired paths
+/// and unboxed both values. A miss leaves `coll` and `out` untouched.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_pair_doubles(
+    out: &mut Value,
+    coll: &mut Value,
+    row: i32,
+    column1: i32,
+    value1: f64,
+    column2: i32,
+    value2: f64,
+) -> i8 {
+    let Value::Vector(matrix) = coll else {
+        return 0;
+    };
+    if !matrix.assoc_nested_pair_doubles_unique(
+        row as usize,
+        column1 as usize,
+        value1,
+        column2 as usize,
+        value2,
+    ) {
+        return 0;
+    }
+    *out = std::mem::replace(coll, Value::Nil);
+    1
+}
+
+/// Apply a two-column linear Double transform over a range of rows.
+/// The matrix is left untouched when the complete fast-path preflight misses.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_matrix_pair_linear_update(
+    matrix: &mut Value,
+    start: i64,
+    step: i64,
+    count: i64,
+    column1: i64,
+    column2: i64,
+    coefficient1x: f64,
+    coefficient1y: f64,
+    subtract1: i8,
+    coefficient2x: f64,
+    coefficient2y: f64,
+    subtract2: i8,
+) -> i8 {
+    let Value::Vector(matrix) = matrix else {
+        return 0;
+    };
+    if matrix.assoc_nested_pair_linear_doubles_unique(
+        start,
+        step,
+        count,
+        [column1, column2],
+        [coefficient1x, coefficient1y, coefficient2x, coefficient2y],
+        [subtract1 != 0, subtract2 != 0],
+    ) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Two adjacent four-argument 2-key `assoc-in` calls over owned slots.
+/// The AOT caller has already checked the owned path's precondition (the
+/// matrix is uniquely held, the keys are in bounds), so the update is applied
+/// in place. Nothing else can refuse it.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_assoc_in2_pair_own6(out: &mut Value, args: &mut [Value; 6]) -> i32 {
+    *out =
+        native_abi::assoc_in2_pair_owned(args).expect("eligible paired assoc-in updates in place");
+    0
+}
+
 /// [`rt_n_core_ref`] over owned args (a local taken at its last use,
 /// #259): the inline op over them when it covers the case, else var
 /// `k`'s native with the args moved in (each slot left nil), so an
@@ -1229,12 +1382,20 @@ pub extern "C" fn rt_n_nth_nil(out: &mut Value, coll: &Value, i: u64) -> i32 {
     )
 }
 
-/// Two successive `nth` calls, without cloning a borrowed vector row.
+/// Two successive `nth` calls, or `(get-in coll [a b])` when there is
+/// no `nth` var index. Both can borrow an in-bounds vector row; only
+/// `get-in` maps missing keys to nil and looks up non-vector keys.
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_nth2(out: &mut Value, k: u64, coll: &Value, a: &Value, b: &Value) -> i32 {
     if let Some(value) = native_abi::try_nth2(coll, a, b) {
         *out = value;
         return 0;
+    }
+    if k == NONE {
+        return finish(
+            out,
+            with_active(|eval| native_abi::get_in2(eval, coll, a, b)),
+        );
     }
     let mut row = Value::Nil;
     let status = core_fallback(&mut row, k, &[coll, a]);
@@ -1312,18 +1473,7 @@ pub extern "C" fn rt_n_int_table(out: &mut Value, items: &CSlice<i64>, ends: &CS
         *out = Value::Vector(clj_value::Vector::from_ints(items.to_vec()));
         return;
     }
-    let empty = Value::Vector(clj_value::Vector::from_vec(Vec::new()));
-    let mut start = 0;
-    let rows = ends.get().iter().map(|&end| {
-        let row = &items[start..end as usize];
-        start = end as usize;
-        if row.is_empty() {
-            empty.clone()
-        } else {
-            Value::Vector(clj_value::Vector::from_ints(row.to_vec()))
-        }
-    });
-    *out = Value::Vector(clj_value::Vector::from_vec(rows.collect()));
+    *out = Value::Vector(clj_value::Vector::from_int_rows(items, ends.get()));
 }
 
 /// `(vec (sort ...))` over owned sort arguments.
@@ -1551,6 +1701,70 @@ pub extern "C" fn rt_n_conj_bang_fx(a: &Value, b: &Value) -> u8 {
     u8::from(native_abi::conj_bang_fx(a, b))
 }
 
+/// Initialize a native scalar loop's undo log in its stack slot (empty).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_init(log: &mut MaybeUninit<undo::Log>) {
+    undo::init(log);
+}
+
+/// Forget the iteration's undo entries: their effects stand.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_clear(log: &mut undo::Log) {
+    undo::clear(log);
+}
+
+/// Free the undo log on the loop's normal exit (idempotent).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_release(log: &mut undo::Log) {
+    undo::release(log);
+}
+
+/// Undo the iteration's effects on a deoptimization, newest first, then free
+/// the log. `a`, `b` and `c` are the mutated transients, by key.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_rollback(log: &mut undo::Log, a: &Value, b: &Value, c: &Value) {
+    undo::rollback(log, a, b, c);
+}
+
+/// Log the item a raw-locked overwrite replaces, before the loop stores the new
+/// one. `1` when logged; `0` when the log is full (deoptimize).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_put(log: &mut undo::Log, key: u8, idx: usize, old: i64) -> u8 {
+    u8::from(undo::put(log, key, idx, old))
+}
+
+/// Unboxed `conj!` that logs its undo: `1` on a hit, `0` when nothing changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_conj(tval: &Value, val: i64, key: u8, log: &mut undo::Log) -> u8 {
+    u8::from(undo::conj(tval, val, key, log))
+}
+
+/// Log the inverse of a boxed `conj!` the loop runs next: `1` when logged, `0`
+/// when the loop must deoptimize before the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_conj_slow(tval: &Value, key: u8, log: &mut undo::Log) -> u8 {
+    u8::from(undo::conj_slow(tval, key, log))
+}
+
+/// Unboxed `assoc!` that logs its undo: `1` on a hit, `0` when nothing changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_assoc(
+    tval: &Value,
+    idx: i64,
+    val: i64,
+    key: u8,
+    log: &mut undo::Log,
+) -> u8 {
+    u8::from(undo::assoc(tval, idx, val, key, log))
+}
+
+/// Log the inverse of a boxed append `assoc!` the loop runs next: `1` when
+/// logged, `0` when the loop must deoptimize before the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_n_undo_assoc_slow(tval: &Value, idx: i64, key: u8, log: &mut undo::Log) -> u8 {
+    u8::from(undo::assoc_slow(tval, idx, key, log))
+}
+
 /// Fast C-ABI ASCII predicate for long strings called from `clj-bc` (`1` = ASCII).
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_n_str_ascii(v: &Value) -> u8 {
@@ -1732,6 +1946,11 @@ pub fn native_symbols() -> Vec<(&'static str, usize)> {
         rt_n_op3,
         rt_n_core_own,
         rt_n_assoc_own3,
+        rt_n_assoc_in2_own4,
+        rt_n_assoc_in2_pair_eligible,
+        rt_n_assoc_in2_pair_doubles,
+        rt_n_matrix_pair_linear_update,
+        rt_n_assoc_in2_pair_own6,
         rt_n_assoc_nth_step,
         rt_n_enter_fn,
         rt_n_leave,

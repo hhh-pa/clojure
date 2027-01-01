@@ -108,6 +108,15 @@ enum Command {
 /// 2 usage error (clap's default), 3 I/O error.
 fn main() -> ExitCode {
     let argv: Vec<OsString> = std::env::args_os().collect();
+    if let Some(file) = plain_run_file(&argv) {
+        return cmd_run(Path::new(file), &[]);
+    }
+    cli(argv)
+}
+
+// Keep alias parsing and clap's command construction off the plain-run path under LTO.
+#[inline(never)]
+fn cli(argv: Vec<OsString>) -> ExitCode {
     if let Some(token) = argv.get(1).and_then(|arg| arg.to_str()) {
         match parse_clojure_cli_mode(token) {
             Ok(Some((mode, aliases))) => {
@@ -119,9 +128,6 @@ fn main() -> ExitCode {
             }
             Ok(None) => {}
         }
-    }
-    if let Some(file) = plain_run_file(&argv) {
-        return cmd_run(Path::new(file), &[]);
     }
     let cli = Cli::parse_from(argv);
     match cli.command {

@@ -11,7 +11,7 @@
 
 mod support;
 
-use clj_value::Value;
+use clj_value::{Keyword, Map, Transient, TransientKind, TransientVector, Value, Vector};
 use cljrt::nabi;
 use cljrt::{
     rt_argv, rt_bool, rt_clone, rt_double, rt_drop, rt_int, rt_is_truthy, rt_keyword, rt_nil,
@@ -146,6 +146,90 @@ fn vectors_build_in_order() {
 }
 
 #[test]
+fn owned_vector_entry_rejects_negative_capacity_without_mutation() {
+    let mut vector = Value::Vector(Vector::from_ints(vec![1, 2]));
+    nabi::rt_n_vec_new(&mut vector, -1, 3);
+    assert_eq!(vector, Value::Vector(Vector::from_ints(vec![1, 2])));
+}
+
+#[test]
+fn owned_vector_entry_done_preserve_acceptance_misses_and_metadata() {
+    let mut packed = Value::Vector(Vector::from_ints(vec![10, 20]));
+    nabi::rt_n_vec_new(&mut packed, 2, 3);
+    assert!(matches!(&packed, Value::Transient(_)));
+    let mut packed_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut packed_out, &mut packed);
+    assert_eq!(render(inbox(packed_out)), "[10 20]");
+
+    // Mode 3 accepts vectors that cannot provide the mode-0 packed-int
+    // transient pointer (empty and generic/non-packed vectors).
+    let mut empty = Value::Vector(Vector::new_sync());
+    nabi::rt_n_vec_new(&mut empty, 0, 3);
+    assert!(matches!(&empty, Value::Transient(_)));
+    let mut empty_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut empty_out, &mut empty);
+    assert_eq!(render(inbox(empty_out)), "[]");
+
+    let mut generic = Value::Vector(Vector::from_vec(vec![Value::Keyword(Keyword::new(
+        None, "k",
+    ))]));
+    nabi::rt_n_vec_new(&mut generic, 1, 3);
+    assert!(matches!(&generic, Value::Transient(_)));
+    let mut generic_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut generic_out, &mut generic);
+    assert_eq!(render(inbox(generic_out)), "[:k]");
+
+    let shared_vector = Vector::from_ints(vec![3, 4]);
+    let mut shared = Value::Vector(shared_vector.clone());
+    let shared_hold = Value::Vector(shared_vector);
+    nabi::rt_n_vec_new(&mut shared, 2, 3);
+    assert!(matches!(&shared, Value::Vector(_)));
+    assert_eq!(render(inbox(shared)), "[3 4]");
+    assert_eq!(render(inbox(shared_hold)), "[3 4]");
+
+    // Keep this vector unique at the call: only the maximum-length
+    // guard should reject entry.
+    let mut over_cap = Value::Vector(Vector::from_ints(vec![1, 2, 3]));
+    nabi::rt_n_vec_new(&mut over_cap, 2, 3);
+    assert!(matches!(&over_cap, Value::Vector(_)));
+    assert_eq!(render(inbox(over_cap)), "[1 2 3]");
+
+    let transient = Transient::new(TransientKind::Vector(TransientVector::from_vector(
+        &Vector::from_ints(vec![4, 5]),
+    )));
+    let transient_hold = transient.clone();
+    let mut existing = Value::Transient(transient);
+    nabi::rt_n_vec_new(&mut existing, 2, 3);
+    let Value::Transient(after_entry) = &existing else {
+        panic!("mode-3 entry must leave a pre-existing transient unchanged");
+    };
+    assert!(after_entry.same_cell(&transient_hold));
+    let mut existing_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut existing_out, &mut existing);
+    assert_eq!(render(inbox(existing_out)), "[4 5]");
+
+    let meta = Map::from_kvs_last_wins(vec![(
+        Value::Keyword(Keyword::new(None, "tag")),
+        Value::Int(7),
+    )]);
+    let mut tagged = Value::Vector(Vector::from_ints(vec![7, 8]).with_meta(Some(meta.clone())));
+    nabi::rt_n_vec_new(&mut tagged, 2, 3);
+    let Value::Transient(entered) = &tagged else {
+        panic!("unique metadata-bearing vector must enter");
+    };
+    assert_eq!(entered.source_meta(), Some(&meta));
+    let mut tagged_out = Value::Nil;
+    nabi::rt_n_vec_done(&mut tagged_out, &mut tagged);
+    assert_eq!(tagged_out.meta(), Some(&meta));
+    let Value::Vector(tagged_vector) = tagged_out else {
+        panic!("rt_n_vec_done must persist the entered vector");
+    };
+    assert_eq!(tagged_vector.meta(), Some(&meta));
+    assert_eq!(tagged_vector.get(0), Some(Value::Int(7)));
+    assert_eq!(tagged_vector.get(1), Some(Value::Int(8)));
+}
+
+#[test]
 fn argv_skips_program_name_and_nils_when_empty() {
     use std::ffi::CString;
     let prog = CString::new("prog").unwrap();
@@ -247,6 +331,145 @@ fn nabi_assoc_conj_fallbacks() {
     cljrt::nabi::rt_n_cell_set(&Value::Nil, &Value::Int(1));
     cljrt::nabi::rt_n_cell_get(&mut cell_out, &Value::Nil);
     assert_eq!(cell_out, Value::Int(99));
+}
+
+#[test]
+fn nabi_owned_assoc_in2_uses_the_specialized_path() {
+    let mut out = Value::Nil;
+    let mut args = [
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![1.0, 2.0],
+        ))])),
+        Value::Int(0),
+        Value::Int(1),
+        Value::Double(9.0),
+    ];
+    let op = clj_eval::native_abi::own_op("assoc-in2", 4).expect("assoc-in2 owned op");
+    assert_eq!(nabi::rt_n_assoc_in2_own4(&mut out, op, 0, &mut args), 0);
+    assert_eq!(
+        out,
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![1.0, 9.0]
+        ))]))
+    );
+    assert!(matches!(args[0], Value::Nil));
+    assert_eq!(args[3], Value::Double(9.0));
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_own4")
+    );
+}
+
+#[test]
+fn nabi_owned_assoc_in2_pair_uses_the_specialized_path() {
+    let candidate = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, 0, 0, 2), 1);
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, 0, 0, 3), 0);
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, -1, 0, 2), 0);
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_eligible(&candidate, i64::MAX, 0, 2),
+        0
+    );
+    let shared = candidate.clone();
+    assert_eq!(nabi::rt_n_assoc_in2_pair_eligible(&candidate, 0, 0, 2), 0);
+    drop(shared);
+
+    let mut out = Value::Nil;
+    let mut args = [
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![1.0, 2.0, 3.0],
+        ))])),
+        Value::Int(0),
+        Value::Int(0),
+        Value::Double(8.0),
+        Value::Int(2),
+        Value::Double(9.0),
+    ];
+    assert_eq!(nabi::rt_n_assoc_in2_pair_own6(&mut out, &mut args), 0);
+    assert_eq!(
+        out,
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![8.0, 2.0, 9.0]
+        ))]))
+    );
+    assert_eq!(args[0], Value::Nil);
+    assert_eq!((args[3].clone(), args[5].clone()), (Value::Nil, Value::Nil));
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_pair_own6")
+    );
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_pair_eligible")
+    );
+}
+
+#[test]
+fn nabi_assoc_in2_pair_doubles_updates_only_flat_double_rows() {
+    let mut out = Value::Nil;
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 2, 9.0),
+        1
+    );
+    assert_eq!(
+        out,
+        Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+            vec![8.0, 2.0, 9.0]
+        ))]))
+    );
+    assert_eq!(coll, Value::Nil);
+
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_vec(
+        vec![Value::Int(1), Value::Int(2), Value::Int(3)],
+    ))]));
+    let before = coll.clone();
+    let mut out = Value::Int(77);
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 2, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(out, Value::Int(77));
+
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    let before = coll.clone();
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, -1, 0, 8.0, 2, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 99, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(out, Value::Int(77));
+
+    let mut coll = Value::Vector(Vector::from_vec(vec![Value::Vector(Vector::from_doubles(
+        vec![1.0, 2.0, 3.0],
+    ))]));
+    let before = coll.clone();
+    assert_eq!(
+        nabi::rt_n_assoc_in2_pair_doubles(&mut out, &mut coll, 0, 0, 8.0, 2, 9.0),
+        0
+    );
+    assert_eq!(coll, before);
+    assert_eq!(out, Value::Int(77));
+    assert!(
+        nabi::native_symbols()
+            .iter()
+            .any(|(name, _)| *name == "rt_n_assoc_in2_pair_doubles")
+    );
 }
 
 #[test]

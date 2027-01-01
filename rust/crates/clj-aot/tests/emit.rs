@@ -1228,6 +1228,14 @@ fn native_emit_ir_caches_stable_var_roots_271() {
     for needle in ["@rt_n_enter()", "@rt_n_enter_fn("] {
         assert!(text.contains(needle), "missing {needle}:\n{text}");
     }
+    // Only the forward-declared `later` also needs a registry root.
+    assert_eq!(text.matches("call i32 @rt_n_def_finish_var(").count(), 1);
+    let cached = emit(
+        "(defn f [x] (if (pos? x) (f (dec x)) x)) (println (f 10) (mapv f [1 2]))",
+        "cached-fn.ll",
+    );
+    assert!(cached.contains("@rt_n_make_fn("), "{cached}");
+    assert!(!cached.contains("@rt_n_def_begin"), "{cached}");
     // Inline traversals (#271 Slice 4c): `doseq`, `mapv`, `vec`/`into []`
     // of `map`, and `reduce` over literal `fn`s plan a direct loop with a
     // general fallback; other shapes keep the plain call.
@@ -1474,6 +1482,115 @@ fn native_emit_ir_hoists_int_vecs_and_locks_transients_271() {
         .find(|d| d.contains("user_grow("))
         .expect("grow fn");
     assert!(!grow_body.contains("sc_assoc_fast"), "{grow_body}");
+}
+
+#[test]
+fn native_emit_ir_enters_owned_vectors_and_persists_loop_exits() {
+    let ir = tmp("owned-vector-loop.ll");
+    clj_aot::build_str(
+        "(defn grow [n] (loop [i 0 v []] (if (< i n) (recur (inc i) (conj v i)) v)))\n\
+         (defn fill [n] (loop [i 0 v (vec (repeat n 0))] (if (< i n) (recur (inc i) (assoc v i i)) v)))\n\
+         (defn later-miss [v] (let [out (loop [i 0 fresh [] shared v] (if (< i 1) (recur (inc i) (conj fresh i) (assoc shared 0 i)) fresh))] [out v]))\n\
+         (defn row [v n] (loop [i 0 v v] (if (< i n) (recur (inc i) (assoc-in v [0 1] i)) v)))\n\
+         (println (grow 3) (fill 3) (later-miss [7]) (row [[7 8]] 2))\n",
+        "f.clj",
+        &tmp("nope-owned"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &no_link(),
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("build");
+    let text = std::fs::read_to_string(&ir).expect("ir");
+    std::fs::remove_file(&ir).expect("cleanup");
+    for name in ["user_grow(", "user_fill("] {
+        let body = text
+            .split("\ndefine ")
+            .find(|d| d.contains(name))
+            .expect("owned loop fn");
+        assert!(
+            body.lines()
+                .any(|line| { line.contains("@rt_n_vec_new(") && line.contains("i64 1024, i8 3") }),
+            "{body}"
+        );
+        assert!(
+            body.lines()
+                .filter(|line| line.contains("icmp eq i8") && line.trim_end().ends_with(", 26"))
+                .count()
+                >= 2,
+            "{body}"
+        );
+        assert!(body.contains("sc_owned_enter"), "{body}");
+        assert!(body.contains("cmpxchg weak ptr"), "{body}");
+        assert!(body.contains("store atomic i8 0"), "{body}");
+        assert!(
+            !body.contains("i8 1, i64 1024") && !body.contains("i8 2, i64 0"),
+            "{body}"
+        );
+        assert!(body.contains("@rt_n_vec_done("), "{body}");
+    }
+    let later_miss_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_later_miss("))
+        .expect("later-miss fn");
+    let later_miss_new_calls: Vec<_> = later_miss_body
+        .lines()
+        .filter(|line| line.contains("@rt_n_vec_new("))
+        .collect();
+    assert_eq!(later_miss_new_calls.len(), 2, "{later_miss_body}");
+    assert!(
+        later_miss_new_calls
+            .iter()
+            .all(|line| line.contains("i64 1024, i8 3")),
+        "{later_miss_body}"
+    );
+    // The fresh accumulator enters before the shared argument declines;
+    // generated restoration must undo only that partial entry.
+    assert!(
+        later_miss_body.contains("sc_owned_enter"),
+        "{later_miss_body}"
+    );
+    // In addition to the two normal loop-exit persists, the partial-entry
+    // miss path persists the first accumulator before taking the boxed path.
+    assert!(
+        later_miss_body.matches("@rt_n_vec_done(").count() >= 3,
+        "{later_miss_body}"
+    );
+    assert!(
+        later_miss_body.contains("cmpxchg weak ptr")
+            && later_miss_body.contains("store atomic i8 0"),
+        "{later_miss_body}"
+    );
+    assert!(
+        !later_miss_body.contains("i8 1, i64 1024") && !later_miss_body.contains("i8 2, i64 0"),
+        "{later_miss_body}"
+    );
+
+    let grow_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_grow("))
+        .expect("grow fn");
+    assert!(
+        !grow_body.contains("i8 1, i64 1024") && !grow_body.contains("i8 2, i64 0"),
+        "{grow_body}"
+    );
+    let fill_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_fill("))
+        .expect("fill fn");
+    assert!(
+        !fill_body.contains("i8 1, i64 1024") && !fill_body.contains("i8 2, i64 0"),
+        "{fill_body}"
+    );
+
+    let row_body = text
+        .split("\ndefine ")
+        .find(|d| d.contains("user_row("))
+        .expect("row fn");
+    assert!(!row_body.contains("@rt_bc_scalar_tvec_lock"), "{row_body}");
+    assert!(!row_body.contains("@rt_n_vec_new("), "{row_body}");
 }
 
 #[test]
@@ -1977,7 +2094,7 @@ fn native_emit_ir_inlines_casts_unchecked_char_digit_and_pre_eff_primed_271() {
         .split("\ndefine ")
         .find(|d| d.contains("user_casts_and_ops("))
         .expect("casts_and_ops");
-    for needle in ["sitofp", "cast_d_ok", "ch_ok", "cdig_go"] {
+    for needle in ["sitofp", "cast_d_ok", "char_ready", "cdig_go"] {
         assert!(ops_body.contains(needle), "missing {needle}:\n{ops_body}");
     }
 
@@ -2315,7 +2432,8 @@ fn native_emit_ir_reads_key_pairs_inline_277() {
         .expect("g fn");
     assert!(body.contains("@rt_bc_get_in2_flat"), "{body}");
     assert!(body.contains("get_in2_general"), "{body}");
-    assert!(body.contains("@rt_n_vec_lit"), "{body}");
+    assert!(body.contains("@rt_n_nth2"), "{body}");
+    assert!(!body.contains("@rt_n_vec_lit"), "{body}");
 }
 
 #[test]

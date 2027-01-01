@@ -24,93 +24,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{ExtensionValue, Map, PrintOpts, Value};
 
-#[cfg(test)]
-mod boxed_scalar_tests {
-    use super::{
-        BoxedAtomScalar, box_atom_value, reset_atom_scalar_if_unique, step_atom_int_if_unique,
-        unbox_atom_value, unique_boxed_atom_scalar,
-    };
-    use crate::{ExtensionValue, Value};
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::Hasher;
-    use std::sync::Arc;
-
-    #[test]
-    fn boxed_atom_scalar_updates_preserve_value_interfaces() {
-        let boxed: Arc<dyn ExtensionValue> = Arc::new(BoxedAtomScalar {
-            value: Value::Float(1.25),
-        });
-        assert_eq!(boxed.class_name(), "java.lang.Float");
-        assert_eq!(boxed.print(), "1.25");
-        assert_eq!(boxed.print_str().as_deref(), Some("1.25"));
-        assert_eq!(boxed.java_str().as_deref(), Some("1.25"));
-        assert!(boxed.dyn_eq(boxed.as_ref()));
-        let other: Arc<dyn ExtensionValue> = Arc::new(BoxedAtomScalar {
-            value: Value::Float(2.5),
-        });
-        assert!(!boxed.dyn_eq(other.as_ref()));
-        let mut hasher = DefaultHasher::new();
-        boxed.dyn_hash(&mut hasher);
-        assert_ne!(hasher.finish(), 0);
-
-        let value = Value::Extension(Arc::clone(&boxed));
-        assert_eq!(unbox_atom_value(&value), &Value::Float(1.25));
-        assert!(matches!(
-            box_atom_value(Value::Char('\u{80}')),
-            Value::Extension(_)
-        ));
-
-        let mut current = box_atom_value(Value::Int(1_000));
-        let returned = reset_atom_scalar_if_unique(&mut current, Value::Int(2_000)).unwrap();
-        assert_eq!(unbox_atom_value(&current), &Value::Int(2_000));
-        assert_eq!(unbox_atom_value(&returned), &Value::Int(2_000));
-
-        let alias = current.clone();
-        assert!(reset_atom_scalar_if_unique(&mut current, Value::Int(3_000)).is_none());
-        assert_eq!(unbox_atom_value(&alias), &Value::Int(2_000));
-        assert!(reset_atom_scalar_if_unique(&mut current, Value::Int(10)).is_none());
-        assert_eq!(unbox_atom_value(&current), &Value::Int(2_000));
-
-        let mut current = box_atom_value(Value::Int(1_000));
-        let stepped = step_atom_int_if_unique(&mut current, 1, false);
-        assert!(matches!(stepped, Some(Value::Nil)));
-        assert_eq!(unbox_atom_value(&current), &Value::Int(1_001));
-
-        let mut current = box_atom_value(Value::Int(2_000));
-        let returned = step_atom_int_if_unique(&mut current, -1, true).unwrap();
-        assert_eq!(unbox_atom_value(&current), &Value::Int(1_999));
-        assert_eq!(unbox_atom_value(&returned), &Value::Int(1_999));
-
-        let mut shared = box_atom_value(Value::Int(1_000));
-        let alias = shared.clone();
-        assert!(step_atom_int_if_unique(&mut shared, 1, false).is_none());
-        assert_eq!(unbox_atom_value(&alias), &Value::Int(1_000));
-
-        let mut overflow = box_atom_value(Value::Int(i64::MAX));
-        assert!(step_atom_int_if_unique(&mut overflow, 1, false).is_none());
-        assert_eq!(unbox_atom_value(&overflow), &Value::Int(i64::MAX));
-
-        let mut cached = box_atom_value(Value::Int(128));
-        assert!(step_atom_int_if_unique(&mut cached, -1, false).is_none());
-        assert_eq!(unbox_atom_value(&cached), &Value::Int(128));
-
-        let mut float = box_atom_value(Value::Float(1.25));
-        assert!(unique_boxed_atom_scalar(&mut float).is_some());
-        assert!(step_atom_int_if_unique(&mut float, 1, false).is_none());
-        assert_eq!(unbox_atom_value(&float), &Value::Float(1.25));
-
-        let mut immediate = Value::Int(1);
-        assert!(step_atom_int_if_unique(&mut immediate, 1, false).is_none());
-        assert_eq!(immediate, Value::Int(1));
-
-        let mut other = Value::Extension(Arc::new(crate::RealizedSeq::new(crate::Seq::Eager {
-            items: Arc::from([]),
-            pos: 0,
-        })));
-        assert!(unique_boxed_atom_scalar(&mut other).is_none());
-    }
-}
-
 /// A boxed scalar stored by an atom. `Value` keeps `Long`, floating
 /// point, and `Character` values immediate for compactness; an atom
 /// needs a shared object identity so dereferencing it can supply the
@@ -314,5 +227,92 @@ impl Atom {
     #[must_use]
     pub fn jvm_class(&self) -> &'static str {
         "clojure.lang.Atom"
+    }
+}
+
+#[cfg(test)]
+mod boxed_scalar_tests {
+    use super::{
+        BoxedAtomScalar, box_atom_value, reset_atom_scalar_if_unique, step_atom_int_if_unique,
+        unbox_atom_value, unique_boxed_atom_scalar,
+    };
+    use crate::{ExtensionValue, Value};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+    use std::sync::Arc;
+
+    #[test]
+    fn boxed_atom_scalar_updates_preserve_value_interfaces() {
+        let boxed: Arc<dyn ExtensionValue> = Arc::new(BoxedAtomScalar {
+            value: Value::Float(1.25),
+        });
+        assert_eq!(boxed.class_name(), "java.lang.Float");
+        assert_eq!(boxed.print(), "1.25");
+        assert_eq!(boxed.print_str().as_deref(), Some("1.25"));
+        assert_eq!(boxed.java_str().as_deref(), Some("1.25"));
+        assert!(boxed.dyn_eq(boxed.as_ref()));
+        let other: Arc<dyn ExtensionValue> = Arc::new(BoxedAtomScalar {
+            value: Value::Float(2.5),
+        });
+        assert!(!boxed.dyn_eq(other.as_ref()));
+        let mut hasher = DefaultHasher::new();
+        boxed.dyn_hash(&mut hasher);
+        assert_ne!(hasher.finish(), 0);
+
+        let value = Value::Extension(Arc::clone(&boxed));
+        assert_eq!(unbox_atom_value(&value), &Value::Float(1.25));
+        assert!(matches!(
+            box_atom_value(Value::Char('\u{80}')),
+            Value::Extension(_)
+        ));
+
+        let mut current = box_atom_value(Value::Int(1_000));
+        let returned = reset_atom_scalar_if_unique(&mut current, Value::Int(2_000)).unwrap();
+        assert_eq!(unbox_atom_value(&current), &Value::Int(2_000));
+        assert_eq!(unbox_atom_value(&returned), &Value::Int(2_000));
+
+        let alias = current.clone();
+        assert!(reset_atom_scalar_if_unique(&mut current, Value::Int(3_000)).is_none());
+        assert_eq!(unbox_atom_value(&alias), &Value::Int(2_000));
+        assert!(reset_atom_scalar_if_unique(&mut current, Value::Int(10)).is_none());
+        assert_eq!(unbox_atom_value(&current), &Value::Int(2_000));
+
+        let mut current = box_atom_value(Value::Int(1_000));
+        let stepped = step_atom_int_if_unique(&mut current, 1, false);
+        assert!(matches!(stepped, Some(Value::Nil)));
+        assert_eq!(unbox_atom_value(&current), &Value::Int(1_001));
+
+        let mut current = box_atom_value(Value::Int(2_000));
+        let returned = step_atom_int_if_unique(&mut current, -1, true).unwrap();
+        assert_eq!(unbox_atom_value(&current), &Value::Int(1_999));
+        assert_eq!(unbox_atom_value(&returned), &Value::Int(1_999));
+
+        let mut shared = box_atom_value(Value::Int(1_000));
+        let alias = shared.clone();
+        assert!(step_atom_int_if_unique(&mut shared, 1, false).is_none());
+        assert_eq!(unbox_atom_value(&alias), &Value::Int(1_000));
+
+        let mut overflow = box_atom_value(Value::Int(i64::MAX));
+        assert!(step_atom_int_if_unique(&mut overflow, 1, false).is_none());
+        assert_eq!(unbox_atom_value(&overflow), &Value::Int(i64::MAX));
+
+        let mut cached = box_atom_value(Value::Int(128));
+        assert!(step_atom_int_if_unique(&mut cached, -1, false).is_none());
+        assert_eq!(unbox_atom_value(&cached), &Value::Int(128));
+
+        let mut float = box_atom_value(Value::Float(1.25));
+        assert!(unique_boxed_atom_scalar(&mut float).is_some());
+        assert!(step_atom_int_if_unique(&mut float, 1, false).is_none());
+        assert_eq!(unbox_atom_value(&float), &Value::Float(1.25));
+
+        let mut immediate = Value::Int(1);
+        assert!(step_atom_int_if_unique(&mut immediate, 1, false).is_none());
+        assert_eq!(immediate, Value::Int(1));
+
+        let mut other = Value::Extension(Arc::new(crate::RealizedSeq::new(crate::Seq::Eager {
+            items: Arc::from([]),
+            pos: 0,
+        })));
+        assert!(unique_boxed_atom_scalar(&mut other).is_none());
     }
 }

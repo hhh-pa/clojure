@@ -5,9 +5,10 @@
 # The suite runs baseline legs (CPython, OCaml) plus four native legs
 # (`rs-from`, `rs-to` built `--no-default-features` for `clojure-rs run`,
 # and `aot-from`, `aot-to` built with default `aot` feature for
-# `clojure-rs build`), every leg instrumented in a single sweep: GNU
-# time (cpu_s, maxrss_kb) plus Intel Pin instruction counts. The
-# gate compares instruction counts and RSS only (16% margin):
+# `clojure-rs build`), every leg instrumented in a single sweep: the
+# measure's exit launcher (cpu_s; maxrss_kb, the program's peak RSS
+# read at exit) plus Intel Pin instruction counts. The gate compares
+# instruction counts and RSS only (16% margin):
 # cpu_s is collected but never gated, immune to the wall-time
 # wobble that reds a cpu gate on no-op changes.
 # python-code-snippet mirrors clojure-code-snippet case by case, and
@@ -32,7 +33,8 @@
 #   - aot-ocaml    (`OCAML` vs `AOT`, allowing Clojure-only scripts)
 #   - aot-run      (`run` vs `AOT`: `rs-from` vs `aot-from`, the same
 #                   revision interpreted vs compiled)
-# Any loss fails the PR unless waived.
+# Any loss fails the PR unless waived. For aot-ocaml, ties also fail:
+# AOT must beat OCaml on both metrics in every common case.
 #
 # Triggering (rust.yml is the prerequisite): this gate runs on
 # pull_request, but every leg waits behind the wait-rust job,
@@ -57,15 +59,20 @@
 #
 # This is a gate, not a tracker: it reports no Bencher history.
 # Triage mode: dispatch with report_only=true, tag '[waive-h2h]' in PR
-# title or commit message, or add PR label 'waive-h2h' (or 'waive-recipes'
+# title, body or commit message, or add PR label 'waive-h2h' (or 'waive-recipes'
 # for CPython only, 'waive-ocaml' for AOT vs OCaml only, 'waive-aot-run'
 # for AOT vs run only) and click "Re-run failed jobs" on the compare step.
-# While #271 is open, aot-ocaml is waived by default; uncheck
-# waive_ocaml on "Run workflow" to opt into strict comparison.
+# On dispatch, waive_ocaml=true makes only aot-ocaml report-only.
 #
-# Session recipe: the flags below encode the workstation h2h sweep
-# (PR225 test plan): --repeat 3 --no-alloc --no-perf --jobs 3, GNU
-# time as the cpu/maxrss signal, CPython 3.11 for the baseline legs.
+# Session recipe: interpreter/baseline legs use --repeat 3;
+# --no-alloc --no-perf --jobs 1, the launcher's rusage as the cpu signal
+# and its peak RSS as the memory signal (one
+# case at a time: concurrent runs of the same binary added page-cache
+# noise to peak RSS, up to 20% between repeats),
+# CPython 3.11 for the baseline legs. AOT legs use 5 runtime repeats
+# and 7 Pin repeats: randomized workloads (notably quick_sort) vary
+# substantially between process seeds, and two Pin samples can make
+# the strict 16% gate hinge on one unusually costly pivot sequence.
 #
 # Suite revisions pin to master SHAs (env defaults below); dispatch
 # inputs override either pin for bisection, mirroring the
@@ -115,9 +122,9 @@ on:
         default: false
         type: boolean
       waive_ocaml:
-        description: 'Triage mode: print AOT vs OCaml verdicts without failing (uncheck to enforce)'
+        description: 'Triage mode: print AOT vs OCaml verdicts without failing'
         required: false
-        default: true
+        default: false
         type: boolean
 
 # One run per event/branch at a time, like rust.yml: a new push
@@ -470,8 +477,8 @@ jobs:
   # rule, so every shard covers exactly the same algorithms on
   # every leg by construction, and rows join directly on
   # (label, stem, case) for the instruction and RSS medians. Pin
-  # counts instructions only: no memory tracing — RSS from GNU
-  # time is the memory signal. The three measure steps run even
+  # counts instructions only: no memory tracing — RSS is the peak
+  # from the measure's launcher (maxrss_kb). The three measure steps run even
   # when an earlier leg fails (if: always) so one bad leg never
   # hides the other two; the compare job still fails the run on
   # the missing or not-ok leg.
@@ -480,7 +487,7 @@ jobs:
     # A failed order regeneration keeps the committed order (below).
     if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 360
     permissions:
       contents: read # suite + revision checkouts
       actions: write # cargo + instrumentation caches, shard artifacts
@@ -762,7 +769,7 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime rs-from \
             --command-template "$GITHUB_WORKSPACE/cljrs-from/clojure-rs run {script}" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
@@ -784,7 +791,7 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime rs-to \
             --command-template "$GITHUB_WORKSPACE/cljrs-to/clojure-rs run {script}" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
@@ -814,7 +821,7 @@ jobs:
         working-directory: pysnippets
         run: |
           ../snippets/scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime cpython \
             --command-template "python3 {script}" \
             --script-extension .py \
@@ -837,12 +844,12 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime aot-from \
             --build-template "$GITHUB_WORKSPACE/aot-from-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-from-build-cache" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
-            --pin-repeat 2 --pin-timeout 1500 \
+            --pin-repeat 7 --pin-timeout 1500 \
             --shard ${{ matrix.shard }}/32 \
             --output "h2h-recipes-aot-from-shard-${{ matrix.shard }}.json" \
             --summary-file "$GITHUB_STEP_SUMMARY"
@@ -860,12 +867,12 @@ jobs:
         working-directory: snippets
         run: |
           ./scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 5 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime aot-to \
             --build-template "$GITHUB_WORKSPACE/aot-to-bin/clojure-rs build {script} -o {out}" \
             --build-cache "$RUNNER_TEMP/aot-to-build-cache" \
             --pin --pin-bin "$INSTRUMENTATION_BIN" --pin-tool "$INSTRUMENTATION_TOOL" \
-            --pin-repeat 2 --pin-timeout 1500 \
+            --pin-repeat 7 --pin-timeout 1500 \
             --shard ${{ matrix.shard }}/32 \
             --output "h2h-recipes-aot-to-shard-${{ matrix.shard }}.json" \
             --summary-file "$GITHUB_STEP_SUMMARY"
@@ -883,7 +890,7 @@ jobs:
         working-directory: ocamlsnippets
         run: |
           ../snippets/scripts/ci/go/snip measure --resources tests/resources \
-            --repeat 3 --no-alloc --no-perf --jobs 3 --timeout 300 \
+            --repeat 3 --no-alloc --no-perf --jobs 1 --timeout 300 \
             --runtime ocaml \
             --build-template "$RUNNER_TEMP/bin/ocaml-build {script} {out}" \
             --build-cache "$RUNNER_TEMP/ocaml-build-cache" \
@@ -954,17 +961,14 @@ jobs:
           # Determine whether any check is manually waived
           waive_all=false
           waive_recipes=false
-          # Issue #271 is still in optimization bring-up: keep AOT-vs-OCaml
-          # report-only unless a manual dispatch explicitly opts into strict
-          # enforcement (waive_ocaml=false).
-          waive_ocaml=true
+          waive_ocaml=false
           waive_aot_run=false
 
           if [ "$REPORT_ONLY" = "true" ]; then
             waive_all=true
           fi
-          if [ "$WAIVE_OCAML_INPUT" = "false" ]; then
-            waive_ocaml=false
+          if [ "$WAIVE_OCAML_INPUT" = "true" ]; then
+            waive_ocaml=true
           fi
 
           # Inspect PR title, body, and commit message for tags

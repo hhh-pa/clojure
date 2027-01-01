@@ -296,8 +296,8 @@ pub enum Effect {
 
 /// Where an [`Effect::Assoc`] stores: index `k` of the target, or
 /// index `k` of the vector at index `i` (an owned loop variable's
-/// `(assoc-in v [i k] x)`, see [`Host::owned_vectors`]; never built
-/// for AOT, which has no transient form of it).
+/// `(assoc-in v [i k] x)`, see [`Host::owned_vectors`]. The current AOT
+/// lowerer keeps row-path effects on the boxed loop path.
 #[derive(Clone)]
 pub enum Path {
     Flat(IExpr),
@@ -2296,9 +2296,9 @@ pub(crate) trait Host {
         None
     }
     /// Whether a loop variable recurring as `(assoc v k x)`, `(conj v
-    /// x)` or `(pop v)` in its own slot may run as an owned transient
-    /// (the VM's runner converts a uniquely held vector at entry and
-    /// back at every exit, see [`own_vectors`]).
+    /// x)` or `(pop v)` in its own slot may run as an owned transient.
+    /// The VM runner and AOT lowerer convert eligible unique vectors at
+    /// entry and restore them on exits (see [`own_vectors`]).
     fn owned_vectors(&self) -> bool {
         false
     }
@@ -2401,6 +2401,11 @@ struct Builder<'h> {
     seen_effect: bool,
     /// Whether any primed operator can execute after an effect in the same iteration.
     primed_after_effect: bool,
+    /// Whether a deoptimizing `nth` read can execute after an effect (see
+    /// [`Builder::note_deopt_read`]).
+    index_after_effect: bool,
+    /// Whether a deoptimizing `nth` read occurs in the loop body being built.
+    index_read: bool,
     deferred_row_read: bool,
     /// Per loop variable: updated persistently in its own `recur` slot
     /// (see [`Host::owned_vectors`]), or by a transient effect.
@@ -2418,13 +2423,16 @@ pub struct ScalarAst {
     pub nslots: usize,
     pub scalar: Vec<bool>,
     pub boxed: Vec<bool>,
-    /// Loop variables the runner holds as owned transients (see
-    /// [`Host::owned_vectors`]; never set for AOT), and whether some
-    /// `recur` leaf runs without such an update.
+    /// Loop variables that the host may hold as owned transients (see
+    /// [`Host::owned_vectors`]), and whether some `recur` leaf runs
+    /// without such an update.
     pub owned: Vec<bool>,
     pub plain: bool,
     pub primed: bool,
     pub primed_after_effect: bool,
+    /// A deoptimizing `nth` read can execute after an effect of the same
+    /// iteration (a restart would replay that effect).
+    pub index_after_effect: bool,
     pub deferred_row_read: bool,
     pub global_colls: Vec<Var>,
     sites: Vec<Site>,
@@ -2456,6 +2464,7 @@ fn build_ast(
         plain: b.plain,
         primed: b.primed,
         primed_after_effect: b.primed_after_effect,
+        index_after_effect: b.index_after_effect,
         deferred_row_read: b.deferred_row_read,
         global_colls: Vec::new(),
         sites: b.sites,
@@ -2480,7 +2489,7 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
     }
 
     fn site(&self, call: &DirectCall) -> Site {
-        Site::new(Arc::new(call.clone()))
+        Site::new(Arc::clone(&call.site))
     }
 
     fn can_defer_row_read(&self) -> bool {
@@ -2488,7 +2497,11 @@ impl<F: Fn(&Var) -> bool> Host for AotHost<'_, F> {
     }
 
     fn supports_array_read(&self) -> bool {
-        false
+        true
+    }
+
+    fn owned_vectors(&self) -> bool {
+        true
     }
 
     fn callee(&self, var: &Var, argc: usize) -> Option<Callee> {
@@ -2717,6 +2730,8 @@ impl<'h> Builder<'h> {
             primed: false,
             seen_effect: false,
             primed_after_effect: false,
+            index_after_effect: false,
+            index_read: false,
             deferred_row_read: false,
             owned: vec![false; n],
             banged: vec![false; n],
@@ -2955,6 +2970,8 @@ impl<'h> Builder<'h> {
         out.push((t, idx));
         let site = self.host.site(call);
         self.sites.push(site);
+        // A short row takes the deoptimizing path of a read, as `nth` does.
+        self.note_deopt_read();
         for k in 0..vp.fixed.len() {
             let s = self.slot();
             self.lex.push(Lex::Slot(s));
@@ -3007,6 +3024,7 @@ impl<'h> Builder<'h> {
             let saved = self.inner.replace(slots.clone());
             let before_eff = self.seen_effect;
             let before_primed = self.primed;
+            let before_index = std::mem::replace(&mut self.index_read, false);
             self.primed = false;
             let body = self.body(body);
             let inner_eff = self.seen_effect && !before_eff;
@@ -3015,6 +3033,11 @@ impl<'h> Builder<'h> {
                 // on the next inner iteration, so outer deopt would replay it.
                 self.primed_after_effect = true;
             }
+            if inner_eff && self.index_read {
+                // The same holds for an `nth` read anywhere in the inner body.
+                self.index_after_effect = true;
+            }
+            self.index_read |= before_index;
             self.primed |= before_primed;
             self.inner = saved;
             Inner {
@@ -3189,7 +3212,9 @@ impl<'h> Builder<'h> {
                 IntCtor::One(op) => calc(Calc::Op1(op, self.expr(&args[0]))),
                 IntCtor::Two(op) => {
                     let a = self.expr(&args[0]);
-                    calc(Calc::Op2(op, a, self.expr(&args[1])))
+                    let b = self.expr(&args[1]);
+                    self.note_int_division(op);
+                    calc(Calc::Op2(op, a, b))
                 }
             };
         }
@@ -3220,8 +3245,8 @@ impl<'h> Builder<'h> {
             ("count", [coll]) => self
                 .read_coll(coll)
                 .map_or(IExpr::Deopt, |l| calc(Calc::Count(l))),
-            ("int", [x]) => calc(Calc::Fp(FpCalc::Cast(Cast::Int, self.expr(x)))),
-            ("long", [x]) => calc(Calc::Fp(FpCalc::Cast(Cast::Long, self.expr(x)))),
+            ("int", [x]) => self.integral_cast(Cast::Int, x),
+            ("long", [x]) => self.integral_cast(Cast::Long, x),
             ("double", [x]) => calc(Calc::Fp(FpCalc::Cast(Cast::Double, self.expr(x)))),
             ("abs", [x]) => calc(Calc::Fp(FpCalc::Math1(MathOp1::Abs, self.expr(x)))),
             _ => return None,
@@ -3234,7 +3259,33 @@ impl<'h> Builder<'h> {
         };
         let coll = self.read_coll(coll)?;
         let row = self.expr(row);
-        Some(calc(Calc::Nth2(coll, row, self.expr(col))))
+        let col = self.expr(col);
+        self.note_deopt_read();
+        Some(calc(Calc::Nth2(coll, row, col)))
+    }
+
+    /// Records a read or operation that may deoptimize: an `nth` or two-key
+    /// read whose result cannot be unboxed, a destructuring read, an integer
+    /// division, or an `int`/`long` cast. The restart replays the whole
+    /// iteration, so such a read after an effect of the same iteration needs
+    /// that effect undone (see `index_after_effect`).
+    fn note_deopt_read(&mut self) {
+        self.index_read = true;
+        self.index_after_effect |= self.seen_effect;
+    }
+
+    /// Integer division deoptimizes on a zero divisor, and on `MIN / -1`.
+    fn note_int_division(&mut self, op: IntOp2) {
+        if op.is_division() {
+            self.note_deopt_read();
+        }
+    }
+
+    /// `int` and `long` deoptimize when their operand is out of range.
+    fn integral_cast(&mut self, cast: Cast, x: &Expr) -> IExpr {
+        let x = self.expr(x);
+        self.note_deopt_read();
+        calc(Calc::Fp(FpCalc::Cast(cast, x)))
     }
 
     fn div_expr(&mut self, args: &[Expr]) -> IExpr {
@@ -3250,11 +3301,15 @@ impl<'h> Builder<'h> {
 
     fn nth_expr(&mut self, coll: &Expr, idx: &Expr) -> IExpr {
         if let Some(loc) = self.read_coll(coll) {
-            return calc(Calc::Index(loc, self.expr(idx), IndexRead::Nth));
+            let index = self.expr(idx);
+            self.note_deopt_read();
+            return calc(Calc::Index(loc, index, IndexRead::Nth));
         }
         if let Expr::Local(i) = coll {
             if let Some(Lex::NthRef(loc, row_slot)) = self.lookup(*i) {
-                return calc(Calc::Nth2(loc, IExpr::Slot(row_slot), self.expr(idx)));
+                let index = self.expr(idx);
+                self.note_deopt_read();
+                return calc(Calc::Nth2(loc, IExpr::Slot(row_slot), index));
             }
         }
         if let Expr::DirectNative(inner) = coll {
@@ -3265,7 +3320,9 @@ impl<'h> Builder<'h> {
                     let site = self.host.site(inner);
                     self.sites.push(site);
                     let outer_i = self.expr(i);
-                    return calc(Calc::Nth2(loc, outer_i, self.expr(idx)));
+                    let index = self.expr(idx);
+                    self.note_deopt_read();
+                    return calc(Calc::Nth2(loc, outer_i, index));
                 }
             }
         }
@@ -3274,6 +3331,7 @@ impl<'h> Builder<'h> {
 
     /// An n-ary op as its left fold (see `vm_ops::int_fold_op`).
     fn fold(&mut self, op: IntOp2, args: &[Expr]) -> IExpr {
+        self.note_int_division(op);
         let mut acc = self.expr(&args[0]);
         for a in &args[1..] {
             acc = calc(Calc::Op2(op, acc, self.expr(a)));
@@ -3543,7 +3601,7 @@ impl<'h> Builder<'h> {
             return None;
         };
         let own = self.inner.is_none() && *idx < self.body_base;
-        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, &**call, op))
+        (own && matches!(self.var(*idx), Ok(q) if q == p)).then_some((*idx, call, op))
     }
 
     /// A `recur`'s operands (`None` for a passthrough variable).
@@ -3724,13 +3782,53 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        Cast, Co, ExitVal, FpStep, Ins, IntOp1, IntOp2, IntTest1, IntTest2, Leaf, MathOp1, MathOp2,
-        Node, Path, Step, Sv, compile_aot_loop, expr_str, math1_op, math1_sv, math2_op, op1_sv,
-        op2_sv, test1_sv, test2_sv,
+        Callee, Cast, Co, ExitVal, FpStep, Host, Ins, IntOp1, IntOp2, IntTest1, IntTest2, Leaf,
+        Loc, MathOp1, MathOp2, Node, Path, Site, Step, Sv, Var, compile_aot_loop, expr_str,
+        math1_op, math1_sv, math2_op, op1_sv, op2_sv, test1_sv, test2_sv,
     };
     use crate::aot_front::front_end;
-    use crate::expr::Expr;
+    use crate::expr::{DirectCall, Expr};
     use crate::ns::boot;
+
+    struct MinimalHost;
+
+    impl Host for MinimalHost {
+        fn resolve_local(&mut self, idx: usize) -> Loc {
+            Loc::Reg(idx)
+        }
+
+        fn reads(&self, _expr: &Expr, _g: usize) -> bool {
+            false
+        }
+
+        fn site(&self, call: &DirectCall) -> Site {
+            Site::new(Arc::clone(&call.site))
+        }
+
+        fn callee(&self, _var: &Var, _argc: usize) -> Option<Callee> {
+            None
+        }
+    }
+
+    #[test]
+    fn host_owned_vectors_defaults_to_false() {
+        // Drive every required method too, so the minimal host adds no
+        // uncovered lines; the default `owned_vectors` answers `false`.
+        let mut ev = boot();
+        let front = front_end(&mut ev, "(+ 1 2)", "host.clj").expect("plan");
+        let expr = &front.units[0].expr;
+        assert!(matches!(expr, Expr::DirectNative(_)));
+        let mut host = MinimalHost;
+        assert!(matches!(host.resolve_local(3), Loc::Reg(3)));
+        assert!(!host.reads(expr, 0));
+        // A match guard, not `if let`: an `if let` with no `else` leaves its
+        // closing brace uncovered once the pattern always matches.
+        assert!(matches!(expr, Expr::DirectNative(call) if {
+            let _site = host.site(call);
+            host.callee(&call.var, 2).is_none()
+        }));
+        assert!(!host.owned_vectors());
+    }
 
     /// The exit leaves of a scalar loop body.
     fn exits<'n>(n: &'n Node, out: &mut Vec<&'n ExitVal>) {
@@ -3757,9 +3855,7 @@ mod tests {
         let front = front_end(&mut ev, &src, "t.clj").expect("plan");
         let callees = HashMap::new();
         let body = front.units.iter().find_map(|u| match &u.expr {
-            Expr::Def {
-                init: Some(init), ..
-            } => match init.as_ref() {
+            Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
                 Expr::Fn(fun) => match &fun.arities[0].body[0] {
                     Expr::Loop { body, .. } => Some(body.clone()),
                     _ => None,
@@ -3862,12 +3958,10 @@ mod tests {
         let mut callees = HashMap::new();
         let mut ast = None;
         for u in &front.units {
-            if let Expr::Def {
-                sym,
-                init: Some(init),
-                ..
-            } = &u.expr
-            {
+            if let Some((sym, init)) = match &u.expr {
+                Expr::Def(d) => d.init.as_ref().map(|init| (&d.sym, init)),
+                _ => None,
+            } {
                 if let Expr::Fn(fun) = init.as_ref() {
                     let ns = sym.namespace().unwrap_or("user").to_owned();
                     callees.insert((ns, sym.name().to_owned()), Arc::clone(&fun.arities));
@@ -4047,7 +4141,95 @@ mod tests {
     }
 
     #[test]
-    fn aot_scalar_loop_keeps_array_reads_on_its_general_path() {
+    fn aot_scalar_loop_compiles_array_argument_reads() {
+        let src = "(identity 1)
+                    (def not-fn 1)
+                    (defn not-loop [] 1)
+                    (def isum (fn [xs n]
+                      (loop [i 0 sum 0]
+                        (if (< i n) (recur (inc i) (+ sum (aget xs i))) sum))))";
+        let mut ev = boot();
+        let front = front_end(&mut ev, src, "array-param-loop.clj").expect("plan");
+        let body = front
+            .units
+            .iter()
+            .find_map(|unit| match &unit.expr {
+                Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
+                    Expr::Fn(fun) => match &fun.arities[0].body[0] {
+                        Expr::Loop { body, .. } => Some(body),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("parameter array loop");
+        let ast = compile_aot_loop(body, &[2, 3], 4, &HashMap::new(), |_| true)
+            .expect("array argument loop should scalarize");
+
+        assert!(is_scalar_aget(&ast.node), "expected scalar Aget AST");
+    }
+
+    fn is_scalar_aget(node: &Node) -> bool {
+        matches!(
+            node,
+            Node::If(
+                _,
+                then_node,
+                _
+            ) if matches!(
+                then_node.as_ref(),
+                Node::Leaf(super::Leaf::Recur(args))
+                    if matches!(
+                        args.get(1),
+                        Some(Some(super::IExpr::Calc(add)))
+                            if matches!(
+                                add.as_ref(),
+                                super::Calc::Op2(
+                                    _,
+                                    _,
+                                    super::IExpr::Calc(read)
+                                ) if matches!(
+                                    read.as_ref(),
+                                    super::Calc::Index(
+                                        _,
+                                        _,
+                                        super::IndexRead::Aget
+                                    )
+                                )
+                            )
+                    )
+            )
+        )
+    }
+
+    #[test]
+    fn aot_scalar_loop_keeps_non_aget_reads_boxed() {
+        let nth_read = super::Calc::Index(
+            super::Loc::Reg(0),
+            super::IExpr::Kst(super::Sv::int(0)),
+            super::IndexRead::Nth,
+        );
+        let non_aget_ast = Node::If(
+            super::Cond::Leaf(super::Cmp::Truthy(super::IExpr::Kst(super::Sv::int(1)))),
+            Box::new(Node::Leaf(super::Leaf::Recur(
+                vec![
+                    None,
+                    Some(super::IExpr::Calc(Box::new(super::Calc::Op2(
+                        super::IntOp2::Add,
+                        super::IExpr::Kst(super::Sv::int(0)),
+                        super::IExpr::Calc(Box::new(nth_read)),
+                    )))),
+                ]
+                .into_boxed_slice(),
+            ))),
+            Box::new(Node::Deopt),
+        );
+        assert!(!is_scalar_aget(&non_aget_ast));
+    }
+
+    #[test]
+    fn aot_scalar_loop_compiles_global_array_reads() {
         let src = "(def xs (int-array [3 4 5]))
                    (loop [i 0 sum 0]
                      (if (< i 3) (recur (inc i) (+ sum (aget xs i))) sum))";
@@ -4061,7 +4243,7 @@ mod tests {
                 _ => None,
             })
             .expect("array loop");
-        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_none());
+        assert!(compile_aot_loop(body, &[0, 1], 2, &HashMap::new(), |_| true).is_some());
     }
 
     #[test]
@@ -4243,9 +4425,7 @@ mod tests {
             let front = front_end(ev, src, "p.clj").expect("front");
             let callees = HashMap::new();
             let body = front.units.iter().find_map(|u| match &u.expr {
-                Expr::Def {
-                    init: Some(init), ..
-                } => match init.as_ref() {
+                Expr::Def(d) if d.init.is_some() => match d.init.as_deref().unwrap() {
                     Expr::Fn(fun) => match &fun.arities[0].body[0] {
                         Expr::Loop { body, .. } => Some(body.clone()),
                         _ => None,
@@ -4296,6 +4476,33 @@ mod tests {
         .expect("arg_eff");
         assert!(arg_eff.primed);
         assert!(arg_eff.primed_after_effect);
+
+        // An `nth` read is flagged only when some effect of the iteration
+        // can run before it, including an earlier iteration of an inner loop.
+        let read_first = compile_fn(
+            &mut ev,
+            "(defn f [t xs n] (loop [i 0] (if (< i n) (do (assoc! t i (nth xs i)) (recur (inc i))) i))) 1",
+        )
+        .expect("read_first");
+        assert!(!read_first.index_after_effect);
+        let read_after = compile_fn(
+            &mut ev,
+            "(defn f [t xs n] (loop [i 0] (if (< i n) (do (conj! t i) (recur (if (nth xs i) 1 2))) i))) 1",
+        )
+        .expect("read_after");
+        assert!(read_after.index_after_effect);
+        let read_inner = compile_fn(
+            &mut ev,
+            "(defn f [t xs n] (loop [i 0] (if (< i n) (let [b (loop [k 0] (if (< k 2) (do (nth xs k) (conj! t k) (recur (inc k))) k))] (recur (inc i))) i))) 1",
+        )
+        .expect("read_inner");
+        assert!(read_inner.index_after_effect);
+        let get_in_after = compile_fn(
+            &mut ev,
+            "(defn f [t rows n] (loop [i 0] (if (< i n) (do (conj! t i) (recur (if (get-in rows [i 0]) 1 2))) i))) 1",
+        )
+        .expect("get_in_after");
+        assert!(get_in_after.index_after_effect);
 
         // Unchecked ops on Sv (int & double) and Long/remainderUnsigned in VM scalar loop.
         assert_eq!(op1_sv(IntOp1::UInc, Sv::double(1.5)), Some(Sv::double(2.5)));

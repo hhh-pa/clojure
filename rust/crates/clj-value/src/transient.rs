@@ -565,6 +565,19 @@ impl TransientVector {
         false
     }
 
+    /// The packed integer at `idx` (`None` when out of bounds, not packed
+    /// `Ints`, or invalidated). The undo log reads an overwritten item here.
+    #[inline(always)]
+    pub fn int_at(&self, idx: usize) -> Option<i64> {
+        if !self.valid {
+            return None;
+        }
+        match &self.items {
+            TransientItems::Ints(x) => x.get(idx).copied(),
+            _ => None,
+        }
+    }
+
     /// Overwrite an existing packed integer slot in bounds, or append when
     /// `idx == len` and capacity allows (`false` when out of bounds,
     /// reallocation needed, non-int buffer, or invalidated; zero allocation).
@@ -670,6 +683,13 @@ impl TransientVector {
             TransientItems::Doubles(x) => Some(x.as_mut_slice()),
             _ => None,
         }
+    }
+
+    /// Whether this transient is valid and holds packed `Ints`. A boxed append
+    /// of an int keeps such a buffer packed, so its undo is a plain pop.
+    #[inline(always)]
+    pub fn is_int_packed(&self) -> bool {
+        self.valid && matches!(self.items, TransientItems::Ints(_))
     }
 
     /// Pop the last item from a packed scalar buffer (`false` when
@@ -1147,25 +1167,27 @@ impl TransientKind {
 /// Fresh transient identities (print-only; equality is shared-cell).
 static TRANSIENT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A fast spinlock cell for single-threaded transient operations.
-/// Transients are thread-confined by Clojure specification; this lock
-/// satisfies `Send + Sync` with minimal atomic overhead instead of
-/// OS-level mutex primitives. (`std::sync::Mutex` is not an option:
-/// the clj-bc bitcode helpers inline this lock into compiled programs,
-/// and std's poison check and contended path are out-of-line symbols
-/// an AOT link cannot resolve — #191.)
-pub struct TransientLock {
+/// A short critical section shared by the runtime and bitcode helpers.
+/// `std::sync::Mutex`'s poison check and contended path are out-of-line
+/// symbols an AOT link cannot resolve (#191).
+pub struct InlineLock<T> {
     locked: AtomicBool,
-    data: UnsafeCell<TransientKind>,
+    data: UnsafeCell<T>,
 }
 
-// SAFETY: `data` is only reached through a `TransientGuard`, which
+// SAFETY: `data` is only reached through an `InlineGuard`, which
 // exists only while `locked` is held (Acquire on lock, Release on
 // unlock), so threads access the buffer one at a time — `Mutex<T>`'s
-// `Sync` condition, which needs `TransientKind: Send` (it is: buffers
-// of `Send` values). (`Send` is automatic: `UnsafeCell<T>` is `Send`
-// for `T: Send`.)
-unsafe impl Sync for TransientLock {}
+// `Sync` condition. As for `Mutex`, moving access between threads
+// requires `T: Send`; sharing the guard itself requires `T: Sync`.
+unsafe impl<T: Send> Sync for InlineLock<T> {}
+
+/// Transient buffer cell. Only transients expose the paired raw
+/// lock/unlock operations for thread-confined scalar loops.
+pub type TransientLock = InlineLock<TransientKind>;
+
+/// Exclusive access to a transient until the guard drops.
+pub type TransientGuard<'a> = InlineGuard<'a, TransientKind>;
 
 impl fmt::Debug for TransientLock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1173,9 +1195,9 @@ impl fmt::Debug for TransientLock {
     }
 }
 
-impl TransientLock {
+impl<T> InlineLock<T> {
     #[must_use]
-    pub fn new(kind: TransientKind) -> Self {
+    pub fn new(kind: T) -> Self {
         Self {
             locked: AtomicBool::new(false),
             data: UnsafeCell::new(kind),
@@ -1183,13 +1205,13 @@ impl TransientLock {
     }
 
     #[inline]
-    pub fn lock(&self) -> TransientGuard<'_> {
-        if self
+    pub fn lock(&self) -> InlineGuard<'_, T> {
+        while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            while self.locked.swap(true, Ordering::Acquire) {
+            while self.locked.load(Ordering::Relaxed) {
                 std::hint::spin_loop();
             }
         }
@@ -1198,9 +1220,11 @@ impl TransientLock {
         // this is the only live reference to the buffer for the
         // guard's lifetime (the one place the cell is dereferenced).
         let data = unsafe { &mut *data };
-        TransientGuard { lock: self, data }
+        InlineGuard { lock: self, data }
     }
+}
 
+impl TransientLock {
     /// Acquire the lock and return the raw `(ptr, len)` of a valid,
     /// non-empty packed-`Int` transient vector, holding the lock until
     /// [`unlock_raw`](Self::unlock_raw). Returns `None` (releasing the
@@ -1247,15 +1271,15 @@ impl TransientLock {
     }
 }
 
-/// RAII lock guard for [`TransientLock`]: exclusive access to the
+/// RAII lock guard for [`InlineLock`]: exclusive access to the
 /// buffer until it drops (which releases the lock).
-pub struct TransientGuard<'a> {
-    lock: &'a TransientLock,
-    data: &'a mut TransientKind,
+pub struct InlineGuard<'a, T> {
+    lock: &'a InlineLock<T>,
+    data: &'a mut T,
 }
 
-impl Deref for TransientGuard<'_> {
-    type Target = TransientKind;
+impl<T> Deref for InlineGuard<'_, T> {
+    type Target = T;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -1263,14 +1287,14 @@ impl Deref for TransientGuard<'_> {
     }
 }
 
-impl DerefMut for TransientGuard<'_> {
+impl<T> DerefMut for InlineGuard<'_, T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.data
     }
 }
 
-impl Drop for TransientGuard<'_> {
+impl<T> Drop for InlineGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
         self.lock.locked.store(false, Ordering::Release);
@@ -1426,6 +1450,29 @@ mod tests {
         let mut tc = TransientVector::from_vector(&crate::Vector::from_vec(vec![Value::Char('a')]));
         tc.assoc_int(0, 123).unwrap();
         assert_eq!(tc.nth(0).unwrap(), Some(Value::Int(123)));
+    }
+
+    #[test]
+    fn vector_int_at_is_none_once_persistent() {
+        let mut tv = TransientVector::new();
+        assert!(tv.conj_int_opt(7));
+        assert_eq!(tv.int_at(0), Some(7));
+        assert_eq!(tv.int_at(1), None);
+        let _frozen = tv.persistent().unwrap();
+        assert_eq!(tv.int_at(0), None);
+    }
+
+    #[test]
+    fn vector_int_packed_flag_follows_buffer_and_validity() {
+        let mut ints = TransientVector::new();
+        assert!(ints.conj_int_opt(7));
+        assert!(ints.is_int_packed());
+        let generic =
+            TransientVector::from_vector(&crate::Vector::from_vec(vec![Value::Char('a')]));
+        assert!(!generic.is_int_packed());
+        assert_eq!(generic.int_at(0), None);
+        let _frozen = ints.persistent().unwrap();
+        assert!(!ints.is_int_packed());
     }
 
     #[test]

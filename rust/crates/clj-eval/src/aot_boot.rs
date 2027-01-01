@@ -1394,12 +1394,12 @@ mod tests {
         let forked = eval.fork_for_thread(crate::env::Bindings::new());
         assert!(forked.lazy_hooks.is_none());
 
-        let ns_expr = crate::expr::Expr::Ns {
+        let ns_expr = crate::expr::Expr::Ns(Box::new(crate::expr::NsNode {
             name: "demo.ns".to_owned(),
             doc: None,
             attr: None,
             clauses: Vec::new(),
-        };
+        }));
         assert!(eval.eval(&ns_expr, &crate::env::Env::new()).is_err());
 
         let closure = Value::Extension(Arc::new(crate::ext::Closure {
