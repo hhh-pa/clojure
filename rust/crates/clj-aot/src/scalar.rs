@@ -414,6 +414,10 @@ fn double_literal_init(init: Option<&Expr>) -> Option<f64> {
 struct ScalarSession<'ctx> {
     allow_fp: bool,
     owned_slots: Vec<PointerValue<'ctx>>,
+    /// One entry flag per owned slot, set when this session converted the slot
+    /// and cleared when an exit hands the slot to the boxed loop (see
+    /// `persist_if_entered`).
+    owned_entered: Vec<PointerValue<'ctx>>,
     k_slots: Vec<PointerValue<'ctx>>,
     v_slots: Vec<PointerValue<'ctx>>,
     load_locs: Vec<Loc>,
@@ -681,8 +685,8 @@ impl<'ctx> Lowerer<'ctx> {
         self.builder.position_at_end(loop_done);
         // Normal exit (a boxed restart has already dropped the log).
         self.release_undo(session.undo);
-        for &slot in &owned_slots {
-            self.emit_persist_owned(f, slot, Some(dest));
+        for (&slot, &flag) in owned_slots.iter().zip(&session.owned_entered) {
+            self.persist_if_entered(f, slot, flag, Some(dest));
         }
         self.drop_slots(f.func, &bound);
         Ok(true)
@@ -781,8 +785,10 @@ impl<'ctx> Lowerer<'ctx> {
                 &[log.into(), a.into(), b.into(), c.into()],
             );
         }
-        for &slot in &s.owned_slots {
-            self.emit_persist_owned(f, slot, None);
+        // Every owned slot is entered here: the scalar loop is reached only
+        // after `enter_owned_vectors` converted them all, so the flags are set.
+        for (&slot, &flag) in s.owned_slots.iter().zip(&s.owned_entered) {
+            self.persist_if_entered(f, slot, flag, None);
         }
         for (p, &is_sc) in scalar.iter().enumerate() {
             if is_sc {
@@ -1089,6 +1095,20 @@ impl<'ctx> Lowerer<'ctx> {
             self.call("rt_n_undo_init", None, &[log.into()]);
             log
         });
+        // One entry flag per owned slot, zeroed before the session's first
+        // branch. A path that never converts a slot leaves its flag clear. An
+        // exit persists only the slots this session converted and has not yet
+        // handed to the boxed loop, since a deopt or a restart clears the flag.
+        // A caller's transient stays as it is.
+        let owned_entered: Vec<_> = owned_slots
+            .iter()
+            .map(|_| self.entry_alloca(f, self.i8t, "sc_owned_entered"))
+            .collect();
+        for &flag in &owned_entered {
+            self.builder
+                .build_store(flag, self.i8t.const_zero())
+                .expect("init owned flag");
+        }
         let mut k_slots = Vec::with_capacity(ast.nslots);
         let mut v_slots = Vec::with_capacity(ast.nslots);
         for _ in 0..ast.nslots {
@@ -1128,7 +1148,7 @@ impl<'ctx> Lowerer<'ctx> {
         if replay_free {
             self.require_entry_ints(f, &global_vals, boxed_hdr);
         }
-        let owned_fail = self.enter_owned_vectors(f, owned_slots);
+        let owned_fail = self.enter_owned_vectors(f, owned_slots, &owned_entered);
         let mut colls = Vec::with_capacity(scan.colls.len());
         for &loc in &scan.colls {
             colls.push(self.probe_coll(f, &ast.global_colls, loc, scan, allow_fp));
@@ -1139,6 +1159,7 @@ impl<'ctx> Lowerer<'ctx> {
         let session = ScalarSession {
             allow_fp,
             owned_slots: owned_slots.to_vec(),
+            owned_entered: owned_entered.clone(),
             k_slots,
             v_slots,
             load_locs: scan.loads.clone(),
@@ -1156,37 +1177,18 @@ impl<'ctx> Lowerer<'ctx> {
             has_effects: scan.has_effects,
             replay_free,
         };
+        // Dead for owned loops: `replay_free_ok` rejects every owned slot, so
+        // `replay_free` is false whenever one exists, and these edges are not
+        // emitted when any slot is owned.
         if replay_free {
             self.require_nth_colls_locked(f, &session, scan, boxed_hdr);
             self.require_nth_inputs(f, &session, scan, boxed_hdr);
         }
         self.builder.build_unconditional_branch(sc_hdr).expect("br");
-        if let Some((owned_fail, entered)) = owned_fail {
+        if let Some(owned_fail) = owned_fail {
             self.builder.position_at_end(owned_fail);
-            for (&slot, flag) in owned_slots.iter().zip(entered) {
-                let was_entered = self
-                    .builder
-                    .build_load(self.i8t, flag, "owned_was_entered")
-                    .expect("owned flag")
-                    .into_int_value();
-                let should_persist = self
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::NE,
-                        was_entered,
-                        self.i8t.const_zero(),
-                        "owned_needs_restore",
-                    )
-                    .expect("cmp");
-                let persist = self.ctx.append_basic_block(f.func, "sc_owned_restore");
-                let next = self.ctx.append_basic_block(f.func, "sc_owned_restore_next");
-                self.builder
-                    .build_conditional_branch(should_persist, persist, next)
-                    .expect("br");
-                self.builder.position_at_end(persist);
-                self.emit_persist_owned(f, slot, None);
-                self.builder.build_unconditional_branch(next).expect("br");
-                self.builder.position_at_end(next);
+            for (&slot, &flag) in owned_slots.iter().zip(&owned_entered) {
+                self.persist_if_entered(f, slot, flag, None);
             }
             self.builder
                 .build_unconditional_branch(boxed_hdr)
@@ -1316,27 +1318,22 @@ impl<'ctx> Lowerer<'ctx> {
         }
     }
 
+    /// Converts each owned slot to a transient, setting its entry flag (the
+    /// flags belong to the session, see `init_scalar_session`). Returns the
+    /// miss block a declined entry branches to, or `None` with no slots.
     fn enter_owned_vectors(
         &mut self,
         f: &mut FnCtx<'ctx>,
         slots: &[PointerValue<'ctx>],
-    ) -> Option<(BasicBlock<'ctx>, Vec<PointerValue<'ctx>>)> {
+        flags: &[PointerValue<'ctx>],
+    ) -> Option<BasicBlock<'ctx>> {
         if slots.is_empty() {
             return None;
         }
         let failed = self.ctx.append_basic_block(f.func, "sc_owned_miss");
         let ptr = self.entry_alloca(f, self.ptr, "sc_owned_ptr");
         let len = self.entry_alloca(f, self.i64t, "sc_owned_len");
-        let entered: Vec<_> = slots
-            .iter()
-            .map(|_| self.entry_alloca(f, self.i8t, "sc_owned_entered"))
-            .collect();
-        for &flag in &entered {
-            self.builder
-                .build_store(flag, self.i8t.const_zero())
-                .expect("init owned flag");
-        }
-        for (&slot, &flag) in slots.iter().zip(&entered) {
+        for (&slot, &flag) in slots.iter().zip(flags) {
             let already_transient = self
                 .call(
                     "rt_bc_scalar_same_transient",
@@ -1424,7 +1421,7 @@ impl<'ctx> Lowerer<'ctx> {
             self.builder.build_unconditional_branch(next).expect("br");
             self.builder.position_at_end(next);
         }
-        Some((failed, entered))
+        Some(failed)
     }
 
     fn emit_persist_owned(
@@ -1476,6 +1473,44 @@ impl<'ctx> Lowerer<'ctx> {
         }
         self.builder.build_unconditional_branch(done).expect("br");
         self.builder.position_at_end(done);
+    }
+
+    /// [`emit_persist_owned`] for a slot whose entry flag is set. A clear flag
+    /// means the slot is not this session's owned vector: it was never
+    /// converted, or an earlier exit handed it to the boxed loop. The exit then
+    /// leaves the slot as it is, since it may hold the caller's transient. A
+    /// persist clears the flag: the boxed loop may store any value into the
+    /// slot (a deopt or a restart hands it over), and the loop's own exit must
+    /// not persist that value.
+    fn persist_if_entered(
+        &mut self,
+        f: &mut FnCtx<'ctx>,
+        slot: PointerValue<'ctx>,
+        flag: PointerValue<'ctx>,
+        out: Option<PointerValue<'ctx>>,
+    ) {
+        let entered = self.load_i8(flag);
+        let is_entered = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                entered,
+                self.i8t.const_zero(),
+                "owned_was_entered",
+            )
+            .expect("cmp");
+        let persist = self.ctx.append_basic_block(f.func, "sc_owned_flagged");
+        let next = self.ctx.append_basic_block(f.func, "sc_owned_flagged_next");
+        self.builder
+            .build_conditional_branch(is_entered, persist, next)
+            .expect("br");
+        self.builder.position_at_end(persist);
+        self.emit_persist_owned(f, slot, out);
+        self.builder
+            .build_store(flag, self.i8t.const_zero())
+            .expect("clear owned flag");
+        self.builder.build_unconditional_branch(next).expect("br");
+        self.builder.position_at_end(next);
     }
 
     fn persist_owned_slot(&mut self, f: &mut FnCtx<'ctx>, slot: PointerValue<'ctx>) {
@@ -4896,6 +4931,7 @@ impl<'ctx> Lowerer<'ctx> {
             has_effects: false,
             replay_free: false,
             owned_slots: Vec::new(),
+            owned_entered: Vec::new(),
             k_slots,
             v_slots,
             load_locs: scan.loads.clone(),

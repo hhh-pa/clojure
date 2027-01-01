@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use clj_aot::{EmitOptions, LinkOptions, compile_str};
+use clj_value::Value;
 
 fn tmp(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("clj-aot-exe-{}-{name}", std::process::id()))
@@ -2244,6 +2245,145 @@ fn native_owned_vector_loops_restore_persistent_values_and_fallbacks() {
             0
         )
     );
+}
+
+/// The interpreter's `pr-str` of `expr` after `defs`: the oracle for the owned
+/// loop tests below.
+fn interp_pr(defs: &str, expr: &str) -> String {
+    let mut eval = clj_eval::boot();
+    let values = eval
+        .eval_source(&format!("{defs}\n(pr-str {expr})"))
+        .expect("interpreter runs");
+    eval.join_drainers();
+    match values.last() {
+        Some(Value::Str(s)) => s.to_string(),
+        other => panic!("interpreter returned {other:?}, not a string"),
+    }
+}
+
+/// The IR of `source`, emitted without linking.
+fn emit_owned_ir(name: &str, source: &str) -> String {
+    let dir = tmp(&format!("{name}-ir"));
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    let ir = dir.join("f.ll");
+    clj_aot::build_str(
+        source,
+        "f.clj",
+        &dir.join("prog"),
+        &EmitOptions {
+            emit_ir: Some(ir.clone()),
+            emit_obj: None,
+        },
+        &LinkOptions {
+            runtime_archive: None,
+            exe_dir: dir.clone(),
+            linker: Some("clj-aot-owned-no-linker".to_owned()),
+            keep_symbols: false,
+            portable: false,
+        },
+        clj_aot::BuildMode::Mixed,
+    )
+    .expect("emit ir");
+    let text = std::fs::read_to_string(&ir).expect("read ir");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    text
+}
+
+/// Builds `defs` with `(println expr)` appended, and checks the binary's stdout,
+/// stderr, and exit code against the interpreter's `pr-str` of `expr`. The build
+/// must be native, and its IR must carry an owned entry (`sc_owned_enter`).
+fn assert_owned_route(name: &str, defs: &str, expr: &str) {
+    let source = format!("{defs}\n(println {expr})\n");
+    let (stdout, stderr, code, report) = build_mode_and_run(name, &source, &[]);
+    assert!(!report.contains("(native:"), "{report}");
+    let want = format!("{}\n", interp_pr(defs, expr));
+    assert_eq!(
+        (stdout.as_str(), stderr.as_str(), code),
+        (want.as_str(), "", 0),
+        "{source}"
+    );
+    let ir = emit_owned_ir(name, &source);
+    assert!(
+        ir.contains("sc_owned_enter"),
+        "no owned entry emitted for:\n{source}"
+    );
+}
+
+/// The restart route. `shared` declines at entry (it holds the caller's
+/// transient), so the restart persists `fresh` and hands it to the boxed loop,
+/// whose body stores `t` into `fresh`. The loop then exits normally, and the
+/// exit must leave `t` alone. The first branch never runs: its recur gives
+/// `fresh` and `shared` their owned marks, and its one-key `assoc-in` cannot
+/// lower. `identity` keeps the operand from marking `fresh` as a scalar.
+const OWNED_RESTART_STORE: &str = r#"
+(defn go []
+  (let [t (transient [1 2 3])
+        r (loop [i 0 fresh (vec (repeat 2 0)) shared t w [0 0]]
+            (if (< i 0)
+              (recur (inc i) (conj fresh i) (assoc shared 0 9) (assoc-in w [i] 1))
+              (if (< i 0)
+                (recur (inc i) fresh shared w)
+                (if (< i 2)
+                  (recur (inc i) (identity t) shared (assoc-in w [i] 1))
+                  i))))]
+    (conj! t 4)
+    (persistent! t)))
+"#;
+
+/// The deopt route. `fresh` converts at entry, and the first live iteration's
+/// recur (`identity` of the caller's `t`) deoptimizes, so the deopt persists
+/// `fresh` and the boxed loop runs the rest. Its body stores `t` into `fresh`,
+/// and the loop exits normally. The first branch's one-key `assoc-in` cannot
+/// lower, so its recur is a deopt that drops its effects, and `fresh` keeps its
+/// owned mark. The second branch keeps a lowerable recur.
+const OWNED_DEOPT_STORE: &str = r#"
+(defn go []
+  (let [t (transient [1 2 3])
+        r (loop [i 0 fresh (vec (repeat 2 0)) w [0 0]]
+            (if (< i 0)
+              (recur (inc i) (conj fresh i) (assoc-in w [i] 1))
+              (if (< i 0)
+                (recur (inc i) fresh w)
+                (if (< i 2)
+                  (recur (inc i) (identity t) (assoc-in w [i] 1))
+                  i))))]
+    (conj! t 4)
+    (persistent! t)))
+"#;
+
+/// [`OWNED_DEOPT_STORE`], but the loop returns `fresh`, so the boxed body's `t`
+/// is the loop's value. The caller then `conj!`s `t` and the loop's value, which
+/// is the same transient. The returned value aliases the slot, so this shape
+/// prints the same with or without the flag clear: it guards the return value,
+/// not the clear.
+const OWNED_DEOPT_RETURN: &str = r#"
+(defn go []
+  (let [t (transient [1 2 3])
+        r (loop [i 0 fresh (vec (repeat 2 0)) w [0 0]]
+            (if (< i 0)
+              (recur (inc i) (conj fresh i) (assoc-in w [i] 1))
+              (if (< i 0)
+                (recur (inc i) fresh w)
+                (if (< i 2)
+                  (recur (inc i) (identity t) (assoc-in w [i] 1))
+                  fresh))))]
+    (conj! t 4)
+    (persistent! (conj! r 5))))
+"#;
+
+#[test]
+fn native_owned_restart_hands_caller_transient_to_boxed_loop() {
+    assert_owned_route("owned-restart-store", OWNED_RESTART_STORE, "(go)");
+}
+
+#[test]
+fn native_owned_deopt_hands_caller_transient_to_boxed_loop() {
+    assert_owned_route("owned-deopt-store", OWNED_DEOPT_STORE, "(go)");
+}
+
+#[test]
+fn native_owned_deopt_returns_caller_transient_from_boxed_loop() {
+    assert_owned_route("owned-deopt-return", OWNED_DEOPT_RETURN, "(go)");
 }
 
 #[test]
